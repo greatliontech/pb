@@ -2,7 +2,7 @@
 # proto-message: stipulator.v1.Gap
 
 requirement_id: "REQ-break-base"
-reason: "The breaking-change checker is not yet built"
-content_hash: "1f9f90d86aed06012436febcd7ff3559dd329e478c78a2378b13bca61521214b"
-source_hash: "5b0697449dd4b71a40136e14e9cdf8def394a0bf7a51feef0bc5cb58a59a70b9"
-lands { manual { condition: "the breaking-change checker is built" } }
+reason: "the check domain is specced and not yet built"
+content_hash: "11946e457de24955b73f15b8bfef2a3685aa9efc671126e95108e61b214c40d7"
+source_hash: "a4beb3dea3bb82250a69cb442e98783e1d987f336642bcf77fe126430b8d5ea5"
+lands { manual { condition: "breaking alignment and the base are built" } }
