@@ -23,10 +23,7 @@ jobs:
       GOTOOLCHAIN: local
     steps:
       - uses: actions/checkout@v4
-      # The module's own toolchain: go1.27.1's go/types races under
-      # go/packages' concurrent loader
-      # (docs/issues/go-types-race-under-go1.27.md), so the suite runs
-      # on what go.mod declares, the spec verification's witnesses too.
+      # Tests and spec witnesses use the toolchain declared by the module.
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod

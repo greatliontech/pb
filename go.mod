@@ -1,6 +1,6 @@
 module github.com/greatliontech/pb
 
-go 1.26.6
+go 1.27.1
 
 require (
 	cel.dev/cel-go v0.32.0
