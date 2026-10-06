@@ -71,14 +71,22 @@ func TestCompileAllCollects(t *testing.T) {
 	if !errors.As(err, &errs) || len(errs.List) != 2 || errs.List[0].Path != "" || !strings.Contains(errs.List[0].Message, "provided by") || errs.List[1].Path != "b.proto" || errs.List[1].Line != 3 {
 		t.Fatalf("ambiguous providers beside an unsatisfied import: %v", err)
 	}
-	// A file that does not parse in a dependency no target imports is
-	// reported all the same, as the verb's import read fails on it.
+	// An unrelated malformed dependency is outside both compilers' scope.
 	mods = mods[:2]
 	mods[0].Files["b.proto"] = []byte("syntax = \"proto3\";\npackage a;\nmessage B {}\n")
 	mods[1].Files["junk.proto"] = []byte("syntax = \"proto3\";\nmessage {\n")
+	if _, err := CompileAll(ctx, mods); err != nil {
+		t.Fatalf("unrelated malformed dependency: %v", err)
+	}
+	if _, err := Compile(ctx, mods); err != nil {
+		t.Fatalf("unrelated malformed dependency in fail-fast compile: %v", err)
+	}
+	// Once a selected file imports it, preserve both the parse diagnostics and
+	// the fail-fast compiler's refusal.
+	mods[0].Files["b.proto"] = []byte("syntax = \"proto3\";\npackage a;\nimport \"junk.proto\";\nmessage B {}\n")
 	_, err = CompileAll(ctx, mods)
 	if !errors.As(err, &errs) || len(errs.List) != 1 || errs.List[0].Path != "junk.proto" || errs.List[0].Line != 2 {
-		t.Fatalf("an unparsable dependency file no target imports: %v", err)
+		t.Fatalf("a reached unparsable dependency file: %v", err)
 	}
 	if _, err := Compile(ctx, mods); err == nil || !strings.Contains(err.Error(), "junk.proto") {
 		t.Fatalf("the verb's compile over the same build: %v", err)

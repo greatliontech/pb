@@ -59,36 +59,29 @@ func (e *Errors) Error() string {
 // CompileAll compiles the workspace modules' files of a build as
 // Compile does, but reports every error there is instead of the
 // first (lsp.md REQ-lsp-diagnostics), in the verb's own stages so
-// what the verb names is among them: every file of every module
+// what the verb names is among them: every reachable source file
 // parsed, a file that does not parse reported at the parser's
 // position; the import check's report whole, each unsatisfied import
 // at the first statement importing that path in its file; the
 // providers, an ambiguous one an error with no file; then the
 // compiler's errors under a reporter that collects them, over the
-// files whose import closure parses and is satisfied — a resolution
+// selected files whose import closure parses and is satisfied — a resolution
 // failure ends the compiler's run, so a file that would hit one is
 // left out and its own errors with it, what it needs fixed first
 // being reported. Every other failure is the context's.
 func CompileAll(ctx context.Context, mods []modfiles.Module) (*Result, error) {
 	var collected Errors
-	// The parse and the import read, per file over every module as
-	// importcheck.Views reads them, a failure located and the file
-	// kept as its module's with no imports, so an import of it is
-	// satisfied and it stays off the compiler's targets.
-	views := make([]importcheck.Module, 0, len(mods))
+	// Use the same reachable source set as the fail-fast compiler. Parse
+	// failures retain their source so all positions can be reported here.
+	entries := EntryFiles(mods)
+	views, failures, err := scanScope(ctx, mods, entries)
+	if err != nil {
+		return nil, err
+	}
 	broken := map[string]bool{}
-	for _, m := range mods {
-		v := importcheck.Module{Path: m.Path, Label: m.Label(), Files: map[string][]string{}}
-		for _, p := range m.Protos() {
-			imps, err := importcheck.Imports(p, m.Files[p])
-			if err != nil {
-				collected.List = append(collected.List, parseErrors(p, m.Files[p], err)...)
-				broken[p] = true
-				imps = nil
-			}
-			v.Files[p] = imps
-		}
-		views = append(views, v)
+	for _, f := range failures {
+		collected.List = append(collected.List, parseErrors(f.file, mods[f.module].Files[f.file], f.err)...)
+		broken[f.file] = true
 	}
 	var ue *importcheck.UnsatisfiedError
 	if err := importcheck.CheckRequirers(views, views); errors.As(err, &ue) {
@@ -116,14 +109,9 @@ func CompileAll(ctx context.Context, mods []modfiles.Module) (*Result, error) {
 	}
 	var targets []string
 	memo := map[string]bool{}
-	for _, m := range mods {
-		if !m.Local {
-			continue
-		}
-		for _, p := range m.Protos() {
-			if !reaches(p, imports, broken, memo, map[string]bool{}) {
-				targets = append(targets, p)
-			}
+	for _, p := range entries {
+		if !reaches(p, imports, broken, memo, map[string]bool{}) {
+			targets = append(targets, p)
 		}
 	}
 	c := protocompile.Compiler{

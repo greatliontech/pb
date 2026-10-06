@@ -1,0 +1,37 @@
+# Spec verification blocked by verifier resource behavior
+
+Lands: when a repaired Stipulator completes pb's canonical check on the active
+toolchain without memory-degraded witness processes or cancellation during
+discovery, including the contract and binding updates from source-scope work.
+
+Stipulator discovery on this corpus can retain a multi-gigabyte peak and delay
+witness execution enough to require cancellation. A stock-Go pass initially
+refused package processes based on its memory estimate; a bounded-memory retry
+completed, but a later godst pass again stalled in discovery and was cancelled.
+Those cancelled or degraded runs establish no passing verdict.
+
+The user has authorized direct verification while the verifier is repaired.
+Run the project's formatting, module tidiness, build, vet, cross-build, full
+non-runner race suite and native-runner tasks directly, with focused regression
+and property tests for changed behavior. Use the explicitly selected godst
+toolchain for the known go/types race; do not change the machine default or
+disable the race detector. Preserve independent review and manually check the
+affected contract/enforcement correspondence.
+
+Do not disable or weaken `task check`, alter its policy to pass, forge witness
+records, or describe direct tests as a completed spec gate. After verifier repair,
+compile the amended corpus, author/refresh the affected bindings and consent
+records, execute the required witnesses, and run the canonical gate. Existing
+mutation-campaign obligations remain separate and are not closed by this waiver.
+
+The source-scope amendment changes the compilation/import-satisfaction meaning in
+generation, module resolution, build, export, checks and LSP. Reconcile their
+existing claims and the new witnesses `compile.TestSourceScopeProperty`,
+`compile.TestScopeKeepsOnlyReachableSource`, `dep.TestGenSelectsSchemaBeforeCompilation`
+and `lsp.TestUnreachableDependencySourceKeepsLint` against the actual requirement
+clauses before refreshing consent. Passing their direct runs does not update
+the verifier's records by itself.
+
+This deferral concerns verification-tool execution, not a failure of pb's direct
+tests. The verifier repair is being handled separately by the user; changing
+Stipulator is not part of the source-scope correction.

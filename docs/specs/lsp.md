@@ -172,7 +172,8 @@ later change superseded is dropped unpublished. The build's
 diagnostics are:
 
 1. where the build does not compile, the compile's errors — every
-   error the compiler reports over the build under a reporter that
+   error the compiler reports over the checked modules' entry files and their
+   import closure, without parsing unrelated dependency source, under a reporter that
    collects them, where the verb names what failed as
    `check-rules.md` REQ-check-lint-verb has it: the server's verdict
    is the verb's, its account fuller — each at its placement: an

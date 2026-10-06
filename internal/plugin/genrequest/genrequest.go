@@ -107,46 +107,20 @@ func (m Modules) Check(overrides []genfile.Override) error {
 // imports that is not selected and, the entry including the
 // well-known imports aside, no well-known import, in order's order.
 func Targets(order []protoreflect.FileDescriptor, files linker.Files, entry genfile.Plugin, wellKnown func(path string) bool) ([]string, error) {
-	patterns := make([]*glob.Pattern, 0, len(entry.Files))
-	for _, f := range entry.Files {
-		p, err := glob.Compile(f)
-		if err != nil {
-			// Validated at parse time; a compile failure here is a
-			// genfile invariant violation, not user input.
-			return nil, err
-		}
-		patterns = append(patterns, p)
+	paths := make([]string, len(files))
+	for i, f := range files {
+		paths[i] = f.Path()
 	}
-	selected := map[string]bool{}
-	var targets []string
-	live := make([]bool, len(patterns))
-	for _, f := range files {
-		matched := len(patterns) == 0
-		for i, p := range patterns {
-			if p.Match(f.Path()) {
-				matched, live[i] = true, true
-			}
-		}
-		if matched {
-			selected[f.Path()] = true
-			targets = append(targets, f.Path())
-		}
-	}
-	var dead []string
-	for i, ok := range live {
-		if !ok {
-			dead = append(dead, entry.Files[i])
-		}
-	}
-	switch len(dead) {
-	case 0:
-	case 1:
-		return nil, fmt.Errorf("genrequest: the pattern %q selects no workspace file", dead[0])
-	default:
-		return nil, fmt.Errorf("genrequest: the patterns %q select no workspace file", dead)
+	targets, err := SelectFiles(paths, entry.Files)
+	if err != nil {
+		return nil, err
 	}
 	if !entry.IncludeImports {
 		return targets, nil
+	}
+	selected := map[string]bool{}
+	for _, p := range targets {
+		selected[p] = true
 	}
 	reached := map[string]bool{}
 	var walk func(fd protoreflect.FileDescriptor)
@@ -170,6 +144,49 @@ func Targets(order []protoreflect.FileDescriptor, files linker.Files, entry genf
 		if reached[fd.Path()] && !selected[fd.Path()] && (entry.IncludeWKT || !wellKnown(fd.Path())) {
 			targets = append(targets, fd.Path())
 		}
+	}
+	return targets, nil
+}
+
+// SelectFiles applies an entry's primary-file patterns before compilation and
+// during request construction. It preserves file order and rejects each pattern
+// that selects nothing, even when another pattern matches.
+func SelectFiles(files, filters []string) ([]string, error) {
+	patterns := make([]*glob.Pattern, 0, len(filters))
+	for _, f := range filters {
+		p, err := glob.Compile(f)
+		if err != nil {
+			// Validated at parse time; a compile failure here is a
+			// genfile invariant violation, not user input.
+			return nil, err
+		}
+		patterns = append(patterns, p)
+	}
+	var targets []string
+	live := make([]bool, len(patterns))
+	for _, f := range files {
+		matched := len(patterns) == 0
+		for i, p := range patterns {
+			if p.Match(f) {
+				matched, live[i] = true, true
+			}
+		}
+		if matched {
+			targets = append(targets, f)
+		}
+	}
+	var dead []string
+	for i, ok := range live {
+		if !ok {
+			dead = append(dead, filters[i])
+		}
+	}
+	switch len(dead) {
+	case 0:
+	case 1:
+		return nil, fmt.Errorf("genrequest: the pattern %q selects no workspace file", dead[0])
+	default:
+		return nil, fmt.Errorf("genrequest: the patterns %q select no workspace file", dead)
 	}
 	return targets, nil
 }

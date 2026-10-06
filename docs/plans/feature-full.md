@@ -457,4 +457,17 @@ formatter and the language server
       cached evidence; provenance.md REQ-prov-pin-held, the trusted
       root term and REQ-prov-plugin-identity, plugin-execution.md's
       posture sentence, REQ-lock-no-silent-downgrade and REQ-dep-verify
-      amended
+       amended
+- [ ] 37. Source-scoped schema operations: dependency import closure and generation entry selection, with the existing resolution, provider-collision and tidy contracts preserved outside the explicit scope change.
+  - [x] 37.1. Triage gate: reconcile source baseline, toolchain and direct verification, existing mutation residue and the Stipulator execution issue.
+  - [x] 37.2. Amend compilation, generation and consumer contracts; define scope/closure regression and property oracles before implementation.
+  - [x] 37.3. Implement reachable-source compilation and generation entry selection consistently across CLI/editor consumers; retain whole-input tidy validation and existing pre-effect checks.
+  - [ ] 37.4. Run focused tests, full direct project checks and independent review; obtain attributable mutation evidence or track any tool-blocked evidence explicitly.
+    - [x] 37.4.1. Direct checks and review: focused regressions/properties, full non-runner race suite, native-runner checks, hygiene/vet/build/cross-build and independent review.
+    - [x] 37.4.2. Targeted mutation probes: whole-source expansion, stopped import traversal and ignored generation selection are rejected by deciding tests.
+    - [ ] 37.4.3. Restore Stipulator compilation/binding consent and canonical verification when its execution issue lands, then complete the source-scope delta campaign at executable close-out without conflating historical campaign residue.
+  - [ ] 37.5. Close-out gate: reconcile the scope correction, adjacent findings, enforcement records and outstanding verifier/campaign obligations before marking the slice complete.
+- [ ] 38. Review and collapse redundant request-construction inputs where the schema/entry context provides one source of truth.
+  - [ ] 38.1. Triage gate: review the request-duplicates-compiled-order issue and descriptor-input requirements against package boundaries.
+  - [ ] 38.2. Select a single authoritative schema input, remove redundant caller-supplied order and its consistency guard if representationally unnecessary, and preserve request semantics with applicable tests and review.
+  - [ ] 38.3. Close-out gate: reconcile enforcement and close the issue after the boundary is established and verified.

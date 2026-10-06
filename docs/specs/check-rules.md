@@ -575,7 +575,9 @@ MUST evaluate every enabled lint rule over the checked modules, each
 module's files under the selection governing it, and report the
 findings as REQ-check-findings-output says; with zero lint rules
 enabled under every selection it reports that on standard error. A
-build that does not compile is judged by no rule: the run fails
+build uses every checked module's own protobuf files as compilation entries and
+their transitive imports as context; unrelated dependency sources do not enter
+parse/import validation. A build that does not compile is judged by no rule: the run fails
 naming what failed — one error of the parse, else the import check's
 report whole (`module-resolution.md`
 REQ-resolve-unsatisfied-imports), else one error of the compile,

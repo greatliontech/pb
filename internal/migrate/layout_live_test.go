@@ -14,6 +14,8 @@ import (
 	"github.com/greatliontech/pb/internal/module/lockfile"
 	"github.com/greatliontech/pb/internal/module/modfile"
 	"github.com/greatliontech/pb/internal/proto/compile"
+	"github.com/greatliontech/pb/internal/proto/importcheck"
+	"github.com/greatliontech/pb/internal/proto/modfiles"
 	"github.com/greatliontech/pb/internal/source/direct"
 	"github.com/greatliontech/pb/internal/source/fetch"
 	"github.com/greatliontech/pb/internal/source/origin"
@@ -112,7 +114,8 @@ func TestDependencyLayouts(t *testing.T) {
 				if !slices.Contains(m.Protos(), imp) {
 					t.Fatalf("%s is not among the files at %s", imp, provider)
 				}
-				if _, err := compile.CompileFiles(ctx, mods, i, []string{imp}); err != nil {
+				checkModuleImports(t, mods, i)
+				if _, err := compile.CompileFiles(ctx, mods, []string{imp}); err != nil {
 					t.Fatalf("%s at %s@%s: %v", imp, provider, v, err)
 				}
 				return
@@ -176,7 +179,8 @@ func TestDependencyLayouts(t *testing.T) {
 				if !slices.Contains(m.Protos(), anchor) {
 					t.Fatalf("%s: %q is not among the module's files at %s", name, anchor, m.Path)
 				}
-				if _, err := compile.CompileFiles(ctx, mods, i, []string{anchor}); err != nil {
+				checkModuleImports(t, mods, i)
+				if _, err := compile.CompileFiles(ctx, mods, []string{anchor}); err != nil {
 					t.Fatalf("%s at %s@%s: %v", name, m.Path, probe.Deps[m.Path], err)
 				}
 				t.Logf("%s: %d files resolve their imports and %s compiles at %s@%s", name, len(m.Protos()), anchor, m.Path, probe.Deps[m.Path])
@@ -184,5 +188,19 @@ func TestDependencyLayouts(t *testing.T) {
 			}
 			t.Fatalf("%s is not in the build", Dependencies[name].Path)
 		})
+	}
+}
+
+// The migration table promises complete import coverage for each source module,
+// in addition to compilation of its named anchor. Keep that broader assertion
+// explicit rather than relying on a compiler to inspect unselected files.
+func checkModuleImports(t *testing.T, mods []modfiles.Module, i int) {
+	t.Helper()
+	views, err := importcheck.Views(mods, func(m modfiles.Module, _ string) string { return m.Label() })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := importcheck.CheckRequirers(views, views[i:i+1]); err != nil {
+		t.Fatal(err)
 	}
 }

@@ -1,6 +1,6 @@
 # pb — generation configuration
 
-Generation compiles the workspace's modules and invokes plugins
+Generation compiles each entry's selected workspace sources and invokes plugins
 (`plugin-execution.md`) over the resulting descriptors. Its configuration
 file declares which plugins run, where output lands, and which file
 options are overridden — declaratively, with no heuristics.
@@ -96,10 +96,14 @@ sequence of them under the key, one without the scalar form, as its
 list of one reads — and never a rendering the file's reader rejects
 or reads as a different file.
 
-**REQ-gen-compile** (behavior): Generation MUST compile every protobuf
-file of every workspace module — a module's files being those under
-its directory outside any nested module, with the module directory as
-include root — resolving each import first against the well-known
+**REQ-gen-compile** (behavior): Generation MUST select each entry's starting
+files from the workspace modules before parsing or compiling source. The entry's
+`files` patterns select those starts under REQ-gen-request; without patterns,
+every workspace protobuf file is a start. A module's files are those under its
+directory outside any nested module, with the module directory as include root.
+Each entry MUST compile its starts and their complete transitive import closure.
+A source outside that closure, whether owned or in a dependency, MUST NOT cause
+that entry's parse or import-satisfaction failure. Each import resolves first against the well-known
 imports — a module shipping a well-known path is ignored in favor of
 the toolchain's copy, never an ambiguity — and then against the build
 list's modules at their selected versions, each external module's
@@ -109,7 +113,8 @@ archive root (a synthesized module's subtree root,
 import satisfied by no module fails per
 `REQ-resolve-unsatisfied-imports`; an import path that more than one
 module provides fails naming the path and every provider — pb never
-picks a provider by heuristic. Compilation output is ordered by
+picks a provider by heuristic; this provider-uniqueness check still covers the
+build's available paths independently of source selection. Compilation output is ordered by
 workspace module in use order, then by file path, independent of
 filesystem iteration.
 
@@ -194,7 +199,8 @@ not selected already and — the entry including the well-known
 imports aside — no well-known import (the toolchain's, generated for
 by the entry's say alone), in `proto_file`'s order; `proto_file` — every
 reachable file in topological order, dependencies before importers,
-each file's imports visited in declaration order;
+each file's imports visited in declaration order, covering that entry's selected
+starting files and their imports, not other entries' unrelated sources;
 `source_file_descriptors` — the targets' descriptors, in
 `file_to_generate`'s order; the entry's `opt` string as `parameter`
 verbatim; and nothing else — no compiler version, no timestamp, no
@@ -241,8 +247,8 @@ written over, never emptied, and nothing of it removed but what
 lies under an output directory `clean` names.
 
 **REQ-gen-verb** (behavior): `generate` MUST run generation at the
-working directory's resolution root: parse the generation file, compile
-the build (`REQ-gen-compile`), acquire every entry's plugin — an
+working directory's resolution root: parse the generation file, resolve the
+build and compile each entry's selected schema (`REQ-gen-compile`), acquire every entry's plugin — an
 `oci` entry's verified and pinned, with the pins first use records
 persisted before any plugin executes and whatever follows, per
 `REQ-lock-first-use`; a `local` entry's command resolved, nothing

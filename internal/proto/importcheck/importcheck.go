@@ -43,8 +43,8 @@ func Imports(filename string, src []byte) ([]string, error) {
 // imports cannot be read fails with the label the caller gives it (a
 // path a user can find) wrapping the parse error; the files are read
 // in sorted order, so which of several malformed files is named is a
-// function of the file set alone. Compilation and tidy both check a
-// build this way; one projection keeps their views identical.
+// function of the file set alone. Tidy and other whole-module validation use
+// this projection; compilation instead supplies a reachable-source view.
 func Views(mods []modfiles.Module, label func(m modfiles.Module, file string) string) ([]Module, error) {
 	views := make([]Module, 0, len(mods))
 	for _, m := range mods {

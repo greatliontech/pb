@@ -147,6 +147,16 @@ protoc-gen-go: 1 file(s) into gen (runner native, tier Strong, bounds rlimits)
 
 ## The verbs
 
+Generation's per-plugin `files` patterns select schema entry files before
+compilation. Each entry resolves those files and their transitive imports;
+unrelated unfinished sources do not block that entry. Required imports remain
+descriptor context even when they are not selected for generated output.
+
+Lint and descriptor builds select the workspace modules' own files and their
+import closure. Unimported dependency files do not cause parse or missing-import
+failures in those operations. `pb dep tidy` still inspects the complete persistent
+source requirements before reconciling declarations.
+
 `pb dep` holds `init`, `tidy`, `download`, `update`, `verify`,
 `graph` and `why`; `pb lint`, `pb breaking`, `pb build`, `pb export`,
 `pb format` and `pb generate` work over the workspace; `pb plugin`

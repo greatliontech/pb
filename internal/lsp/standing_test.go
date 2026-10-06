@@ -2,6 +2,7 @@ package lsp
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -21,12 +22,14 @@ import (
 	"github.com/greatliontech/pb/internal/testing/fetchtest/assemble"
 )
 
-// A file that does not parse in a dependency no target imports fails
-// the verb's import read, so the server reports it as a compile
+// A reached dependency file that does not parse fails the verb's import read,
+// so the server reports it as a compile
 // error on the dependency's address and publishes no lint finding
 // (REQ-lsp-parity, REQ-lsp-diagnostics).
 func TestUnparsableDependencyFile(t *testing.T) {
-	fx := newFixture(t, checkTree())
+	files := checkTree()
+	files["ws/a/a.proto"] = strings.Replace(files["ws/a/a.proto"], "import \"std.proto\";", "import \"std.proto\";\nimport \"junk.proto\";", 1)
+	fx := newFixture(t, files)
 	junk := stdModule()
 	junk["junk.proto"] = "syntax = \"proto3\";\nmessage {\n"
 	zip, _ := fetchtest.ModuleZip(t, junk)
@@ -52,6 +55,35 @@ func TestUnparsableDependencyFile(t *testing.T) {
 	})
 	if len(p.Diagnostics) != 1 || p.Diagnostics[0].Range.Start.Line != 1 {
 		t.Fatalf("the unparsable file's diagnostic: %s", render(p))
+	}
+}
+
+func TestUnreachableDependencySourceKeepsLint(t *testing.T) {
+	fx := newFixture(t, checkTree())
+	junk := stdModule()
+	junk["junk.proto"] = "syntax = \"proto3\";\nmessage {\n"
+	zip, _ := fetchtest.ModuleZip(t, junk)
+	fx.Endpoint("example.com/std", "v1.0.0", "zip", string(zip))
+	fx.pin(t)
+	s, err := dep.Load(dep.Config{WS: fx.ws, Dir: "ws", Client: assemble.Client(fx.Fixture, "proxy")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := dep.Lint(context.Background(), s, io.Discard, io.Discard); !errors.Is(err, dep.ErrFindings) {
+		t.Fatalf("want ordinary lint findings despite unrelated source: %v", err)
+	}
+	fx.start(t)
+	fx.initialize(t, protocol.ClientCapabilities{})
+	published := fx.publishes(t, "ws/a/a.proto", "ws/b/b.proto", "ws/pb.work")
+	if len(published[fx.uri("ws/a/a.proto")].Diagnostics) == 0 {
+		t.Fatal("unrelated dependency source suppressed the API's lint findings")
+	}
+	for _, p := range published {
+		for _, d := range p.Diagnostics {
+			if d.Code == protocol.String("compile") {
+				t.Fatalf("unrelated dependency caused compile diagnostics: %s", render(p))
+			}
+		}
 	}
 }
 

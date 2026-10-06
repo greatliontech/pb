@@ -5,9 +5,9 @@ descriptor set for tooling outside pb: protoc and its plugins driven
 by another toolchain (`--descriptor_set_in`), gRPC tools and servers
 that take a schema without reflection, registries and CI that store a
 schema per release and diff releases, and runtimes that decode
-messages dynamically. Inside pb the same compiled set is what every
-plugin request is built from; build hands it out as a file, the
-schema as a plugin would be handed it before any entry's overrides.
+messages dynamically. Build uses the same descriptor construction and import
+resolution as generation, but selects all workspace sources; a filtered plugin
+entry can consume a smaller schema. Build applies no generation overrides.
 
 **build** (term): The verb `pb build <file>`, run against the
 resolution root governing the working directory, located and held to
@@ -21,14 +21,15 @@ message in protobuf binary wire form: the compiled schema of a
 resolved build, one `FileDescriptorProto` per file.
 
 **REQ-build-compile** (behavior): The verb MUST compile the resolved
-build exactly as generation does (`generation.md` REQ-gen-compile)
+build with every workspace module's own protobuf files as entries, using the
+same import-resolution and closure rules as generation (`generation.md` REQ-gen-compile)
 before writing anything: the build list resolved and its first-use
 pins persisted (`module-lockfile.md` REQ-lock-first-use), every
 workspace module's files with imports resolved first against the
 well-known imports and then against the build list's modules, an
 unsatisfied import and an import path more than one module provides
 failing as they fail there — so a descriptor set is the schema a
-plugin would be handed before any entry's overrides, or nothing is
+plugin selecting all workspace sources would be handed before overrides, or nothing is
 written.
 
 **REQ-build-set** (wire): The descriptor set MUST hold every file

@@ -175,7 +175,10 @@ func TestCompileUnsatisfiedImport(t *testing.T) {
 // A parse error in a module's file names the module (and version for
 // externals).
 func TestCompileParseErrorLabels(t *testing.T) {
-	_, err := Compile(ctx, []modfiles.Module{mod("example.com/m1", "v1.0.0", false, map[string]string{"bad.proto": "syntax = \"proto3\";\nmessage {"})})
+	_, err := Compile(ctx, []modfiles.Module{
+		mod("example.com/a", "", true, map[string]string{"a.proto": "syntax = \"proto3\";\nimport \"bad.proto\";\n"}),
+		mod("example.com/m1", "v1.0.0", false, map[string]string{"bad.proto": "syntax = \"proto3\";\nmessage {"}),
+	})
 	if err == nil || !strings.Contains(err.Error(), "example.com/m1@v1.0.0") {
 		t.Fatalf("err = %v", err)
 	}
@@ -240,10 +243,9 @@ func TestCompileOrderProperty(t *testing.T) {
 // provides imports, and no other module's imports are checked or
 // compiled — a build where a's files no longer satisfy b's import
 // still compiles a (check-rules.md REQ-break-base-materialized). The
-// module's every file has its imports checked, the files given alone
-// are compiled: a module whose files declare one symbol twice
-// compiles a file of them, and a file outside the targets with an
-// unsatisfied import fails them.
+// selected files and their imports are checked: a module whose files declare
+// one symbol twice compiles a file of them, and an unrelated file's missing
+// import does not fail that selection.
 func TestCompileFiles(t *testing.T) {
 	mods := []modfiles.Module{
 		{Path: "example.com/a", Local: true, Dir: "a", Files: map[string][]byte{"a.proto": []byte("syntax = \"proto3\";\npackage a;\nmessage A {}\n")}},
@@ -252,32 +254,34 @@ func TestCompileFiles(t *testing.T) {
 	if _, err := Compile(context.Background(), mods); err == nil {
 		t.Fatal("the build with an unsatisfied import compiled whole")
 	}
-	r, err := CompileFiles(context.Background(), mods, 0, mods[0].Protos())
+	r, err := CompileFiles(context.Background(), mods, mods[0].Protos())
 	if err != nil || len(r.Files) != 1 || r.Files[0].Path() != "a.proto" {
 		t.Fatalf("a alone: %v %v", err, r)
 	}
-	if _, err := CompileFiles(context.Background(), mods, 1, mods[1].Protos()); err == nil {
+	if _, err := CompileFiles(context.Background(), mods, mods[1].Protos()); err == nil {
 		t.Fatal("b alone compiled with its import unsatisfied")
 	}
 
 	// A subset: the whole set fails on the twice-declared symbol, a
-	// file of it compiles; a file outside the targets still has its
-	// imports checked.
+	// file of it compiles; an unrelated file is outside the selected schema.
 	twice := modfiles.Module{Path: "example.com/t", Local: true, Dir: "t", Files: map[string][]byte{
 		"x/m.proto":         []byte("syntax = \"proto3\";\npackage x;\nmessage M {}\n"),
 		"preview/x/m.proto": []byte("syntax = \"proto3\";\npackage x;\nmessage M {}\n"),
 		"y.proto":           []byte("syntax = \"proto3\";\nimport \"x/m.proto\";\nimport \"preview/x/m.proto\";\n"),
 	}}
-	if _, err := CompileFiles(context.Background(), []modfiles.Module{twice}, 0, twice.Protos()); err == nil {
+	if _, err := CompileFiles(context.Background(), []modfiles.Module{twice}, twice.Protos()); err == nil {
 		t.Fatal("a symbol declared twice compiled as a set")
 	}
-	r, err = CompileFiles(context.Background(), []modfiles.Module{twice}, 0, []string{"x/m.proto"})
+	r, err = CompileFiles(context.Background(), []modfiles.Module{twice}, []string{"x/m.proto"})
 	if err != nil || len(r.Files) != 1 || r.Files[0].Path() != "x/m.proto" {
 		t.Fatalf("one file of the set: %v %v", err, r)
 	}
 	twice.Files["z.proto"] = []byte("syntax = \"proto3\";\nimport \"gone.proto\";\n")
-	if _, err := CompileFiles(context.Background(), []modfiles.Module{twice}, 0, []string{"x/m.proto"}); err == nil {
-		t.Fatal("a file outside the targets with an unsatisfied import passed")
+	if _, err := CompileFiles(context.Background(), []modfiles.Module{twice}, []string{"x/m.proto"}); err != nil {
+		t.Fatalf("unrelated missing import blocked selection: %v", err)
+	}
+	if _, err := CompileFiles(context.Background(), []modfiles.Module{twice}, []string{"z.proto"}); err == nil {
+		t.Fatal("selected file's unsatisfied import passed")
 	}
 }
 

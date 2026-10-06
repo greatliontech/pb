@@ -187,12 +187,18 @@ them. `google/protobuf/go_features.proto` is not among them — protobuf
 installations do not ship it — and resolves through modules like any
 other import.
 
-**REQ-resolve-unsatisfied-imports** (behavior): A protobuf import that
+**REQ-resolve-unsatisfied-imports** (behavior): For schema compilation, import
+satisfaction MUST be checked over the selected entry files and their transitive
+import closure, not every available source in every resolved module. A protobuf import in that scope that
 neither the well-known imports nor any module in the build list
 satisfies MUST fail the operation with an error naming, for every such
 import, the importing module, the importing file, and the unsatisfied
 import path — the report is exhaustive and deterministically ordered, so
-what a user sees never depends on traversal order.
+what a user sees never depends on traversal order. Unreachable dependency source
+need not parse or have satisfied imports for a consumer's schema operation.
+This does not remove declared requirements from version selection or waive source
+verification. Tidy retains the whole-input satisfaction and reconciliation scope
+defined by REQ-dep-tidy.
 
 ## Selection
 

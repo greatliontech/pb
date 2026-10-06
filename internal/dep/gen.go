@@ -189,9 +189,17 @@ func Gen(ctx context.Context, s *Session, deps GenDeps, out io.Writer) error {
 	if err != nil {
 		return err
 	}
-	compiled, err := compile.Compile(ctx, mods)
-	if err != nil {
-		return err
+	files := compile.EntryFiles(mods)
+	compiled := make([]*compile.Result, len(gf.Plugins))
+	for i, entry := range gf.Plugins {
+		starts, err := genrequest.SelectFiles(files, entry.Files)
+		if err != nil {
+			return fmt.Errorf("generate: plugin %s: %w", entry.Command(), err)
+		}
+		compiled[i], err = compile.CompileFiles(ctx, mods, starts)
+		if err != nil {
+			return fmt.Errorf("generate: plugin %s: %w", entry.Command(), err)
+		}
 	}
 	// The build's module membership, for an override's module scope,
 	// and every scope judged against it before any plugin is
@@ -285,7 +293,7 @@ func Gen(ctx context.Context, s *Session, deps GenDeps, out io.Writer) error {
 	// output directories still hold what they held (REQ-gen-clean).
 	requests := make([][]byte, len(gf.Plugins))
 	for i, entry := range gf.Plugins {
-		req, err := genrequest.Build(compiled.Topological(), compiled.Files, gf.Overrides, entry, modfiles.WellKnown, modules)
+		req, err := genrequest.Build(compiled[i].Topological(), compiled[i].Files, gf.Overrides, entry, modfiles.WellKnown, modules)
 		if err != nil {
 			return fmt.Errorf("generate: plugin %s: %w", entry.Command(), err)
 		}

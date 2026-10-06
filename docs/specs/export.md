@@ -25,7 +25,8 @@ well-known import (`module-resolution.md`) is the toolchain's and never
 among them.
 
 **REQ-export-build** (behavior): An export MUST compile the build
-exactly as generation does (`generation.md` REQ-gen-compile) before
+with every workspace module's own protobuf files as entries, using generation's
+import-resolution and closure rules (`generation.md` REQ-gen-compile), before
 writing anything: the build list resolved and its first-use pins
 persisted (`module-lockfile.md` REQ-lock-first-use), every workspace
 module's files with imports resolved first against the well-known

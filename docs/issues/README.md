@@ -6,6 +6,8 @@ doc is deleted (git holds history).
 
 | slug | summary | Lands |
 |------|---------|-------|
+| [request-duplicates-compiled-order](request-duplicates-compiled-order.md) | request construction accepts linked entries and their derived order separately; consider one authoritative schema input | feature-full chunk 38, request-construction boundary review |
+| [stipulator-execution-unavailable](stipulator-execution-unavailable.md) | verifier discovery/resource behavior blocks a reliable canonical pass; user-authorized direct checks retain explicit contract/binding verification debt | repaired Stipulator completes the canonical check on the active toolchain, including source-scope contract/binding updates, without memory-degraded witnesses or discovery cancellation |
 | [grpc-node-darwin-arm64](grpc-node-darwin-arm64.md) | the catalog's grpc/node serves no darwin/arm64: upstream ships an x86_64 executable alone there; the fork is a plugin absent for darwin/arm64 or one present that needs Rosetta | user decision |
 | [connectrpc-rust-buffa](connectrpc-rust-buffa.md) | connectrpc/rust's output depends on buffa, an owner the catalog does not mirror, so a migration maps one and not the other; the fork is whether the membership widens to it | user decision |
 | [connectrpc-rust-v0.9.0-glibc](connectrpc-rust-v0.9.0-glibc.md) | connectrpc/rust v0.9.0 was published glibc-linked before the rust kind's Linux trees went static, and a published tag is never rebuilt; the fork is whether the tag stands until upstream's next version or is deleted and built again | user decision |
