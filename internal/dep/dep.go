@@ -13,6 +13,7 @@ import (
 	"io"
 	"io/fs"
 	"path"
+	"path/filepath"
 	"slices"
 	"strings"
 
@@ -23,6 +24,7 @@ import (
 	"github.com/go-git/go-billy/v6"
 	"github.com/go-git/go-billy/v6/helper/iofs"
 	"github.com/greatliontech/pb/internal/atomicfile"
+	"github.com/greatliontech/pb/internal/localtree"
 	"github.com/greatliontech/pb/internal/module"
 	"github.com/greatliontech/pb/internal/module/lockfile"
 	"github.com/greatliontech/pb/internal/module/modfile"
@@ -49,6 +51,15 @@ type Config struct {
 	// language server's session (lsp.md REQ-lsp-session), the verbs'
 	// being read-write (REQ-lock-first-use).
 	ReadOnly bool
+	// OpenDirectory grants access to an explicitly named absolute local source.
+	// A caller with an isolated filesystem can leave it nil or supply its own
+	// directory provider instead of permitting ambient host reads.
+	OpenDirectory func(string) localtree.FS
+	// SameDirectory is an explicit identity capability for the supplied local
+	// filesystem. Its paths are native absolute paths, not inferred from Sys().
+	SameDirectory func(string, string) (bool, error)
+	// HostRoot is the host spelling of WS's root, where different from WS.Root.
+	HostRoot string
 }
 
 // Session is one loaded resolution root: the workspace, its pin store
@@ -81,8 +92,40 @@ func Load(cfg Config) (*Session, error) {
 // session, which a reader of the tree alone — the language server's
 // own-file judgement — takes without the rest.
 func LoadRoot(cfg Config) (*workspace.Root, error) {
-	return workspace.LoadFor(iofs.New(cfg.WS), cfg.Dir)
+	root := cfg.HostRoot
+	if root == "" {
+		root = cfg.WS.Root()
+	}
+	return workspace.LoadFor(directoryView{FS: iofs.New(cfg.WS), root: root, open: cfg.OpenDirectory, same: cfg.SameDirectory}, cfg.Dir)
 }
+
+type directoryView struct {
+	fs.FS
+	root string
+	open func(string) localtree.FS
+	same func(string, string) (bool, error)
+}
+
+func (v directoryView) OpenDirectory(dir string) localtree.FS {
+	if v.open == nil {
+		return nil
+	}
+	return v.open(dir)
+}
+
+func (v directoryView) SameDirectory(a, b string) (bool, error) {
+	if v.same == nil {
+		return false, nil
+	}
+	return v.same(a, b)
+}
+
+func (v directoryView) NativePath(p string) string {
+	return filepath.Join(v.root, filepath.FromSlash(p))
+}
+func (v directoryView) ReadFile(p string) ([]byte, error)       { return fs.ReadFile(v.FS, p) }
+func (v directoryView) ReadDir(p string) ([]fs.DirEntry, error) { return fs.ReadDir(v.FS, p) }
+func (v directoryView) Stat(p string) (fs.FileInfo, error)      { return fs.Stat(v.FS, p) }
 
 // LoadFrom is the session of a loaded root: its lockfile and trust
 // policy read and wired into the client.

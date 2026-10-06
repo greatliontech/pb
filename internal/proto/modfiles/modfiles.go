@@ -26,12 +26,14 @@ import (
 	"io/fs"
 	"maps"
 	"path"
+	"path/filepath"
 	"slices"
 	"strings"
 
 	"github.com/bufbuild/protocompile"
 	"github.com/bufbuild/protocompile/wellknownimports"
 
+	"github.com/greatliontech/pb/internal/localtree"
 	"github.com/greatliontech/pb/internal/module"
 
 	"github.com/greatliontech/pb/internal/module/archive"
@@ -46,11 +48,13 @@ type Module struct {
 	Path    string
 	Version string // "" for a workspace module
 	Local   bool
-	// Dir is the module's directory relative to the root for a module
-	// read from the working tree — a workspace module, or a directory
-	// replacement standing for a build-list pair — and "" for a
-	// fetched module.
+	// Dir is root-relative for an ordinary working-tree source, a native
+	// absolute path for a separately opened replacement, and empty for a
+	// fetched module. Tree distinguishes the separately opened source.
 	Dir string
+	// Tree supplies an absolute local replacement's own filesystem. Relative
+	// local sources continue to use the resolution root's working filesystem.
+	Tree localtree.FS
 	// SourcePath and SourceVersion name the pair whose bytes the
 	// module holds, for a module read from an archive: its pinned
 	// replacement's where one applies (workspace.md REQ-work-replace),
@@ -158,6 +162,15 @@ func WellKnown(path string) bool {
 // set) — rather than from an archive (no Dir).
 func (m Module) FromTree() bool { return m.Local || m.Dir != "" }
 
+// TreePath names one of the module's source paths in the working-tree namespace,
+// or by its actual absolute host path for a separately opened directory.
+func (m Module) TreePath(root, file string) string {
+	if m.Tree != nil {
+		return filepath.ToSlash(filepath.Join(filepath.FromSlash(m.Dir), filepath.FromSlash(file)))
+	}
+	return path.Join(root, m.Dir, file)
+}
+
 // Members is the root's workspace modules as the build's modules
 // name them — local, at their directories, in the root's order —
 // before their files are read: the module set that places a tree
@@ -190,11 +203,15 @@ func Load(ctx context.Context, fsys fs.FS, root *workspace.Root, list []mvs.Requ
 	for _, r := range list {
 		src := root.Source(r.Path, r.Version)
 		if src.Module != nil {
-			files, rules, err := WorkspaceFiles(fsys, path.Join(root.Dir, src.Module.Dir))
+			reader, base := fsys, path.Join(root.Dir, src.Module.Dir)
+			if src.Module.Tree != nil {
+				reader, base = src.Module.Tree, "."
+			}
+			files, rules, err := WorkspaceFiles(reader, base)
 			if err != nil {
 				return nil, err
 			}
-			out = append(out, Module{Path: r.Path, Version: r.Version.String(), Dir: src.Module.Dir, Files: files, Rules: rules})
+			out = append(out, Module{Path: r.Path, Version: r.Version.String(), Dir: src.Module.Dir, Tree: src.Module.Tree, Files: files, Rules: rules})
 			continue
 		}
 		b, err := zip(ctx, src.Path, src.Version)

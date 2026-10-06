@@ -9,6 +9,7 @@ import (
 	"github.com/go-git/go-billy/v6/osfs"
 	"github.com/spf13/cobra"
 
+	"github.com/greatliontech/pb/internal/localtree"
 	"github.com/greatliontech/pb/internal/lsp"
 	"github.com/greatliontech/pb/internal/userconfig"
 )
@@ -45,10 +46,11 @@ compile's errors and pb lint's findings are published as diagnostics.`,
 			// verbs root theirs at the working directory's, so the
 			// client root is any directory of it.
 			srv, err := lsp.New(lsp.Deps{
-				OpenTree: func(root string) billy.Filesystem { return osfs.New(root) },
-				Client:   client,
-				Sources:  sources,
-				Logger:   slog.New(slog.NewTextHandler(os.Stderr, nil)),
+				OpenTree:      func(root string) billy.Filesystem { return osfs.New(root) },
+				SameDirectory: localtree.SameHostDirectory,
+				Client:        client,
+				Sources:       sources,
+				Logger:        slog.New(slog.NewTextHandler(os.Stderr, nil)),
 			})
 			if err != nil {
 				return err

@@ -8,12 +8,14 @@ import (
 	"io/fs"
 	"os"
 	"path"
+	"path/filepath"
 	"slices"
 	"strings"
 
 	"github.com/go-git/go-billy/v6/util"
 
 	"github.com/greatliontech/pb/internal/atomicfile"
+	"github.com/greatliontech/pb/internal/localtree"
 	"github.com/greatliontech/pb/internal/module"
 	"github.com/greatliontech/pb/internal/plugin"
 	"github.com/greatliontech/pb/internal/plugin/genfile"
@@ -390,6 +392,13 @@ func (s *Session) cleanOutputs(gf *genfile.File, mods []modfiles.Module) error {
 		for _, m := range mods {
 			if m.Dir == "" {
 				continue
+			}
+			if m.Tree != nil {
+				rel, inside := localtree.Relative(filepath.ToSlash(filepath.Join(s.WS.Root(), filepath.FromSlash(s.Root.Dir))), m.Dir)
+				if !inside {
+					continue // root-contained outputs cannot overlap this directory
+				}
+				m.Dir = rel
 			}
 			if m.Dir == entry.Out || rootpath.Contains(entry.Out, m.Dir) {
 				return fmt.Errorf("generate: plugin %s: clean refuses to empty %s, which holds the module %s at %s", entry.Command(), entry.Out, m.Path, m.Dir)

@@ -70,9 +70,9 @@ Y's own path — never X's — and X itself is never fetched; Y@v's module
 file declares Y, as any fetched module's declares the path it is
 fetched under (`module-file.md` REQ-modfile-identity): a fork whose module file
 still declares X is refused, an archive making one claim to its name.
-Module files
-never carry a replacement: only the resolution root's own workspace
-file does, so a replacement never reaches a consumer of the workspace's
+Under workspace resolution only the root's workfile supplies replacements;
+member module replacements are inactive (module-file.md REQ-modfile-replacements).
+A replacement never reaches a consumer of the workspace's
 published modules, and a module required both as X's replacement and
 in its own right is two modules of the build, each providing the
 other's import paths, which the compile refuses as any duplicate
@@ -119,7 +119,9 @@ workspace module declares itself).
 
 **REQ-work-default** (behavior): Absent a workspace file, a module's own
 root MUST serve as the resolution root — a single-module workspace in
-all but name.
+all but name, with the root module's local replacements applied under
+module-file.md REQ-modfile-replacements and its own policy/configuration/lock
+locations retained.
 
 **REQ-work-membership** (behavior): Operating from a module inside a
 workspace whose `use` list does not include it MUST fail: the governing

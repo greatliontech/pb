@@ -590,12 +590,9 @@ func (s *Server) locate(docURI uri.URI, pos protocol.Position) (*index, *span, [
 	if doc == nil || !doc.proto || !standing || idx == nil {
 		return nil, nil, nil, false
 	}
-	tree, ok := s.treePath(docURI)
-	if !ok || tree == "" {
-		return nil, nil, nil, false
-	}
-	// The document's file is the one the index holds at its tree path.
-	p, ok := idx.build.byTree[tree]
+	// Use the same address that navigation returns, regardless of whether its
+	// source is relative to the main tree or in an absolute replacement.
+	p, ok := idx.build.byURI[docURI]
 	fi := idx.spans[p]
 	if !ok || fi == nil || string(idx.build.byPath[p].text) != string(doc.text) {
 		return nil, nil, nil, false

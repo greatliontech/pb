@@ -51,8 +51,8 @@ func (s *Server) Formatting(ctx context.Context, params *protocol.DocumentFormat
 // file of the working tree under a workspace member's directory, no
 // nested module's and through no link — the one membership rule,
 // the judgement's overlay's, over the members alone, so a directory
-// replacement's file is none — and names it by its path from the
-// root's directory, as `pb format` names it.
+// replacement's file is none — and returns its source address, which may be
+// native absolute in a host-addressed editor session.
 func (s *Server) ownFile(root *workspace.Root, u uri.URI) (string, bool) {
 	rel, _, reason := s.treeFile(dep.Tree{WS: s.deps.WS, Root: root}, modfiles.Members(root), u)
 	return rel, reason == ""

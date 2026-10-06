@@ -10,6 +10,7 @@ import (
 	"testing"
 	"testing/fstest"
 
+	"github.com/greatliontech/pb/internal/localtree"
 	"github.com/greatliontech/pb/internal/module/modfile"
 	"github.com/greatliontech/stipulator/stipulate/structural"
 	"pgregory.net/rapid"
@@ -412,10 +413,10 @@ func TestWorkspaceLocalsNeverEnterExternalSelection(t *testing.T) {
 }
 
 // TestLockfilePlacementStructural proves REQ-work-lockfile at the data
-// model: a Module carries a directory and a module file and nothing
-// else — there is no field a per-module lockfile location could live
-// in — and a Root carries exactly the root directory, the workspace
-// file, its modules, and its directory replacements, each a Module
+// model: a Module carries its source directory, declaration and optional
+// read-only source filesystem — no per-module acceptance-record location or
+// write capability — and a Root carries the root directory, the workspace
+// file, its modules, its host address anchor, and its directory replacements, each a Module
 // again, so the lockfile's home is derivable from the root alone. The
 // behavioral half (Load rejecting a nested pb.lock) is TestLoad's
 // lockfile subtest.
@@ -423,12 +424,13 @@ func TestLockfilePlacementStructural(t *testing.T) {
 	structural.ExportedData[Module](t,
 		structural.FieldOf[string]("Dir"),
 		structural.FieldOf[*modfile.File]("File"),
+		structural.FieldOf[localtree.FS]("Tree"),
 	)
 	// Root carries decision methods, so its field set is pinned by
 	// reflection in this same analyzer-classified test.
 	rt := reflect.TypeFor[Root]()
-	if rt.NumField() != 4 || rt.Field(0).Name != "Dir" || rt.Field(1).Name != "File" || rt.Field(2).Name != "Modules" ||
-		rt.Field(3).Name != "dirs" || rt.Field(3).Type != reflect.TypeFor[map[string]Module]() {
+	if rt.NumField() != 5 || rt.Field(0).Name != "Dir" || rt.Field(1).Name != "File" || rt.Field(2).Name != "Modules" ||
+		rt.Field(3).Name != "dirs" || rt.Field(3).Type != reflect.TypeFor[map[string]Module]() || rt.Field(4).Name != "nativeDir" || rt.Field(4).Type != reflect.TypeFor[string]() {
 		t.Fatalf("Root fields changed: the lockfile's home must stay derivable from the root alone")
 	}
 }

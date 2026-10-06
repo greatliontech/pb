@@ -92,7 +92,7 @@ func tidyOnce(ctx context.Context, s *Session, imported map[string]bool) (change
 	// the file is.
 	views, err := importcheck.Views(mods, func(m modfiles.Module, p string) string {
 		if m.FromTree() {
-			return path.Join(s.Root.Dir, m.Dir, p)
+			return m.TreePath(s.Root.Dir, p)
 		}
 		return m.Label() + ": " + p
 	})
@@ -232,8 +232,9 @@ func tidyOnce(ctx context.Context, s *Session, imported map[string]bool) (change
 			// module file spells by no deps key, never an empty mapping.
 			want = nil
 		}
-		nf := &modfile.File{Module: m.File.Module, Deps: want}
-		b, err := modfile.Encode(nf)
+		nf := *m.File
+		nf.Deps = want
+		b, err := modfile.Encode(&nf)
 		if err != nil {
 			return false, nil, err
 		}

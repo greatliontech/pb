@@ -2,7 +2,8 @@
 
 Lands: when a repaired Stipulator completes pb's canonical check on the active
 toolchain without memory-degraded witness processes or cancellation during
-discovery, including the contract and binding updates from source-scope work.
+discovery, including the contract and binding updates from source-scope and
+standalone module-replacement work.
 
 Stipulator discovery on this corpus can retain a multi-gigabyte peak and delay
 witness execution enough to require cancellation. A stock-Go pass initially
@@ -31,6 +32,20 @@ existing claims and the new witnesses `compile.TestSourceScopeProperty`,
 and `lsp.TestUnreachableDependencySourceKeepsLint` against the actual requirement
 clauses before refreshing consent. Passing their direct runs does not update
 the verifier's records by itself.
+
+The module-replacement extension also needs `REQ-modfile-replacements` bound to
+its implementation and the module/workspace/dependency/editor witnesses, plus
+updated schema/emission and root/LSP claims. Relevant new witnesses include
+`workspace.TestStandaloneModuleDirectoryReplacement`,
+`workspace.TestWorkspaceDoesNotActivateMemberReplacements`,
+`dep.TestModuleReplacementKeepsSourceAndAuthoringContext`,
+`dep.TestDependencyModuleReplacementsAreNotInherited`, and
+`lsp.TestModuleReplacementSiblingNavigationAndOverlay`. The module-file round-trip
+property and fuzz seeds now include replacement declarations.
+
+The adjacent descriptor-authority correction adds `REQ-env1-schema-authority`;
+reconcile its implementation and `env1.TestRuntimeFamilyUsesSelectedSchema`
+property witness as part of restoring contract verification.
 
 This deferral concerns verification-tool execution, not a failure of pb's direct
 tests. The verifier repair is being handled separately by the user; changing

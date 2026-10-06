@@ -12,6 +12,7 @@ import (
 	"github.com/go-git/go-billy/v6/osfs"
 	"github.com/greatliontech/gitprov"
 	"github.com/greatliontech/pb/internal/dep"
+	"github.com/greatliontech/pb/internal/localtree"
 	"github.com/greatliontech/pb/internal/module/lockfile"
 	"github.com/greatliontech/pb/internal/source"
 	"github.com/greatliontech/pb/internal/source/direct"
@@ -46,7 +47,9 @@ func loadSession(settings *userconfig.Settings) (*dep.Session, error) {
 	if err != nil {
 		return nil, err
 	}
-	return dep.Load(dep.Config{WS: ws, Dir: dir, Client: client})
+	return dep.Load(dep.Config{WS: ws, Dir: dir, Client: client, SameDirectory: localtree.SameHostDirectory, OpenDirectory: func(dir string) localtree.FS {
+		return localtree.New(osfs.New(filepath.FromSlash(dir)))
+	}})
 }
 
 // openTree is the working tree, the working directory within it and

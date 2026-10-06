@@ -5,7 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"path"
+	"path/filepath"
 	"sort"
 
 	"github.com/greatliontech/lsp/protocol"
@@ -13,6 +13,7 @@ import (
 
 	"github.com/greatliontech/pb/internal/check"
 	"github.com/greatliontech/pb/internal/dep"
+	"github.com/greatliontech/pb/internal/localtree"
 	"github.com/greatliontech/pb/internal/module/workspace"
 	"github.com/greatliontech/pb/internal/proto/compile"
 	"github.com/greatliontech/pb/internal/proto/modfiles"
@@ -36,7 +37,11 @@ func (s *Server) load(root *workspace.Root) (*dep.Session, error) {
 // config is the session's configuration: the tree at the client root,
 // the fixture's client, the lockfile never written.
 func (s *Server) config() dep.Config {
-	return dep.Config{WS: s.deps.WS, Dir: s.clientRoot, Client: s.deps.Client, ReadOnly: true}
+	cfg := dep.Config{WS: s.deps.WS, Dir: s.clientRoot, Client: s.deps.Client, ReadOnly: true, HostRoot: s.deps.OSRoot, SameDirectory: s.deps.SameDirectory}
+	if s.deps.OpenTree != nil {
+		cfg.OpenDirectory = func(dir string) localtree.FS { return localtree.New(s.deps.OpenTree(filepath.FromSlash(dir))) }
+	}
+	return cfg
 }
 
 // judge is one judgement for the change gen: the session loaded again
@@ -124,7 +129,7 @@ func (s *Server) judge(ctx context.Context, gen uint64, reload bool) {
 	}
 	var f *buildFiles
 	if j != nil {
-		f = newFiles(sess.Root.Dir, j.Mods, s.wellKnown.files, sess.PinnedDigest)
+		f = newFiles(sess.Root.Dir, j.Mods, s.wellKnown.files, sess.PinnedDigest, s.fileURI)
 	}
 	placements := s.placements(sess, docs, j, f, unpinned, judgeErr != nil)
 	// The navigation index, built here on the judgement's goroutine,
@@ -191,11 +196,7 @@ func (s *Server) overlay(sess *dep.Session, docs map[uri.URI]*document) dep.Over
 		if !d.proto {
 			continue
 		}
-		tree, ok := s.treePath(u)
-		if !ok {
-			continue
-		}
-		rel, ok := sess.RootRel(tree)
+		rel, ok := s.sourcePath(sess.Root, u)
 		if !ok {
 			continue
 		}
@@ -319,7 +320,7 @@ func (s *Server) diagnostic(text []byte, start, end int, sev protocol.Diagnostic
 // a module's copy provides nothing (lsp.md, the build-file term).
 type buildFiles struct {
 	byPath map[string]file
-	byTree map[string]string // tree path → include-root-relative path
+	byURI  map[uri.URI]string // actual file URI → include-root-relative path
 }
 
 // file is one file of a judgement: its origin and its bytes.
@@ -344,8 +345,8 @@ type origin struct {
 // newFiles tabulates a judgement's modules and the well-known set;
 // rootDir is the resolution root's directory within the working
 // tree, from which a tree file's path is spelled.
-func newFiles(rootDir string, mods []modfiles.Module, wellKnown map[string][]byte, digestOf func(modPath, version string) string) *buildFiles {
-	f := &buildFiles{byPath: map[string]file{}, byTree: map[string]string{}}
+func newFiles(rootDir string, mods []modfiles.Module, wellKnown map[string][]byte, digestOf func(modPath, version string) string, treeURI func(string) uri.URI) *buildFiles {
+	f := &buildFiles{byPath: map[string]file{}, byURI: map[uri.URI]string{}}
 	if providers, err := compile.Providers(mods); err == nil {
 		digests := make([]string, len(mods))
 		for i, m := range mods {
@@ -357,8 +358,8 @@ func newFiles(rootDir string, mods []modfiles.Module, wellKnown map[string][]byt
 			m := mods[i]
 			o := origin{modPath: m.SourcePath, version: m.SourceVersion, digest: digests[i]}
 			if m.FromTree() {
-				o = origin{tree: path.Join(rootDir, m.Dir, p)}
-				f.byTree[o.tree] = p
+				o = origin{tree: m.TreePath(rootDir, p)}
+				f.byURI[treeURI(o.tree)] = p
 			}
 			f.byPath[p] = file{origin: o, text: m.Files[p]}
 		}
@@ -419,8 +420,8 @@ func (s *Server) outside(sess *dep.Session, j *dep.Judgement, u uri.URI) (string
 
 // treeFile places a document's file in a module of the tree — the
 // build's modules, or the root's members alone — as the one
-// membership rule has it (dep.Tree.FileOf): the path from the root
-// and within the module, or the first reason it is no module's — a
+// membership rule has it (dep.Tree.FileOf): its source address (root-relative or
+// native absolute) and module-relative path, or the first reason it is no module's — a
 // dependency's file read from the source store, a file outside the
 // resolution root, one in no module.
 func (s *Server) treeFile(tree dep.Tree, mods []modfiles.Module, u uri.URI) (rel, file, reason string) {
@@ -429,19 +430,35 @@ func (s *Server) treeFile(tree dep.Tree, mods []modfiles.Module, u uri.URI) (rel
 			return "", "", dependencyReason
 		}
 	}
-	treePath, ok := s.treePath(u)
-	if !ok {
-		return "", "", "outside the resolution root " + tree.Root.Dir
-	}
-	rel, ok = tree.RootRel(treePath)
+	rel, ok := s.sourcePath(tree.Root, u)
 	if !ok {
 		return "", "", "outside the resolution root " + tree.Root.Dir
 	}
 	_, file, ok = tree.FileOf(mods, rel)
 	if !ok {
+		if native := tree.Root.NativeDirectory(); native != "" && u.IsFile() {
+			if _, inside := localtree.Relative(filepath.ToSlash(native), filepath.ToSlash(u.FsPath())); !inside {
+				return "", "", "outside the resolution root " + tree.Root.Dir
+			}
+		}
 		return "", "", "in no workspace module and no directory replacement"
 	}
 	return rel, file, ""
+}
+
+// sourcePath preserves the document's host identity. FileOf admits it against
+// the selected build modules, never against unused replacement declarations.
+func (s *Server) sourcePath(root *workspace.Root, u uri.URI) (string, bool) {
+	if u.IsFile() {
+		if root.NativeDirectory() != "" {
+			return filepath.ToSlash(u.FsPath()), true
+		}
+	}
+	p, ok := s.treePath(u)
+	if !ok {
+		return "", false
+	}
+	return root.RelativePath(p)
 }
 
 // publishSet is the judgement's publishes over the publish set

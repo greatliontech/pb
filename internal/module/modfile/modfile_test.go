@@ -45,6 +45,13 @@ func TestParseRejections(t *testing.T) {
 		{"build metadata", "module: example.com/m\ndeps:\n  example.com/a: v1.0.0+meta\n"},
 		{"multi-document stream", "module: a.b/x\n---\nmodule: evil.com/y\n"},
 		{"null deps", "module: example.com/m\ndeps:\n"},
+		{"empty replace", "module: example.com/m\nreplace: {}\n"},
+		{"null replace", "module: example.com/m\nreplace: null\n"},
+		{"sequence replace", "module: example.com/m\nreplace: [x]\n"},
+		{"replace invalid module", "module: example.com/m\nreplace:\n  nodot: ../x\n"},
+		{"replace fetched module", "module: example.com/m\nreplace:\n  example.com/x: example.com/y@v1.0.0\n"},
+		{"replace implicit directory", "module: example.com/m\nreplace:\n  example.com/x: vendor/x\n"},
+		{"replace native separator", "module: example.com/m\nreplace:\n  example.com/x: '../x\\y'\n"},
 		{"explicit null deps", "module: example.com/m\ndeps: null\n"},
 		{"merge key top level", "module: example.com/m\n<<: {x: y}\n"},
 		{"merge key in deps", "module: example.com/m\ndeps:\n  <<: {example.com/a: v1.0.0}\n"},
@@ -191,6 +198,13 @@ func TestRoundTripProperty(t *testing.T) {
 				f.Deps[fmt.Sprintf("%s/d%d/%s", path("dhost"), i, string(rapid.SliceOfN(rapid.SampledFrom(segAlpha), 1, 6).Draw(t, "dseg")))] = v
 			}
 		}
+		replacements := rapid.IntRange(0, 5).Draw(t, "replacements")
+		if replacements > 0 {
+			f.Replace = map[string]string{}
+			for i := 0; i < replacements; i++ {
+				f.Replace[fmt.Sprintf("example.com/r%d", i)] = rapid.SampledFrom([]string{".", "..", "./vendor", "../common", "../../sibling", "./with space", "./a/../b", "/absolute/common", "C:/sources/common", "//server/share/common"}).Draw(t, fmt.Sprintf("directory%d", i))
+			}
+		}
 		out1, err := Encode(f)
 		if err != nil {
 			t.Fatalf("Encode: %v", err)
@@ -207,6 +221,14 @@ func TestRoundTripProperty(t *testing.T) {
 				t.Fatalf("dep %q: %q vs %q", p, parsed.Deps[p], v)
 			}
 		}
+		if len(parsed.Replace) != len(f.Replace) {
+			t.Fatalf("replacement count changed: %+v vs %+v", parsed, f)
+		}
+		for p, dir := range f.Replace {
+			if parsed.Replace[p] != dir {
+				t.Fatalf("replacement %q changed: %q vs %q", p, parsed.Replace[p], dir)
+			}
+		}
 		out2, err := Encode(parsed)
 		if err != nil || string(out1) != string(out2) {
 			t.Fatalf("emission is not a fixed point:\n%s\nvs\n%s (%v)", out1, out2, err)
@@ -218,6 +240,8 @@ func TestRoundTripProperty(t *testing.T) {
 // re-encodable file whose emission reparses to the same content.
 func FuzzParse(f *testing.F) {
 	f.Add([]byte("module: example.com/m\n"))
+	f.Add([]byte("module: example.com/m\nreplace:\n  example.com/x: ../common\n"))
+	f.Add([]byte("module: example.com/m\nreplace:\n  example.com/x: /absolute/common\n"))
 	f.Add([]byte("module: example.com/m\ndeps:\n  example.com/a: v1.2.3\n"))
 	f.Add([]byte("{}"))
 	f.Fuzz(func(t *testing.T, data []byte) {

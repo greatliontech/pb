@@ -20,6 +20,7 @@ import (
 	"io/fs"
 	"maps"
 	"path"
+	"path/filepath"
 	"slices"
 	"strings"
 
@@ -27,6 +28,7 @@ import (
 
 	"github.com/goccy/go-yaml/ast"
 	"github.com/greatliontech/pb/internal/contractfile"
+	"github.com/greatliontech/pb/internal/localtree"
 	"github.com/greatliontech/pb/internal/module/modfile"
 	"github.com/greatliontech/pb/internal/module/mvs"
 	"github.com/greatliontech/pb/internal/module/version"
@@ -70,11 +72,16 @@ type Replacement struct {
 }
 
 // String spells the replacement as the workspace file writes it: a
-// directory as `./` and its cleaned path, the root as `.`.
+// directory as `./` and its cleaned path, an external relative directory with
+// its leading `../`, and the root as `.`.
 func (r Replacement) String() string {
 	switch {
 	case r.Dir == ".":
 		return "."
+	case modfile.IsAbsoluteDirectory(r.Dir):
+		return r.Dir
+	case r.Dir == ".." || strings.HasPrefix(r.Dir, "../"):
+		return r.Dir
 	case r.Dir != "":
 		return "./" + r.Dir
 	}
@@ -275,6 +282,9 @@ func cleanUseDir(s string) (string, error) {
 type Module struct {
 	Dir  string
 	File *modfile.File
+	// Tree is set for an absolute directory replacement. Its Dir is an actual
+	// host path; reads use this directory's filesystem rather than the root's.
+	Tree localtree.FS
 }
 
 // Root is a loaded resolution root.
@@ -285,6 +295,8 @@ type Root struct {
 	// dirs holds each directory replacement read as a workspace
 	// module is, by the path it replaces (REQ-work-replace-dir).
 	dirs map[string]Module
+	// nativeDir anchors source addressing, not acceptance-record ownership.
+	nativeDir string
 }
 
 // Source is what answers for a build-list pair: a pair — fetched,
@@ -390,6 +402,9 @@ func Load(fsys fs.FS, rootDir string) (*Root, error) {
 		return nil, err
 	}
 	r := &Root{Dir: rootDir, File: wf}
+	if native, ok := fsys.(interface{ NativePath(string) string }); ok {
+		r.nativeDir = native.NativePath(rootDir)
+	}
 	use := []string{"."}
 	if wf != nil {
 		use = wf.Use
@@ -450,22 +465,129 @@ func Load(fsys fs.FS, rootDir string) (*Root, error) {
 			if seenDir[with.Dir] {
 				return nil, fmt.Errorf("workspace: replace %q names %s, a workspace module's directory: the working copy already answers for its own path", replaced, with)
 			}
-			data, err := fs.ReadFile(fsys, path.Join(rootDir, with.Dir, module.ModuleFileName))
-			if err != nil {
-				return nil, fmt.Errorf("workspace: replace %q names %s, which is not a declared module root: %v", replaced, with, err)
+			if err := r.loadDirectoryReplacement(fsys, replaced, with.Dir); err != nil {
+				return nil, err
 			}
-			mf, err := modfile.Parse(data)
-			if err != nil {
-				return nil, fmt.Errorf("workspace: replace %q: module at %s: %v", replaced, with, err)
+		}
+	} else {
+		main := r.Modules[0].File
+		for _, replaced := range slices.Sorted(maps.Keys(main.Replace)) {
+			dir := main.Replace[replaced]
+			if modfile.IsAbsoluteDirectory(dir) {
+				if !filepath.IsAbs(filepath.FromSlash(dir)) {
+					return nil, fmt.Errorf("replace %q: %q is not an absolute directory on this host", replaced, dir)
+				}
+				dir = filepath.ToSlash(filepath.Clean(filepath.FromSlash(dir)))
+			} else {
+				dir = path.Clean(dir)
 			}
-			if r.dirs == nil {
-				r.dirs = map[string]Module{}
+			if replaced == main.Module || dir == "." {
+				return nil, fmt.Errorf("module: replace %q cannot replace the active module or its directory", replaced)
 			}
-			r.dirs[replaced] = Module{Dir: with.Dir, File: mf}
+			if err := r.loadDirectoryReplacement(fsys, replaced, dir); err != nil {
+				return nil, err
+			}
 		}
 	}
 	return r, nil
 }
+
+func (r *Root) loadDirectoryReplacement(fsys fs.FS, replaced, dir string) error {
+	target := path.Join(r.Dir, dir)
+	label := (Replacement{Dir: dir}).String()
+	reader := fsys
+	var tree localtree.FS
+	if modfile.IsAbsoluteDirectory(dir) {
+		opener, ok := fsys.(interface{ OpenDirectory(string) localtree.FS })
+		if !ok {
+			return fmt.Errorf("replace %q: absolute directory access is unavailable", replaced)
+		}
+		if native, ok := fsys.(interface{ NativePath(string) string }); ok {
+			if rel, err := filepath.Rel(native.NativePath(r.Dir), filepath.FromSlash(dir)); err == nil && rel == "." {
+				return fmt.Errorf("replace %q cannot use the active module's directory", replaced)
+			}
+		}
+		tree = opener.OpenDirectory(dir)
+		if tree == nil {
+			return fmt.Errorf("replace %q: absolute directory access is unavailable", replaced)
+		}
+		reader, target = tree, "."
+	}
+	if native, ok := fsys.(interface {
+		NativePath(string) string
+		SameDirectory(string, string) (bool, error)
+	}); ok && r.File == nil {
+		actual := native.NativePath(target)
+		if tree != nil {
+			actual = filepath.FromSlash(dir)
+		}
+		same, err := native.SameDirectory(native.NativePath(r.Dir), actual)
+		if err != nil {
+			return fmt.Errorf("replace %q: directory identity: %w", replaced, err)
+		}
+		if same {
+			return fmt.Errorf("replace %q cannot use the active module's directory", replaced)
+		}
+	}
+	if !fs.ValidPath(target) {
+		return fmt.Errorf("replace %q: directory %q is outside the loaded filesystem", replaced, dir)
+	}
+	data, err := fs.ReadFile(reader, path.Join(target, module.ModuleFileName))
+	if err != nil {
+		return fmt.Errorf("replace %q names %s, which is not a declared module root: %v", replaced, label, err)
+	}
+	mf, err := modfile.Parse(data)
+	if err != nil {
+		return fmt.Errorf("replace %q: module at %s: %v", replaced, label, err)
+	}
+	if r.dirs == nil {
+		r.dirs = map[string]Module{}
+	}
+	r.dirs[replaced] = Module{Dir: dir, File: mf, Tree: tree}
+	return nil
+}
+
+// RelativePath maps a filesystem path into the resolution root's naming space.
+// Paths outside the root qualify only through an explicitly selected directory
+// replacement; they retain a leading ../ rather than acquiring owned-root status.
+func (r *Root) RelativePath(tree string) (string, bool) {
+	if modfile.IsAbsoluteDirectory(tree) {
+		for _, m := range r.dirs {
+			if m.Tree != nil {
+				rel, ok := localtree.Relative(m.Dir, tree)
+				if ok {
+					return filepath.ToSlash(filepath.Join(filepath.FromSlash(m.Dir), filepath.FromSlash(rel))), true
+				}
+			}
+		}
+		return "", false
+	}
+	if !fs.ValidPath(tree) {
+		return "", false
+	}
+	if r.Dir == "" || r.Dir == "." {
+		return tree, true
+	}
+	if tree == r.Dir {
+		return "", true
+	}
+	contains := func(dir string) bool { return tree == dir || rootpath.Contains(dir, tree) }
+	allowed := contains(path.Clean(r.Dir))
+	for _, m := range r.dirs {
+		if m.Tree == nil {
+			allowed = allowed || contains(path.Join(r.Dir, m.Dir))
+		}
+	}
+	if !allowed {
+		return "", false
+	}
+	rel, err := filepath.Rel(filepath.FromSlash(r.Dir), filepath.FromSlash(tree))
+	return filepath.ToSlash(rel), err == nil
+}
+
+// NativeDirectory names the root in the caller's host address space, where the
+// caller supplied that mapping. Selection/ownership still comes from the build.
+func (r *Root) NativeDirectory() string { return r.nativeDir }
 
 // Source names what answers for a build-list pair: the root's
 // replacement where its workspace file replaces the path — a pair
@@ -478,9 +600,8 @@ func Load(fsys fs.FS, rootDir string) (*Root, error) {
 // sources, and the replaced path itself is never fetched. A pair is
 // replaced exactly when the source is a directory or its path
 // differs: a path never replaces itself (REQ-work-replace-names). Only
-// the workspace file carries replacements: a module file never does,
-// so a replacement never reaches a consumer of the workspace's
-// published modules.
+// the active root supplies replacements: its workfile, or its module file
+// when used alone. A dependency's own directives never acquire authority here.
 func (r *Root) Source(modulePath string, v version.Version) Source {
 	if m, ok := r.dirs[modulePath]; ok {
 		return Source{Module: &m}
@@ -496,6 +617,9 @@ func (r *Root) Source(modulePath string, v version.Version) Source {
 // Replaced reports whether a build-list pair on modulePath reads from
 // a replacement rather than itself.
 func (r *Root) Replaced(modulePath string) bool {
+	if _, ok := r.dirs[modulePath]; ok {
+		return true
+	}
 	if r.File == nil {
 		return false
 	}

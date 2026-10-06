@@ -114,6 +114,30 @@ upper-cased with its hyphen dropped (`netrc` is `PBNETRC`,
 `plugin-pull` is `PBPLUGINPULL`). See `docs/specs/user-config.md` and
 `docs/specs/module-resolution.md`.
 
+## Developing against a local dependency
+
+A standalone module can redirect a dependency to a local checkout in its own
+`pb.yaml`, without creating a workspace:
+
+```yaml
+module: example.com/weather
+deps:
+  example.com/common: v1.4.0
+replace:
+  example.com/common: ../common
+```
+
+The directory can be absolute or relative to the declaring `pb.yaml` and must
+contain its own module declaration. Use forward slashes in the YAML path, including
+Windows drive/UNC paths. Its source and dependency declarations are used together;
+the published requirement remains in `deps`. The checkout is not fetched or
+pinned and does not become an owned lint/generation target. Weather keeps its
+own lint, generation, trust and lock configuration. Tidy preserves the override.
+
+Replacements in fetched dependencies or in a replacement checkout are not
+inherited. A governing `pb.work` retains its existing replacement authority:
+module-file replacements apply only when the module is used as a standalone root.
+
 ## Generating with a host binary
 
 Plugins are OCI images by default, pinned by digest and run in a

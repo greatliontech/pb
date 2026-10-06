@@ -36,7 +36,7 @@ func TestReplacementAddressFollowsTheBytes(t *testing.T) {
 			}
 			return ""
 		}
-		table := newFiles("ws", []modfiles.Module{m}, nil, digestOf)
+		table := newFiles("ws", []modfiles.Module{m}, nil, digestOf, s.fileURI)
 		u := s.address(table.byPath["x.proto"].origin, "x.proto")
 		if want := "pb-module://example.com/y%40" + replacement + "/x.proto"; string(u) != want {
 			t.Fatalf("the address: %s, want %s", u, want)

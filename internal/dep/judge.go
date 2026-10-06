@@ -6,12 +6,13 @@ import (
 	"github.com/greatliontech/pb/internal/check/lintfile"
 	"io/fs"
 	"path"
-	"strings"
+	"path/filepath"
 
 	"github.com/bufbuild/protocompile/linker"
 	"github.com/go-git/go-billy/v6"
 
 	"github.com/greatliontech/pb/internal/check"
+	"github.com/greatliontech/pb/internal/localtree"
 	"github.com/greatliontech/pb/internal/module"
 	"github.com/greatliontech/pb/internal/module/workspace"
 	"github.com/greatliontech/pb/internal/proto/compile"
@@ -20,7 +21,7 @@ import (
 )
 
 // Overlay is the bytes a judgement reads in place of the tree's at
-// each path, root-relative: an editor's open documents (lsp.md
+// each path, root-relative or a native absolute address: an editor's open documents (lsp.md
 // REQ-lsp-overlay). A path under a module's directory the tree does
 // not hold is read as a file of that module.
 type Overlay map[string][]byte
@@ -53,7 +54,7 @@ type Tree struct {
 	Root *workspace.Root
 }
 
-// FileOf is the module of the build that owns a root-relative path,
+// FileOf is the module of the build that owns a root-relative or native absolute path,
 // and the path's name within it: the module — a workspace module's
 // or a directory replacement's, read from the tree — whose
 // directory is the path's longest prefix, unless a directory between
@@ -66,43 +67,53 @@ type Tree struct {
 // language server's classifications both read it.
 func (s Tree) FileOf(mods []modfiles.Module, rel string) (i int, file string, ok bool) {
 	at := -1
+	best := -1
 	for j, m := range mods {
 		if !m.FromTree() {
 			continue
 		}
-		if !under(m.Dir, rel) {
+		dir, name := m.Dir, rel
+		if root := s.Root.NativeDirectory(); root != "" {
+			if !filepath.IsAbs(filepath.FromSlash(dir)) {
+				dir = filepath.ToSlash(filepath.Join(root, filepath.FromSlash(dir)))
+			}
+			if !filepath.IsAbs(filepath.FromSlash(name)) {
+				name = filepath.ToSlash(filepath.Join(root, filepath.FromSlash(name)))
+			}
+		}
+		within, contained := localtree.Relative(dir, name)
+		if !contained {
 			continue
 		}
-		if at < 0 || depth(m.Dir) > depth(mods[at].Dir) {
+		if at < 0 || depth(dir) > best {
 			at = j
+			best = depth(dir)
+			file = within
 		}
 	}
 	if at < 0 {
 		return -1, "", false
 	}
-	file = rel
-	if d := mods[at].Dir; depth(d) > 0 {
-		file = strings.TrimPrefix(rel, d+"/")
+	stat := s.WS.Stat
+	lstat := s.WS.Lstat
+	base := path.Join(s.Root.Dir, mods[at].Dir)
+	if tree := mods[at].Tree; tree != nil {
+		stat = func(p string) (fs.FileInfo, error) { return fs.Stat(tree, p) }
+		lstat = tree.Lstat
+		base = "."
 	}
 	// A module file in a directory below the module's and above the
 	// file makes the file a nested module's; a symbolic link among
 	// those directories makes it no module's.
 	for dir := path.Dir(file); dir != "." && dir != "/"; dir = path.Dir(dir) {
-		if _, err := s.WS.Stat(path.Join(s.Root.Dir, mods[at].Dir, dir, module.ModuleFileName)); err == nil {
+		if _, err := stat(path.Join(base, dir, module.ModuleFileName)); err == nil {
 			return -1, "", false
 		}
-		if info, err := s.WS.Lstat(path.Join(s.Root.Dir, mods[at].Dir, dir)); err == nil && info.Mode()&fs.ModeSymlink != 0 {
+		if info, err := lstat(path.Join(base, dir)); err == nil && info.Mode()&fs.ModeSymlink != 0 {
 			return -1, "", false
 		}
 	}
 	return at, file, true
-}
-
-// under reports whether p lies under dir, the root's own directory
-// — "." as the workspace loader spells a member at the root, "" as a
-// fetched module's — holding every path.
-func under(dir, p string) bool {
-	return depth(dir) == 0 || p == dir || strings.HasPrefix(p, dir+"/")
 }
 
 // depth ranks a module directory as a prefix: the root's own, "." or
@@ -269,16 +280,7 @@ func (s Tree) ModuleFile(dir string) string {
 }
 
 // RootRel is the root-relative path of a path within the working
-// tree, or false where the path lies outside the resolution root.
+// tree, including explicitly selected directory replacements outside the root.
 func (s Tree) RootRel(tree string) (string, bool) {
-	if s.Root.Dir == "" || s.Root.Dir == "." {
-		return tree, true
-	}
-	if tree == s.Root.Dir {
-		return "", true
-	}
-	if !strings.HasPrefix(tree, s.Root.Dir+"/") {
-		return "", false
-	}
-	return strings.TrimPrefix(tree, s.Root.Dir+"/"), true
+	return s.Root.RelativePath(tree)
 }

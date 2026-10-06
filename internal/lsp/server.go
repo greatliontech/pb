@@ -56,9 +56,11 @@ type Deps struct {
 	WS       billy.Filesystem
 	OSRoot   string
 	OpenTree func(osRoot string) billy.Filesystem
-	Client   *fetch.Client
-	Sources  string
-	Logger   *slog.Logger
+	// SameDirectory is supplied explicitly for native directory identity checks.
+	SameDirectory func(string, string) (bool, error)
+	Client        *fetch.Client
+	Sources       string
+	Logger        *slog.Logger
 }
 
 // state is the connection's place in the protocol's lifecycle
@@ -311,6 +313,9 @@ func (s *Server) treePath(u uri.URI) (string, bool) {
 
 // fileURI is the file URI of a tree path.
 func (s *Server) fileURI(tree string) uri.URI {
+	if filepath.IsAbs(filepath.FromSlash(tree)) {
+		return uri.File(filepath.FromSlash(tree))
+	}
 	return uri.File(filepath.Join(s.deps.OSRoot, filepath.FromSlash(tree)))
 }
 

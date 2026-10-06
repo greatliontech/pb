@@ -28,6 +28,7 @@ import (
 	"github.com/greatliontech/pb/internal/check"
 	"github.com/greatliontech/pb/internal/check/rules"
 	"github.com/greatliontech/pb/internal/contractfile"
+	"github.com/greatliontech/pb/internal/localtree"
 	"github.com/greatliontech/pb/internal/module/version"
 	"github.com/greatliontech/pb/internal/module/workspace"
 	"github.com/greatliontech/pb/internal/proto/modfiles"
@@ -337,7 +338,8 @@ type Ruleset struct {
 // replacements, the version written parsed.
 type Resolved struct {
 	Local   bool
-	Dir     string // the working-tree directory, relative to the root, where Local
+	Tree    localtree.FS // non-nil for a separately opened absolute directory
+	Dir     string       // relative or native absolute working-tree directory, where Local
 	Version version.Version
 	Source  workspace.Source // the pair read, where fetched
 }
@@ -366,7 +368,11 @@ func Resolve(root *workspace.Root, imp rules.Import) (Resolved, error) {
 		if imp.Version != "" {
 			return Resolved{}, fmt.Errorf("%s: %s, read from the working tree: write no version (%s written)", imp.Path, how, imp.Version)
 		}
-		return Resolved{Local: true, Dir: dir}, nil
+		res := Resolved{Local: true, Dir: dir}
+		if src.Module != nil {
+			res.Tree = src.Module.Tree
+		}
+		return res, nil
 	}
 	if imp.Version == "" {
 		return Resolved{}, fmt.Errorf("%s: no workspace module: %w", imp.Path, ErrNoVersion)
@@ -477,7 +483,11 @@ func (l *loader) ruleset(from string, imp rules.Import) ([]rules.Located, error)
 	}
 	var ruleFiles map[string][]byte
 	if res.Local {
-		_, rf, err := modfiles.WorkspaceFiles(l.fsys, path.Join(l.root.Dir, res.Dir))
+		reader, base := l.fsys, path.Join(l.root.Dir, res.Dir)
+		if res.Tree != nil {
+			reader, base = res.Tree, "."
+		}
+		_, rf, err := modfiles.WorkspaceFiles(reader, base)
 		if err != nil {
 			return nil, fmt.Errorf("%w %s: %w", ErrRuleset, imp.Path, err)
 		}

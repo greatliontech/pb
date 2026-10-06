@@ -33,6 +33,13 @@ by no rule, as the verbs have it. A workspace copy of a file of the
 well-known imports (`module-resolution.md`) is an own file and no
 build file: the build reads the toolchain's.
 
+A local replacement selected by the standalone root under module-file.md
+REQ-modfile-replacements may lie outside the module directory or on another
+volume through an absolute path. Its source is
+still addressed by its actual file URI and participates in dependency navigation
+and source overlays, without becoming an owned lint or formatting target. Mere
+proximity to the module does not give another directory this role.
+
 **outside the build** (term): A `.proto` document that is no build
 file, for one of these reasons and no other, the first that applies
 the one named: no build is loaded; it is a dependency's file read

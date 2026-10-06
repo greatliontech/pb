@@ -471,3 +471,10 @@ formatter and the language server
   - [ ] 38.1. Triage gate: review the request-duplicates-compiled-order issue and descriptor-input requirements against package boundaries.
   - [ ] 38.2. Select a single authoritative schema input, remove redundant caller-supplied order and its consistency guard if representationally unnecessary, and preserve request semantics with applicable tests and review.
   - [ ] 38.3. Close-out gate: reconcile enforcement and close the issue after the boundary is established and verified.
+- [ ] 39. Standalone root-local directory replacements declared in pb.yaml, preserving published requirements and authoring ownership.
+  - [x] 39.1. Triage gate: trace parser, resolver, tidy, CLI and editor consumers; retain explicit verification-tool deferrals.
+  - [x] 39.2. Define root-only authority and declaring-file path anchors; implement local replacement selection and persistence through dependency edits.
+  - [x] 39.3. Verify sibling-directory inputs, dependency declaration/source agreement, non-inheritance, own-policy retention and editor source classification with regression/property tests and direct gates.
+  - [ ] 39.4. Close-out gate: complete independent review, commit the coherent correction and reconcile outstanding contract/binding/campaign evidence.
+    - [x] 39.4.1. Direct verification and independent review of relative/absolute replacement paths, source ownership and namespace collisions.
+    - [ ] 39.4.2. Restore canonical contract/binding verification and campaign close-out after the verifier execution deferral lands.
