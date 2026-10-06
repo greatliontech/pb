@@ -84,6 +84,13 @@ exclusions, and the breaking-change comparison base.
 
 ## Rules
 
+**REQ-env1-schema-authority** (invariant): Non-standard protobuf declarations
+used to construct a checking environment MUST come from the selected schema.
+A same-named file or declaration registered by pb's implementation dependencies
+MUST NOT replace it. Adapting protobuf's standard descriptor/feature families
+to the concrete runtime types does not grant unrelated runtime descriptors
+authority over the schema being checked.
+
 **REQ-rules-file-schema** (wire): A rule file MUST contain `celEnv`, the
 CEL environment version its expressions target written as unquoted
 decimal digits with no sign and no leading zero; optionally

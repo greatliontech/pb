@@ -26,6 +26,7 @@ package env1
 import (
 	"errors"
 	"fmt"
+	"io"
 	"slices"
 	"sort"
 	"strconv"
@@ -195,15 +196,40 @@ func standardFeatures() ([]protoreflect.FileDescriptor, error) {
 // — its descriptor.proto the runtime's, so an extension it declares
 // extends the message a concrete options or feature-set value is an
 // instance of — every other import served from the rebuilt files
-// given; a file the runtime registers is taken as it is, so a
+// given; a standard file the runtime registers is taken as it is, so a
 // well-known type a rule names is the runtime's declaration where
 // the entity protos it walks are the compiler's, one and the same
 // while the two modules ship the same descriptors.
 func runtimeFamily(fd protoreflect.FileDescriptor, rebuilt *protoregistry.Files) (protoreflect.FileDescriptor, error) {
-	if g, err := protoregistry.GlobalFiles.FindFileByPath(fd.Path()); err == nil {
+	if g, err := standardRuntimeFile(fd.Path()); err == nil {
 		return g, nil
 	}
 	return protodesc.NewFile(protodesc.ToFileDescriptorProto(fd), familyResolver{rebuilt})
+}
+
+// standardRuntimeFile limits the concrete-runtime bridge to protobuf's standard
+// files. Application dependencies can register arbitrary descriptor paths in the
+// process; those registrations must not substitute for the schema being judged.
+func standardRuntimeFile(name string) (protoreflect.FileDescriptor, error) {
+	fd, err := protoregistry.GlobalFiles.FindFileByPath(name)
+	if err != nil {
+		return nil, err
+	}
+	if !slices.Contains(standardFeatureFiles, name) {
+		embedded := wellknownimports.WithStandardImports(protocompile.ResolverFunc(func(string) (protocompile.SearchResult, error) {
+			return protocompile.SearchResult{}, protoregistry.NotFound
+		}))
+		res, err := embedded.FindFileByPath(name)
+		if err != nil {
+			return nil, protoregistry.NotFound
+		}
+		if closer, ok := res.Source.(io.Closer); ok {
+			if err := closer.Close(); err != nil {
+				return nil, err
+			}
+		}
+	}
+	return fd, nil
 }
 
 // runtimeFamilyFiles rebuilds every file of the set over the runtime's
@@ -364,22 +390,29 @@ func redecode(m protoreflect.Message, family *familyTypeResolver) protoreflect.M
 	return fresh
 }
 
-// familyResolver serves the runtime's files first and the rebuilt
-// ones after them.
+// familyResolver serves the rebuilt schema first. Only the standard descriptor
+// family may fall back to the concrete runtime's declarations.
 type familyResolver struct{ rebuilt *protoregistry.Files }
 
 func (r familyResolver) FindFileByPath(path string) (protoreflect.FileDescriptor, error) {
-	if fd, err := protoregistry.GlobalFiles.FindFileByPath(path); err == nil {
+	if fd, err := r.rebuilt.FindFileByPath(path); err == nil {
 		return fd, nil
 	}
-	return r.rebuilt.FindFileByPath(path)
+	return standardRuntimeFile(path)
 }
 
 func (r familyResolver) FindDescriptorByName(name protoreflect.FullName) (protoreflect.Descriptor, error) {
-	if d, err := protoregistry.GlobalFiles.FindDescriptorByName(name); err == nil {
+	if d, err := r.rebuilt.FindDescriptorByName(name); err == nil {
 		return d, nil
 	}
-	return r.rebuilt.FindDescriptorByName(name)
+	d, err := protoregistry.GlobalFiles.FindDescriptorByName(name)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := standardRuntimeFile(d.ParentFile().Path()); err != nil {
+		return nil, err
+	}
+	return d, nil
 }
 
 // featureExtensionsOf lists a file's extensions of FeatureSet,
