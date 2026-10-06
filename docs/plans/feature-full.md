@@ -478,3 +478,8 @@ formatter and the language server
   - [ ] 39.4. Close-out gate: complete independent review, commit the coherent correction and reconcile outstanding contract/binding/campaign evidence.
     - [x] 39.4.1. Direct verification and independent review of relative/absolute replacement paths, source ownership and namespace collisions.
     - [ ] 39.4.2. Restore canonical contract/binding verification and campaign close-out after the verifier execution deferral lands.
+- [ ] 40. Workspace main-module replacement composition with Go-equivalent path anchoring, workfile precedence and conflict handling.
+  - [x] 40.1. Triage gate: compare current resolver contracts with Go's composition rules and retain verifier deferrals.
+  - [x] 40.2. Compose effective member directory replacements without rewriting their declarations or inheriting dependency directives; let workfile overrides resolve conflicts before source access.
+  - [x] 40.3. Verify retention, same/different anchored paths, overrides, membership authority and source/dependency agreement with direct tests and independent review.
+  - [ ] 40.4. Close-out gate: commit the coherent correction and reconcile deferred canonical/binding/campaign verification.

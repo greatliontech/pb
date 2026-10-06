@@ -33,12 +33,12 @@ var ErrInvalid = errors.New("invalid module file")
 var ErrIdentityMismatch = errors.New("module identity mismatch")
 
 // File is a parsed module declaration: published identity/requirements and
-// local directory replacements that only an active standalone root applies.
+// local directory replacements that active main modules contribute.
 type File struct {
 	Module string
 	Deps   map[string]string
 	// Replace maps module paths to relative or absolute source directories. Only
-	// the standalone resolution root gives these directives authority.
+	// active main modules give these directives authority; dependencies do not.
 	Replace map[string]string
 }
 

@@ -37,11 +37,18 @@ The module-replacement extension also needs `REQ-modfile-replacements` bound to
 its implementation and the module/workspace/dependency/editor witnesses, plus
 updated schema/emission and root/LSP claims. Relevant new witnesses include
 `workspace.TestStandaloneModuleDirectoryReplacement`,
-`workspace.TestWorkspaceDoesNotActivateMemberReplacements`,
+`workspace.TestWorkfileOverrideSuppressesMemberReplacement`,
 `dep.TestModuleReplacementKeepsSourceAndAuthoringContext`,
 `dep.TestDependencyModuleReplacementsAreNotInherited`, and
 `lsp.TestModuleReplacementSiblingNavigationAndOverlay`. The module-file round-trip
 property and fuzz seeds now include replacement declarations.
+
+Workspace composition adds `REQ-work-replace-composition`, with
+`workspace.TestMemberReplacementComposition`,
+`workspace.TestMemberDirectoryAnchorsProperty` and
+`dep.TestWorkspaceComposesAbsoluteAndRelativeMemberReplacements` as new witnesses.
+Refresh the module-replacement authority claims alongside this requirement;
+the earlier member-inactive rule is deliberately replaced.
 
 The adjacent descriptor-authority correction adds `REQ-env1-schema-authority`;
 reconcile its implementation and `env1.TestRuntimeFamilyUsesSelectedSchema`

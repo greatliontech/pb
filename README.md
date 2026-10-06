@@ -135,8 +135,11 @@ pinned and does not become an owned lint/generation target. Weather keeps its
 own lint, generation, trust and lock configuration. Tidy preserves the override.
 
 Replacements in fetched dependencies or in a replacement checkout are not
-inherited. A governing `pb.work` retains its existing replacement authority:
-module-file replacements apply only when the module is used as a standalone root.
+inherited. In a workspace, main modules contribute their directory replacements,
+still relative to their own `pb.yaml` files. Matching targets agree; conflicting
+targets fail unless `pb.work` explicitly overrides that module path. A workfile
+override takes precedence before the member targets are opened. Workspace members
+themselves continue to use their selected working copies.
 
 ## Generating with a host binary
 

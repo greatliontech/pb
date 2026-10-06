@@ -2,9 +2,9 @@
 
 The module file (`pb.yaml`, defined as a term in `module-archive.md`)
 declares a module: its identity, dependencies and optional local directory
-replacements for standalone development. Identity and dependencies travel to
-consumers as the distribution contract; local replacements have authority only
-when this module is the standalone resolution root. Tool behavior (generation,
+replacements for local development. Identity and dependencies travel to
+consumers as the distribution contract; local replacements have authority when
+the module is an active main module, alone or in a workspace. Tool behavior (generation,
 lint and trust policy) remains in separate files.
 
 **declared dependency** (term): An entry in a module file's `deps` map: a
@@ -51,8 +51,10 @@ target, or activate its authoring configuration. The original version requiremen
 remains declared. Tidy MUST preserve replacements when reconciling dependencies.
 
 Fetched modules and local replacement modules MUST NOT lend their own replacement
-declarations to the consumer. Under an explicit workspace, the workfile retains
-replacement authority; member-module `replace` declarations are not applied.
+declarations to the consumer. Under an explicit workspace, participating main
+modules contribute replacements under workspace.md REQ-work-replace-composition;
+workfile overrides take precedence. A member's relative paths retain that
+member module file as their anchor.
 These local directives MUST NOT move the root's policy, generation configuration
 or acceptance records. Existing directory-replacement acquisition/reporting
 semantics apply: local content is neither fetched nor pinned, and reports name

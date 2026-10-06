@@ -42,17 +42,18 @@ func TestStandaloneModuleDirectoryReplacement(t *testing.T) {
 	}
 }
 
-func TestWorkspaceDoesNotActivateMemberReplacements(t *testing.T) {
+func TestWorkfileOverrideSuppressesMemberReplacement(t *testing.T) {
 	fsys := fstest.MapFS{
-		"pb.work":         {Data: []byte("use: [weather]\n")},
+		"pb.work":         {Data: []byte("use: [weather]\nreplace:\n  example.com/common: ./common\n")},
 		"weather/pb.yaml": {Data: []byte("module: example.com/weather\nreplace:\n  example.com/common: ../absent\n")},
+		"common/pb.yaml":  {Data: []byte("module: example.com/common\n")},
 	}
 	r, err := Load(fsys, ".")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if r.Replaced("example.com/common") {
-		t.Fatal("member replacement acquired workspace authority")
+	if !r.Replaced("example.com/common") || r.dirs["example.com/common"].Dir != "common" {
+		t.Fatal("workfile override did not suppress the unavailable member target")
 	}
 }
 

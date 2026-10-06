@@ -310,8 +310,8 @@ type Source struct {
 	Module  *Module
 }
 
-// String spells the source: a directory as the workspace file spells
-// it, a pair as `<path>@<version>`.
+// String spells the source in the resolution root's naming space: a directory
+// relative to that root or an absolute path, and a pair as `<path>@<version>`.
 func (s Source) String() string {
 	if s.Module != nil {
 		return Replacement{Dir: s.Module.Dir}.String()
@@ -322,7 +322,7 @@ func (s Source) String() string {
 // Label renders a replaced module as reports and errors spell it,
 // the one rendering (REQ-work-replace, REQ-work-replace-dir;
 // dep-verbs.md REQ-dep-download): the requirement the module stands
-// for, then its replacement as the workspace file spells it,
+// for, then its replacement in the resolution root's naming space,
 // `<path>@<version> => <replacement>`.
 func (s Source) Label(path, version string) string {
 	return Replaced(path, version, s.String())
@@ -447,9 +447,9 @@ func Load(fsys fs.FS, rootDir string) (*Root, error) {
 	// module is (REQ-work-replace-dir): it holds a module file, which
 	// declares what the replaced path's nodes require.
 	if wf != nil {
-		seenDir := map[string]bool{}
-		for _, m := range r.Modules {
-			seenDir[m.Dir] = true
+		members, err := r.memberDirectories(fsys)
+		if err != nil {
+			return nil, err
 		}
 		for _, replaced := range slices.Sorted(maps.Keys(wf.Replace)) {
 			with := wf.Replace[replaced]
@@ -462,25 +462,23 @@ func Load(fsys fs.FS, rootDir string) (*Root, error) {
 				}
 				continue
 			}
-			if seenDir[with.Dir] {
-				return nil, fmt.Errorf("workspace: replace %q names %s, a workspace module's directory: the working copy already answers for its own path", replaced, with)
-			}
 			if err := r.loadDirectoryReplacement(fsys, replaced, with.Dir); err != nil {
 				return nil, err
+			}
+		}
+		for _, replaced := range slices.Sorted(maps.Keys(members)) {
+			if _, local := r.IsLocal(replaced); local {
+				continue // a main module's working copy is already selected
+			}
+			choice := members[replaced]
+			if err := r.loadDirectoryReplacement(fsys, replaced, choice.dir); err != nil {
+				return nil, fmt.Errorf("%s: %w", choice.file, err)
 			}
 		}
 	} else {
 		main := r.Modules[0].File
 		for _, replaced := range slices.Sorted(maps.Keys(main.Replace)) {
-			dir := main.Replace[replaced]
-			if modfile.IsAbsoluteDirectory(dir) {
-				if !filepath.IsAbs(filepath.FromSlash(dir)) {
-					return nil, fmt.Errorf("replace %q: %q is not an absolute directory on this host", replaced, dir)
-				}
-				dir = filepath.ToSlash(filepath.Clean(filepath.FromSlash(dir)))
-			} else {
-				dir = path.Clean(dir)
-			}
+			dir := moduleDirectory(".", main.Replace[replaced])
 			if replaced == main.Module || dir == "." {
 				return nil, fmt.Errorf("module: replace %q cannot replace the active module or its directory", replaced)
 			}
@@ -498,14 +496,12 @@ func (r *Root) loadDirectoryReplacement(fsys fs.FS, replaced, dir string) error 
 	reader := fsys
 	var tree localtree.FS
 	if modfile.IsAbsoluteDirectory(dir) {
+		if !filepath.IsAbs(filepath.FromSlash(dir)) {
+			return fmt.Errorf("replace %q: %q is not an absolute directory on this host", replaced, dir)
+		}
 		opener, ok := fsys.(interface{ OpenDirectory(string) localtree.FS })
 		if !ok {
 			return fmt.Errorf("replace %q: absolute directory access is unavailable", replaced)
-		}
-		if native, ok := fsys.(interface{ NativePath(string) string }); ok {
-			if rel, err := filepath.Rel(native.NativePath(r.Dir), filepath.FromSlash(dir)); err == nil && rel == "." {
-				return fmt.Errorf("replace %q cannot use the active module's directory", replaced)
-			}
 		}
 		tree = opener.OpenDirectory(dir)
 		if tree == nil {
@@ -513,21 +509,8 @@ func (r *Root) loadDirectoryReplacement(fsys fs.FS, replaced, dir string) error 
 		}
 		reader, target = tree, "."
 	}
-	if native, ok := fsys.(interface {
-		NativePath(string) string
-		SameDirectory(string, string) (bool, error)
-	}); ok && r.File == nil {
-		actual := native.NativePath(target)
-		if tree != nil {
-			actual = filepath.FromSlash(dir)
-		}
-		same, err := native.SameDirectory(native.NativePath(r.Dir), actual)
-		if err != nil {
-			return fmt.Errorf("replace %q: directory identity: %w", replaced, err)
-		}
-		if same {
-			return fmt.Errorf("replace %q cannot use the active module's directory", replaced)
-		}
+	if err := r.checkReplacementDirectory(fsys, replaced, dir); err != nil {
+		return err
 	}
 	if !fs.ValidPath(target) {
 		return fmt.Errorf("replace %q: directory %q is outside the loaded filesystem", replaced, dir)
@@ -600,8 +583,8 @@ func (r *Root) NativeDirectory() string { return r.nativeDir }
 // sources, and the replaced path itself is never fetched. A pair is
 // replaced exactly when the source is a directory or its path
 // differs: a path never replaces itself (REQ-work-replace-names). Only
-// the active root supplies replacements: its workfile, or its module file
-// when used alone. A dependency's own directives never acquire authority here.
+// active main modules supply replacements, with workfile overrides taking
+// precedence. A dependency's own directives never acquire authority here.
 func (r *Root) Source(modulePath string, v version.Version) Source {
 	if m, ok := r.dirs[modulePath]; ok {
 		return Source{Module: &m}

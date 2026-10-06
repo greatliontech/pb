@@ -70,8 +70,8 @@ Y's own path — never X's — and X itself is never fetched; Y@v's module
 file declares Y, as any fetched module's declares the path it is
 fetched under (`module-file.md` REQ-modfile-identity): a fork whose module file
 still declares X is refused, an archive making one claim to its name.
-Under workspace resolution only the root's workfile supplies replacements;
-member module replacements are inactive (module-file.md REQ-modfile-replacements).
+Under workspace resolution the workfile and main modules supply replacements
+under REQ-work-replace-composition.
 A replacement never reaches a consumer of the workspace's
 published modules, and a module required both as X's replacement and
 in its own right is two modules of the build, each providing the
@@ -86,7 +86,27 @@ REQ-lsp-dependency-files and `dep-verbs.md` REQ-dep-download have
 it, and X's name stays in the module graph, where a requirement is
 shown.
 
-**REQ-work-replace-dir** (behavior): A replacement `X: ./dir` MUST
+**REQ-work-replace-composition** (behavior): The workspace MUST combine local
+directory replacements declared by participating main modules. Relative paths
+are resolved from each declaring module file, not the workfile or invocation
+directory. Normalized references to the same directory agree; differing targets
+for one module path fail naming the conflicting declarations. Comparison uses
+normalized path identities, not implicit symlink discovery.
+
+An explicit workfile replacement for a module path MUST supersede all member
+replacements for that path, including conflicting or unavailable member targets.
+Overridden targets are not opened. Workfile replacements retain their workfile
+path anchor and may select a directory or published replacement pair. Only
+effective directory targets are loaded. Source requirements and contents use the
+same effective mapping, and member manifests are not rewritten by composition.
+
+Workspace membership remains authoritative for a member's own source identity:
+member-declared replacements do not replace its working copy. Conflicting member
+declarations are still diagnosed unless explicitly resolved by the workfile.
+Dependencies' replacement directives do not participate. These resolution rules
+do not activate checking policy or generation jobs.
+
+**REQ-work-replace-dir** (behavior): An effective local directory replacement MUST
 make the directory stand for X throughout the build as a workspace
 module's working copy stands for its own path: every node of X in the
 requirement graph reads its requirements from the directory's module
@@ -105,7 +125,9 @@ a pinned replacement does; a lockfile inside it is a clone's own,
 never the workspace's, and is not read. Reports and errors name the
 directory's files by their place in the tree, as a workspace
 module's, and the module as `X@<version> => <directory>`, the
-directory as the workspace file spells it.
+directory rendered in the resolution root's naming space (rebased relative
+directory or selected absolute path). Original member declarations retain their
+own spelling and anchors; reports need not repeat those original spellings.
 
 **REQ-work-replace-names** (behavior): A workspace file MUST be
 refused when a replacement names, on either side, a workspace module
