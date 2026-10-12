@@ -491,6 +491,13 @@ formatter and the language server
   - [ ] 42.1. Triage gate: reconcile native-volume-output-routing, native-platform witnesses and output identity authority.
   - [ ] 42.2. Implement enforced publication and cleanup boundaries, alias-aware output coordination and applicable regression/property witnesses, including cross-volume Windows destinations.
   - [ ] 42.3. Close-out gate: independent review, mutation evidence and platform-qualified claims.
+- [x] 46. Complete OCI override extraction cleanup and reconcile direct and targeted verification, retaining campaign and canonical debt while chunk 41 waits for its replacement boundary.
+  - [x] 46.1. Triage gate: retain the chunk 41 dirty implementation and expected-red tests; reconcile invalid override extraction ownership against successful lazy image reads.
+  - [x] 46.2. Release owned extraction trees on malformed or partially extracted archive failure and subsequent rejection, preserving successful lazy-read lifetime; verify cleanup without Git/Billy dependency repair.
+  - [x] 46.3. Close-out gate: applicable direct verification, attributable targeted mutation evidence and independent review; retain campaign attribution/exhaustive-coverage and canonical debt explicitly.
+    - [x] 46.3.1. Verify focused OCI race tests and targeted cleanup/lazy-lifetime probes; make cleanup observation use Unix and Windows temporary-directory variables with a real allocation check, and cross-compile the Windows test binary without claiming runtime evidence.
+    - [x] 46.3.2. Independently review the cleanup and portable observation assertions against the coordinator's six-platform contract.
+    - [x] 46.3.3. Verify the exact isolated OCI candidate with full direct checks and order-independent exact-membership cleanup witnesses; retain the complete derived consumer oracle, reconcile targeted mutation evidence with the attribution and exhaustive-coverage gap in oci-override-campaign-evidence, and retain canonical debt in stipulator-execution-unavailable.
 - [ ] 47. Complete the git-dependency-replacement release prerequisite using independently derived git-go capabilities and a conforming Billy-free consumer filesystem boundary.
   - [ ] 47.1. Triage gate: keep automatic and manual publication held; reconcile canonical capability readiness, all mapped dependency issues, the existing pack-receipt memory-bound issue and remaining verification debt before implementation.
   - [ ] 47.2. Decompose ready migration work into coherent capability integrations before execution; cover every production, test/helper and transitive go-git/Billy path, preserving provenance, origin authority, bounded fetch, SSH lifetime, discovery and isolated fixtures without consumer-shaped git-go stubs.

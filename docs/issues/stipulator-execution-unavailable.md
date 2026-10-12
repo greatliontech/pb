@@ -57,3 +57,11 @@ property witness as part of restoring contract verification.
 This deferral concerns verification-tool execution, not a failure of pb's direct
 tests. The verifier repair is being handled separately by the user; changing
 Stipulator is not part of the source-scope correction.
+
+OCI override extraction cleanup also retains canonical verification debt:
+reconcile `oci.TestAcquireOverrideFailureCleanup` and the strengthened
+`oci.TestAcquireOverride` cleanup assertions with the override acquisition claims
+when canonical execution resumes. Direct OCI race checks and targeted mutation
+probes do not refresh those records. Exact-candidate campaign evidence remains
+separately tracked in `oci-override-campaign-evidence.md`; the isolated OCI
+candidate does not include the paused create-only publication implementation.

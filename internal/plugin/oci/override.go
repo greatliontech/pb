@@ -114,10 +114,10 @@ func (t *inProcessTransport) RoundTrip(req *http.Request) (*http.Response, error
 // acquisition (REQ-plugin-verify-before-run, REQ-plugin-core-verifies).
 func (a *Acquirer) AcquireOverride(ctx context.Context, ref, source string, candidates []Candidate) (*plugin.Acquired, error) {
 	idx, release, err := loadOverride(ctx, source)
+	defer release()
 	if err != nil {
 		return nil, fmt.Errorf("oci: override %s for %s: %w", source, ref, err)
 	}
-	defer release()
 	idx, err = withPlatforms(idx)
 	if err != nil {
 		return nil, fmt.Errorf("oci: override %s for %s: %w", source, ref, err)
@@ -208,7 +208,8 @@ func withPlatforms(idx v1.ImageIndex) (v1.ImageIndex, error) {
 // layout directory as it is; a file as an OCI layout archive, or
 // failing that a legacy docker-save tarball, whose single image is
 // listed as it is. The index reads its blobs lazily, so an unpacked
-// archive lives until release is called.
+// archive lives until release is called. The caller must release even on
+// error, since a failed load may have extracted part of the archive.
 func loadOverride(ctx context.Context, source string) (idx v1.ImageIndex, release func(), err error) {
 	release = func() {}
 	fi, err := os.Stat(source)

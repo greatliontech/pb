@@ -6,6 +6,7 @@ doc is deleted (git holds history).
 
 | slug | summary | Lands |
 |------|---------|-------|
+| [oci-override-campaign-evidence](oci-override-campaign-evidence.md) | five unstable digest-guard results, incomplete attribution and 57 budget-excluded candidates remain; refined consumer tests require matching closure evidence | trustworthy oracle merge/freshness and runtime attribution for the complete OCI consumer closure, followed by exhaustive measurement and disposition |
 | [git-dependency-replacement](git-dependency-replacement.md) | no pb release before complete production/test/transitive go-git and Billy removal with conforming replacement capabilities; automatic and manual publication held | feature-full chunk 47, complete replacement evidence and release-prerequisite review |
 | [billy-memory-exclusive-create](billy-memory-exclusive-create.md) | preserve all three memfs failures and expected-red tests; dependency repair paused for replacement conformance; OCI verification retains its complete oracle on the exact candidate snapshot | feature-full chunk 41 resumes only against an available Billy-free native/memory publication boundary; complete removal also gates chunk 47 |
 | [git-ssh-operation-lifetime](git-ssh-operation-lifetime.md) | independent greeting and agent stalls must cancel, join owned activity and release origin holds | feature-full chunk 47, git-go carrier/credential integration |

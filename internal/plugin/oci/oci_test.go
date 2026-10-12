@@ -1087,6 +1087,7 @@ func TestAcquireOverride(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, source := range []string{layoutDir, archive, saved} {
+		scratch := overrideTempRoot(t)
 		got, err := a.AcquireOverride(ctx, ref, source, Host())
 		if err != nil {
 			t.Fatalf("%s: %v", source, err)
@@ -1095,6 +1096,9 @@ func TestAcquireOverride(t *testing.T) {
 		// lockfile holds for the reference is exactly as it was.
 		if pin, _ := a.lock.Plugin(ref, lockfile.SchemeOCI); got.Process.Argv[0] != "/plugin" || rootfsOf(t, got) == "" || !reflect.DeepEqual(pin, seeded) {
 			t.Fatalf("%s: %+v (pin now %+v)", source, got, pin)
+		}
+		if leftovers, err := filepath.Glob(filepath.Join(scratch, "pb-override-*")); err != nil || len(leftovers) != 0 {
+			t.Fatalf("%s: temporary extraction remains: %v, error = %v", source, leftovers, err)
 		}
 	}
 	if len(lock.Plugins) != 1 {

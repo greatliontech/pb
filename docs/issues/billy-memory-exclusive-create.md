@@ -77,10 +77,9 @@ on this broken adapter guarantee; sorting retains cardinality and duplicate chec
 
 ## Dependent OCI cleanup verification
 
-The OCI cleanup delta still needs attributable mutation evidence and complete
-direct verification. Its derived oracle includes consumers outside OCI, so the
-paused publication regressions prevent a passing baseline in the mixed working
-tree. This is not a hard dependency of OCI cleanup on Git/Billy replacement:
+The OCI cleanup's derived oracle includes consumers outside OCI, so the paused
+publication regressions prevent a passing baseline in the mixed working tree.
+This is not a hard dependency of OCI cleanup on Git/Billy replacement:
 an isolated snapshot containing the exact OCI candidate and its prerequisite
 changes can verify the complete derived oracle without the unrelated paused
 publication delta. Alternatively, verify after the replacement boundary restores
@@ -88,5 +87,6 @@ the mixed-tree baseline.
 
 Preserve the expected-red publication tests in the working tree. Do not filter
 consumer tests from the mixed-tree oracle to obtain a pass. Evidence must identify
-the exact candidate snapshot and retain the complete applicable oracle; reconcile
-attribution and freshness before accepting the OCI cleanup verification.
+the exact candidate snapshot and retain the complete applicable oracle. Outstanding
+campaign attribution and freshness remain tracked in
+`oci-override-campaign-evidence.md`, separately from direct verification.
