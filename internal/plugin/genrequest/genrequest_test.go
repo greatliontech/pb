@@ -40,7 +40,7 @@ func TestTargets(t *testing.T) {
 	res := fixture(t)
 	all := func(entry genfile.Plugin) []string {
 		t.Helper()
-		got, err := Targets(res.Topological(), res.Files, entry, modfiles.WellKnown)
+		got, err := Targets(res.Files, entry, modfiles.WellKnown)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -56,7 +56,7 @@ func TestTargets(t *testing.T) {
 		t.Errorf("any pattern, each file once: %v", got)
 	}
 	// A dead pattern fails whatever the others select.
-	_, err := Targets(res.Topological(), res.Files, genfile.Plugin{Files: []string{"a/*.proto", "nothing/*.proto", "b/**"}}, modfiles.WellKnown)
+	_, err := Targets(res.Files, genfile.Plugin{Files: []string{"a/*.proto", "nothing/*.proto", "b/**"}}, modfiles.WellKnown)
 	if err == nil || !strings.Contains(err.Error(), `["nothing/*.proto" "b/**"] select no workspace file`) {
 		t.Errorf("dead patterns: %v", err)
 	}
@@ -86,10 +86,10 @@ func TestTargets(t *testing.T) {
 			"w/w.proto": "syntax = \"proto3\";\npackage w;\nimport \"google/protobuf/api.proto\";\nmessage W { google.protobuf.Api api = 1; }\n",
 		}),
 	})
-	if got, err := Targets(viaWKT.Topological(), viaWKT.Files, genfile.Plugin{IncludeImports: true, IncludeWKT: true}, modfiles.WellKnown); err != nil || !slices.Equal(got, []string{"w/w.proto", "google/protobuf/source_context.proto", "google/protobuf/any.proto", "google/protobuf/type.proto", "google/protobuf/api.proto"}) {
+	if got, err := Targets(viaWKT.Files, genfile.Plugin{IncludeImports: true, IncludeWKT: true}, modfiles.WellKnown); err != nil || !slices.Equal(got, []string{"w/w.proto", "google/protobuf/source_context.proto", "google/protobuf/any.proto", "google/protobuf/type.proto", "google/protobuf/api.proto"}) {
 		t.Errorf("well-known imports reached through one: %v %v", got, err)
 	}
-	if got, err := Targets(viaWKT.Topological(), viaWKT.Files, genfile.Plugin{IncludeImports: true}, modfiles.WellKnown); err != nil || !slices.Equal(got, []string{"w/w.proto"}) {
+	if got, err := Targets(viaWKT.Files, genfile.Plugin{IncludeImports: true}, modfiles.WellKnown); err != nil || !slices.Equal(got, []string{"w/w.proto"}) {
 		t.Errorf("well-known imports without include_wkt: %v %v", got, err)
 	}
 	// A workspace file reached through another's import is a target
@@ -100,20 +100,20 @@ func TestTargets(t *testing.T) {
 			"a/y.proto": "syntax = \"proto3\";\npackage a;\nmessage Y {}\n",
 		}),
 	})
-	if got, err := Targets(res2.Topological(), res2.Files, genfile.Plugin{Files: []string{"a/z.proto"}, IncludeImports: true}, modfiles.WellKnown); err != nil || !slices.Equal(got, []string{"a/z.proto", "a/y.proto"}) {
+	if got, err := Targets(res2.Files, genfile.Plugin{Files: []string{"a/z.proto"}, IncludeImports: true}, modfiles.WellKnown); err != nil || !slices.Equal(got, []string{"a/z.proto", "a/y.proto"}) {
 		t.Errorf("a workspace import: %v %v", got, err)
 	}
-	if got, err := Targets(res2.Topological(), res2.Files, genfile.Plugin{Files: []string{"a/z.proto"}}, modfiles.WellKnown); err != nil || !slices.Equal(got, []string{"a/z.proto"}) {
+	if got, err := Targets(res2.Files, genfile.Plugin{Files: []string{"a/z.proto"}}, modfiles.WellKnown); err != nil || !slices.Equal(got, []string{"a/z.proto"}) {
 		t.Errorf("without imports: %v %v", got, err)
 	}
-	if got, err := Targets(res2.Topological(), res2.Files, genfile.Plugin{IncludeImports: true}, modfiles.WellKnown); err != nil || !slices.Equal(got, []string{"a/y.proto", "a/z.proto"}) {
+	if got, err := Targets(res2.Files, genfile.Plugin{IncludeImports: true}, modfiles.WellKnown); err != nil || !slices.Equal(got, []string{"a/y.proto", "a/z.proto"}) {
 		t.Errorf("a selected file reached by another's import stays once: %v %v", got, err)
 	}
-	_, err = Targets(res.Topological(), res.Files, genfile.Plugin{Files: []string{"m1/*.proto", "b/**"}}, modfiles.WellKnown)
+	_, err = Targets(res.Files, genfile.Plugin{Files: []string{"m1/*.proto", "b/**"}}, modfiles.WellKnown)
 	if err == nil || !strings.Contains(err.Error(), `["m1/*.proto" "b/**"] select no workspace file`) {
 		t.Errorf("no match: %v", err)
 	}
-	_, err = Targets(res.Topological(), res.Files, genfile.Plugin{Files: []string{"a/*.proto", "b/**"}}, modfiles.WellKnown)
+	_, err = Targets(res.Files, genfile.Plugin{Files: []string{"a/*.proto", "b/**"}}, modfiles.WellKnown)
 	if err == nil || !strings.Contains(err.Error(), `the pattern "b/**" selects no workspace file`) {
 		t.Errorf("one dead pattern: %v", err)
 	}
@@ -121,11 +121,11 @@ func TestTargets(t *testing.T) {
 	// carries an empty list, as the spec's "every workspace file"
 	// reads (REQ-gen-request).
 	empty := compileMods(t, []modfiles.Module{mod("example.com/e", "", true, map[string]string{})})
-	if got, err := Targets(empty.Topological(), empty.Files, genfile.Plugin{}, modfiles.WellKnown); err != nil || len(got) != 0 {
+	if got, err := Targets(empty.Files, genfile.Plugin{}, modfiles.WellKnown); err != nil || len(got) != 0 {
 		t.Errorf("no workspace file: %v %v", got, err)
 	}
 	// The request carries the targets and their descriptors.
-	req, err := Build(res.Topological(), res.Files, nil, genfile.Plugin{Files: []string{"a/b.proto"}, IncludeImports: true, Opt: "x"}, modfiles.WellKnown, fixtureModules(res))
+	req, err := Build(res.Files, nil, genfile.Plugin{Files: []string{"a/b.proto"}, IncludeImports: true, Opt: "x"}, modfiles.WellKnown, fixtureModules(res))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -138,7 +138,7 @@ func TestTargets(t *testing.T) {
 // selecting every workspace file, the module membership the verb's
 // own (compile.Membership over the fixture's modules).
 func build(res *compile.Result, overrides []genfile.Override, opt string) (*pluginpb.CodeGeneratorRequest, error) {
-	return Build(res.Topological(), res.Files, overrides, genfile.Plugin{Opt: opt}, modfiles.WellKnown, fixtureModules(res))
+	return Build(res.Files, overrides, genfile.Plugin{Opt: opt}, modfiles.WellKnown, fixtureModules(res))
 }
 
 // fixtureModules is the module membership of a compiled fixture, as
@@ -464,8 +464,7 @@ func TestBuildIsolation(t *testing.T) {
 // result's descriptor set file for file: the schema a plugin is handed
 // is the schema a build writes (REQ-gen-request, build.md
 // REQ-build-set) — the well-known files with their options and source
-// information among them; and a file to generate the order lacks is
-// refused rather than carried as nothing.
+// information among them. Context membership is derived from the roots.
 func TestRequestCarriesTheDescriptorSet(t *testing.T) {
 	res := fixture(t)
 	req, err := build(res, nil, "")
@@ -480,9 +479,6 @@ func TestRequestCarriesTheDescriptorSet(t *testing.T) {
 		if f.GetSourceCodeInfo() == nil {
 			t.Fatalf("%s carries no source information", f.GetName())
 		}
-	}
-	if _, err := Build(res.Topological()[:1], res.Files, nil, genfile.Plugin{}, modfiles.WellKnown, fixtureModules(res)); err == nil || !strings.Contains(err.Error(), "not in the compiled order") {
-		t.Fatalf("a file outside the order: %v", err)
 	}
 }
 
@@ -508,7 +504,7 @@ func TestBuildDeterminism(t *testing.T) {
 		// require the same proto_file order modulo the generated files'
 		// positions.
 		perm := linker.Files(rapid.Permutation(slices.Clone([]linker.File(files.Files))).Draw(rt, "perm"))
-		req, err := Build(compile.Topological(perm), perm, nil, genfile.Plugin{}, modfiles.WellKnown, fixtureModules(files))
+		req, err := Build(perm, nil, genfile.Plugin{}, modfiles.WellKnown, fixtureModules(files))
 		if err != nil {
 			rt.Fatal(err)
 		}

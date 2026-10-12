@@ -12,6 +12,7 @@ while the tree does another.
 |---|---|---|
 | shared rules | the contract-file prologue, atomic writes, root-contained paths, explicit local-source read capabilities and path relations, and repository search | `contractfile`, `atomicfile`, `rootpath`, `localtree`, `gitdir` |
 | plugin vocabulary | plugin-execution.md | `plugin` |
+| descriptor traversal | generation.md (request context), build.md (descriptor ordering), export.md (import closure) | `proto/descriptorgraph` |
 | module | module-file.md, module-archive.md, module-resolution.md, workspace.md, module-lockfile.md | `module`, `module/archive`, `module/version`, `module/modfile`, `module/mvs`, `module/workspace`, `module/lockfile` |
 | provenance | provenance.md | `provenance`, `provenance/image`, `provenance/image/discover`, `provenance/image/evidence`, `provenance/trust` |
 | source | module-proxy.md, module-resolution.md (path resolution and private origins) | `source`, `source/netrc`, `source/proxy`, `source/origin`, `source/direct`, `source/fetch` |
@@ -26,6 +27,8 @@ while the tree does another.
 
 The rows are the order, top to bottom. Source, proto and plugin stand
 level: none imports another, in either direction. The plugin
+and proto domains share compiler-independent linked-descriptor traversal;
+it neither selects generation targets nor resolves schema providers. The plugin
 vocabulary sits above module because the lockfile and the trust
 policy spell its schemes and tiers; user configuration sits just
 above plugin because the runner is its one reader. A package name is

@@ -65,3 +65,10 @@ when canonical execution resumes. Direct OCI race checks and targeted mutation
 probes do not refresh those records. Exact-candidate campaign evidence remains
 separately tracked in `oci-override-campaign-evidence.md`; the isolated OCI
 candidate does not include the paused create-only publication implementation.
+
+Request-construction consolidation also needs its contract/enforcement claims
+reconciled with `descriptorgraph.Topological`, the revised `genrequest.Build`
+and `genrequest.Targets` boundaries, and
+`genrequest.TestStandardDescriptorRequest`. Direct tests and targeted invariant
+probes do not refresh these records. Complete derived-oracle campaign evidence
+remains separately tracked in `request-construction-campaign-evidence.md`.

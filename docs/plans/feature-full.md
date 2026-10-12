@@ -468,9 +468,9 @@ formatter and the language server
     - [ ] 37.4.3. Restore Stipulator compilation/binding consent and canonical verification when its execution issue lands, then complete the source-scope delta campaign at executable close-out without conflating historical campaign residue.
   - [ ] 37.5. Close-out gate: reconcile the scope correction, adjacent findings, enforcement records and outstanding verifier/campaign obligations before marking the slice complete.
 - [ ] 38. Review and collapse redundant request-construction inputs where the schema/entry context provides one source of truth.
-  - [ ] 38.1. Triage gate: review the request-duplicates-compiled-order issue and descriptor-input requirements against package boundaries.
-  - [ ] 38.2. Select a single authoritative schema input, remove redundant caller-supplied order and its consistency guard if representationally unnecessary, and preserve request semantics with applicable tests and review.
-  - [ ] 38.3. Close-out gate: reconcile enforcement and close the issue after the boundary is established and verified.
+  - [x] 38.1. Triage gate: reconcile descriptor-input requirements against package boundaries and separate canonical target-policy reconstruction from shared traversal.
+  - [x] 38.2. Share compiler-independent descriptor traversal, derive request order from linked roots, remove redundant caller-supplied order and its consistency guard, and preserve existing request semantics with tests, invariant probes and independent production review.
+  - [ ] 38.3. Close-out gate: confirm the staged isolated candidate and documentation review; retain request-construction-campaign-evidence and canonical verification debt, with generation-target-policy assigned to chunk 48.
 - [ ] 39. Standalone root-local directory replacements declared in pb.yaml, preserving published requirements and authoring ownership.
   - [x] 39.1. Triage gate: trace parser, resolver, tidy, CLI and editor consumers; retain explicit verification-tool deferrals.
   - [x] 39.2. Define root-only authority and declaring-file path anchors; implement local replacement selection and persistence through dependency edits.
@@ -503,3 +503,8 @@ formatter and the language server
   - [ ] 47.2. Decompose ready migration work into coherent capability integrations before execution; cover every production, test/helper and transitive go-git/Billy path, preserving provenance, origin authority, bounded fetch, SSH lifetime, discovery and isolated fixtures without consumer-shaped git-go stubs.
   - [ ] 47.3. Verify complete dependency removal on supported platform/tag and test closures, conforming native/memory publication and all mapped regressions; reconcile chunks 41 and 42 and existing release revision/asset-set defects.
   - [ ] 47.4. Close-out gate: independently review replacement and release-prerequisite evidence, promote lasting enforcement, and remove the publication hold only after the complete prerequisite is satisfied.
+- [ ] 48. Canonical generation request preparation: own all gaps in generation-target-policy against the coordinator's generation contract, retaining shared descriptor traversal and distinct starts, targets and context.
+  - [ ] 48.1. Triage gate: reconcile schema/provider and dependency-resolution context prerequisites, including chunk 47 integrations where required, before request preparation; decompose any missing prerequisites into numbered work before implementation.
+  - [ ] 48.2. Implement canonical target selection: deduplicated unions, individually unmatched patterns, nonempty overall targets, explicit descriptor-input targets and complete job-local closure; support boolean and pattern-list import expansion, including standard imports and traversal through unmatched imports.
+  - [ ] 48.3. Apply declared descriptor transformations across the job's matching closure, standard imports included, preserving original-schema and sibling-request isolation and keeping transformation scope separate from target selection.
+  - [ ] 48.4. Close-out gate: source and descriptor-input regression/property witnesses, independent review, attributable mutation and contract evidence; reconcile and close generation-target-policy after every tracked gap is enforced.

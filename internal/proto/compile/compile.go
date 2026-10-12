@@ -24,6 +24,7 @@ import (
 	"google.golang.org/protobuf/reflect/protoregistry"
 	"google.golang.org/protobuf/types/descriptorpb"
 
+	"github.com/greatliontech/pb/internal/proto/descriptorgraph"
 	"github.com/greatliontech/pb/internal/proto/importcheck"
 	"github.com/greatliontech/pb/internal/proto/modfiles"
 )
@@ -180,24 +181,7 @@ func providerIndex(mods []modfiles.Module) (map[string][]byte, error) {
 // REQ-build-set) and the export's closure all read it. The order is a
 // pure function of the file set (REQ-gen-request-determinism).
 func Topological(files linker.Files) []protoreflect.FileDescriptor {
-	var order []protoreflect.FileDescriptor
-	seen := map[string]bool{}
-	var visit func(fd protoreflect.FileDescriptor)
-	visit = func(fd protoreflect.FileDescriptor) {
-		if seen[fd.Path()] {
-			return
-		}
-		seen[fd.Path()] = true
-		imports := fd.Imports()
-		for i := 0; i < imports.Len(); i++ {
-			visit(imports.Get(i).FileDescriptor)
-		}
-		order = append(order, fd)
-	}
-	for _, f := range files {
-		visit(f)
-	}
-	return order
+	return descriptorgraph.Topological(files)
 }
 
 // Topological is the result's files in topological order, Topological

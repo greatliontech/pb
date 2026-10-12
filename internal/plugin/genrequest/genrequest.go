@@ -2,7 +2,7 @@
 // compiled build (generation.md REQ-gen-request) with declared option
 // overrides applied first (REQ-gen-overrides-declarative). The request
 // is a pure function of the compiled descriptor set — its topological
-// order the compile's, handed in — the applied overrides, and the
+// order derived from its ordered roots — the applied overrides, and the
 // entry's parameter string (REQ-gen-request-determinism): no compiler
 // version, no timestamps, no environment — an input the spec does not
 // name never enters. Each call converts descriptors fresh from the
@@ -15,9 +15,9 @@ import (
 	"fmt"
 	"strconv"
 
-	"github.com/bufbuild/protocompile/linker"
 	"github.com/greatliontech/glob"
 	"github.com/greatliontech/pb/internal/plugin/genfile"
+	"github.com/greatliontech/pb/internal/proto/descriptorgraph"
 	"google.golang.org/protobuf/reflect/protodesc"
 	"google.golang.org/protobuf/reflect/protoreflect"
 	"google.golang.org/protobuf/types/descriptorpb"
@@ -30,27 +30,22 @@ import (
 // targets — the workspace files its patterns select in compile order,
 // then, where it includes imports, what those reach that is no
 // well-known import unless the entry includes those (wellKnown
-// judges) in the order given — proto_file
-// in the order given — the compile's topological order over files,
+// judges) in context order — proto_file
+// in topological order derived from files,
 // dependencies before importers, imports visited in declaration order
 // — source_file_descriptors the targets' descriptors, and the entry's
 // opt as the parameter verbatim. Each descriptor is converted fresh
 // from the linked file, so this entry's overrides touch this request
 // alone.
-func Build(order []protoreflect.FileDescriptor, files linker.Files, overrides []genfile.Override, entry genfile.Plugin, wellKnown func(path string) bool, modules Modules) (*pluginpb.CodeGeneratorRequest, error) {
+// Files must be fully linked roots from one validated schema context; this
+// boundary does not resolve or validate competing providers.
+func Build[F protoreflect.FileDescriptor](files []F, overrides []genfile.Override, entry genfile.Plugin, wellKnown func(path string) bool, modules Modules) (*pluginpb.CodeGeneratorRequest, error) {
+	order := descriptorgraph.Topological(files)
 	protos := make(map[string]*descriptorpb.FileDescriptorProto, len(order))
 	for _, fd := range order {
 		protos[fd.Path()] = protodesc.ToFileDescriptorProto(fd)
 	}
-	// The order is the compile's over these files, one fact handed in
-	// twice across the domain boundary: a file the order lacks would
-	// leave a nil descriptor in the request.
-	for _, f := range files {
-		if protos[f.Path()] == nil {
-			return nil, fmt.Errorf("genrequest: %s is a workspace file but not in the compiled order", f.Path())
-		}
-	}
-	targets, err := Targets(order, files, entry, wellKnown)
+	targets, err := targets(order, files, entry, wellKnown)
 	if err != nil {
 		return nil, err
 	}
@@ -105,8 +100,12 @@ func (m Modules) Check(overrides []genfile.Override) error {
 // naming it, whatever the others match — then, where
 // the entry includes imports, every file the selected reach through
 // imports that is not selected and, the entry including the
-// well-known imports aside, no well-known import, in order's order.
-func Targets(order []protoreflect.FileDescriptor, files linker.Files, entry genfile.Plugin, wellKnown func(path string) bool) ([]string, error) {
+// well-known imports aside, no well-known import, in the roots' topological order.
+func Targets[F protoreflect.FileDescriptor](files []F, entry genfile.Plugin, wellKnown func(path string) bool) ([]string, error) {
+	return targets(descriptorgraph.Topological(files), files, entry, wellKnown)
+}
+
+func targets[F protoreflect.FileDescriptor](order []protoreflect.FileDescriptor, files []F, entry genfile.Plugin, wellKnown func(path string) bool) ([]string, error) {
 	paths := make([]string, len(files))
 	for i, f := range files {
 		paths[i] = f.Path()
@@ -122,23 +121,15 @@ func Targets(order []protoreflect.FileDescriptor, files linker.Files, entry genf
 	for _, p := range targets {
 		selected[p] = true
 	}
-	reached := map[string]bool{}
-	var walk func(fd protoreflect.FileDescriptor)
-	walk = func(fd protoreflect.FileDescriptor) {
-		imports := fd.Imports()
-		for i := 0; i < imports.Len(); i++ {
-			dep := imports.Get(i).FileDescriptor
-			if reached[dep.Path()] {
-				continue
-			}
-			reached[dep.Path()] = true
-			walk(dep)
-		}
-	}
+	var roots []protoreflect.FileDescriptor
 	for _, f := range files {
 		if selected[f.Path()] {
-			walk(f)
+			roots = append(roots, f)
 		}
+	}
+	reached := map[string]bool{}
+	for _, fd := range descriptorgraph.Topological(roots) {
+		reached[fd.Path()] = true
 	}
 	for _, fd := range order {
 		if reached[fd.Path()] && !selected[fd.Path()] && (entry.IncludeWKT || !wellKnown(fd.Path())) {
