@@ -769,6 +769,8 @@ func TestEmptyLeavesTheLocks(t *testing.T) {
 	for _, e := range entries {
 		names = append(names, e.Name())
 	}
+	// Cleanup promises exact membership, independent of enumeration order.
+	slices.Sort(names)
 	if strings.Join(names, ",") != "lock,notes" {
 		t.Fatalf("the origin's store after the emptying holds %v, want the lock and the stranger alone", names)
 	}

@@ -90,7 +90,14 @@ func TestCleanEmptiesTheSelectedStores(t *testing.T) {
 			}
 			slices.Sort(sourceNames)
 			if tc.wantSources {
-				if left, err := sources.ReadDir("example.com"); err != nil || len(left) != 2 || left[0].Name() != "m@latest" || left[1].Name() != "m@v1.0.0.pb1-abc" {
+				left, err := sources.ReadDir("example.com")
+				var leftNames []string
+				for _, e := range left {
+					leftNames = append(leftNames, e.Name())
+				}
+				// Cleanup promises exact membership, independent of enumeration order.
+				slices.Sort(leftNames)
+				if err != nil || !slices.Equal(leftNames, []string{"m@latest", "m@v1.0.0.pb1-abc"}) {
 					t.Fatalf("under example.com after the emptying: %v, %v; want the strangers m@latest and m@v1.0.0.pb1-abc alone", left, err)
 				}
 				if strings.Join(sourceNames, ",") != "Bad@v1.0.0,example.com,notes.txt,noversion@,photos@2024,stranger,well-known@abc" || !strings.Contains(out.String(), "sources: emptied\n") {

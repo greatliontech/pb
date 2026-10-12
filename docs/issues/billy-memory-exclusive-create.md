@@ -60,6 +60,21 @@ accept unsupported concurrent semantics. A local fork, pb-only mutex or recovere
 panic is not the authorized replacement. Keep chunk 41 unchecked until its
 replacement boundary and applicable evidence are complete.
 
+## Native directory enumeration conformance
+
+The pinned Billy `Dir.ReadDir` contract (`fs.go:110–112`) requires entries sorted
+by filename. Its native `osfs.RootOS.ReadDir` instead returns `f.ReadDir(-1)`
+(`osfs/os_rootfs.go:141`), which enumerates in directory order. A native store can
+therefore return `notes,lock` rather than `lock,notes`, violating the adapter's
+interface contract even though cleanup preserved exactly the required entries.
+
+Retain a sorted-enumeration conformance witness when replacing the consumer
+filesystem boundary: create entries in nonlexical order and verify the ordering
+that boundary promises. This is a Billy adapter defect and a replacement
+conformance obligation, not a reported git-go defect. The cleanup witnesses sort
+names themselves to assert their own exact-membership contract without depending
+on this broken adapter guarantee; sorting retains cardinality and duplicate checks.
+
 ## Dependent OCI cleanup verification
 
 The OCI cleanup delta still needs attributable mutation evidence and complete
