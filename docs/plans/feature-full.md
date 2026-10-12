@@ -483,3 +483,16 @@ formatter and the language server
   - [x] 40.2. Compose effective member directory replacements without rewriting their declarations or inheriting dependency directives; let workfile overrides resolve conflicts before source access.
   - [x] 40.3. Verify retention, same/different anchored paths, overrides, membership authority and source/dependency agreement with direct tests and independent review.
   - [ ] 40.4. Close-out gate: commit the coherent correction and reconcile deferred canonical/binding/campaign verification.
+- [ ] 41. Create-only bootstrap and translated migration configuration publication; paused until a Billy-free native and memory publication boundary is available.
+  - [ ] 41.1. Triage gate: reconcile all three memory-provider faults in billy-memory-exclusive-create and existing-entry preservation with the replacement boundary.
+  - [ ] 41.2. Preserve the paused implementation and expected-red tests; resume against the replacement boundary, enforce no-replace creation for init and migration, reconcile partial effects with replacement contracts, and verify raw concurrent creators, invalid parents, directory races and injected failures.
+  - [ ] 41.3. Close-out gate: independent review, attributable mutation evidence and contract/binding evidence reconciled with the verifier deferral.
+- [ ] 42. Enforce generation output containment through native path and volume interpretation, ancestor substitution and non-following publication beneath explicitly resolved destinations.
+  - [ ] 42.1. Triage gate: reconcile native-volume-output-routing, native-platform witnesses and output identity authority.
+  - [ ] 42.2. Implement enforced publication and cleanup boundaries, alias-aware output coordination and applicable regression/property witnesses, including cross-volume Windows destinations.
+  - [ ] 42.3. Close-out gate: independent review, mutation evidence and platform-qualified claims.
+- [ ] 47. Complete the git-dependency-replacement release prerequisite using independently derived git-go capabilities and a conforming Billy-free consumer filesystem boundary.
+  - [ ] 47.1. Triage gate: keep automatic and manual publication held; reconcile canonical capability readiness, all mapped dependency issues, the existing pack-receipt memory-bound issue and remaining verification debt before implementation.
+  - [ ] 47.2. Decompose ready migration work into coherent capability integrations before execution; cover every production, test/helper and transitive go-git/Billy path, preserving provenance, origin authority, bounded fetch, SSH lifetime, discovery and isolated fixtures without consumer-shaped git-go stubs.
+  - [ ] 47.3. Verify complete dependency removal on supported platform/tag and test closures, conforming native/memory publication and all mapped regressions; reconcile chunks 41 and 42 and existing release revision/asset-set defects.
+  - [ ] 47.4. Close-out gate: independently review replacement and release-prerequisite evidence, promote lasting enforcement, and remove the publication hold only after the complete prerequisite is satisfied.
