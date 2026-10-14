@@ -33,3 +33,41 @@ before selection deduplication; equal paths from distinct providers cannot be
 silently merged. Cover source and standard descriptor inputs, repeated selection
 within one context, and explicit descriptor targets. Response insertion assembly
 belongs to the plugin-response boundary, not schema ordering.
+
+## Consumer integration
+
+The descriptor preparation API has its own contract in
+`docs/specs/descriptor-preparation.md`. Source-context integration lands in
+feature-full chunk 48.2.2; canonical operation callers land in 48.2.3, and
+transformations in 48.3. The issue closes only with all target-policy and
+transformation obligations enforced through the canonical operation.
+
+The current command and preparation boundaries cannot express the canonical
+operation. `cmd/pb/generate.go` rejects positional inputs and loads a module/workspace
+session before generation. `internal/dep/dep.go`'s `Session.GenFile` reads the
+resolution-root definition. `internal/plugin/genfile/genfile.go` parses a legacy
+`plugins` list, boolean import expansion and `include_wkt`, without independent
+input binding or named jobs. Its encoder and migration consumers emit that same
+public format. Replacing selection inside these entries alone would leave
+descriptor targets and canonical input/context ownership unavailable, and would
+give an obsolete configuration new semantics instead of rejecting it.
+
+The schema boundary also needs reconciliation before composition:
+`internal/proto/modfiles/modfiles.go`'s `Module.Protos` removes explicit standard
+paths before `compile.Providers` builds its path index. Flattening independent
+contexts into that module list loses their provider identity; a downstream
+path-deduplicating descriptor traversal cannot restore it. Canonical preparation
+must retain explicit providers, use the bundled provider only on fallback, and
+keep descriptor-pool closure independent of source lookup. A path-only target
+resolver is valid only after this contextual collision judgment.
+
+The coordinator's generation contract explicitly authorizes replacement of the
+old interface, including clear rejection of obsolete forms and preservation of
+retained acceptance records. This is not a request for compatibility adapters.
+The local generation contract still specifies the old format and selection rules;
+its affected consumer contracts and enforcement claims must be reconciled when
+replacing the operation callers. This does not block the independently usable
+descriptor preparation boundary. Pure descriptor traversal and target selection
+do not themselves require Git/Billy replacement, but source acquisition
+and filesystem integrations must retain their own resolution and acceptance
+guarantees rather than introducing substitute stubs.

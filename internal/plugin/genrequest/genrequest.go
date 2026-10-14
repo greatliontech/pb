@@ -1,13 +1,9 @@
-// Package genrequest builds a plugin's CodeGeneratorRequest from a
-// compiled build (generation.md REQ-gen-request) with declared option
-// overrides applied first (REQ-gen-overrides-declarative). The request
-// is a pure function of the compiled descriptor set — its topological
-// order derived from its ordered roots — the applied overrides, and the
-// entry's parameter string (REQ-gen-request-determinism): no compiler
-// version, no timestamps, no environment — an input the spec does not
-// name never enters. Each call converts descriptors fresh from the
-// compiled set, so one entry's overrides never leak into another's
-// request.
+// Package genrequest prepares isolated CodeGeneratorRequests from schema inputs.
+// PrepareDescriptors decodes explicit binary descriptor artifacts and prepares
+// selected named jobs under the descriptor-input contract. Build serves the
+// legacy compiled-workspace entry model with its declared option overrides.
+// Both preserve job-local descriptor ownership and deterministic request order,
+// without adding compiler versions, timestamps or environment information.
 package genrequest
 
 import (

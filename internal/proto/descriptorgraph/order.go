@@ -1,6 +1,7 @@
-// Package descriptorgraph traverses already linked protobuf schemas independently
-// of their source compiler. Callers must establish a coherent provider context
-// before traversal; path deduplication does not validate competing providers.
+// Package descriptorgraph traverses linked schemas and explicit descriptor pools
+// independently of their source compiler. Callers must establish a coherent
+// provider context before traversal; path deduplication does not validate
+// competing providers.
 package descriptorgraph
 
 import "google.golang.org/protobuf/reflect/protoreflect"

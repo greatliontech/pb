@@ -72,3 +72,22 @@ and `genrequest.Targets` boundaries, and
 `genrequest.TestStandardDescriptorRequest`. Direct tests and targeted invariant
 probes do not refresh these records. Complete derived-oracle campaign evidence
 remains separately tracked in `request-construction-campaign-evidence.md`.
+
+Descriptor-input preparation adds `REQ-descriptor-pool`,
+`REQ-descriptor-targets`, `REQ-descriptor-closure`, `REQ-descriptor-jobs` and
+`REQ-descriptor-request`. Reconcile these with `genrequest.PrepareDescriptors`,
+`genrequest.TestPrepareDescriptors`, `genrequest.TestPrepareDescriptorsFailures`,
+`genrequest.TestPrepareDescriptorsStableRoots` and
+`genrequest.TestPrepareDescriptorsGraphProperty`, together with
+`genrequest.TestPrepareDescriptorsSuppliedTypes`. Direct race tests and targeted
+mutation probes do not create binding claims or establish canonical verification.
+Isolated decoding and complete descriptor-edge integrity also require
+`genrequest.TestPrepareDescriptorsIsolatedDecode`,
+`genrequest.TestPrepareDescriptorsOptionClosure`, and
+`genrequest.TestPrepareDescriptorsWeakImports` against
+`descriptorgraph.ProtoClosure` and the preparation boundary. The graph property
+includes nonlexical ordinary/option-import orders and weak-import metadata.
+Selected-closure extension identity is additionally witnessed by
+`genrequest.TestPrepareDescriptorsExtensionIdentity`: file-level and nested
+declarations share a job-local extendee/number registry without broadening
+validation to unrelated pool files or sibling jobs.
