@@ -91,3 +91,29 @@ Selected-closure extension identity is additionally witnessed by
 `genrequest.TestPrepareDescriptorsExtensionIdentity`: file-level and nested
 declarations share a job-local extendee/number registry without broadening
 validation to unrelated pool files or sibling jobs.
+
+Captured-source preparation adds `REQ-source-context`, `REQ-source-providers`,
+`REQ-source-targets`, `REQ-source-requests` and `REQ-source-option-authority` in
+`docs/specs/source-preparation.md`. Reconcile their claims with
+`genrequest.PrepareSources`, contextual provider indexing, declared-closure
+parsing/linking and option-definition bootstrap. Witnesses include
+`TestPrepareSourcesProviderIdentityProperty`, `TestPrepareSourcesGraphProperty`,
+`TestPrepareSourcesContextAndDescriptorSeparation`,
+`TestPrepareSourcesOrderedRootsAndStandards`,
+`TestPrepareSourcesClosureAndIsolation`, and
+`TestPrepareSourcesDefaultsAndFailures` in `internal/plugin/genrequest`.
+Descriptor override scope, acyclic helper imports, true cycle refusal and complete
+option metadata additionally require `TestPrepareSourcesUnimportedDescriptorOverride`,
+`TestPrepareSourcesDescriptorOverrideImportsHelper`,
+`TestPrepareSourcesDescriptorHelperOptionSemantics`,
+`TestPrepareSourcesDeclaredCyclesFailWithoutDeadline`,
+`TestPrepareSourcesOverrideOptionTargets`,
+`TestPrepareSourcesRecursiveOptionMetadata` and
+`TestPrepareSourcesCustomFeatureMetadata`. Reconcile the shared `selectedJobs`,
+`descriptorPool` and `prepareTargets` enforcement with descriptor-input claims
+without changing source-specific target defaults. These claims cover captured
+bytes and supplied resolution identities; concrete input-binding/acquisition
+adapters remain required by `generation-target-policy.md`.
+The bounded captured-source campaign's completion obligation is separately
+tracked in `source-preparation-campaign-evidence.md`; its deadline is not a
+canonical verification verdict or an observed attribution refusal.

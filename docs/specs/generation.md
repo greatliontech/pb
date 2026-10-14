@@ -5,9 +5,11 @@ Generation compiles each entry's selected workspace sources and invokes plugins
 file declares which plugins run, where output lands, and which file
 options are overridden — declaratively, with no heuristics.
 
-The independent binary-descriptor request-preparation boundary is governed by
-[descriptor preparation](descriptor-preparation.md). Its named-job intent is
-separate from the workspace generation-file schema below.
+Independent request preparation is governed by
+[descriptor preparation](descriptor-preparation.md) for binary artifacts and
+[captured-source preparation](source-preparation.md) for explicit source contexts
+and mixed source/descriptor bindings. Their named-job intent is separate from the
+workspace generation-file schema below.
 
 **generation file** (term): The file `pb.gen.yaml` at the resolution
 root, declaring generation configuration.

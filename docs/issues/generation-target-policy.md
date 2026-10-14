@@ -36,6 +36,18 @@ belongs to the plugin-response boundary, not schema ordering.
 
 ## Consumer integration
 
+The [captured-source preparation contract](../specs/source-preparation.md) covers
+explicit context/provider snapshots, ordered include-root lookup, source starts,
+mixed descriptor bindings and named request intent. The remaining source work in
+chunk 48.2.2 must connect actual local module/workspace resolution and independent
+published contexts to those snapshots, retaining context identity, explicit
+standard paths and acceptance ownership. It must implement locator/file-glob
+classification, directory/archive subtree capture, input `files` selectors and
+include-root/default-CWD binding without ambient lookup. Acquisition requiring
+Git/Billy capabilities remains dependent on chunk 47; byte/provider preparation
+does not. These are still required canonical behaviors, not implied by accepting
+already-captured source trees.
+
 The descriptor preparation API has its own contract in
 `docs/specs/descriptor-preparation.md`. Source-context integration lands in
 feature-full chunk 48.2.2; canonical operation callers land in 48.2.3, and

@@ -1,8 +1,10 @@
 // Package genrequest prepares isolated CodeGeneratorRequests from schema inputs.
 // PrepareDescriptors decodes explicit binary descriptor artifacts and prepares
-// selected named jobs under the descriptor-input contract. Build serves the
-// legacy compiled-workspace entry model with its declared option overrides.
-// Both preserve job-local descriptor ownership and deterministic request order,
+// selected named jobs under the descriptor-input contract. PrepareSources compiles
+// captured context/provider trees and bound starts, optionally composing explicit
+// descriptor artifacts. Acquisition and filesystem binding remain caller-owned.
+// Build serves the legacy compiled-workspace entry model with its declared option
+// overrides. All preserve job-local descriptor ownership and deterministic order,
 // without adding compiler versions, timestamps or environment information.
 package genrequest
 

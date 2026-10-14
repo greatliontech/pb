@@ -60,48 +60,13 @@ type DescriptorJob struct {
 // callers must finish any job transformations and all other preparation before
 // running plugins. It does not apply the legacy generation-file policy.
 func PrepareDescriptors(artifacts []Artifact, jobs map[string]DescriptorJob, selected []string) (map[string]*pluginpb.CodeGeneratorRequest, error) {
-	names := slices.Sorted(maps.Keys(jobs))
-	if len(selected) > 0 {
-		names = slices.Clone(selected)
-		slices.Sort(names)
-		names = slices.Compact(names)
+	names, err := selectedJobs(jobs, selected)
+	if err != nil {
+		return nil, fmt.Errorf("descriptor preparation: %w", err)
 	}
-	if len(names) == 0 {
-		return nil, fmt.Errorf("descriptor preparation: no selected jobs")
-	}
-	for _, name := range names {
-		if _, ok := jobs[name]; !ok || name == "" {
-			return nil, fmt.Errorf("descriptor preparation: unknown or empty job %q", name)
-		}
-	}
-	pool := map[string]*descriptorpb.FileDescriptorProto{}
-	owners := map[string]string{}
-	seen := map[string][]byte{}
-	for _, artifact := range artifacts {
-		if artifact.Identity == "" {
-			return nil, fmt.Errorf("descriptor preparation: empty artifact identity")
-		}
-		if prior, ok := seen[artifact.Identity]; ok {
-			if !bytes.Equal(prior, artifact.Data) {
-				return nil, fmt.Errorf("descriptor artifact %q supplied with different bytes", artifact.Identity)
-			}
-			continue
-		}
-		seen[artifact.Identity] = artifact.Data
-		set := new(descriptorpb.FileDescriptorSet)
-		// An empty explicit resolver keeps custom options as supplied wire data;
-		// process-global extension registrations have no authority over artifacts.
-		decode := proto.UnmarshalOptions{Resolver: new(protoregistry.Types)}
-		if err := decode.Unmarshal(artifact.Data, set); err != nil {
-			return nil, fmt.Errorf("descriptor artifact %q: %w", artifact.Identity, err)
-		}
-		for _, file := range set.GetFile() {
-			p := file.GetName()
-			if owner, ok := owners[p]; ok {
-				return nil, fmt.Errorf("descriptor path %q provided by artifacts %q and %q", p, owner, artifact.Identity)
-			}
-			owners[p], pool[p] = artifact.Identity, file
-		}
+	pool, _, err := descriptorPool(artifacts)
+	if err != nil {
+		return nil, err
 	}
 	paths := slices.Sorted(maps.Keys(pool))
 	requests := make(map[string]*pluginpb.CodeGeneratorRequest, len(names))
@@ -113,6 +78,57 @@ func PrepareDescriptors(artifacts []Artifact, jobs map[string]DescriptorJob, sel
 		requests[name] = request
 	}
 	return requests, nil
+}
+
+func selectedJobs[T any](jobs map[string]T, selected []string) ([]string, error) {
+	names := slices.Sorted(maps.Keys(jobs))
+	if len(selected) > 0 {
+		names = slices.Clone(selected)
+		slices.Sort(names)
+		names = slices.Compact(names)
+	}
+	if len(names) == 0 {
+		return nil, fmt.Errorf("no selected jobs")
+	}
+	for _, name := range names {
+		if _, ok := jobs[name]; !ok || name == "" {
+			return nil, fmt.Errorf("unknown or empty job %q", name)
+		}
+	}
+	return names, nil
+}
+
+func descriptorPool(artifacts []Artifact) (map[string]*descriptorpb.FileDescriptorProto, map[string]string, error) {
+	pool := map[string]*descriptorpb.FileDescriptorProto{}
+	owners := map[string]string{}
+	seen := map[string][]byte{}
+	for _, artifact := range artifacts {
+		if artifact.Identity == "" {
+			return nil, nil, fmt.Errorf("descriptor preparation: empty artifact identity")
+		}
+		if prior, ok := seen[artifact.Identity]; ok {
+			if !bytes.Equal(prior, artifact.Data) {
+				return nil, nil, fmt.Errorf("descriptor artifact %q supplied with different bytes", artifact.Identity)
+			}
+			continue
+		}
+		seen[artifact.Identity] = artifact.Data
+		set := new(descriptorpb.FileDescriptorSet)
+		// An empty explicit resolver keeps custom options as supplied wire data;
+		// process-global extension registrations have no authority over artifacts.
+		decode := proto.UnmarshalOptions{Resolver: new(protoregistry.Types)}
+		if err := decode.Unmarshal(artifact.Data, set); err != nil {
+			return nil, nil, fmt.Errorf("descriptor artifact %q: %w", artifact.Identity, err)
+		}
+		for _, file := range set.GetFile() {
+			p := file.GetName()
+			if owner, ok := owners[p]; ok {
+				return nil, nil, fmt.Errorf("descriptor path %q provided by artifacts %q and %q", p, owner, artifact.Identity)
+			}
+			owners[p], pool[p] = artifact.Identity, file
+		}
+	}
+	return pool, owners, nil
 }
 
 func compilePatterns(patterns []string) ([]*glob.Pattern, error) {
@@ -142,10 +158,6 @@ func prepareDescriptorJob(pool map[string]*descriptorpb.FileDescriptorProto, pat
 	if err != nil {
 		return nil, err
 	}
-	imports, err := compilePatterns(job.Imports.patterns)
-	if err != nil {
-		return nil, err
-	}
 	var targets []string
 	for _, path := range paths {
 		if matchesAny(patterns, path) {
@@ -154,6 +166,14 @@ func prepareDescriptorJob(pool map[string]*descriptorpb.FileDescriptorProto, pat
 	}
 	if len(targets) == 0 {
 		return nil, fmt.Errorf("targets select no descriptor files")
+	}
+	return prepareTargets(pool, targets, job.Imports, job.Options)
+}
+
+func prepareTargets(pool map[string]*descriptorpb.FileDescriptorProto, targets []string, selection ImportSelection, options []string) (*pluginpb.CodeGeneratorRequest, error) {
+	imports, err := compilePatterns(selection.patterns)
+	if err != nil {
+		return nil, err
 	}
 	// One closure defines both linking and request order. NewFiles does not
 	// order option imports, and NewFile permits missing ones, so establish the
@@ -179,8 +199,8 @@ func prepareDescriptorJob(pool map[string]*descriptorpb.FileDescriptorProto, pat
 		}
 	}
 	request := &pluginpb.CodeGeneratorRequest{FileToGenerate: targets}
-	if len(job.Options) > 0 {
-		request.Parameter = proto.String(strings.Join(job.Options, ","))
+	if len(options) > 0 {
+		request.Parameter = proto.String(strings.Join(options, ","))
 	}
 	selected := map[string]bool{}
 	for _, target := range targets {

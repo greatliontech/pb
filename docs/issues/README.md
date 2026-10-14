@@ -6,6 +6,7 @@ doc is deleted (git holds history).
 
 | slug | summary | Lands |
 |------|---------|-------|
+| [source-preparation-campaign-evidence](source-preparation-campaign-evidence.md) | sixty selected candidates, eight completion ticks and zero banked records before the command deadline; complete source-preparation campaign remains outstanding | feature-full chunk 48.4, retained dispositions over the complete source-preparation derived oracles and uncapped remainder |
 | [descriptor-preparation-campaign-evidence](descriptor-preparation-campaign-evidence.md) | bounded 69-candidate campaign retained one machine-local target; staged-input observation merging refused and remaining coverage is incomplete | gomutant passes the unchanged-staged-input AllImports merge regression, then the remaining descriptor-preparation campaign completes |
 | [oci-override-campaign-evidence](oci-override-campaign-evidence.md) | five unstable digest-guard results, incomplete attribution and 57 budget-excluded candidates remain; refined consumer tests require matching closure evidence | trustworthy oracle merge/freshness and runtime attribution for the complete OCI consumer closure, followed by exhaustive measurement and disposition |
 | [git-dependency-replacement](git-dependency-replacement.md) | no pb release before complete production/test/transitive go-git and Billy removal with conforming replacement capabilities; automatic and manual publication held | feature-full chunk 47, complete replacement evidence and release-prerequisite review |

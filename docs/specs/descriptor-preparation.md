@@ -6,6 +6,9 @@ descriptor artifacts and named job intent. The canonical
 ownership, input binding, targets and transformations. Preparation produces
 requests; it does not authorize plugin execution, perform transformations or
 publish output. Callers must complete all applicable preparation before execution.
+Mixed source/descriptor bindings additionally follow
+[captured-source preparation](source-preparation.md); their binary closures retain
+the explicit-pool authority defined here.
 
 **REQ-descriptor-pool** (behavior): Inputs MUST decode as standard binary
 `FileDescriptorSet` artifacts without format sniffing or source fallback. Artifact
