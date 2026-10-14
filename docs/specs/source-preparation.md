@@ -9,6 +9,54 @@ acceptance, transformations, plugin execution and publication are outside this
 boundary. A supplied context represents completed resolution, not permission to
 fetch or read other providers.
 
+## Local-file binding
+
+An explicit local-file binding supplies an absolute invocation CWD, local file
+patterns and optional ordered include directories. It performs no module discovery
+or remote acquisition. Directory/module/workspace inputs, acquired provider trees
+and stdin are separate binding kinds. The canonical generation contract governs
+their composition; a directory is not loose-file recursion shorthand.
+
+Local file patterns use the in-house glob language and its escaping, with slash
+separators. Each pattern must select at least one file. Unsupported matched file
+types fail; `.proto` selects source and `.binpb` or explicit `binpb` selects binary
+descriptors. There is no content-based fallback. Repeated spellings of the same
+artifact identify one occurrence; distinct artifact paths retain distinct provider
+identities even when bytes agree. Logical source paths are relative to include
+roots, whereas descriptor filenames do not name their protobuf declarations.
+
+Omitted include roots select invocation CWD. Explicit roots replace it, retain
+their order and are invalid without effective loose-file inputs. A source must
+belong to a selected root; its parent is not implicitly added. Root aliases are
+normalized without changing logical paths underneath them. Imports use only these
+captured roots and bundled fallback, without ambient module resolution.
+An enclosing root without ordinary membership does not prevent a later explicitly
+selected root from supplying that member. The first ordinary provider still wins;
+invalid content there does not authorize falling through to a later provider.
+
+Aliases in explicitly selected source-root paths are resolved. Discovered links
+beneath those roots supply no source content, irrespective of target location or
+absolute/relative link spelling. Globs do not select link entries or traverse
+linked directories. Imports use ordinary-file members; absence of such a provider
+is reported rather than reading a discovered link target. Explicit include roots
+or input binding express cross-directory source relationships.
+Explicitly naming a source file does not grant a source alias: the file must be an
+ordinary member of a selected include root, with no in-tree link in its path.
+A linked explicit source input fails during binding with an input diagnostic.
+Explicit binary descriptor artifacts retain their separate selection semantics.
+
+Capture retains source bytes without parsing them. Subsequent preparation reads
+only the retained binding; filesystem edits neither refresh it nor cancel it.
+The capture does not promise an atomic multi-file filesystem transaction or require
+post-capture freshness checks. Only selected job closures are parsed and validated;
+invalid contents in unrelated source files do not expand compilation scope.
+Starting-file format classification does not restrict import filenames. Required
+imports with names such as `types.inc` participate in the same ordered lookup.
+File glob traversal visits only directories that can contain a matching path;
+a matched directory does not itself authorize recursion.
+
+## Captured-context preparation
+
 **REQ-source-context** (behavior): Each bound source context MUST retain its
 identity and explicit provider identities. Provider trees contain root-relative
 logical paths and captured source bytes; directory and archive subtree roots

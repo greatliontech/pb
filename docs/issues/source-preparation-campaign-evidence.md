@@ -54,3 +54,46 @@ The closing campaign must retain the complete derived oracles, finish the scoped
 selection and measure the uncapped remainder and other changed functions. Direct
 race checks and hand-mutant kills remain separate evidence. Canonical contract
 and binding verification remains tracked in `stipulator-execution-unavailable.md`.
+
+## Native local-file adapter
+
+Run `70487a6065a13572` selected eight candidates for each of six symbols:
+`CaptureLocalFiles`, `localMatches`, `selectLocalRoot`, `directoryPatterns`,
+`readMemberFile` and `openLocalRead`, all in `internal/plugin/genrequest`.
+The selection was 48 candidates, retaining the full derived oracle of 256 tests
+across `cmd/pb`, `internal/dep`, `internal/lsp`, `internal/migrate` and
+`internal/plugin/genrequest`. It measured isolated staged tree
+`a5cb4968af775466a95b165a400c45a5bfbfc10d` over base
+`607271563c2bb518ea2f3230856b0d8ea725a05d`, excluding the paused create-only
+publication work. Godst was enforced through a PATH wrapper, with no real Docker
+CLI or daemon, two workers, a thirty-second analysis budget, two-minute oracle
+ceiling and ten-minute command limit.
+
+The analysis budget expired with 262 subjects unproven. All 36 advertised
+coverage-probe batches completed. Eight candidate-completion ticks belonged to
+`CaptureLocalFiles`, followed by two of three serial-full confirmations. The
+command deadline ended that target before retention: zero repository records,
+zero machine-local records, zero retained kill or survivor verdicts. The other
+40 selected candidates had no completion tick. Eight ticks do not establish
+eight kills. Candidates beyond the per-symbol cap and the other changed adapter
+functions remain outside this bounded selection; that remainder was not counted.
+
+Reproduce under the same enforced toolchain and no-Docker environment:
+
+```sh
+mlock run gomutant run --staged --changed HEAD --toolchain local \
+  --package github.com/greatliontech/pb/internal/plugin/genrequest \
+  --symbol github.com/greatliontech/pb/internal/plugin/genrequest.CaptureLocalFiles \
+  --symbol github.com/greatliontech/pb/internal/plugin/genrequest.localMatches \
+  --symbol github.com/greatliontech/pb/internal/plugin/genrequest.selectLocalRoot \
+  --symbol github.com/greatliontech/pb/internal/plugin/genrequest.directoryPatterns \
+  --symbol github.com/greatliontech/pb/internal/plugin/genrequest.readMemberFile \
+  --symbol github.com/greatliontech/pb/internal/plugin/genrequest.openLocalRead \
+  --budget 8 --jobs 2 --analysis-budget 30s --oracle-timeout 2m --timeout 10m --json
+```
+
+At the existing 48.4 landing gate, retain attributable dispositions for this
+selection and measure the uncapped adapter remainder with the full derived
+oracles. The demonstrated interruption is an exhausted command budget, not an
+observed oracle-merge defect. Repeating the same interrupted budget alone does not
+discharge the obligation.

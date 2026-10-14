@@ -48,6 +48,42 @@ Git/Billy capabilities remains dependent on chunk 47; byte/provider preparation
 does not. These are still required canonical behaviors, not implied by accepting
 already-captured source trees.
 
+The concrete adapter obligations are divided into explicit binding kinds:
+
+1. Native local-file binding (48.2.2.2.1): file/glob source and descriptor capture,
+   ordered includes and CWD defaults, rooted reads and retained bytes consumed by
+   named request preparation.
+2. Local directory/module/workspace binding (48.2.2.2.2): normal discovery,
+   module/scope/files selectors, working-tree source and source-owned acceptance.
+3. Published and directory/archive provider acquisition (48.2.2.2.3): independent
+   resolution, bounded extraction/subtree access, provenance and acceptance gates.
+4. Complete binding dispatch (48.2.2.2.4): structured records, stdin descriptors,
+   replacement of declared inputs/includes, composition across these binding kinds
+   and snapshot reporting for canonical callers.
+
+Each numbered adapter obligation lands in its corresponding numbered
+sub-chunk above; the issue remains open until canonical callers and transformations
+also satisfy their existing close-out conditions. A local-file preparation API
+does not establish published-module or workspace completion.
+
+Canonical verification of the local-file contract and its filesystem witnesses
+remains subject to `stipulator-execution-unavailable.md`; direct checks and manual
+contract correspondence do not update verification records. The source-preparation
+campaign close-out must include this adapter's derived oracles as well as the
+captured-context boundary.
+
+Remaining module/workspace, published/archive and binding-dispatch obligations
+retain their numbered landing chunks above. Their native source adapters must
+preserve canonical ordinary-member selection and explicitly selected root aliases;
+explicit source-file spelling does not introduce a target-alias mechanism.
+
+At the 48.4 evidence close-out, execute `TestLocalFilesWindowsPipeRejected` and
+the source-membership/alias regressions on Windows and retain their results.
+Linux execution and six-target cross-compilation do not establish Windows runtime
+behavior. The existing [Docker Desktop platform issue](docker-desktop-live.md)
+tracks separate live runner coverage and does not discharge this native-source
+witness; these source tests require no Docker daemon.
+
 The descriptor preparation API has its own contract in
 `docs/specs/descriptor-preparation.md`. Source-context integration lands in
 feature-full chunk 48.2.2; canonical operation callers land in 48.2.3, and
