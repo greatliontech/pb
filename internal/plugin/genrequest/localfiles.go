@@ -113,7 +113,7 @@ func CaptureLocalFiles(ctx context.Context, cwd string, inputs []LocalFileInput,
 	if len(includes) == 0 {
 		includes = []string{cwd}
 	}
-	c := SourceContext{Identity: "local-files", OrderedRoots: true}
+	c := SourceContext{Identity: "local-files", OrderedRoots: true, OrdinaryFiles: true}
 	var roots []localSourceRoot
 	for _, include := range includes {
 		if include == "" {
@@ -141,7 +141,7 @@ func CaptureLocalFiles(ctx context.Context, cwd string, inputs []LocalFileInput,
 		// of starting-file classification; parsing remains job-closure scoped.
 		err = walkLocal(ctx, root, ".", func(string) bool { return true }, func(string) bool { return true }, func(parent *os.Root, name, path string, info fs.FileInfo) error {
 			if !info.Mode().IsRegular() {
-				return fmt.Errorf("source %q is not a regular file", path)
+				return nil
 			}
 			file, err := openLocalRead(parent, name)
 			if err != nil {

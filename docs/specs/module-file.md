@@ -30,10 +30,12 @@ expansion differs across YAML implementations, and a file in the
 archive's contract role reads identically everywhere or not at all.
 
 **REQ-modfile-identity** (invariant): The `module` value MUST equal the
-module path under which the file's module is required and fetched; a
-fetched module whose module file declares a different path fails
-verification. This is what prevents a module from being served under an
-identity its author did not declare.
+module path under which the file's module is required and fetched. An explicit
+published replacement permits either the required module path or the actual
+replacement source path under workspace.md REQ-work-replace; unrelated declared
+identities still fail. Verification, provenance and acceptance always identify
+the actual acquired source pair, including when its declaration retains the
+replaced module's name.
 
 **REQ-modfile-versions** (wire): Each `deps` value MUST be a tagged
 release version (`vX.Y.Z`, optionally with a prerelease suffix) or a
@@ -43,8 +45,11 @@ pseudo-version.
 standalone root's `replace` entries MUST redirect requested dependency content
 to the named directories. Relative paths resolve from that root's `pb.yaml`;
 absolute paths retain their native location, including a different filesystem
-volume. Sibling directories are allowed. Each referenced directory MUST contain a valid module
-declaration; its sources and dependency declarations supply the replaced module.
+volume. Sibling directories are allowed. Each directory reached through dependency
+resolution MUST contain a valid module declaration; its sources and dependency
+declarations supply the replaced module. Replacement declarations and composition
+conflicts are validated eagerly, but an unused replacement does not require its
+directory or manifest to exist and does not introduce a dependency.
 Replacing the active root's identity or its directory is refused. A replacement
 does not introduce a dependency, make the directory an owned checking/generation
 target, or activate its authoring configuration. The original version requirement

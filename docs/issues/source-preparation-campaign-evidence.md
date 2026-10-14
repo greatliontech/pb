@@ -97,3 +97,41 @@ selection and measure the uncapped adapter remainder with the full derived
 oracles. The demonstrated interruption is an exhausted command budget, not an
 observed oracle-merge defect. Repeating the same interrupted budget alone does not
 discharge the obligation.
+
+## Prepared module binding and ordinary-member classification
+
+Run `84b9d6160d1bf3e3` selected eight candidates each for `BindLocalModules`,
+`resolveModuleContext`, `CaptureModuleTree`, `indexSources`, `PrepareSources`
+and `CaptureLocalFiles`: 48 candidates over the complete derived oracle of 279
+tests across `cmd/pb`, `internal/dep`, `internal/lsp`, `internal/migrate` and
+`internal/plugin/genrequest`. The isolated staged tree was
+`385ba18964aed5855924b0aba581ed46dd6a0595` over base
+`349281760979535fce45480bb3dbe49e1ac42816`. The environment enforced godst
+`go1.27.1-dst.13`, excluded real Docker, and used two workers, thirty-second
+analysis budgets, two-minute oracle ceilings and a ten-minute command limit.
+
+The initial proof budget left 285 subjects unproven. All 37 coverage-probe
+batches completed. Only `CaptureLocalFiles` reached candidate completion: eight
+candidates generated seven mutants and one discarded candidate. One machine-local
+record was retained, reporting three kills and four open survivors. There are
+zero repo-committable records, not zero retained records. The four survivors
+are `unstable-oracle` observations at `localfiles.go:53:2` (statement deletion),
+`:53:23` (condition forced false), `:53:34` (empty block), and `:54:3` (statement
+deletion). The reported kills at `:53:23` (negation and forced true) and `:53:27`
+(equality inversion) lack finalized observation because their test process
+panicked. The retained target is runtime-unverifiable: observation finalization
+reported `runtimeinputs: state moved before absolute identity conversion`.
+These results are not stable, attributable kill/survivor dispositions.
+
+The command timed out after ten minutes. The other forty selected candidates
+were not measured. `CaptureLocalFiles` alone had 336 available candidates, leaving
+328 outside its cap; the uncapped remainder of the other five targets and other
+changed helpers remains unmeasured. The bounded campaign was not retried.
+
+At chunk 48.4, reproduce against the complete derived oracle with attributable
+runtime observations, resolve the four unstable cancellation-guard observations,
+retain trustworthy dispositions for the full selected set, and measure and
+disposition the uncapped remainder and changed helpers. The checkable close-out
+condition is complete retained evidence with no unresolved unstable or
+runtime-unverifiable candidates. Focused hand-mutant kills and passing direct
+gates do not discharge that condition.

@@ -69,15 +69,29 @@ missing imports. Bundled standard sources are the only fallback.
 path deduplication. Repeated selection of one file in one context and repeated
 identical provider/context snapshots MUST identify one provider. Conflicting
 snapshots under one identity MUST fail. Duplicate path declarations within a
-provider tree MUST fail, even with equal bytes. Module-provider roots MUST reject
-overlapping paths. Ordered loose-file roots MUST select the first root containing
-a path; invalid selected source MUST fail rather than advancing lookup. Explicit
-standard-path files MUST remain providers; bundled availability MUST NOT mask
-them. Independent contextual providers and descriptor providers with overlapping
-paths MUST collide even with equal content. All effective explicit paths in bound
-contexts and the descriptor pool participate in collision checking, independently
-of job target selection. Bundled standards participate only when actually used,
-as one shared provider across contexts.
+provider tree MUST fail, even with equal bytes. Explicitly supplied source schemas
+MUST participate in collision checking regardless of filename suffix, as MUST all
+descriptor-pool declarations and module/include-root `.proto` schema providers.
+Independent contextual schema providers with overlapping paths MUST collide even
+with equal content, independently of job target selection.
+
+Other ordinary members captured from module directories or loose-file include
+roots are initially incidental import candidates, not schema declarations merely
+by their presence. Unused incidental members MUST NOT create schema collisions.
+Explicitly binding one as a start MUST resolve any provider ambiguity and claim
+its schema-provider identity before path deduplication and job selection. A bound
+non-`.proto` start MUST NOT be refused or remain incidental because of its suffix.
+Its conflicts with other explicit contextual schemas or descriptor declarations
+MUST fail even when no selected job targets that start.
+
+An incidental candidate required by an import MUST resolve within its context.
+Ambiguous unordered module providers MUST fail when the candidate is explicitly
+bound or imported. Ordered loose-file roots MUST select the first root containing
+an ordinary-file provider; invalid selected source MUST fail rather than advancing
+lookup. Distinct contextual providers actually supplying an incidental schema
+path MUST collide on composition. Explicit standard-path files MUST remain
+providers; bundled availability MUST NOT mask them. Bundled standards participate
+only when actually used, as one shared provider across contexts.
 
 **REQ-source-targets** (behavior): Bound starts MUST name explicit source files
 in their context and form a deduplicated union. Every source input MUST select at

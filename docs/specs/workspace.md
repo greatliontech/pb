@@ -66,10 +66,12 @@ REQ-resolve-synthesis), and X's selected version's file set is Y@v's.
 Selection over X's versions runs unchanged, so X keeps its place and
 its path in the build list, and every version of X is replaced alike.
 Y@v is fetched, verified and pinned, and its provenance judged, under
-Y's own path — never X's — and X itself is never fetched; Y@v's module
-file declares Y, as any fetched module's declares the path it is
-fetched under (`module-file.md` REQ-modfile-identity): a fork whose module file
-still declares X is refused, an archive making one claim to its name.
+Y's own path — never X's — and X itself is never fetched. For this explicit
+replacement, Y@v's module file MUST declare either X (the required identity)
+or Y (the actual source identity); any unrelated declaration is refused.
+The relationship MUST be validated for each use even when the source pair is
+already acquired. This exception does not rename the acquired source or relax
+content verification, provenance or acceptance: those continue to identify Y@v.
 Under workspace resolution the workfile and main modules supply replacements
 under REQ-work-replace-composition.
 A replacement never reaches a consumer of the workspace's
@@ -96,8 +98,11 @@ normalized path identities, not implicit symlink discovery.
 An explicit workfile replacement for a module path MUST supersede all member
 replacements for that path, including conflicting or unavailable member targets.
 Overridden targets are not opened. Workfile replacements retain their workfile
-path anchor and may select a directory or published replacement pair. Only
-effective directory targets are loaded. Source requirements and contents use the
+path anchor and may select a directory or published replacement pair. Declaration
+shape and composition conflicts are checked independently of reachability; only
+effective directory targets reached by the dependency graph are loaded. Unused
+replacements do not require their target directories or manifests to exist.
+Source requirements and contents use the
 same effective mapping, and member manifests are not rewritten by composition.
 
 Workspace membership remains authoritative for a member's own source identity:
@@ -135,9 +140,10 @@ refused when a replacement names, on either side, a workspace module
 module's directory named as a replacement is the same module twice),
 when its replacement is the replaced path itself or a path the same
 file replaces (the graph reads through one step, never a chain), or
-when its replacement directory is not root-contained or holds no
-module file (the directory is read as a workspace module is, and a
-workspace module declares itself).
+when its replacement directory is not root-contained, or when a reachable
+directory replacement holds no module file (the directory is read as a
+workspace module is, and a workspace module declares itself). An unreachable
+replacement does not require target availability.
 
 **REQ-work-default** (behavior): Absent a workspace file, a module's own
 root MUST serve as the resolution root — a single-module workspace in

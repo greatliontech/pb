@@ -9,6 +9,7 @@ import (
 	"maps"
 	"reflect"
 	"slices"
+	"strings"
 
 	"github.com/bufbuild/protocompile"
 	"github.com/bufbuild/protocompile/ast"
@@ -43,12 +44,21 @@ type SourceRoot struct {
 
 // SourceContext supplies an already-resolved source context. OrderedRoots selects
 // loose-file include lookup (first root containing a path wins). Otherwise all
-// roots are module providers and overlapping paths are errors. Standard imports
-// are fallback only. Resolution, acquisition and acceptance belong to the caller.
+// roots are unordered providers and overlapping schema paths are errors.
+// OrdinaryFiles distinguishes incidental import candidates in filesystem snapshots.
+// Standard imports are fallback only. Resolution, acquisition and acceptance
+// belong to the caller.
 type SourceContext struct {
 	Identity     string
 	OrderedRoots bool
 	Roots        []SourceRoot
+	// OrdinaryFiles identifies ordinary-member module/include-root snapshots.
+	// Non-.proto members are initially incidental import candidates. Explicit
+	// starts promote them to schema providers before job selection; otherwise
+	// their ambiguities are diagnosed when imported. When false,
+	// Files explicitly declares schemas regardless of suffix, and every path
+	// participates in pool-wide collision checks independently of job selection.
+	OrdinaryFiles bool
 }
 
 // SourceInput selects starting occurrences in a named context. Repeated selection
@@ -73,8 +83,10 @@ type sourceOwner struct {
 	builtin       bool
 }
 type sourceEntry struct {
-	owner sourceOwner
-	data  []byte
+	owner      sourceOwner
+	data       []byte
+	importOnly bool
+	ambiguity  error
 }
 
 // PrepareSources compiles explicit source contexts and prepares isolated requests
@@ -129,6 +141,9 @@ func PrepareSources(ctx context.Context, contexts []SourceContext, inputs []Sour
 			}
 			indexes[c.Identity] = index
 			for _, path := range slices.Sorted(maps.Keys(index)) {
+				if index[path].importOnly {
+					continue
+				}
 				if err := claim(path, index[path].owner); err != nil {
 					return nil, err
 				}
@@ -141,6 +156,15 @@ func PrepareSources(ctx context.Context, contexts []SourceContext, inputs []Sour
 			entry, ok := index[path]
 			if !ok {
 				return nil, fmt.Errorf("context %q: starting file %q absent", c.Identity, path)
+			}
+			if entry.ambiguity != nil {
+				return nil, entry.ambiguity
+			}
+			// Explicit binding promotes an incidental member to a schema
+			// occurrence, regardless of suffix or the jobs selecting it. Claim
+			// before deduplication so another contextual provider cannot win.
+			if err := claim(path, entry.owner); err != nil {
+				return nil, err
 			}
 			starts[path] = entry
 		}
@@ -185,13 +209,20 @@ func indexSources(c SourceContext) (map[string]sourceEntry, error) {
 				return nil, fmt.Errorf("context %q provider %q: duplicate path %q", c.Identity, root.Identity, file.Path)
 			}
 			seen[file.Path] = true
+			importOnly := c.OrdinaryFiles && !strings.HasSuffix(file.Path, ".proto")
 			if prior, ok := index[file.Path]; ok {
 				if c.OrderedRoots {
 					continue
 				}
-				return nil, fmt.Errorf("path %q provided by %v and context %q provider %q", file.Path, prior.owner, c.Identity, root.Identity)
+				collision := fmt.Errorf("path %q provided by %v and context %q provider %q", file.Path, prior.owner, c.Identity, root.Identity)
+				if importOnly {
+					prior.ambiguity = collision
+					index[file.Path] = prior
+					continue
+				}
+				return nil, collision
 			}
-			index[file.Path] = sourceEntry{sourceOwner{context: c.Identity, root: root.Identity}, file.Data}
+			index[file.Path] = sourceEntry{owner: sourceOwner{context: c.Identity, root: root.Identity}, data: file.Data, importOnly: importOnly}
 		}
 	}
 	return index, nil
@@ -240,6 +271,9 @@ func prepareSourceJob(ctx context.Context, indexes map[string]map[string]sourceE
 		index := indexes[contextID]
 		resolver := protocompile.ResolverFunc(func(path string) (protocompile.SearchResult, error) {
 			if entry, ok := index[path]; ok {
+				if entry.ambiguity != nil {
+					return protocompile.SearchResult{}, entry.ambiguity
+				}
 				return protocompile.SearchResult{Source: bytes.NewReader(entry.data)}, nil
 			}
 			return protocompile.SearchResult{}, protoregistry.NotFound
