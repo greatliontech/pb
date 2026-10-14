@@ -204,7 +204,7 @@ func Mapping(n ast.Node, where string, sentinel error, fields ...Field) error {
 // beyond the ones modeled are facts to report, not faults.
 func Walk(n ast.Node, where string, sentinel error, unknown func(key string, value ast.Node), fields ...Field) error {
 	m, ok := n.(*ast.MappingNode)
-	if !ok {
+	if !ok || m == nil {
 		return fmt.Errorf("%w: %smust be a mapping", sentinel, prefix(where, " "))
 	}
 	byName := make(map[string]int, len(fields))

@@ -135,3 +135,45 @@ disposition the uncapped remainder and changed helpers. The checkable close-out
 condition is complete retained evidence with no unresolved unstable or
 runtime-unverifiable candidates. Focused hand-mutant kills and passing direct
 gates do not discharge that condition.
+
+## Native module discovery and configuration decoding
+
+Run `9d6de44f8ce538ed` selected eight candidates each for
+`genrequest.BindNativeModules`, `decodeNativeManifest`, `decodeNativeWorkspace`,
+`anchorNativeDirectory`, `nativeAbsoluteDirectory`, `nativeAncestor`, and
+`contractfile.Walk`: 56 candidates over isolated staged tree
+`6a144e858b3cee0fffddaf0fb396cf26a6a9a891`, based on
+`9d38e755f384e74705677ff050af57e4f0845eaa`. The paused create-only publication
+changes were absent. Godst `go1.27.1-dst.13` was enforced through the Go command
+wrapper, with no real Docker access, two workers, thirty-second analysis budgets,
+two-minute oracle ceilings and a ten-minute command limit.
+
+The complete derived oracle for shared `Walk` contained 734 tests across 31
+packages; each native target retained 294 tests across five packages. No consumer
+package or paused-work test was filtered from those derived oracles. The initial
+proof budget left 735 subjects unproven; the native-target proof left 300, and a
+later shared-reader proof again left 735. All 122 advertised shared-reader
+coverage-probe batches completed. Eight candidate-completion ticks belonged to
+`Walk`, followed by three reported completions out of four serial-full
+confirmations before its record was retained.
+
+The command timed out after ten minutes. Inspection reports one machine-local
+`Walk` record and zero repo-committable records: eight of 81 available candidates,
+four generated mutants, four reported kills, four discarded candidates, and no
+open or attested survivors. The record is runtime-unverifiable: runtime-input
+observations could not be merged for reuse because input 0 moved, with 85
+diverging inputs. Two candidates additionally lack finalized observation because
+their test processes panicked: `contractfile.go:207:9` (`logical: || -> &&`) and
+`:207:12` (`boolean operand: -> false`). These reported kills do not establish
+complete attributable campaign evidence.
+
+The other 48 selected candidates were not measured. Shared `Walk` has 73 candidates
+outside this run's cap; the uncapped remainder of the six native targets was not
+counted. Other changed helpers and replacement-resolution changes remain part of
+the complete close-out scope rather than being waived by this bounded selection.
+At the existing chunk 48.4 gate, obtain attributable observations and dispositions
+for this selection, its uncapped remainder and the remaining changed helpers,
+retaining the complete derived oracles. The separate exact-candidate hand probes
+for empty workfiles, UNC local-target redirection and workfile-override precedence
+each killed; those three targeted kills and passing direct gates do not discharge
+the campaign obligation.

@@ -55,6 +55,68 @@ imports with names such as `types.inc` participate in the same ordered lookup.
 File glob traversal visits only directories that can contain a matching path;
 a matched directory does not itself authorize recursion.
 
+## Native local-module binding
+
+Native directory binding uses an absolute invocation CWD for relative input and
+explicit workfile paths. Each input selects ancestor workfile discovery, an
+explicit workfile, or workspace-disabled standalone resolution. Explicit selection
+and disabling conflict. Missing or malformed selected configuration fails without
+fallback. Discovery walks native ancestors only; sibling workfiles require explicit
+selection. An ordinary `pb.yaml` identifies the nearest containing module. A
+nonordinary discovered configuration marker fails rather than falling through to
+an enclosing declaration. Containing-module discovery does not escape an enclosing
+selected workspace to adopt an outer module.
+
+The source module declaration retains the `module`, `deps` and `replace` fields
+of [the module-file contract](module-file.md). Workfiles use `use` and optional
+`replace`; module/version replacement pairs use `module@version`. The canonical
+[workspace model](../../../vscode-pb/docs/notes/product-model.md#workspace-membership-and-local-substitution)
+governs resolution: members and replacements may name external directories,
+relative paths retain their declaring-file anchor, and absolute paths retain their
+native locations. This source projection introduces no combined authoring schema.
+Separate authoring configuration is retained as source content without activation.
+
+Every selected workspace member contributes to shared dependency selection, even
+when only one member supplies starting files. Invalid participating manifests fail;
+unrelated invalid protobuf contents remain outside selected job compilation.
+Module membership is checked against the nearest containing declaration, including
+nested modules. Subdirectory inputs select the containing module's own sources,
+without implicit subdirectory narrowing. Workspace-only inputs require explicit
+workspace scope or a module selector. Individual input `files` patterns must each
+match. Binding-level include roots do not apply to module inputs.
+
+Repeated selections of the same canonical workfile share one prepared source
+context; repeated standalone selections of the same canonical module root also
+reuse one context. Workspace-disabled selection is distinct from selection with
+an active workspace, even when that workspace contains only the same module.
+Different workfiles remain distinct contexts even when their members or bytes
+coincide. Explicit root aliases resolve before identity
+comparison. Ordinary-member capture excludes nested module subtrees, including
+those carrying nonordinary module markers, and never follows discovered links.
+Only graph-reached effective replacement directories are captured; unused or
+overridden targets need not exist. Workfile replacements override member
+replacements; dependencies' replacement declarations do not propagate. Portable
+absolute replacement spellings retain their absolute meaning during decoding;
+host applicability is required only when an effective replacement is reached.
+An unavailable host path then fails clearly rather than becoming a local relative
+path. Declaration shape remains eagerly validated.
+UNC directory spellings retain their `//server/share` volume before native path
+cleaning; parent traversal in the remaining path cannot escape that share.
+Server and share components must be present and cannot be `.` or `..`.
+Windows device-path prefixes are not UNC server/share declarations.
+UNC selection requires a Windows host, even where another host treats a leading
+double slash as an absolute local path. Workspace members and explicitly selected
+roots require host applicability before capture; inactive replacement declarations
+retain the reached-only rule.
+
+Acquisition requires an explicitly supplied authority for each selected source
+context. Discovery does not substitute a legacy session, generation lock or
+source-author policy, and itself creates no acceptance records. The authority's
+acceptance and verification obligations remain those of the canonical generation
+contract. After binding, request preparation uses retained sources without further
+filesystem or authority reads. Capture requires stable inputs during the call,
+without promising an atomic multi-file filesystem transaction.
+
 ## Captured-context preparation
 
 **REQ-source-context** (behavior): Each bound source context MUST retain its

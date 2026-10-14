@@ -20,20 +20,26 @@ REQ-archive-nested-module) — a working arrangement, not a published
 one.
 
 **REQ-work-schema** (wire): The workspace file MUST contain the
-top-level key `use`: a list of relative directory paths, each the module
+top-level key `use`: a list of relative or absolute directory paths, each the module
 root of a declared module; and, optionally, `replace`: a non-empty
 mapping from a module path to a replacement, spelled either
 `<module path>@<version>`, the version a tagged release or a
-pseudo-version (REQ-work-replace), or a relative root-contained
-directory path led by `./`, or the bare `.` for the root itself
-(REQ-work-replace-dir). No other keys exist.
+pseudo-version (REQ-work-replace), or an absolute directory path, or a relative
+directory path led by `./` or `../`, or the bare `.` or `..`
+(REQ-work-replace-dir). Relative paths resolve from the declaring workfile;
+absolute paths retain their native locations. Members and replacements may lie
+outside the workfile directory. Directory spellings use forward slashes, including
+Windows drive and UNC paths; backslashes, carriage returns, newlines and NUL are
+refused. No other keys exist.
 
 **REQ-work-emission** (behavior): Tooling that writes a workspace file
 MUST emit it canonically: UTF-8, LF line endings, two-space
 indentation, `use` first, its entries cleaned and sorted in raw-byte
 order, then `replace` where the file holds one, its keys in raw-byte
 order and each value canonical — a pair as `<module path>@<version>`,
-a directory as `./` and its cleaned path, the root as `.` — each
+a contained relative directory as `./` and its cleaned path, the root as `.`,
+an external relative directory with its `../` prefix (or bare `..`), and an
+absolute directory as its cleaned absolute path — each
 scalar spelled as `check-rules.md` REQ-lint-emission
 spells a scalar — plain where the file's reader reads the plain
 spelling back as exactly that text and no YAML schema of any version
@@ -140,10 +146,14 @@ refused when a replacement names, on either side, a workspace module
 module's directory named as a replacement is the same module twice),
 when its replacement is the replaced path itself or a path the same
 file replaces (the graph reads through one step, never a chain), or
-when its replacement directory is not root-contained, or when a reachable
-directory replacement holds no module file (the directory is read as a
-workspace module is, and a workspace module declares itself). An unreachable
-replacement does not require target availability.
+when a reachable directory replacement holds no module file (the directory is read
+as a workspace module is, and a workspace module declares itself). An unreachable
+replacement does not require target availability. Declaration shape is checked
+eagerly, but applicability of a portable absolute directory to the current host
+is checked only when the effective replacement is reached. A host-inapplicable
+absolute path MUST fail clearly at that point, never be rebased as a relative
+path. Unused, overridden and dependency-authored replacements require no host
+access or host applicability.
 
 **REQ-work-default** (behavior): Absent a workspace file, a module's own
 root MUST serve as the resolution root — a single-module workspace in

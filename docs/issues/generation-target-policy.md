@@ -39,9 +39,10 @@ belongs to the plugin-response boundary, not schema ordering.
 The [captured-source preparation contract](../specs/source-preparation.md) covers
 explicit context/provider snapshots, ordered include-root lookup, source starts,
 mixed descriptor bindings and named request intent. The remaining source work in
-chunk 48.2.2 must connect actual local module/workspace resolution and independent
-published contexts to those snapshots, retaining context identity, explicit
-standard paths and acceptance ownership. It must implement locator/file-glob
+chunk 48.2.2 must complete local module/workspace source authority and caller
+integration, and connect independent published contexts to those snapshots,
+retaining context identity, explicit standard paths and acceptance ownership.
+Complete binding dispatch must implement locator/file-glob
 classification, directory/archive subtree capture, input `files` selectors and
 include-root/default-CWD binding without ambient lookup. Acquisition requiring
 Git/Billy capabilities remains dependent on chunk 47; byte/provider preparation
@@ -72,8 +73,19 @@ contract correspondence do not update verification records. The source-preparati
 campaign close-out must include this adapter's derived oracles as well as the
 captured-context boundary.
 
-Remaining module/workspace, published/archive and binding-dispatch obligations
-retain their numbered landing chunks above. Their native source adapters must
+Native module/workspace discovery and decoding feed `BindLocalModules` and the
+returned binding's `Prepare` method through `BindNativeModules`. This covers
+ancestor discovery, explicit workfiles, workspace-disabled selection, external
+members, module/scope/files selection, context reuse, retained working-tree bytes
+and reached-only local replacements. Existing source-only module/workspace fields
+remain strict; no combined authoring schema or automatic job activation is added.
+Portable drive and UNC volumes retain their identity without host-local rebasing.
+
+Production source-context acquisition and persistence remain in 48.2.2.2.2.3;
+native binding currently requires an explicitly injected authority. Complete
+caller integration, mixed adapters and snapshot reporting remain in
+48.2.2.2.2.4. Published/archive and binding-dispatch obligations retain their
+numbered landing chunks above. Their native source adapters must
 preserve canonical ordinary-member selection and explicitly selected root aliases;
 explicit source-file spelling does not introduce a target-alias mechanism.
 
@@ -83,6 +95,11 @@ Linux execution and six-target cross-compilation do not establish Windows runtim
 behavior. The existing [Docker Desktop platform issue](docker-desktop-live.md)
 tracks separate live runner coverage and does not discharge this native-source
 witness; these source tests require no Docker daemon.
+Also execute `TestNativeConfigUNCNormalization`,
+`TestNativeManifestPortableAbsoluteVolume` and the native module-context witnesses
+on Windows at that gate. Cross-compilation establishes compilation alone; UNC
+normalization tests require no live share, and the host-inapplicable sentinel
+witness applies only on non-Windows hosts.
 
 The descriptor preparation API has its own contract in
 `docs/specs/descriptor-preparation.md`. Source-context integration lands in

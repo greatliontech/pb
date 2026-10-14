@@ -18,6 +18,31 @@ func parseBody(t *testing.T, src string) ast.Node {
 	return f.Docs[0].Body
 }
 
+func TestMappingNilNodes(t *testing.T) {
+	sentinel := errors.New("invalid configuration")
+	for name, node := range map[string]ast.Node{
+		"nil interface": nil,
+		"nil mapping":   (*ast.MappingNode)(nil),
+		"nil sequence":  (*ast.SequenceNode)(nil),
+		"nil string":    (*ast.StringNode)(nil),
+	} {
+		t.Run(name, func(t *testing.T) {
+			field := Field{Name: "required", Required: true, Read: func(ast.Node) error {
+				t.Fatal("reader called for absent mapping")
+				return nil
+			}}
+			for _, err := range []error{
+				Mapping(node, "config", sentinel, field),
+				Walk(node, "config", sentinel, func(string, ast.Node) { t.Fatal("unknown callback called") }, field),
+			} {
+				if !errors.Is(err, sentinel) || !strings.Contains(err.Error(), "config must be a mapping") {
+					t.Fatalf("missing mapping diagnostic: %v", err)
+				}
+			}
+		})
+	}
+}
+
 func TestCheck(t *testing.T) {
 	good := []string{
 		"a: 1\nb:\n  c: [x, y]\n",

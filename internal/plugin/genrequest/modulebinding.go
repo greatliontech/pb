@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/greatliontech/pb/internal/module/modfile"
 	"github.com/greatliontech/pb/internal/module/mvs"
 	"github.com/greatliontech/pb/internal/module/version"
 	"google.golang.org/protobuf/types/pluginpb"
@@ -25,6 +26,8 @@ type ModuleManifest struct {
 
 // ModuleReplacement selects either a captured local directory or an exact pair.
 // Directory paths have already been anchored at their declaring configuration.
+// Portable absolute declarations retain their volume; an effective directory must
+// be absolute on the current host when reached through dependency resolution.
 type ModuleReplacement struct {
 	Directory string
 	Path      string
@@ -82,6 +85,8 @@ type LocalModuleContext struct {
 	Trees        []ModuleTree
 	Replacements map[string]ModuleReplacement
 	Authority    ModuleAuthority
+	// captureTree supplies native replacement trees lazily, only when reached.
+	captureTree func(context.Context, string) (ModuleTree, error)
 }
 
 // LocalModuleInput selects starts from a prepared context. Directory is the
@@ -281,7 +286,7 @@ func resolveModuleContext(ctx context.Context, c LocalModuleContext) (SourceCont
 			if replacement.Path != "" || replacement.Version != "" {
 				return fail(fmt.Errorf("replacement %q mixes directory and pair", name))
 			}
-			if !canonicalDirectory(replacement.Directory) {
+			if !canonicalDirectory(replacement.Directory) && !(modfile.IsAbsoluteDirectory(replacement.Directory) && !nativeAbsoluteDirectory(replacement.Directory)) {
 				return fail(fmt.Errorf("replacement %q requires a canonical absolute directory", name))
 			}
 		} else if replacement.Path == "" {
@@ -314,7 +319,19 @@ func resolveModuleContext(ctx context.Context, c LocalModuleContext) (SourceCont
 		required := name
 		if replacement, exists := effective[name]; exists {
 			if replacement.Directory != "" {
+				if !nativeAbsoluteDirectory(replacement.Directory) {
+					return AcceptedModule{}, fmt.Errorf("replacement %q directory %q is not absolute on this platform", required, replacement.Directory)
+				}
 				tree, exists := trees[replacement.Directory]
+				if !exists && c.captureTree != nil {
+					var err error
+					tree, err = c.captureTree(ctx, replacement.Directory)
+					if err != nil {
+						return AcceptedModule{}, err
+					}
+					trees[replacement.Directory] = tree
+					exists = true
+				}
 				if !exists {
 					return AcceptedModule{}, fmt.Errorf("replacement %q missing local manifest at %q", required, replacement.Directory)
 				}

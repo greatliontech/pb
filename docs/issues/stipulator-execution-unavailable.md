@@ -67,9 +67,31 @@ availability, and original-or-source fork declaration rules with
 `genrequest.BindLocalModules`, `genrequest.CaptureModuleTree`,
 `genrequest.PrepareSources` and their module-binding, provider-classification and
 special-file witnesses. Direct verification does not refresh requirement pins or
-bindings. Production configuration discovery and source-context acceptance
-authority remain separate work in feature-full chunks 48.2.2.2.2.2 and
-48.2.2.2.2.3; the prepared boundary does not establish those integrations.
+bindings. Production source-context acceptance authority remains in feature-full
+chunk 48.2.2.2.2.3; native discovery with injected authority does not establish
+production acquisition or persistence.
+
+Native discovery additionally requires reconciliation of `REQ-work-schema`,
+`REQ-work-emission`, `REQ-work-replace-names`, `REQ-work-membership`, and the native
+local-module section of `source-preparation.md` with `BindNativeModules` and its
+configuration/path helpers. Witnesses include
+`TestNativeModulesWorkspaceReuseAndSnapshot`,
+`TestNativeModulesExplicitExternalAndDisabled`,
+`TestNativeModulesReplacementAnchorsAndReachability`,
+`TestNativeModulesDistinctSelectionsAndAliases`,
+`TestNativeModulesDiscoveryRefusals`,
+`TestNativeModulesNestedMarkerAndCancellation`,
+`TestNativeModulesNearestWorkspaceBoundary`,
+`TestNativeModulesSelectionUnionProperty`,
+`TestNativeModulesTransitiveAuthorityAndLocalReplacement`,
+`TestNativeModulesWorkspaceRequirementUnion`, `TestNativeModulesEmptyWorkspace`,
+`TestNativeModulesReplacementHostApplicability`,
+`TestNativeManifestPortableAbsoluteVolume`, `TestNativeConfigUNCNormalization`,
+and `TestNativeModulesUNCDoesNotConsumeLocalSentinel`. The shared mapping-reader
+nil boundary is witnessed by `contractfile.TestMappingNilNodes` and the native
+empty-workfile test. Reconcile the canonical external/absolute workspace path
+contract without inferring conformance of legacy workspace parsing/emission from
+the new native decoder. Direct checks do not refresh consent, pins or bindings.
 
 OCI override extraction cleanup also retains canonical verification debt:
 reconcile `oci.TestAcquireOverrideFailureCleanup` and the strengthened
