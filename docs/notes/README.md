@@ -12,6 +12,7 @@ cite them.
 
 | Note | Concept area |
 | --- | --- |
+| [rederivation.md](./rederivation.md) | Clean-slate first-principles rederivation across `pb` and its upstream/adjacent repos (supersedes provisional notes below as decisions settle) |
 | [vision.md](./vision.md) | What pb is, what it replaces, and what it deliberately dissolves |
 | [dependency-management.md](./dependency-management.md) | Go-module-style dependency management: git origin, proxy, archive format, provenance |
 | [plugin-execution.md](./plugin-execution.md) | Local plugin execution: plain OCI images, sandbox tiers, strict platform rule |
