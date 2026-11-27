@@ -384,7 +384,7 @@ func loadOwnedModuleSource(moduleDir, relDir string, m *config.Manifest, overlay
 		}
 		switch {
 		case strings.HasSuffix(leaf, ".proto") && len(leaf) > len(".proto"):
-			if IsWellKnownImport(relSlash) {
+			if !isDeclaredModule || IsWellKnownImport(relSlash) {
 				continue
 			}
 			protos[relSlash] = f.Data

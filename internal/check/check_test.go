@@ -3398,11 +3398,11 @@ breaking:
 `, bufRulesDir)
 
 	_ = commitTreeHelper(t, ctx, wsGitDir, nil, "main", "", 1_700_001_000, map[string]string{
-		"pb.work":               "use:\n  - .\n  - sub\n",
-		"pb.yaml":               wsRootManifest,
-		"rootpkg/a/keep.proto":  "syntax = \"proto3\";\npackage a.v1;\nmessage Keep {}\n",
-		"rootpkg/m/moved.proto": "syntax = \"proto3\";\npackage m.v1;\nmessage Moved {}\n",
-		"sub/pb.yaml":           wsSubManifest,
+		"pb.work":                 "use:\n  - .\n  - sub\n",
+		"pb.yaml":                 wsRootManifest,
+		"rootpkg/a/keep.proto":    "syntax = \"proto3\";\npackage a.v1;\nmessage Keep {}\n",
+		"rootpkg/m/moved.proto":   "syntax = \"proto3\";\npackage m.v1;\nmessage Moved {}\n",
+		"sub/pb.yaml":             wsSubManifest,
 		"sub/subpkg/b/only.proto": "syntax = \"proto3\";\npackage b.v1;\nmessage Only {}\n",
 	})
 
@@ -3760,6 +3760,124 @@ rules:
 				t.Fatalf("expected ErrTestFailure for %s, got %v", neg.name, err)
 			}
 		})
+	}
+}
+
+// Witnesses: REQ-rule-params-and-fixes
+func TestBufRulesParameterizedOptionsEndToEnd(t *testing.T) {
+	ctx := context.Background()
+	bufCorpusDir := filepath.Join(mustTestdataDir(t), "buf")
+
+	projDir := t.TempDir()
+	oldDir := t.TempDir()
+	pbYAML := `module: github.com/acme/paramcheck
+lint:
+  rulesets:
+    - path: ` + filepath.ToSlash(bufCorpusDir) + `
+      alias: buf
+  enable:
+    - buf:STANDARD
+  exclude:
+    - buf:PACKAGE_DIRECTORY_MATCH
+  params:
+    buf:ENUM_ZERO_VALUE_SUFFIX:
+      suffix: _UNKNOWN
+    buf:SERVICE_SUFFIX:
+      suffix: Gateway
+    buf:RPC_REQUEST_STANDARD_NAME:
+      allow_empty: true
+    buf:RPC_RESPONSE_STANDARD_NAME:
+      allow_empty: true
+    buf:RPC_REQUEST_RESPONSE_UNIQUE:
+      allow_same: true
+      allow_empty_requests: true
+      allow_empty_responses: true
+breaking:
+  rulesets:
+    - path: ` + filepath.ToSlash(bufCorpusDir) + `
+      alias: buf
+  enable:
+    - buf:FILE
+    - buf:PACKAGE
+  params:
+    buf:FILE:
+      ignore_unstable_packages: true
+    buf:PACKAGE:
+      ignore_unstable_packages: true
+`
+	if err := os.WriteFile(filepath.Join(projDir, "pb.yaml"), []byte(pbYAML), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	newProto := `syntax = "proto3";
+package acme.v1;
+
+import "google/protobuf/empty.proto";
+
+enum Kind {
+  KIND_UNKNOWN = 0;
+  KIND_A = 1;
+}
+
+service BillingGateway {
+  rpc Flush(google.protobuf.Empty) returns (google.protobuf.Empty);
+  rpc Reset(google.protobuf.Empty) returns (google.protobuf.Empty);
+}
+`
+	for dir, files := range map[string]map[string]string{
+		projDir: {
+			"acme/v1/billing.proto": newProto,
+		},
+		oldDir: {
+			"acme/v1/billing.proto":       newProto,
+			"acme/v1alpha1/deleted.proto": "syntax = \"proto3\";\npackage acme.v1alpha1;\nmessage Gone {}\n",
+			"acme/v2beta2/deleted.proto":  "syntax = \"proto3\";\npackage acme.v2beta2;\nmessage BetaGone {}\n",
+		},
+	} {
+		for rel, content := range files {
+			full := filepath.Join(dir, filepath.FromSlash(rel))
+			if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+
+	lintRep, err := Lint(ctx, LintOptions{WorkingDir: projDir})
+	if err != nil {
+		t.Fatalf("Lint: %v", err)
+	}
+	if len(lintRep.Findings) != 0 {
+		t.Fatalf("expected 0 lint findings with custom buf-rules params, got %v", lintRep.Findings)
+	}
+
+	// Deleting entire `acme.v1alpha1` and `acme.v2beta2` unstable files & packages MUST produce 0 findings
+	// under `ignore_unstable_packages: true` (covering both `FILE_NO_DELETE` and `PACKAGE_NO_DELETE`)!
+	brkRep, err := Breaking(ctx, BreakingOptions{WorkingDir: projDir, Against: oldDir})
+	if err != nil {
+		t.Fatalf("Breaking: %v", err)
+	}
+	if len(brkRep.Findings) != 0 {
+		t.Fatalf("expected 0 breaking findings for deleted unstable packages/files, got %v", brkRep.Findings)
+	}
+
+	// Conversely, changing a STABLE `old` file (`package acme.v1;`) into an UNSTABLE `new` package
+	// (`package acme.v1beta1;`) MUST NOT be suppressed by `ignore_unstable_packages: true`!
+	downgradedProto := strings.Replace(newProto, "package acme.v1;", "package acme.v1beta1;", 1)
+	if err := os.WriteFile(filepath.Join(projDir, "acme", "v1", "billing.proto"), []byte(downgradedProto), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	brkDowngrade, err := Breaking(ctx, BreakingOptions{WorkingDir: projDir, Against: oldDir})
+	if err != nil {
+		t.Fatalf("Breaking(stable->unstable): %v", err)
+	}
+	var gotRules []string
+	for _, f := range brkDowngrade.Findings {
+		gotRules = append(gotRules, f.Rule)
+	}
+	if !slices.Contains(gotRules, "buf:FILE_SAME_PACKAGE") || !slices.Contains(gotRules, "buf:PACKAGE_NO_DELETE") {
+		t.Fatalf("expected buf:FILE_SAME_PACKAGE and buf:PACKAGE_NO_DELETE when renaming stable package to unstable, got %v", brkDowngrade.Findings)
 	}
 }
 

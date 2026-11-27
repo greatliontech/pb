@@ -106,9 +106,29 @@ bindings {
   content_hash: "6c5208952a06852748ff2b35eb753d6d14c04f9e6355ebff908f760b73eeba7f"
   source_hash: "5f052ea3621f31d3aa848d5bef2da8ec792512b131c8e2231e7d7aaccd45f2e1"
   backend: "go"
+  symbol: "github.com/greatliontech/pb/internal/migrate.TidyProject"
+  role: BINDING_ROLE_IMPLEMENTS
+  shape_hash: "2629e3d5ec644b0a88eb8c88a5d3d873bf44acaba30e2062bd4780ed2e72627c"
+}
+
+bindings {
+  requirement_id: "REQ-mod-minimal-deps"
+  content_hash: "6c5208952a06852748ff2b35eb753d6d14c04f9e6355ebff908f760b73eeba7f"
+  source_hash: "5f052ea3621f31d3aa848d5bef2da8ec792512b131c8e2231e7d7aaccd45f2e1"
+  backend: "go"
   symbol: "github.com/greatliontech/pb/internal/mod.TestReplacementsMVSMinimalDepsAndGet"
   role: BINDING_ROLE_TESTS
   shape_hash: "3f221902c8300eaacdf8016881cd91a0eb646c101f9257dc96f66038cb84965e"
+}
+
+bindings {
+  requirement_id: "REQ-mod-minimal-deps"
+  content_hash: "6c5208952a06852748ff2b35eb753d6d14c04f9e6355ebff908f760b73eeba7f"
+  source_hash: "5f052ea3621f31d3aa848d5bef2da8ec792512b131c8e2231e7d7aaccd45f2e1"
+  backend: "go"
+  symbol: "github.com/greatliontech/pb/internal/migrate.TestTidyProjectReplacementsAndTransitiveRulesets"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "6baa0dfd6f5120e5b47fabdb56ba3e1026d7d76d821b928cf8b5ce47be95c3e4"
 }
 
 bindings {

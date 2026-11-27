@@ -97,10 +97,7 @@ functions:
       - name: new
         type: google.protobuf.EnumValueDescriptorProto
     returns: bool
-    cel: >-
-      new != null || resolve(fullName(parent(old))) == null ||
-      resolve(fullName(parent(old))).reserved_range.exists(r, r.start <=
-      old.number && old.number <= r.end)
+    cel: new != null || resolve(fullName(parent(old))) == null || resolve(fullName(parent(old))).reserved_range.exists(r, r.start <= old.number && old.number <= r.end)
   - name: enumValueNoDeleteUnlessNameReserved
     params:
       - name: old
@@ -108,9 +105,7 @@ functions:
       - name: new
         type: google.protobuf.EnumValueDescriptorProto
     returns: bool
-    cel: |-
-      new != null || resolve(fullName(parent(old))) == null || (resolve(fullName(parent(old))).reserved_range.exists(r, r.start <= old.number && old.number <= r.end)
-          && old.name in resolve(fullName(parent(old))).reserved_name)
+    cel: "new != null || resolve(fullName(parent(old))) == null || (resolve(fullName(parent(old))).reserved_range.exists(r, r.start <= old.number && old.number <= r.end)\n    && old.name in resolve(fullName(parent(old))).reserved_name)"
   - name: fieldNoDelete
     params:
       - name: old
@@ -126,10 +121,7 @@ functions:
       - name: new
         type: google.protobuf.FieldDescriptorProto
     returns: bool
-    cel: >-
-      new != null || resolve(fullName(parent(old))) == null ||
-      resolve(fullName(parent(old))).reserved_range.exists(r, r.start <=
-      old.number && old.number < r.end)
+    cel: new != null || resolve(fullName(parent(old))) == null || resolve(fullName(parent(old))).reserved_range.exists(r, r.start <= old.number && old.number < r.end)
   - name: fieldNoDeleteUnlessNameReserved
     params:
       - name: old
@@ -137,9 +129,7 @@ functions:
       - name: new
         type: google.protobuf.FieldDescriptorProto
     returns: bool
-    cel: |-
-      new != null || resolve(fullName(parent(old))) == null || (resolve(fullName(parent(old))).reserved_range.exists(r, r.start <= old.number && old.number < r.end)
-          && old.name in resolve(fullName(parent(old))).reserved_name)
+    cel: "new != null || resolve(fullName(parent(old))) == null || (resolve(fullName(parent(old))).reserved_range.exists(r, r.start <= old.number && old.number < r.end)\n    && old.name in resolve(fullName(parent(old))).reserved_name)"
   - name: reservedMessageNoDelete
     params:
       - name: old
@@ -147,9 +137,7 @@ functions:
       - name: new
         type: google.protobuf.DescriptorProto
     returns: bool
-    cel: |-
-      old == null || new == null || (old.reserved_range.all(r, new.reserved_range.exists(n, n.start <= r.start && r.end <= n.end))
-          && old.reserved_name.all(n, n in new.reserved_name))
+    cel: "old == null || new == null || (old.reserved_range.all(r, new.reserved_range.exists(n, n.start <= r.start && r.end <= n.end))\n    && old.reserved_name.all(n, n in new.reserved_name))"
   - name: reservedEnumNoDelete
     params:
       - name: old
@@ -157,9 +145,7 @@ functions:
       - name: new
         type: google.protobuf.EnumDescriptorProto
     returns: bool
-    cel: |-
-      old == null || new == null || (old.reserved_range.all(r, new.reserved_range.exists(n, n.start <= r.start && r.end <= n.end))
-          && old.reserved_name.all(n, n in new.reserved_name))
+    cel: "old == null || new == null || (old.reserved_range.all(r, new.reserved_range.exists(n, n.start <= r.start && r.end <= n.end))\n    && old.reserved_name.all(n, n in new.reserved_name))"
   - name: extensionMessageNoDelete
     params:
       - name: old
@@ -167,341 +153,270 @@ functions:
       - name: new
         type: google.protobuf.DescriptorProto
     returns: bool
-    cel: >-
-      old == null || new == null || old.extension_range.all(r,
-      new.extension_range.exists(n, n.start <= r.start && r.end <= n.end))
+    cel: old == null || new == null || old.extension_range.all(r, new.extension_range.exists(n, n.start <= r.start && r.end <= n.end))
 rules:
   - id: FILE_NO_DELETE
     kind: breaking
     target: file
     severity: error
-    tags: [FILE]
-    cel: fileNoDelete(new)
-    message: a file was deleted
-  - id: FILE_NO_DELETE_STABLE
-    kind: breaking
-    target: file
-    severity: error
-    tags: [FILE_STABLE]
-    cel: "(old != null && unstablePackage(old.package)) || (new != null && unstablePackage(new.package)) || fileNoDelete(new)"
+    tags:
+      - FILE
+    params:
+      - name: ignore_unstable_packages
+        type: bool
+        default: false
+    cel: skipUnstableFile(params.ignore_unstable_packages, old, new) || (fileNoDelete(new))
     message: a file was deleted
   - id: PACKAGE_NO_DELETE
     kind: breaking
     target: package
     severity: error
-    tags: [PACKAGE]
-    cel: packageNoDelete(newPackage)
-    message: a package was deleted
-  - id: PACKAGE_NO_DELETE_STABLE
-    kind: breaking
-    target: package
-    severity: error
-    tags: [PACKAGE_STABLE]
-    cel: >-
-      (oldPackage != null && unstablePackage(oldPackage)) || (newPackage != null && unstablePackage(newPackage)) ||
-      packageNoDelete(newPackage)
+    tags:
+      - PACKAGE
+    params:
+      - name: ignore_unstable_packages
+        type: bool
+        default: false
+    cel: skipUnstablePackage(params.ignore_unstable_packages, oldPackage, newPackage) || (packageNoDelete(newPackage))
     message: a package was deleted
   - id: MESSAGE_NO_DELETE
     kind: breaking
     target: message
     severity: error
-    tags: [FILE]
-    cel: messageNoDelete(old, new)
-    message: a message was deleted from, or moved out of, its file
-  - id: MESSAGE_NO_DELETE_STABLE
-    kind: breaking
-    target: message
-    severity: error
-    tags: [FILE_STABLE]
-    cel: >-
-      (oldFile != null && unstablePackage(oldFile.package)) || (newFile != null && unstablePackage(newFile.package)) ||
-      messageNoDelete(old, new)
+    tags:
+      - FILE
+    params:
+      - name: ignore_unstable_packages
+        type: bool
+        default: false
+    cel: skipUnstableFile(params.ignore_unstable_packages, oldFile, newFile) || (messageNoDelete(old, new))
     message: a message was deleted from, or moved out of, its file
   - id: PACKAGE_MESSAGE_NO_DELETE
     kind: breaking
     target: message
     severity: error
-    tags: [PACKAGE]
-    cel: packageMessageNoDelete(new)
-    message: a message was deleted from its package
-  - id: PACKAGE_MESSAGE_NO_DELETE_STABLE
-    kind: breaking
-    target: message
-    severity: error
-    tags: [PACKAGE_STABLE]
-    cel: >-
-      (oldFile != null && unstablePackage(oldFile.package)) || (newFile != null && unstablePackage(newFile.package)) ||
-      packageMessageNoDelete(new)
+    tags:
+      - PACKAGE
+    params:
+      - name: ignore_unstable_packages
+        type: bool
+        default: false
+    cel: skipUnstableFile(params.ignore_unstable_packages, oldFile, newFile) || (packageMessageNoDelete(new))
     message: a message was deleted from its package
   - id: ENUM_NO_DELETE
     kind: breaking
     target: enum
     severity: error
-    tags: [FILE]
-    cel: enumNoDelete(old, new)
-    message: an enum was deleted from, or moved out of, its file
-  - id: ENUM_NO_DELETE_STABLE
-    kind: breaking
-    target: enum
-    severity: error
-    tags: [FILE_STABLE]
-    cel: >-
-      (oldFile != null && unstablePackage(oldFile.package)) || (newFile != null && unstablePackage(newFile.package)) ||
-      enumNoDelete(old, new)
+    tags:
+      - FILE
+    params:
+      - name: ignore_unstable_packages
+        type: bool
+        default: false
+    cel: skipUnstableFile(params.ignore_unstable_packages, oldFile, newFile) || (enumNoDelete(old, new))
     message: an enum was deleted from, or moved out of, its file
   - id: PACKAGE_ENUM_NO_DELETE
     kind: breaking
     target: enum
     severity: error
-    tags: [PACKAGE]
-    cel: packageEnumNoDelete(new)
-    message: an enum was deleted from its package
-  - id: PACKAGE_ENUM_NO_DELETE_STABLE
-    kind: breaking
-    target: enum
-    severity: error
-    tags: [PACKAGE_STABLE]
-    cel: >-
-      (oldFile != null && unstablePackage(oldFile.package)) || (newFile != null && unstablePackage(newFile.package)) ||
-      packageEnumNoDelete(new)
+    tags:
+      - PACKAGE
+    params:
+      - name: ignore_unstable_packages
+        type: bool
+        default: false
+    cel: skipUnstableFile(params.ignore_unstable_packages, oldFile, newFile) || (packageEnumNoDelete(new))
     message: an enum was deleted from its package
   - id: SERVICE_NO_DELETE
     kind: breaking
     target: service
     severity: error
-    tags: [FILE]
-    cel: serviceNoDelete(old, new)
-    message: a service was deleted from, or moved out of, its file
-  - id: SERVICE_NO_DELETE_STABLE
-    kind: breaking
-    target: service
-    severity: error
-    tags: [FILE_STABLE]
-    cel: >-
-      (oldFile != null && unstablePackage(oldFile.package)) || (newFile != null && unstablePackage(newFile.package)) ||
-      serviceNoDelete(old, new)
+    tags:
+      - FILE
+    params:
+      - name: ignore_unstable_packages
+        type: bool
+        default: false
+    cel: skipUnstableFile(params.ignore_unstable_packages, oldFile, newFile) || (serviceNoDelete(old, new))
     message: a service was deleted from, or moved out of, its file
   - id: PACKAGE_SERVICE_NO_DELETE
     kind: breaking
     target: service
     severity: error
-    tags: [PACKAGE]
-    cel: packageServiceNoDelete(new)
-    message: a service was deleted from its package
-  - id: PACKAGE_SERVICE_NO_DELETE_STABLE
-    kind: breaking
-    target: service
-    severity: error
-    tags: [PACKAGE_STABLE]
-    cel: >-
-      (oldFile != null && unstablePackage(oldFile.package)) || (newFile != null && unstablePackage(newFile.package)) ||
-      packageServiceNoDelete(new)
+    tags:
+      - PACKAGE
+    params:
+      - name: ignore_unstable_packages
+        type: bool
+        default: false
+    cel: skipUnstableFile(params.ignore_unstable_packages, oldFile, newFile) || (packageServiceNoDelete(new))
     message: a service was deleted from its package
   - id: EXTENSION_NO_DELETE
     kind: breaking
     target: extension
     severity: error
-    tags: [FILE]
-    cel: extensionNoDelete(old, new)
-    message: an extension was deleted from, or moved out of, its file
-  - id: EXTENSION_NO_DELETE_STABLE
-    kind: breaking
-    target: extension
-    severity: error
-    tags: [FILE_STABLE]
-    cel: >-
-      (oldFile != null && unstablePackage(oldFile.package)) || (newFile != null && unstablePackage(newFile.package)) ||
-      extensionNoDelete(old, new)
+    tags:
+      - FILE
+    params:
+      - name: ignore_unstable_packages
+        type: bool
+        default: false
+    cel: skipUnstableFile(params.ignore_unstable_packages, oldFile, newFile) || (extensionNoDelete(old, new))
     message: an extension was deleted from, or moved out of, its file
   - id: PACKAGE_EXTENSION_NO_DELETE
     kind: breaking
     target: extension
     severity: error
-    tags: [PACKAGE]
-    cel: packageExtensionNoDelete(new)
-    message: an extension was deleted from its package
-  - id: PACKAGE_EXTENSION_NO_DELETE_STABLE
-    kind: breaking
-    target: extension
-    severity: error
-    tags: [PACKAGE_STABLE]
-    cel: >-
-      (oldFile != null && unstablePackage(oldFile.package)) || (newFile != null && unstablePackage(newFile.package)) ||
-      packageExtensionNoDelete(new)
+    tags:
+      - PACKAGE
+    params:
+      - name: ignore_unstable_packages
+        type: bool
+        default: false
+    cel: skipUnstableFile(params.ignore_unstable_packages, oldFile, newFile) || (packageExtensionNoDelete(new))
     message: an extension was deleted from its package
   - id: RPC_NO_DELETE
     kind: breaking
     target: method
     severity: error
-    tags: [FILE, PACKAGE]
-    cel: rpcNoDelete(old, new)
-    message: an rpc was deleted
-  - id: RPC_NO_DELETE_STABLE
-    kind: breaking
-    target: method
-    severity: error
-    tags: [FILE_STABLE, PACKAGE_STABLE]
-    cel: >-
-      (oldFile != null && unstablePackage(oldFile.package)) || (newFile != null && unstablePackage(newFile.package)) ||
-      rpcNoDelete(old, new)
+    tags:
+      - FILE
+      - PACKAGE
+    params:
+      - name: ignore_unstable_packages
+        type: bool
+        default: false
+    cel: skipUnstableFile(params.ignore_unstable_packages, oldFile, newFile) || (rpcNoDelete(old, new))
     message: an rpc was deleted
   - id: ONEOF_NO_DELETE
     kind: breaking
     target: oneof
     severity: error
-    tags: [FILE, PACKAGE]
-    cel: oneofNoDelete(new)
-    message: a oneof was deleted
-  - id: ONEOF_NO_DELETE_STABLE
-    kind: breaking
-    target: oneof
-    severity: error
-    tags: [FILE_STABLE, PACKAGE_STABLE]
-    cel: >-
-      (oldFile != null && unstablePackage(oldFile.package)) || (newFile != null && unstablePackage(newFile.package)) ||
-      oneofNoDelete(new)
+    tags:
+      - FILE
+      - PACKAGE
+    params:
+      - name: ignore_unstable_packages
+        type: bool
+        default: false
+    cel: skipUnstableFile(params.ignore_unstable_packages, oldFile, newFile) || (oneofNoDelete(new))
     message: a oneof was deleted
   - id: ENUM_VALUE_NO_DELETE
     kind: breaking
     target: enum-value
     severity: error
-    tags: [FILE, PACKAGE]
-    cel: enumValueNoDelete(old, new)
-    message: an enum value was deleted
-  - id: ENUM_VALUE_NO_DELETE_STABLE
-    kind: breaking
-    target: enum-value
-    severity: error
-    tags: [FILE_STABLE, PACKAGE_STABLE]
-    cel: >-
-      (oldFile != null && unstablePackage(oldFile.package)) || (newFile != null && unstablePackage(newFile.package)) ||
-      enumValueNoDelete(old, new)
+    tags:
+      - FILE
+      - PACKAGE
+    params:
+      - name: ignore_unstable_packages
+        type: bool
+        default: false
+    cel: skipUnstableFile(params.ignore_unstable_packages, oldFile, newFile) || (enumValueNoDelete(old, new))
     message: an enum value was deleted
   - id: ENUM_VALUE_NO_DELETE_UNLESS_NUMBER_RESERVED
     kind: breaking
     target: enum-value
     severity: error
-    tags: [WIRE, WIRE_JSON]
-    cel: enumValueNoDeleteUnlessNumberReserved(old, new)
-    message: an enum value was deleted without its number reserved
-  - id: ENUM_VALUE_NO_DELETE_UNLESS_NUMBER_RESERVED_STABLE
-    kind: breaking
-    target: enum-value
-    severity: error
-    tags: [WIRE_STABLE, WIRE_JSON_STABLE]
-    cel: >-
-      (oldFile != null && unstablePackage(oldFile.package)) || (newFile != null && unstablePackage(newFile.package)) ||
-      enumValueNoDeleteUnlessNumberReserved(old, new)
+    tags:
+      - WIRE
+      - WIRE_JSON
+    params:
+      - name: ignore_unstable_packages
+        type: bool
+        default: false
+    cel: skipUnstableFile(params.ignore_unstable_packages, oldFile, newFile) || (enumValueNoDeleteUnlessNumberReserved(old, new))
     message: an enum value was deleted without its number reserved
   - id: ENUM_VALUE_NO_DELETE_UNLESS_NAME_RESERVED
     kind: breaking
     target: enum-value
     severity: error
-    tags: [WIRE_JSON]
-    cel: enumValueNoDeleteUnlessNameReserved(old, new)
-    message: an enum value was deleted without its name and number reserved
-  - id: ENUM_VALUE_NO_DELETE_UNLESS_NAME_RESERVED_STABLE
-    kind: breaking
-    target: enum-value
-    severity: error
-    tags: [WIRE_JSON_STABLE]
-    cel: >-
-      (oldFile != null && unstablePackage(oldFile.package)) || (newFile != null && unstablePackage(newFile.package)) ||
-      enumValueNoDeleteUnlessNameReserved(old, new)
+    tags:
+      - WIRE_JSON
+    params:
+      - name: ignore_unstable_packages
+        type: bool
+        default: false
+    cel: skipUnstableFile(params.ignore_unstable_packages, oldFile, newFile) || (enumValueNoDeleteUnlessNameReserved(old, new))
     message: an enum value was deleted without its name and number reserved
   - id: FIELD_NO_DELETE
     kind: breaking
     target: field
     severity: error
-    tags: [FILE, PACKAGE]
-    cel: fieldNoDelete(old, new)
-    message: a field was deleted
-  - id: FIELD_NO_DELETE_STABLE
-    kind: breaking
-    target: field
-    severity: error
-    tags: [FILE_STABLE, PACKAGE_STABLE]
-    cel: >-
-      (oldFile != null && unstablePackage(oldFile.package)) || (newFile != null && unstablePackage(newFile.package)) ||
-      fieldNoDelete(old, new)
+    tags:
+      - FILE
+      - PACKAGE
+    params:
+      - name: ignore_unstable_packages
+        type: bool
+        default: false
+    cel: skipUnstableFile(params.ignore_unstable_packages, oldFile, newFile) || (fieldNoDelete(old, new))
     message: a field was deleted
   - id: FIELD_NO_DELETE_UNLESS_NUMBER_RESERVED
     kind: breaking
     target: field
     severity: error
-    tags: [WIRE, WIRE_JSON]
-    cel: fieldNoDeleteUnlessNumberReserved(old, new)
-    message: a field was deleted without its number reserved
-  - id: FIELD_NO_DELETE_UNLESS_NUMBER_RESERVED_STABLE
-    kind: breaking
-    target: field
-    severity: error
-    tags: [WIRE_STABLE, WIRE_JSON_STABLE]
-    cel: >-
-      (oldFile != null && unstablePackage(oldFile.package)) || (newFile != null && unstablePackage(newFile.package)) ||
-      fieldNoDeleteUnlessNumberReserved(old, new)
+    tags:
+      - WIRE
+      - WIRE_JSON
+    params:
+      - name: ignore_unstable_packages
+        type: bool
+        default: false
+    cel: skipUnstableFile(params.ignore_unstable_packages, oldFile, newFile) || (fieldNoDeleteUnlessNumberReserved(old, new))
     message: a field was deleted without its number reserved
   - id: FIELD_NO_DELETE_UNLESS_NAME_RESERVED
     kind: breaking
     target: field
     severity: error
-    tags: [WIRE_JSON]
-    cel: fieldNoDeleteUnlessNameReserved(old, new)
-    message: a field was deleted without its name and number reserved
-  - id: FIELD_NO_DELETE_UNLESS_NAME_RESERVED_STABLE
-    kind: breaking
-    target: field
-    severity: error
-    tags: [WIRE_JSON_STABLE]
-    cel: >-
-      (oldFile != null && unstablePackage(oldFile.package)) || (newFile != null && unstablePackage(newFile.package)) ||
-      fieldNoDeleteUnlessNameReserved(old, new)
+    tags:
+      - WIRE_JSON
+    params:
+      - name: ignore_unstable_packages
+        type: bool
+        default: false
+    cel: skipUnstableFile(params.ignore_unstable_packages, oldFile, newFile) || (fieldNoDeleteUnlessNameReserved(old, new))
     message: a field was deleted without its name and number reserved
   - id: RESERVED_MESSAGE_NO_DELETE
     kind: breaking
     target: message
     severity: error
-    tags: [FILE, PACKAGE, WIRE_JSON, WIRE]
-    cel: reservedMessageNoDelete(old, new)
-    message: a reserved range or name was deleted from a message
-  - id: RESERVED_MESSAGE_NO_DELETE_STABLE
-    kind: breaking
-    target: message
-    severity: error
-    tags: [FILE_STABLE, PACKAGE_STABLE, WIRE_JSON_STABLE, WIRE_STABLE]
-    cel: >-
-      (oldFile != null && unstablePackage(oldFile.package)) || (newFile != null && unstablePackage(newFile.package)) ||
-      reservedMessageNoDelete(old, new)
+    tags:
+      - FILE
+      - PACKAGE
+      - WIRE_JSON
+      - WIRE
+    params:
+      - name: ignore_unstable_packages
+        type: bool
+        default: false
+    cel: skipUnstableFile(params.ignore_unstable_packages, oldFile, newFile) || (reservedMessageNoDelete(old, new))
     message: a reserved range or name was deleted from a message
   - id: RESERVED_ENUM_NO_DELETE
     kind: breaking
     target: enum
     severity: error
-    tags: [FILE, PACKAGE, WIRE_JSON, WIRE]
-    cel: reservedEnumNoDelete(old, new)
-    message: a reserved range or name was deleted from an enum
-  - id: RESERVED_ENUM_NO_DELETE_STABLE
-    kind: breaking
-    target: enum
-    severity: error
-    tags: [FILE_STABLE, PACKAGE_STABLE, WIRE_JSON_STABLE, WIRE_STABLE]
-    cel: >-
-      (oldFile != null && unstablePackage(oldFile.package)) || (newFile != null && unstablePackage(newFile.package)) ||
-      reservedEnumNoDelete(old, new)
+    tags:
+      - FILE
+      - PACKAGE
+      - WIRE_JSON
+      - WIRE
+    params:
+      - name: ignore_unstable_packages
+        type: bool
+        default: false
+    cel: skipUnstableFile(params.ignore_unstable_packages, oldFile, newFile) || (reservedEnumNoDelete(old, new))
     message: a reserved range or name was deleted from an enum
   - id: EXTENSION_MESSAGE_NO_DELETE
     kind: breaking
     target: message
     severity: error
-    tags: [FILE, PACKAGE]
-    cel: extensionMessageNoDelete(old, new)
-    message: an extension range was deleted from a message
-  - id: EXTENSION_MESSAGE_NO_DELETE_STABLE
-    kind: breaking
-    target: message
-    severity: error
-    tags: [FILE_STABLE, PACKAGE_STABLE]
-    cel: >-
-      (oldFile != null && unstablePackage(oldFile.package)) || (newFile != null && unstablePackage(newFile.package)) ||
-      extensionMessageNoDelete(old, new)
+    tags:
+      - FILE
+      - PACKAGE
+    params:
+      - name: ignore_unstable_packages
+        type: bool
+        default: false
+    cel: skipUnstableFile(params.ignore_unstable_packages, oldFile, newFile) || (extensionMessageNoDelete(old, new))
     message: an extension range was deleted from a message

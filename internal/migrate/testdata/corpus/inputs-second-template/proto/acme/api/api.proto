@@ -1,5 +1,0 @@
-syntax = "proto3";
-
-package acme.api;
-
-message Ping {}

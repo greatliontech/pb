@@ -205,7 +205,7 @@ func (e *Env) Pairs(t Target, oldChecked, newChecked []string) ([]EntityActivati
 // optional deterministic quick-fix expression, and validated `params.<name>` bindings for a rule.
 type CompiledRule struct {
 	Rule       *ResolvedRule
-	 env        *Env
+	env        *Env
 	predPrg    cel.Program
 	msgPrg     cel.Program
 	fixPrg     cel.Program

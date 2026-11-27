@@ -1,9 +1,0 @@
-syntax = "proto3";
-
-package acme.ledger.v1;
-
-import "google/type/money.proto";
-
-message Entry {
-  google.type.Money amount = 1;
-}

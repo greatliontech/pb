@@ -81,7 +81,7 @@ type ImportedRuleset struct {
 
 // ResolvedRule is an enabled rule after applying `enable`/`exclude`, `severity` overrides, and `params` overrides.
 type ResolvedRule struct {
-	Alias       string // empty only for unaliased local rules in `pb test`
+	Alias string // empty only for unaliased local rules in `pb test`
 	RuleDefinition
 	ParamValues map[string]any // param name -> validated native CEL value
 }
@@ -112,10 +112,10 @@ func BuildRulesetFromFiles(
 		Label:    label,
 		Imported: make(map[string]*RulesetScope),
 	}
-	seenFn := make(map[string]string)      // fnName -> declaring file
-	seenRuleID := make(map[string]string)  // ruleID -> declaring file
-	seenTag := make(map[string]string)     // tag -> first file
-	impOrigins := make(map[string]string)  // alias -> canonical import spec string
+	seenFn := make(map[string]string)     // fnName -> declaring file
+	seenRuleID := make(map[string]string) // ruleID -> declaring file
+	seenTag := make(map[string]string)    // tag -> first file
+	impOrigins := make(map[string]string) // alias -> canonical import spec string
 	var allRules []RuleDefinition
 
 	for _, relPath := range paths {

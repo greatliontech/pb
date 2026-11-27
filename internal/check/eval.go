@@ -190,6 +190,38 @@ func compileSuppressor(
 	return cs, nil
 }
 
+func (cs *compiledSuppressor) ignoredAllRules(importPath string) bool {
+	if cs == nil || importPath == "" {
+		return false
+	}
+	for _, e := range cs.entries {
+		if !e.allRules {
+			continue
+		}
+		for _, m := range e.matchers {
+			if m.Match(importPath) {
+				return true
+			}
+		}
+		for _, pfx := range e.prefixes {
+			if strings.HasPrefix(importPath, pfx) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func filterIgnoredPaths(cs *compiledSuppressor, paths []string) []string {
+	out := make([]string, 0, len(paths))
+	for _, p := range paths {
+		if !cs.ignoredAllRules(p) {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
 func (cs *compiledSuppressor) suppressed(qualID, importPath string) bool {
 	if cs == nil || importPath == "" {
 		return false
@@ -406,6 +438,11 @@ func EvaluateLint(
 		compiled[i] = cr
 	}
 
+	activeChecked := filterIgnoredPaths(suppressor, checkedPaths)
+	if len(activeChecked) == 0 {
+		return &Report{Rules: len(compiled)}, nil
+	}
+
 	pops := make(map[Target][]EntityActivation)
 	sources := newCachedProtoSource(srcLookup)
 	bareSelectors := buildEnabledBareSelectorMap(rules)
@@ -415,7 +452,7 @@ func EvaluateLint(
 		acts, ok := pops[cr.Rule.Target]
 		if !ok {
 			var pErr error
-			acts, pErr = env.Population(cr.Rule.Target, checkedPaths)
+			acts, pErr = env.Population(cr.Rule.Target, activeChecked)
 			if pErr != nil {
 				return nil, pErr
 			}
@@ -485,6 +522,12 @@ func EvaluateBreaking(
 		compiled[i] = cr
 	}
 
+	activeOld := filterIgnoredPaths(suppressor, oldChecked)
+	activeNew := filterIgnoredPaths(suppressor, newChecked)
+	if len(activeOld) == 0 && len(activeNew) == 0 {
+		return &Report{Rules: len(compiled)}, nil
+	}
+
 	pairsByTarget := make(map[Target][]EntityActivation)
 	newSources := newCachedProtoSource(newSrcLookup)
 	oldSources := newCachedProtoSource(oldSrcLookup)
@@ -495,7 +538,7 @@ func EvaluateBreaking(
 		pairs, ok := pairsByTarget[cr.Rule.Target]
 		if !ok {
 			var pErr error
-			pairs, pErr = env.Pairs(cr.Rule.Target, oldChecked, newChecked)
+			pairs, pErr = env.Pairs(cr.Rule.Target, activeOld, activeNew)
 			if pErr != nil {
 				return nil, pErr
 			}

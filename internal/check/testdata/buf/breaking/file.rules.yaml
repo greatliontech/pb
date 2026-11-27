@@ -6,6 +6,26 @@ functions:
         type: string
     returns: bool
     cel: pkg.matches('\\.v0*[1-9][0-9]*(test[^.]*|(p0*[1-9][0-9]*)?(alpha|beta)(0*[1-9][0-9]*)?)$')
+  - name: skipUnstableFile
+    params:
+      - name: ignore
+        type: bool
+      - name: old
+        type: google.protobuf.FileDescriptorProto
+      - name: new
+        type: google.protobuf.FileDescriptorProto
+    returns: bool
+    cel: 'ignore && (old == null ? (new != null && unstablePackage(new.package)) : unstablePackage(old.package))'
+  - name: skipUnstablePackage
+    params:
+      - name: ignore
+        type: bool
+      - name: oldPackage
+        type: dyn
+      - name: newPackage
+        type: dyn
+    returns: bool
+    cel: 'ignore && (oldPackage == null ? (newPackage != null && unstablePackage(newPackage)) : unstablePackage(oldPackage))'
   - name: fileSamePackage
     params:
       - name: old
@@ -21,9 +41,7 @@ functions:
       - name: new
         type: google.protobuf.FileDescriptorProto
     returns: bool
-    cel: >-
-      old == null || new == null || ((old.syntax == '' ? 'proto2' : old.syntax) ==
-      (new.syntax == '' ? 'proto2' : new.syntax) && old.edition == new.edition)
+    cel: "old == null || new == null || ((old.syntax == '' ? 'proto2' : old.syntax) == (new.syntax == '' ? 'proto2' : new.syntax) && old.edition == new.edition)"
   - name: fileSameCcEnableArenas
     params:
       - name: old
@@ -31,10 +49,7 @@ functions:
       - name: new
         type: google.protobuf.FileDescriptorProto
     returns: bool
-    cel: >-
-      old == null || new == null || (has(options(old).cc_enable_arenas) ==
-      has(options(new).cc_enable_arenas) && (!has(options(old).cc_enable_arenas)
-      || options(old).cc_enable_arenas == options(new).cc_enable_arenas))
+    cel: old == null || new == null || (has(options(old).cc_enable_arenas) == has(options(new).cc_enable_arenas) && (!has(options(old).cc_enable_arenas) || options(old).cc_enable_arenas == options(new).cc_enable_arenas))
   - name: fileSameCcGenericServices
     params:
       - name: old
@@ -42,11 +57,7 @@ functions:
       - name: new
         type: google.protobuf.FileDescriptorProto
     returns: bool
-    cel: >-
-      old == null || new == null || (has(options(old).cc_generic_services) ==
-      has(options(new).cc_generic_services) &&
-      (!has(options(old).cc_generic_services) || options(old).cc_generic_services
-      == options(new).cc_generic_services))
+    cel: old == null || new == null || (has(options(old).cc_generic_services) == has(options(new).cc_generic_services) && (!has(options(old).cc_generic_services) || options(old).cc_generic_services == options(new).cc_generic_services))
   - name: fileSameCsharpNamespace
     params:
       - name: old
@@ -54,10 +65,7 @@ functions:
       - name: new
         type: google.protobuf.FileDescriptorProto
     returns: bool
-    cel: >-
-      old == null || new == null || (has(options(old).csharp_namespace) ==
-      has(options(new).csharp_namespace) && (!has(options(old).csharp_namespace)
-      || options(old).csharp_namespace == options(new).csharp_namespace))
+    cel: old == null || new == null || (has(options(old).csharp_namespace) == has(options(new).csharp_namespace) && (!has(options(old).csharp_namespace) || options(old).csharp_namespace == options(new).csharp_namespace))
   - name: fileSameGoPackage
     params:
       - name: old
@@ -65,10 +73,7 @@ functions:
       - name: new
         type: google.protobuf.FileDescriptorProto
     returns: bool
-    cel: >-
-      old == null || new == null || (has(options(old).go_package) ==
-      has(options(new).go_package) && (!has(options(old).go_package) ||
-      options(old).go_package == options(new).go_package))
+    cel: old == null || new == null || (has(options(old).go_package) == has(options(new).go_package) && (!has(options(old).go_package) || options(old).go_package == options(new).go_package))
   - name: fileSameJavaGenericServices
     params:
       - name: old
@@ -76,11 +81,7 @@ functions:
       - name: new
         type: google.protobuf.FileDescriptorProto
     returns: bool
-    cel: >-
-      old == null || new == null || (has(options(old).java_generic_services) ==
-      has(options(new).java_generic_services) &&
-      (!has(options(old).java_generic_services) ||
-      options(old).java_generic_services == options(new).java_generic_services))
+    cel: old == null || new == null || (has(options(old).java_generic_services) == has(options(new).java_generic_services) && (!has(options(old).java_generic_services) || options(old).java_generic_services == options(new).java_generic_services))
   - name: fileSameJavaMultipleFiles
     params:
       - name: old
@@ -88,11 +89,7 @@ functions:
       - name: new
         type: google.protobuf.FileDescriptorProto
     returns: bool
-    cel: >-
-      old == null || new == null || (has(options(old).java_multiple_files) ==
-      has(options(new).java_multiple_files) &&
-      (!has(options(old).java_multiple_files) || options(old).java_multiple_files
-      == options(new).java_multiple_files))
+    cel: old == null || new == null || (has(options(old).java_multiple_files) == has(options(new).java_multiple_files) && (!has(options(old).java_multiple_files) || options(old).java_multiple_files == options(new).java_multiple_files))
   - name: fileSameJavaOuterClassname
     params:
       - name: old
@@ -100,11 +97,7 @@ functions:
       - name: new
         type: google.protobuf.FileDescriptorProto
     returns: bool
-    cel: >-
-      old == null || new == null || (has(options(old).java_outer_classname) ==
-      has(options(new).java_outer_classname) &&
-      (!has(options(old).java_outer_classname) ||
-      options(old).java_outer_classname == options(new).java_outer_classname))
+    cel: old == null || new == null || (has(options(old).java_outer_classname) == has(options(new).java_outer_classname) && (!has(options(old).java_outer_classname) || options(old).java_outer_classname == options(new).java_outer_classname))
   - name: fileSameJavaPackage
     params:
       - name: old
@@ -112,10 +105,7 @@ functions:
       - name: new
         type: google.protobuf.FileDescriptorProto
     returns: bool
-    cel: >-
-      old == null || new == null || (has(options(old).java_package) ==
-      has(options(new).java_package) && (!has(options(old).java_package) ||
-      options(old).java_package == options(new).java_package))
+    cel: old == null || new == null || (has(options(old).java_package) == has(options(new).java_package) && (!has(options(old).java_package) || options(old).java_package == options(new).java_package))
   - name: fileSameObjcClassPrefix
     params:
       - name: old
@@ -123,10 +113,7 @@ functions:
       - name: new
         type: google.protobuf.FileDescriptorProto
     returns: bool
-    cel: >-
-      old == null || new == null || (has(options(old).objc_class_prefix) ==
-      has(options(new).objc_class_prefix) && (!has(options(old).objc_class_prefix)
-      || options(old).objc_class_prefix == options(new).objc_class_prefix))
+    cel: old == null || new == null || (has(options(old).objc_class_prefix) == has(options(new).objc_class_prefix) && (!has(options(old).objc_class_prefix) || options(old).objc_class_prefix == options(new).objc_class_prefix))
   - name: fileSameOptimizeFor
     params:
       - name: old
@@ -134,10 +121,7 @@ functions:
       - name: new
         type: google.protobuf.FileDescriptorProto
     returns: bool
-    cel: >-
-      old == null || new == null || (has(options(old).optimize_for) ==
-      has(options(new).optimize_for) && (!has(options(old).optimize_for) ||
-      options(old).optimize_for == options(new).optimize_for))
+    cel: old == null || new == null || (has(options(old).optimize_for) == has(options(new).optimize_for) && (!has(options(old).optimize_for) || options(old).optimize_for == options(new).optimize_for))
   - name: fileSamePhpClassPrefix
     params:
       - name: old
@@ -145,10 +129,7 @@ functions:
       - name: new
         type: google.protobuf.FileDescriptorProto
     returns: bool
-    cel: >-
-      old == null || new == null || (has(options(old).php_class_prefix) ==
-      has(options(new).php_class_prefix) && (!has(options(old).php_class_prefix)
-      || options(old).php_class_prefix == options(new).php_class_prefix))
+    cel: old == null || new == null || (has(options(old).php_class_prefix) == has(options(new).php_class_prefix) && (!has(options(old).php_class_prefix) || options(old).php_class_prefix == options(new).php_class_prefix))
   - name: fileSamePhpMetadataNamespace
     params:
       - name: old
@@ -156,11 +137,7 @@ functions:
       - name: new
         type: google.protobuf.FileDescriptorProto
     returns: bool
-    cel: >-
-      old == null || new == null || (has(options(old).php_metadata_namespace) ==
-      has(options(new).php_metadata_namespace) &&
-      (!has(options(old).php_metadata_namespace) ||
-      options(old).php_metadata_namespace == options(new).php_metadata_namespace))
+    cel: old == null || new == null || (has(options(old).php_metadata_namespace) == has(options(new).php_metadata_namespace) && (!has(options(old).php_metadata_namespace) || options(old).php_metadata_namespace == options(new).php_metadata_namespace))
   - name: fileSamePhpNamespace
     params:
       - name: old
@@ -168,10 +145,7 @@ functions:
       - name: new
         type: google.protobuf.FileDescriptorProto
     returns: bool
-    cel: >-
-      old == null || new == null || (has(options(old).php_namespace) ==
-      has(options(new).php_namespace) && (!has(options(old).php_namespace) ||
-      options(old).php_namespace == options(new).php_namespace))
+    cel: old == null || new == null || (has(options(old).php_namespace) == has(options(new).php_namespace) && (!has(options(old).php_namespace) || options(old).php_namespace == options(new).php_namespace))
   - name: fileSamePyGenericServices
     params:
       - name: old
@@ -179,11 +153,7 @@ functions:
       - name: new
         type: google.protobuf.FileDescriptorProto
     returns: bool
-    cel: >-
-      old == null || new == null || (has(options(old).py_generic_services) ==
-      has(options(new).py_generic_services) &&
-      (!has(options(old).py_generic_services) || options(old).py_generic_services
-      == options(new).py_generic_services))
+    cel: old == null || new == null || (has(options(old).py_generic_services) == has(options(new).py_generic_services) && (!has(options(old).py_generic_services) || options(old).py_generic_services == options(new).py_generic_services))
   - name: fileSameRubyPackage
     params:
       - name: old
@@ -191,10 +161,7 @@ functions:
       - name: new
         type: google.protobuf.FileDescriptorProto
     returns: bool
-    cel: >-
-      old == null || new == null || (has(options(old).ruby_package) ==
-      has(options(new).ruby_package) && (!has(options(old).ruby_package) ||
-      options(old).ruby_package == options(new).ruby_package))
+    cel: old == null || new == null || (has(options(old).ruby_package) == has(options(new).ruby_package) && (!has(options(old).ruby_package) || options(old).ruby_package == options(new).ruby_package))
   - name: fileSameSwiftPrefix
     params:
       - name: old
@@ -202,296 +169,241 @@ functions:
       - name: new
         type: google.protobuf.FileDescriptorProto
     returns: bool
-    cel: >-
-      old == null || new == null || (has(options(old).swift_prefix) ==
-      has(options(new).swift_prefix) && (!has(options(old).swift_prefix) ||
-      options(old).swift_prefix == options(new).swift_prefix))
+    cel: old == null || new == null || (has(options(old).swift_prefix) == has(options(new).swift_prefix) && (!has(options(old).swift_prefix) || options(old).swift_prefix == options(new).swift_prefix))
 rules:
   - id: FILE_SAME_PACKAGE
     kind: breaking
     target: file
     severity: error
-    tags: [FILE, PACKAGE, WIRE_JSON, WIRE]
-    cel: fileSamePackage(old, new)
-    message: a file's package changed
-  - id: FILE_SAME_PACKAGE_STABLE
-    kind: breaking
-    target: file
-    severity: error
-    tags: [FILE_STABLE, PACKAGE_STABLE, WIRE_JSON_STABLE, WIRE_STABLE]
-    cel: >-
-      (old != null && unstablePackage(old.package)) || (new != null && unstablePackage(new.package)) || fileSamePackage(old,
-      new)
+    tags:
+      - FILE
+      - PACKAGE
+      - WIRE_JSON
+      - WIRE
+    params:
+      - name: ignore_unstable_packages
+        type: bool
+        default: false
+    cel: skipUnstableFile(params.ignore_unstable_packages, old, new) || (fileSamePackage(old, new))
     message: a file's package changed
   - id: FILE_SAME_SYNTAX
     kind: breaking
     target: file
     severity: error
-    tags: [FILE, PACKAGE]
-    cel: fileSameSyntax(old, new)
-    message: a file's syntax changed
-  - id: FILE_SAME_SYNTAX_STABLE
-    kind: breaking
-    target: file
-    severity: error
-    tags: [FILE_STABLE, PACKAGE_STABLE]
-    cel: >-
-      (old != null && unstablePackage(old.package)) || (new != null && unstablePackage(new.package)) || fileSameSyntax(old,
-      new)
+    tags:
+      - FILE
+      - PACKAGE
+    params:
+      - name: ignore_unstable_packages
+        type: bool
+        default: false
+    cel: skipUnstableFile(params.ignore_unstable_packages, old, new) || (fileSameSyntax(old, new))
     message: a file's syntax changed
   - id: FILE_SAME_CC_ENABLE_ARENAS
     kind: breaking
     target: file
     severity: error
-    tags: [FILE, PACKAGE]
-    cel: fileSameCcEnableArenas(old, new)
-    message: a file's cc_enable_arenas changed
-  - id: FILE_SAME_CC_ENABLE_ARENAS_STABLE
-    kind: breaking
-    target: file
-    severity: error
-    tags: [FILE_STABLE, PACKAGE_STABLE]
-    cel: >-
-      (old != null && unstablePackage(old.package)) || (new != null && unstablePackage(new.package)) ||
-      fileSameCcEnableArenas(old, new)
+    tags:
+      - FILE
+      - PACKAGE
+    params:
+      - name: ignore_unstable_packages
+        type: bool
+        default: false
+    cel: skipUnstableFile(params.ignore_unstable_packages, old, new) || (fileSameCcEnableArenas(old, new))
     message: a file's cc_enable_arenas changed
   - id: FILE_SAME_CC_GENERIC_SERVICES
     kind: breaking
     target: file
     severity: error
-    tags: [FILE, PACKAGE]
-    cel: fileSameCcGenericServices(old, new)
-    message: a file's cc_generic_services changed
-  - id: FILE_SAME_CC_GENERIC_SERVICES_STABLE
-    kind: breaking
-    target: file
-    severity: error
-    tags: [FILE_STABLE, PACKAGE_STABLE]
-    cel: >-
-      (old != null && unstablePackage(old.package)) || (new != null && unstablePackage(new.package)) ||
-      fileSameCcGenericServices(old, new)
+    tags:
+      - FILE
+      - PACKAGE
+    params:
+      - name: ignore_unstable_packages
+        type: bool
+        default: false
+    cel: skipUnstableFile(params.ignore_unstable_packages, old, new) || (fileSameCcGenericServices(old, new))
     message: a file's cc_generic_services changed
   - id: FILE_SAME_CSHARP_NAMESPACE
     kind: breaking
     target: file
     severity: error
-    tags: [FILE, PACKAGE]
-    cel: fileSameCsharpNamespace(old, new)
-    message: a file's csharp_namespace changed
-  - id: FILE_SAME_CSHARP_NAMESPACE_STABLE
-    kind: breaking
-    target: file
-    severity: error
-    tags: [FILE_STABLE, PACKAGE_STABLE]
-    cel: >-
-      (old != null && unstablePackage(old.package)) || (new != null && unstablePackage(new.package)) ||
-      fileSameCsharpNamespace(old, new)
+    tags:
+      - FILE
+      - PACKAGE
+    params:
+      - name: ignore_unstable_packages
+        type: bool
+        default: false
+    cel: skipUnstableFile(params.ignore_unstable_packages, old, new) || (fileSameCsharpNamespace(old, new))
     message: a file's csharp_namespace changed
   - id: FILE_SAME_GO_PACKAGE
     kind: breaking
     target: file
     severity: error
-    tags: [FILE, PACKAGE]
-    cel: fileSameGoPackage(old, new)
-    message: a file's go_package changed
-  - id: FILE_SAME_GO_PACKAGE_STABLE
-    kind: breaking
-    target: file
-    severity: error
-    tags: [FILE_STABLE, PACKAGE_STABLE]
-    cel: >-
-      (old != null && unstablePackage(old.package)) || (new != null && unstablePackage(new.package)) || fileSameGoPackage(old,
-      new)
+    tags:
+      - FILE
+      - PACKAGE
+    params:
+      - name: ignore_unstable_packages
+        type: bool
+        default: false
+    cel: skipUnstableFile(params.ignore_unstable_packages, old, new) || (fileSameGoPackage(old, new))
     message: a file's go_package changed
   - id: FILE_SAME_JAVA_GENERIC_SERVICES
     kind: breaking
     target: file
     severity: error
-    tags: [FILE, PACKAGE]
-    cel: fileSameJavaGenericServices(old, new)
-    message: a file's java_generic_services changed
-  - id: FILE_SAME_JAVA_GENERIC_SERVICES_STABLE
-    kind: breaking
-    target: file
-    severity: error
-    tags: [FILE_STABLE, PACKAGE_STABLE]
-    cel: >-
-      (old != null && unstablePackage(old.package)) || (new != null && unstablePackage(new.package)) ||
-      fileSameJavaGenericServices(old, new)
+    tags:
+      - FILE
+      - PACKAGE
+    params:
+      - name: ignore_unstable_packages
+        type: bool
+        default: false
+    cel: skipUnstableFile(params.ignore_unstable_packages, old, new) || (fileSameJavaGenericServices(old, new))
     message: a file's java_generic_services changed
   - id: FILE_SAME_JAVA_MULTIPLE_FILES
     kind: breaking
     target: file
     severity: error
-    tags: [FILE, PACKAGE]
-    cel: fileSameJavaMultipleFiles(old, new)
-    message: a file's java_multiple_files changed
-  - id: FILE_SAME_JAVA_MULTIPLE_FILES_STABLE
-    kind: breaking
-    target: file
-    severity: error
-    tags: [FILE_STABLE, PACKAGE_STABLE]
-    cel: >-
-      (old != null && unstablePackage(old.package)) || (new != null && unstablePackage(new.package)) ||
-      fileSameJavaMultipleFiles(old, new)
+    tags:
+      - FILE
+      - PACKAGE
+    params:
+      - name: ignore_unstable_packages
+        type: bool
+        default: false
+    cel: skipUnstableFile(params.ignore_unstable_packages, old, new) || (fileSameJavaMultipleFiles(old, new))
     message: a file's java_multiple_files changed
   - id: FILE_SAME_JAVA_OUTER_CLASSNAME
     kind: breaking
     target: file
     severity: error
-    tags: [FILE, PACKAGE]
-    cel: fileSameJavaOuterClassname(old, new)
-    message: a file's java_outer_classname changed
-  - id: FILE_SAME_JAVA_OUTER_CLASSNAME_STABLE
-    kind: breaking
-    target: file
-    severity: error
-    tags: [FILE_STABLE, PACKAGE_STABLE]
-    cel: >-
-      (old != null && unstablePackage(old.package)) || (new != null && unstablePackage(new.package)) ||
-      fileSameJavaOuterClassname(old, new)
+    tags:
+      - FILE
+      - PACKAGE
+    params:
+      - name: ignore_unstable_packages
+        type: bool
+        default: false
+    cel: skipUnstableFile(params.ignore_unstable_packages, old, new) || (fileSameJavaOuterClassname(old, new))
     message: a file's java_outer_classname changed
   - id: FILE_SAME_JAVA_PACKAGE
     kind: breaking
     target: file
     severity: error
-    tags: [FILE, PACKAGE]
-    cel: fileSameJavaPackage(old, new)
-    message: a file's java_package changed
-  - id: FILE_SAME_JAVA_PACKAGE_STABLE
-    kind: breaking
-    target: file
-    severity: error
-    tags: [FILE_STABLE, PACKAGE_STABLE]
-    cel: >-
-      (old != null && unstablePackage(old.package)) || (new != null && unstablePackage(new.package)) ||
-      fileSameJavaPackage(old, new)
+    tags:
+      - FILE
+      - PACKAGE
+    params:
+      - name: ignore_unstable_packages
+        type: bool
+        default: false
+    cel: skipUnstableFile(params.ignore_unstable_packages, old, new) || (fileSameJavaPackage(old, new))
     message: a file's java_package changed
   - id: FILE_SAME_OBJC_CLASS_PREFIX
     kind: breaking
     target: file
     severity: error
-    tags: [FILE, PACKAGE]
-    cel: fileSameObjcClassPrefix(old, new)
-    message: a file's objc_class_prefix changed
-  - id: FILE_SAME_OBJC_CLASS_PREFIX_STABLE
-    kind: breaking
-    target: file
-    severity: error
-    tags: [FILE_STABLE, PACKAGE_STABLE]
-    cel: >-
-      (old != null && unstablePackage(old.package)) || (new != null && unstablePackage(new.package)) ||
-      fileSameObjcClassPrefix(old, new)
+    tags:
+      - FILE
+      - PACKAGE
+    params:
+      - name: ignore_unstable_packages
+        type: bool
+        default: false
+    cel: skipUnstableFile(params.ignore_unstable_packages, old, new) || (fileSameObjcClassPrefix(old, new))
     message: a file's objc_class_prefix changed
   - id: FILE_SAME_OPTIMIZE_FOR
     kind: breaking
     target: file
     severity: error
-    tags: [FILE, PACKAGE]
-    cel: fileSameOptimizeFor(old, new)
-    message: a file's optimize_for changed
-  - id: FILE_SAME_OPTIMIZE_FOR_STABLE
-    kind: breaking
-    target: file
-    severity: error
-    tags: [FILE_STABLE, PACKAGE_STABLE]
-    cel: >-
-      (old != null && unstablePackage(old.package)) || (new != null && unstablePackage(new.package)) ||
-      fileSameOptimizeFor(old, new)
+    tags:
+      - FILE
+      - PACKAGE
+    params:
+      - name: ignore_unstable_packages
+        type: bool
+        default: false
+    cel: skipUnstableFile(params.ignore_unstable_packages, old, new) || (fileSameOptimizeFor(old, new))
     message: a file's optimize_for changed
   - id: FILE_SAME_PHP_CLASS_PREFIX
     kind: breaking
     target: file
     severity: error
-    tags: [FILE, PACKAGE]
-    cel: fileSamePhpClassPrefix(old, new)
-    message: a file's php_class_prefix changed
-  - id: FILE_SAME_PHP_CLASS_PREFIX_STABLE
-    kind: breaking
-    target: file
-    severity: error
-    tags: [FILE_STABLE, PACKAGE_STABLE]
-    cel: >-
-      (old != null && unstablePackage(old.package)) || (new != null && unstablePackage(new.package)) ||
-      fileSamePhpClassPrefix(old, new)
+    tags:
+      - FILE
+      - PACKAGE
+    params:
+      - name: ignore_unstable_packages
+        type: bool
+        default: false
+    cel: skipUnstableFile(params.ignore_unstable_packages, old, new) || (fileSamePhpClassPrefix(old, new))
     message: a file's php_class_prefix changed
   - id: FILE_SAME_PHP_METADATA_NAMESPACE
     kind: breaking
     target: file
     severity: error
-    tags: [FILE, PACKAGE]
-    cel: fileSamePhpMetadataNamespace(old, new)
-    message: a file's php_metadata_namespace changed
-  - id: FILE_SAME_PHP_METADATA_NAMESPACE_STABLE
-    kind: breaking
-    target: file
-    severity: error
-    tags: [FILE_STABLE, PACKAGE_STABLE]
-    cel: >-
-      (old != null && unstablePackage(old.package)) || (new != null && unstablePackage(new.package)) ||
-      fileSamePhpMetadataNamespace(old, new)
+    tags:
+      - FILE
+      - PACKAGE
+    params:
+      - name: ignore_unstable_packages
+        type: bool
+        default: false
+    cel: skipUnstableFile(params.ignore_unstable_packages, old, new) || (fileSamePhpMetadataNamespace(old, new))
     message: a file's php_metadata_namespace changed
   - id: FILE_SAME_PHP_NAMESPACE
     kind: breaking
     target: file
     severity: error
-    tags: [FILE, PACKAGE]
-    cel: fileSamePhpNamespace(old, new)
-    message: a file's php_namespace changed
-  - id: FILE_SAME_PHP_NAMESPACE_STABLE
-    kind: breaking
-    target: file
-    severity: error
-    tags: [FILE_STABLE, PACKAGE_STABLE]
-    cel: >-
-      (old != null && unstablePackage(old.package)) || (new != null && unstablePackage(new.package)) ||
-      fileSamePhpNamespace(old, new)
+    tags:
+      - FILE
+      - PACKAGE
+    params:
+      - name: ignore_unstable_packages
+        type: bool
+        default: false
+    cel: skipUnstableFile(params.ignore_unstable_packages, old, new) || (fileSamePhpNamespace(old, new))
     message: a file's php_namespace changed
   - id: FILE_SAME_PY_GENERIC_SERVICES
     kind: breaking
     target: file
     severity: error
-    tags: [FILE, PACKAGE]
-    cel: fileSamePyGenericServices(old, new)
-    message: a file's py_generic_services changed
-  - id: FILE_SAME_PY_GENERIC_SERVICES_STABLE
-    kind: breaking
-    target: file
-    severity: error
-    tags: [FILE_STABLE, PACKAGE_STABLE]
-    cel: >-
-      (old != null && unstablePackage(old.package)) || (new != null && unstablePackage(new.package)) ||
-      fileSamePyGenericServices(old, new)
+    tags:
+      - FILE
+      - PACKAGE
+    params:
+      - name: ignore_unstable_packages
+        type: bool
+        default: false
+    cel: skipUnstableFile(params.ignore_unstable_packages, old, new) || (fileSamePyGenericServices(old, new))
     message: a file's py_generic_services changed
   - id: FILE_SAME_RUBY_PACKAGE
     kind: breaking
     target: file
     severity: error
-    tags: [FILE, PACKAGE]
-    cel: fileSameRubyPackage(old, new)
-    message: a file's ruby_package changed
-  - id: FILE_SAME_RUBY_PACKAGE_STABLE
-    kind: breaking
-    target: file
-    severity: error
-    tags: [FILE_STABLE, PACKAGE_STABLE]
-    cel: >-
-      (old != null && unstablePackage(old.package)) || (new != null && unstablePackage(new.package)) ||
-      fileSameRubyPackage(old, new)
+    tags:
+      - FILE
+      - PACKAGE
+    params:
+      - name: ignore_unstable_packages
+        type: bool
+        default: false
+    cel: skipUnstableFile(params.ignore_unstable_packages, old, new) || (fileSameRubyPackage(old, new))
     message: a file's ruby_package changed
   - id: FILE_SAME_SWIFT_PREFIX
     kind: breaking
     target: file
     severity: error
-    tags: [FILE, PACKAGE]
-    cel: fileSameSwiftPrefix(old, new)
-    message: a file's swift_prefix changed
-  - id: FILE_SAME_SWIFT_PREFIX_STABLE
-    kind: breaking
-    target: file
-    severity: error
-    tags: [FILE_STABLE, PACKAGE_STABLE]
-    cel: >-
-      (old != null && unstablePackage(old.package)) || (new != null && unstablePackage(new.package)) ||
-      fileSameSwiftPrefix(old, new)
+    tags:
+      - FILE
+      - PACKAGE
+    params:
+      - name: ignore_unstable_packages
+        type: bool
+        default: false
+    cel: skipUnstableFile(params.ignore_unstable_packages, old, new) || (fileSameSwiftPrefix(old, new))
     message: a file's swift_prefix changed

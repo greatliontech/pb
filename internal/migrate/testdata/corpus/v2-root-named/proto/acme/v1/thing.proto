@@ -1,6 +1,0 @@
-syntax = "proto3";
-
-package acme.v1;
-
-// buf:lint:ignore MESSAGE_PASCAL_CASE
-message thing {}

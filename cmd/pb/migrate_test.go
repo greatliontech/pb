@@ -7,22 +7,26 @@ import (
 	"github.com/greatliontech/pb/internal/migrate"
 )
 
-// The migrate verb is registered with its flags — the module path,
-// the repeatable replacements — and its unmapped status exits 1 with
-// no message of its own, the report speaking for it (migrate.md
-// REQ-migrate-verb, REQ-migrate-report).
 func TestMigrateCommand(t *testing.T) {
 	root := rootCmd()
 	cmd, _, err := root.Find([]string{"migrate"})
 	if err != nil || cmd.Name() != "migrate" {
 		t.Fatalf("migrate: %v", err)
 	}
-	for _, flag := range []string{"module", "dep", "plugin"} {
+	for _, flag := range []string{"config", "module", "dep", "plugin", "no-rewrite-comments", "remove-buf"} {
 		if cmd.Flags().Lookup(flag) == nil {
 			t.Errorf("no --%s flag", flag)
 		}
 	}
-	if err := cmd.Flags().Parse([]string{"--dep", "a=b", "--dep", "c=d", "--plugin", "p=q", "--module", "m"}); err != nil {
+	if err := cmd.Flags().Parse([]string{
+		"--config", "proto",
+		"--dep", "a=b",
+		"--dep", "c=d",
+		"--plugin", "p=q",
+		"--module", "m",
+		"--no-rewrite-comments",
+		"--remove-buf",
+	}); err != nil {
 		t.Fatal(err)
 	}
 	if deps, _ := cmd.Flags().GetStringArray("dep"); len(deps) != 2 {

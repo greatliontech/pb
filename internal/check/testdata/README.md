@@ -4,12 +4,17 @@ Published as the ruleset `github.com/greatliontech/buf-rules`, whose
 files are copied from here at each of its tagged releases.
 
 buf's lint and breaking catalogs rewritten as pb rule files under
-`buf/lint` and `buf/breaking`, tagged with buf's categories, and two
-schemas built to trip every rule: `lint/` for the lint rules and
-`breaking/{old,new}` for the breaking rules. `lint.txt` and
-`breaking.txt` are the findings the catalog test holds the runs to,
-in the verbs' output form; `go test -update` rewrites them from a run
-after the diff has been reviewed.
+`buf/lint` and `buf/breaking`, tagged with buf's categories and
+parameterized via `celEnv: 1` typed rule `params` (`suffix` on
+`ENUM_ZERO_VALUE_SUFFIX` and `SERVICE_SUFFIX`, `allow_empty` on
+`RPC_REQUEST_STANDARD_NAME` and `RPC_RESPONSE_STANDARD_NAME`,
+`allow_same` / `allow_empty_requests` / `allow_empty_responses` on
+`RPC_REQUEST_RESPONSE_UNIQUE`, and `ignore_unstable_packages` across
+every breaking rule), alongside two schemas built to trip every rule:
+`lint/` for the lint rules and `breaking/{old,new}` for the breaking
+rules. `lint.txt` and `breaking.txt` are the findings the catalog test
+holds the runs to under default parameter values, in the verbs' output
+form.
 
 Two of buf's rules are not in the corpus: `PROTOVALIDATE`, which judges
 constraint expressions in another language, and

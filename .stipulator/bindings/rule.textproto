@@ -212,6 +212,16 @@ bindings {
 }
 
 bindings {
+  requirement_id: "REQ-rule-params-and-fixes"
+  content_hash: "5a0d7f1dcae18dd7650458336135774867071dde4fb9b5bae54edc61fdad3058"
+  source_hash: "b5a19078a70e85759659631e3f4f0385e19d101a469369c29133b8234d8a7ef2"
+  backend: "go"
+  symbol: "github.com/greatliontech/pb/internal/check.TestBufRulesParameterizedOptionsEndToEnd"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "a2ea522e006ba5ac51b429cfbdc2dfdb3f4b8ecc527fb1e6db09e897a5cbb88e"
+}
+
+bindings {
   requirement_id: "REQ-rule-selection-and-inputs"
   content_hash: "38917038f92b28199e98a78020afe5c13ed23576b78b0d3cba5b8c3be3b4593d"
   source_hash: "d00191cd7a8b10d60789c128eab96ef4cb25bfb0331ce14f5fa561b032abcb9b"

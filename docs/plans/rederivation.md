@@ -24,9 +24,9 @@
   - [x] Integrate `ocifs` `v0.13.1` (`Hold`, `ExportVerified`, `DiscoverCarriers`, `BuildIndex`, `Publish`), `provenance` `v0.1.1` (`VerifyImageCarriers`), 6-platform native `sandbox` `v0.10.0` (`min-tier: OS`), subprocess `docker`/`podman` fallback, gated `local`, `--plugin-override`, and daemonless `pb plugin {build, push}` (`docs/specs/generation.md`, `docs/specs/provenance.md`).
   - [x] Bind and verify `stipulator` witnesses for `generation.md` and `REQ-trust-oci-evidence`, and prune resolved gaps.
 
-- [ ] **Chunk 6 — Zero-Friction `buf -> pb` Migrator (`internal/migrate`)**
-  - [ ] Implement one-shot Buf v1/v1beta1/v2 migration (`buf.yaml`, `buf.work.yaml`, `buf.lock`, `buf.gen.yaml`, `buf.gen.*.yaml`) into `pb.yaml` + `pb.lock` (`root: <subdir>` for single-module subdirs, `pb.work` only for multi-module workspaces), 100% Buf rule/option mapping onto `buf-rules` + typed `params`, `// buf:lint:ignore` -> `// pb:ignore buf:<ID>`, managed-mode -> `overrides`, BSR -> Git origin mapping, `tidy`, and `--remove-buf` (`docs/specs/migrate.md`).
-  - [ ] Bind and verify `stipulator` witnesses for `migrate.md`, and prune resolved gaps.
+- [x] **Chunk 6 — Zero-Friction `buf -> pb` Migrator (`internal/migrate`)**
+  - [x] Implement one-shot Buf v1/v1beta1/v2 migration (`buf.yaml`, `buf.work.yaml`, `buf.lock`, `buf.gen.yaml`, `buf.gen.*.yaml`) into `pb.yaml` + `pb.lock` (`root: <subdir>` for single-module subdirs, `pb.work` only for multi-module workspaces), 100% Buf rule/option mapping onto `buf-rules` + typed `params`, `// buf:lint:ignore` -> `// pb:ignore buf:<ID>`, managed-mode -> `overrides`, BSR -> Git origin mapping, `tidy`, and `--remove-buf` (`docs/specs/migrate.md`).
+  - [x] Bind and verify `stipulator` witnesses for `migrate.md`, and prune resolved gaps.
 
 - [ ] **Chunk 7 — Multi-Context LSP 3.18 Server, Complete CLI & Release Gate (`internal/lsp`, `cmd/pb`)**
   - [ ] Implement multi-context snapshot-overlay LSP 3.18 server over `lsp` `v0.1.2` (live diagnostics, Go to Definition, Find References, Document/Workspace Symbols, Hover, Completion, Semantic Tokens, Folding, Formatting, cross-file Rename, Code Actions, `pb test` CodeLens) (`docs/specs/lsp.md`).

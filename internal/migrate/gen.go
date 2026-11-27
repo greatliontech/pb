@@ -4,28 +4,26 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"path"
 	"regexp"
 	"slices"
 	"sort"
 	"strings"
 
+	"github.com/google/go-containerregistry/pkg/authn"
+	"github.com/google/go-containerregistry/pkg/name"
+	"github.com/google/go-containerregistry/pkg/v1/remote"
 	"github.com/greatliontech/glob"
-	"github.com/greatliontech/pb/internal/migrate/bufconfig"
-	"github.com/greatliontech/pb/internal/plugin"
-	"github.com/greatliontech/pb/internal/plugin/genfile"
-	"github.com/greatliontech/pb/internal/rootpath"
+
+	"github.com/greatliontech/pb/internal/config"
 )
 
-// CatalogRegistry is the registry the plugin catalog publishes under
-// (migrate.md, the plugin catalog).
+// CatalogRegistry is the OCI registry prefix hosting the `pb-plugins` catalog (`REQ-mig-generation`).
 const CatalogRegistry = "ghcr.io/greatliontech/pb-plugins"
 
-// Catalog is the plugin catalog (migrate.md, the mapping table term):
-// buf's plugin names the catalog repository publishes, sorted. The
-// spec's list is the same, held to this one by
-// TestPluginCatalogMatchesSpec; the repository's catalog and the
-// registry are held to it by TestPluginCatalog, live.
+// Catalog lists the 71 canonical BSR plugin names mapped to `ghcr.io/greatliontech/pb-plugins/<owner>/<plugin>`
+// (`REQ-mig-generation`, verified by `TestPluginCatalogMatchesSpec`).
 var Catalog = []string{
 	"buf.build/apple/swift",
 	"buf.build/bufbuild/connect-es",
@@ -100,45 +98,57 @@ var Catalog = []string{
 	"buf.build/protocolbuffers/ruby",
 }
 
-// CatalogRepository is the rename rule: `buf.build/<owner>/<plugin>`
-// is published at `<CatalogRegistry>/<owner>/<plugin>`.
-func CatalogRepository(name string) string {
-	return CatalogRegistry + strings.TrimPrefix(name, "buf.build")
+// CatalogRepository maps `buf.build/<owner>/<plugin>` to `ghcr.io/greatliontech/pb-plugins/<owner>/<plugin>`.
+func CatalogRepository(bsrName string) string {
+	return CatalogRegistry + strings.TrimPrefix(bsrName, "buf.build")
 }
 
-func inCatalog(name string) bool {
-	i := sort.SearchStrings(Catalog, name)
-	return i < len(Catalog) && Catalog[i] == name
+func inPluginCatalog(bsrName string) bool {
+	i := sort.SearchStrings(Catalog, bsrName)
+	return i < len(Catalog) && Catalog[i] == bsrName
 }
 
-// TagLister lists a repository's tags at its registry.
+// TagLister lists OCI tags for a plugin repository (`<registry>/<repo>`).
 type TagLister func(ctx context.Context, repository string) ([]string, error)
 
-// versionTag is a tag spelled as a version: `v` and dot-separated
-// decimal numbers with no leading zero, buf's spelling of a plugin's
-// version (REQ-migrate-gen).
-var versionTag = regexp.MustCompile(`^v(0|[1-9][0-9]*)(\.(0|[1-9][0-9]*))+$`)
+// NewRemoteTagLister constructs an OCI registry `TagLister` using optional transport and auth overrides.
+func NewRemoteTagLister(rt http.RoundTripper, ociAuth map[string]authn.AuthConfig) TagLister {
+	return func(ctx context.Context, repository string) ([]string, error) {
+		repo, err := name.NewRepository(repository, name.StrictValidation)
+		if err != nil {
+			return nil, err
+		}
+		opts := []remote.Option{remote.WithContext(ctx)}
+		if rt != nil {
+			opts = append(opts, remote.WithTransport(rt))
+		}
+		if len(ociAuth) > 0 {
+			host := repo.RegistryStr()
+			if cfg, ok := ociAuth[host]; ok {
+				opts = append(opts, remote.WithAuth(authn.FromConfig(cfg)))
+			}
+		} else {
+			opts = append(opts, remote.WithAuthFromKeychain(authn.DefaultKeychain))
+		}
+		return remote.List(repo, opts...)
+	}
+}
 
-// highestVersionTag is the highest version tag among tags, by number
-// component by component, a shorter tag equal so far the lesser;
-// none where no tag is a version. Two version tags never compare
-// equal: the grammar admits one spelling per number.
+var pluginVersionTagRE = regexp.MustCompile(`^v(0|[1-9][0-9]*)(\.(0|[1-9][0-9]*))+$`)
+
 func highestVersionTag(tags []string) string {
 	best := ""
 	for _, t := range tags {
-		if versionTag.MatchString(t) && (best == "" || tagLess(best, t)) {
+		if pluginVersionTagRE.MatchString(t) && (best == "" || pluginTagLess(best, t)) {
 			best = t
 		}
 	}
 	return best
 }
 
-// tagLess orders version tags by number, component by component, a
-// shorter tag equal so far the lesser. A component is compared as
-// its decimal digits — the shorter run of digits the lesser, equal
-// runs by their text — so no number is too large to order.
-func tagLess(a, b string) bool {
-	as, bs := strings.Split(strings.TrimPrefix(a, "v"), "."), strings.Split(strings.TrimPrefix(b, "v"), ".")
+func pluginTagLess(a, b string) bool {
+	as := strings.Split(strings.TrimPrefix(a, "v"), ".")
+	bs := strings.Split(strings.TrimPrefix(b, "v"), ".")
 	for i := 0; i < len(as) && i < len(bs); i++ {
 		if len(as[i]) != len(bs[i]) {
 			return len(as[i]) < len(bs[i])
@@ -150,756 +160,882 @@ func tagLess(a, b string) bool {
 	return len(as) < len(bs)
 }
 
-// keyReasons are the reasons a plugin entry's passed-over keys map to
-// nothing (REQ-migrate-gen), by key.
-var keyReasons = map[string]string{
-	"strategy":      "pb generates over the workspace's own files under one strategy",
-	"types":         "pb generates over the workspace's own files under one strategy",
-	"exclude_types": "pb generates over the workspace's own files under one strategy",
-	"revision":      "pb pins a plugin by its image digest, not a build revision",
-	"protoc_path":   "pb runs no protoc",
-	"remote":        "buf's alpha remote plugin, run by the BSR: pb runs every plugin itself",
+var pluginUnmodeledReasons = map[string]string{
+	"strategy":      "pb generates deterministically over the configured request set",
+	"types":         "pb filters inputs by file/module globs rather than descriptor type names",
+	"exclude_types": "pb filters inputs by file/module globs rather than descriptor type names",
+	"revision":      "pb pins OCI plugins by content-addressed sha256 image digest in pb.lock",
+	"protoc_path":   "pb compiles descriptors natively without invoking external protoc",
+	"remote":        "Buf v1 alpha server-side execution is unsupported; pb executes plugins locally in a sandbox",
 }
 
-// derivation reads buf's managed-mode prefix and suffix options —
-// the option's name and `_prefix` or `_suffix` — as the option each
-// derives and its axis, through the rules pb's derived overrides
-// admit (generation.md REQ-gen-overrides-derived): what pb would
-// refuse is no derivation, `objc_class_prefix` and `swift_prefix`
-// being values.
-func derivation(name string) (option string, prefix, ok bool) {
-	if o, found := strings.CutSuffix(name, "_prefix"); found && genfile.CheckDerivation(genfile.Override{Option: o, Prefix: "x"}) == nil {
-		return o, true, true
-	}
-	if o, found := strings.CutSuffix(name, "_suffix"); found && genfile.CheckDerivation(genfile.Override{Option: o, Suffix: "x"}) == nil {
-		return o, false, true
-	}
-	return "", false, false
-}
-
-// Template is a generation template beside the configuration, read
-// as a `buf.gen.yaml` is (REQ-migrate-gen).
+// Template pairs a `buf.gen.<name>.yaml` filename with its parsed `*BufGen`.
 type Template struct {
 	Name string
-	Gen  *bufconfig.Gen
+	Gen  *BufGen
 }
 
-// StatFunc reports whether a root-relative path exists in the tree
-// and whether it is a directory.
+// StatFunc reports whether a resolution-root-relative slash path exists on disk and whether it is a directory.
 type StatFunc func(rel string) (exists, isDir bool)
 
-// Gen builds the generation file from buf.gen.yaml and the templates
-// beside it (REQ-migrate-gen), the templates' entries after the
-// file's, each file's inputs and managed mode its own entries'.
-// Each plugin entry naming a BSR plugin is looked up among the
-// replacements and then in the plugin catalog, a name either holds
-// becoming a `ref` entry: the replacement's reference as given, or
-// the catalog's repository for the name at the version named as buf
-// spells it (one no tag can spell an unmapped fact), at the highest
-// version tag the registry lists where none is named — listed once
-// per name through tags, nil for no registry access; a name neither
-// holds, or a listing that fails or holds no version tag, an
-// unmapped fact naming the flag's form. A local entry becomes a
-// `local` entry of its command and arguments, an unmapped fact where
-// pb's schema refuses the command; a protoc builtin an unmapped
-// fact; out as written where pb's schema takes it, an unmapped fact
-// where not; opt as joined; include_imports as itself; each key the
-// reader passed over an unmapped fact naming it. A file's directory
-// inputs' paths become the file's entries' files patterns
-// (inputPatterns), an input of another kind or an exclusion an
-// unmapped fact. buf's managed mode becomes overrides where an entry
-// is declarative — a file option with a value over every file or
-// over the files a path names, the path relative to a file's module
-// as buf matches it and pb's globs are; v1's boolean options, its
-// `override` map of option to file to value, and the defaults of
-// `optimize_for`, `objc_class_prefix` and `swift_prefix` — and an
-// unmapped fact where it is buf's own heuristic or names a module,
-// which a module-relative glob cannot; a template's managed mode is
-// the file's own where it maps to the same overrides, an unmapped
-// fact where not, pb's overrides being one set over every entry, as
-// its clean is one for every output directory: the first file's,
-// a later file disagreeing an unmapped fact. The file is set on the
-// layout, nil where no plugin mapped, the managed mode then read for
-// nothing, and the facts returned.
-func Gen(ctx context.Context, gen *bufconfig.Gen, templates []Template, repl Replacements, l *Layout, tags TagLister, stat StatFunc) ([]Fact, error) {
-	if (gen == nil && len(templates) == 0) || l == nil {
-		return nil, fmt.Errorf("no buf.gen.yaml read")
+func isValidJobName(s string) bool {
+	if s == "" {
+		return false
 	}
-	type genFile struct {
-		name string
-		gen  *bufconfig.Gen
-	}
-	var files []genFile
-	if gen != nil {
-		files = append(files, genFile{bufconfig.GenFileName, gen})
-	}
-	for _, t := range templates {
-		files = append(files, genFile{t.Name, t.Gen})
-	}
-	// The replacements are refused first where one names a plugin no
-	// file names, or is no plugin reference.
-	named := map[string]bool{}
-	for _, fl := range files {
-		for _, p := range fl.gen.Plugins {
-			if p.Remote != "" {
-				name, _ := bsrSplit(p.Remote)
-				named[name] = true
-			}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_') {
+			return false
 		}
 	}
-	if err := unusedReplacements("plugin", repl.Plugins, named, "no generation file names such a plugin"); err != nil {
-		return nil, err
-	}
-	for _, name := range sortedKeys(repl.Plugins) {
-		if err := genfile.CheckReference(repl.Plugins[name]); err != nil {
-			return nil, fmt.Errorf("--plugin %s=%s: %v", name, repl.Plugins[name], err)
-		}
-	}
-	var facts []Fact
-	report := func(f Fact) { facts = append(facts, f) }
-	f := &genfile.File{}
-	listed := map[string]listing{}
-	first := files[0]
-	// One clean for every output directory where every file with
-	// entries agrees; where they differ, each cleaning file's entries
-	// carry their own (generation.md REQ-gen-clean).
-	anyClean, allClean := false, true
-	for _, fl := range files {
-		if len(fl.gen.Plugins) > 0 {
-			anyClean, allClean = anyClean || fl.gen.Clean, allClean && fl.gen.Clean
-		}
-	}
-	rel := l.Rel
-	for _, fl := range files {
-		// The inputs' facts follow the file's entries, as buf's keys
-		// are read: the patterns first, their facts held back.
-		var inputFacts []Fact
-		patterns, restricted, err := inputPatterns(fl.name, fl.gen, l, stat, func(f Fact) { inputFacts = append(inputFacts, f) })
-		if err != nil {
-			return nil, err
-		}
-		for i, p := range fl.gen.Plugins {
-			key := fmt.Sprintf("%s plugins[%d]", fl.name, i)
-			entry := genfile.Plugin{Out: p.Out, Opt: p.Opt}
-			kept := true
-			switch {
-			case p.Remote != "":
-				name, version := bsrSplit(p.Remote)
-				ref, fact := pluginRef(ctx, key+".remote "+p.Remote, name, version, repl, tags, listed)
-				report(fact)
-				entry.Scheme, entry.Ref, kept = plugin.SchemeOCI, ref, ref != ""
-			case len(p.Local) > 0:
-				// The command as written where pb's schema takes it, as
-				// out below; buf takes any non-empty text.
-				if err := genfile.CheckLocal(p.Local[0]); err != nil {
-					report(unmapped(key+".local "+strings.Join(p.Local, " "), "pb's schema refuses the command: "+err.Error()))
-					kept = false
-					break
-				}
-				entry.Scheme, entry.Ref = plugin.SchemeLocal, p.Local[0]
-				if len(p.Local) > 1 {
-					entry.Args = p.Local[1:]
-				}
-				report(mapped(key+".local "+strings.Join(p.Local, " "), "local: "+strings.Join(p.Local, " ")))
-			case p.ProtocBuiltin != "":
-				report(unmapped(key+".protoc_builtin "+p.ProtocBuiltin, "pb runs no protoc"))
-				kept = false
-			default:
-				// No form pb runs: v1's alpha remote key, reported below
-				// among the keys passed over.
-				kept = false
-			}
-			if kept {
-				// The directory cleaned as buf cleans it and read
-				// relative to the root through the configuration's
-				// directory: within the root, pb's; escaping it, nowhere
-				// pb writes.
-				out := path.Join(rel, p.Out)
-				if path.IsAbs(p.Out) || out == ".." || strings.HasPrefix(out, "../") {
-					report(unmapped(key+".out "+p.Out, "pb writes within the resolution root: "+p.Out+" escapes it"))
-					kept = false
-				} else if err := genfile.CheckOut(out); err != nil {
-					report(unmapped(key+".out "+p.Out, "pb writes within the resolution root: "+err.Error()))
-					kept = false
-				} else {
-					entry.Out = out
-					report(mapped(key+".out "+p.Out, "out: "+out))
-				}
-			}
-			if kept && p.Opt != "" {
-				report(mapped(key+".opt "+p.Opt, "opt: "+p.Opt))
-			}
-			if kept && p.IncludeImports {
-				entry.IncludeImports = true
-				report(mapped(key+".include_imports true", "include_imports: true"))
-			}
-			if kept && p.IncludeWKT {
-				entry.IncludeWKT = true
-				report(mapped(key+".include_wkt true", "include_wkt: true"))
-			}
-			if kept && fl.gen.Clean && !allClean {
-				entry.Clean = true
-			}
-			if kept && restricted {
-				entry.Files = append([]string(nil), patterns...)
-			}
-			if kept {
-				f.Plugins = append(f.Plugins, entry)
-			}
-			reportKeys(report, key, p.Unmodeled)
-		}
-		facts = append(facts, inputFacts...)
-		switch {
-		case fl.gen.Clean && len(fl.gen.Plugins) == 0:
-			report(mapped(fl.name+" clean true", "nothing: the file has no entry to clean for"))
-		case fl.gen.Clean && allClean && fl.name == first.name:
-			f.Clean = true
-			report(mapped(fl.name+" clean true", "clean: true"))
-		case fl.gen.Clean && allClean:
-			report(mapped(fl.name+" clean true", "clean: true, "+first.name+"'s, every file agreeing"))
-		case fl.gen.Clean:
-			report(mapped(fl.name+" clean true", "clean: true on each of its entries: the files differ"))
-		case anyClean && len(fl.gen.Plugins) > 0:
-			report(mapped(fl.name+" clean false", "the file's entries clean nothing: the files differ"))
-		}
-		// One set of overrides over every entry: the first file's
-		// managed mode. A template's managed mode is read whole, its
-		// facts its own, and is the first file's where it gives the
-		// same overrides — none where the first gives none; a
-		// template giving other overrides, or none where the first
-		// gives some, is unmapped: its entries run under the first's.
-		if fl.name != first.name {
-			ov, fs := managedOverrides(fl.name, fl.gen.Managed, l)
-			base, _ := managedOverrides(first.name, first.gen.Managed, l)
-			facts = append(facts, fs...)
-			switch {
-			case slices.EqualFunc(ov, base, genfile.Override.Equal) && fl.gen.Managed != nil:
-				report(mapped(fl.name+" managed", "the overrides "+first.name+"'s managed mode gives"))
-			case slices.EqualFunc(ov, base, genfile.Override.Equal):
-			case fl.gen.Managed == nil:
-				report(unmapped(fl.name+" managed", "none, while "+first.name+"'s gives overrides: pb's overrides are one set over every entry"))
-			default:
-				report(unmapped(fl.name+" managed", "differs from "+first.name+"'s: pb's overrides are one set over every entry"))
-			}
-		}
-	}
-	if len(f.Plugins) == 0 {
-		report(unmapped(first.name+" plugins", "no plugin mapped: no generation file is written"))
-		// The managed mode with it: disabled or empty, what it would
-		// have been; else read for nothing, with no file to hold it.
-		switch m := first.gen.Managed; {
-		case m == nil:
-		case !m.Enabled:
-			_, fs := managedOverrides(first.name, m, l)
-			facts = append(facts, fs...)
-		default:
-			report(unmapped(first.name+" managed", "no generation file is written, no override with it"))
-		}
-		return facts, nil
-	}
-	overrides, fs := managedOverrides(first.name, first.gen.Managed, l)
-	facts = append(facts, fs...)
-	f.Overrides = overrides
-	if _, err := genfile.Encode(f); err != nil {
-		return nil, fmt.Errorf("the generation file: %w", err)
-	}
-	l.Gen = f
-	return facts, nil
+	return true
 }
 
-// reportKeys reports the keys the reader passed over under an entry,
-// each an unmapped fact under key naming the key's own reason where
-// keyReasons has one.
-func reportKeys(report func(Fact), key string, keys []bufconfig.Unmodeled) {
-	for _, u := range keys {
-		k := string(u)
-		if j := strings.LastIndexByte(k, '.'); j >= 0 {
-			k = k[j+1:]
-		}
-		reason, known := keyReasons[k]
-		if !known {
-			reason = "a key the migration does not model"
-		}
-		report(unmapped(key+"."+k, reason))
-	}
-}
-
-// inputPatterns maps a file's inputs to its entries' files patterns
-// (REQ-migrate-gen): each directory input's paths, root-relative and
-// within the input's directory, a path under one workspace module
-// becoming that module-relative path's pattern — the file's own, the
-// directory's and everything under it — a mapped fact naming it; a
-// path under no module, one that is a module's directory among
-// several, one that exists nowhere, or one whose module-relative path
-// exists under another module too an unmapped fact; a directory
-// input naming no paths read as a path of its own, the root every
-// workspace file; an exclusion, an input of another kind, or a
-// directory outside the root, an unmapped fact. restricted is false
-// where an input takes every workspace file, or where no input maps
-// to a pattern.
-func inputPatterns(file string, gen *bufconfig.Gen, l *Layout, stat StatFunc, report func(Fact)) ([]string, bool, error) {
-	var patterns []string
-	seen := map[string]bool{}
-	restricted := gen.Inputs != nil
-	dirs := sortedKeys(l.Modules)
-	rel := l.Rel
-	for i, in := range gen.Inputs {
-		key := fmt.Sprintf("%s inputs[%d]", file, i)
-		if in.Kind != "directory" {
-			report(unmapped(key+"."+in.Kind+" "+in.Value, "an input pb reads nothing from: pb generates over the workspace's own files"))
-			continue
-		}
-		base, err := rootpath.Clean(in.Value, "the resolution root")
-		if err != nil {
-			// buf reads a directory anywhere; pb reads the root's
-			// modules alone.
-			report(unmapped(key+".directory "+in.Value, "outside the resolution root: pb generates over the workspace's own files"))
-			continue
-		}
-		rooted := func(p string) string { return path.Join(rel, p) }
-		// A directory naming no paths is read as a path of its own:
-		// the root is every workspace file, a module or a directory
-		// within one is what a path naming it is.
-		paths := in.Paths
-		keys := make([]string, len(paths))
-		for j, p := range paths {
-			keys[j] = fmt.Sprintf("%s.paths[%d] %s", key, j, p)
-		}
-		if len(paths) == 0 {
-			if rooted(base) == "." {
-				restricted = false
-				report(mapped(key+".directory "+in.Value, "every workspace file: pb generates over the modules' own files"))
-				continue
-			}
-			paths, keys = []string{base}, []string{key + ".directory " + in.Value}
-		}
-		for j, p := range paths {
-			pkey := keys[j]
-			rel, err := rootpath.Clean(p, "the resolution root")
-			if err != nil {
-				return nil, false, fmt.Errorf("%w: %s: %v", bufconfig.ErrInvalid, pkey, err)
-			}
-			if base != "." && rel != base && !rootpath.Contains(base, rel) {
-				return nil, false, fmt.Errorf("%w: %s lies outside the input directory %s", bufconfig.ErrInvalid, pkey, base)
-			}
-			rel = rooted(rel)
-			module := ""
-			for _, d := range dirs {
-				if d == rel || rootpath.Contains(d, rel) {
-					module = d
-				}
-			}
-			switch {
-			case module == "":
-				report(unmapped(pkey, "under no workspace module: pb generates over the modules' own files"))
-				continue
-			case module == rel && len(dirs) > 1:
-				report(unmapped(pkey, "a whole module among several: pb's patterns are module-relative and name every module"))
-				continue
-			case module == rel:
-				report(mapped(pkey, "every file of the module"))
-				restricted = false
-				continue
-			}
-			modRel := rel
-			if module != "." {
-				modRel = strings.TrimPrefix(rel, module+"/")
-			}
-			exists, isDir := stat(rel)
-			if !exists {
-				report(unmapped(pkey, "no such path"))
-				continue
-			}
-			var other string
-			for _, d := range dirs {
-				if d != module {
-					if ex, _ := stat(path.Join(d, modRel)); ex {
-						other = path.Join(d, modRel)
-					}
-				}
-			}
-			if other != "" {
-				report(unmapped(pkey, "the module-relative path "+modRel+" lies in "+other+" too: a pattern would name both"))
-				continue
-			}
-			pattern := glob.Quote(modRel)
-			if isDir {
-				pattern += "/**"
-			}
-			if !seen[pattern] {
-				seen[pattern] = true
-				patterns = append(patterns, pattern)
-			}
-			report(mapped(pkey, "files: "+pattern))
-		}
-		for j, p := range in.ExcludePaths {
-			report(unmapped(fmt.Sprintf("%s.exclude_paths[%d] %s", key, j, p), "pb's patterns name what to generate for, excluding nothing"))
-		}
-		reportKeys(report, key, in.Unmodeled)
-	}
-	if len(patterns) == 0 {
-		restricted = false
-	}
-	return patterns, restricted, nil
-}
-
-// bsrSplit splits a BSR name as buf spells it, `remote/owner/name`
-// with a `:ref` after or none: the ref follows the last colon after
-// the last slash, so a remote naming a port is no ref.
-func bsrSplit(s string) (name, ref string) {
-	slash := strings.LastIndexByte(s, '/')
-	if colon := strings.LastIndexByte(s, ':'); colon > slash {
-		return s[:colon], s[colon+1:]
-	}
-	return s, ""
-}
-
-// unusedReplacements refuses replacements naming what the
-// configuration never declares, every such flag named in one error:
-// a stale flag is the likelier fault, and a lookup it took part in
-// would name it as if it counted.
-func unusedReplacements[V any](flag string, repl map[string]V, declared map[string]bool, why string) error {
-	var unused []string
-	for _, name := range sortedKeys(repl) {
-		if !declared[name] {
-			unused = append(unused, name)
-		}
-	}
-	if len(unused) > 0 {
-		return fmt.Errorf("--%s %s: %s", flag, strings.Join(unused, ", --"+flag+" "), why)
-	}
-	return nil
-}
-
-// pluginRef is a BSR plugin's reference: the replacement's, or the
-// catalog's repository at the version — the one named as spelled, the
-// highest tag the registry lists where none is named, listed once
-// per repository through listed — with the fact either way; "" with
-// an unmapped fact where neither holds or the listing gives no
-// version.
-func pluginRef(ctx context.Context, key, name, version string, repl Replacements, tags TagLister, listed map[string]listing) (string, Fact) {
-	if ref, ok := repl.Plugins[name]; ok {
-		return ref, mapped(key, "ref: "+ref+" (--plugin)")
-	}
-	if !inCatalog(name) {
-		return "", unmapped(key, "not in the plugin catalog: pass --plugin "+name+"=<reference>")
-	}
-	repo := CatalogRepository(name)
-	if version != "" {
-		// buf accepts a version no tag can spell (a build suffix's
-		// `+`): such an entry is unmapped, never a file pb refuses.
-		if err := genfile.CheckReference(repo + ":" + version); err != nil {
-			return "", unmapped(key, "no tag spells the version: "+err.Error()+": pass --plugin "+name+"=<reference>")
-		}
-		return repo + ":" + version, mapped(key, "ref: "+repo+":"+version+" (the catalog)")
-	}
-	l, ok := listed[repo]
-	if !ok {
-		l = listTags(ctx, tags, repo)
-		listed[repo] = l
-	}
-	switch {
-	case l.err != nil:
-		return "", unmapped(key, "listing the catalog's tags failed: "+l.err.Error()+": name a version or pass --plugin "+name+"=<reference>")
-	case l.highest == "":
-		return "", unmapped(key, "the catalog publishes no version of it yet: pass --plugin "+name+"=<reference>")
-	}
-	return repo + ":" + l.highest, mapped(key, "ref: "+repo+":"+l.highest+" (the catalog; no version named, the highest tag published)")
-}
-
-// listing is what one listing of a repository's tags gave: the
-// highest version tag, or why none.
-type listing struct {
+type tagListingResult struct {
 	highest string
 	err     error
 }
 
-// listTags lists a repository's version tags once (REQ-migrate-gen), no
-// lister being no registry access.
-func listTags(ctx context.Context, tags TagLister, repo string) listing {
-	if tags == nil {
-		return listing{err: errors.New("no registry access")}
+func resolveOCIPluginRef(ctx context.Context, key, bsrName, version string, repl Replacements, tags TagLister, cache map[string]tagListingResult) (string, Fact) {
+	if ref, ok := repl.Plugins[bsrName]; ok {
+		return ref, mapped(key, "ref: "+ref+" (--plugin)")
 	}
-	all, err := tags(ctx, repo)
+	if !inPluginCatalog(bsrName) {
+		return "", unmapped(key, "not in the plugin catalog: pass --plugin "+bsrName+"=<registry>/<repo>:<tag>")
+	}
+	repo := CatalogRepository(bsrName)
+	if version != "" {
+		ref := repo + ":" + version
+		if err := config.ValidateOCIPluginRef(ref); err != nil {
+			return "", unmapped(key, "invalid OCI tag for version "+version+" ("+err.Error()+"): pass --plugin "+bsrName+"=<registry>/<repo>:<tag>")
+		}
+		return ref, mapped(key, "ref: "+ref+" (catalog)")
+	}
+	res, seen := cache[repo]
+	if !seen {
+		if tags == nil {
+			res = tagListingResult{err: errors.New("no OCI registry tag lister configured")}
+		} else {
+			all, err := tags(ctx, repo)
+			if err != nil {
+				res = tagListingResult{err: err}
+			} else {
+				res = tagListingResult{highest: highestVersionTag(all)}
+			}
+		}
+		cache[repo] = res
+	}
+	switch {
+	case res.err != nil:
+		return "", unmapped(key, "listing tags for "+repo+" failed ("+oneLine(res.err.Error())+"): specify a version or pass --plugin "+bsrName+"=<registry>/<repo>:<tag>")
+	case res.highest == "":
+		return "", unmapped(key, "no published v* tag found in "+repo+": pass --plugin "+bsrName+"=<registry>/<repo>:<tag>")
+	default:
+		ref := repo + ":" + res.highest
+		return ref, mapped(key, "ref: "+ref+" (catalog highest tag)")
+	}
+}
+
+// resolveGeneration translates `buf.gen.yaml` (into default `generate`) and `buf.gen.<name>.yaml`
+// templates (into `generate.jobs.<name>`), mapping remote/local plugins, `inputs`, `clean`, and
+// `v1`/`v1beta1`/`v2` `managed` mode (`REQ-mig-generation`).
+func resolveGeneration(
+	ctx context.Context,
+	gen *BufGen,
+	templates []Template,
+	repl Replacements,
+	l *Layout,
+	tags TagLister,
+	stat StatFunc,
+) ([]Fact, error) {
+	if gen == nil && len(templates) == 0 {
+		if err := unusedReplacements("plugin", repl.Plugins, nil, "no "+BufGenFileName+" or buf.gen.*.yaml exists"); err != nil {
+			return nil, err
+		}
+		return nil, nil
+	}
+
+	type genUnit struct {
+		fileName string
+		jobName  string // "" for default `buf.gen.yaml`, `<name>` for `buf.gen.<name>.yaml`
+		gen      *BufGen
+	}
+	var units []genUnit
+	if gen != nil {
+		units = append(units, genUnit{fileName: BufGenFileName, gen: gen})
+	}
+	for _, t := range templates {
+		jn, _ := GenTemplateJobName(t.Name)
+		units = append(units, genUnit{fileName: t.Name, jobName: jn, gen: t.Gen})
+	}
+
+	namedBSRPlugins := make(map[string]bool)
+	for _, u := range units {
+		for _, p := range u.gen.Plugins {
+			if p.Remote != "" {
+				name, _ := bsrSplit(p.Remote)
+				namedBSRPlugins[name] = true
+			}
+		}
+	}
+	if err := unusedReplacements("plugin", repl.Plugins, namedBSRPlugins, "no generation file names such a plugin"); err != nil {
+		return nil, err
+	}
+	for _, name := range sortedKeys(repl.Plugins) {
+		if err := config.ValidateOCIPluginRef(repl.Plugins[name]); err != nil {
+			return nil, fmt.Errorf("--plugin %s=%s: %v", name, repl.Plugins[name], err)
+		}
+	}
+
+	var facts []Fact
+	tagCache := make(map[string]tagListingResult)
+	gc := &config.GenerateConfig{}
+	sawAnyLocal := false
+
+	for _, u := range units {
+		if u.jobName != "" && !isValidJobName(u.jobName) {
+			facts = append(facts, unmapped(u.fileName, fmt.Sprintf("template name %q is not a valid generate.jobs.<name> identifier ([A-Za-z0-9_-]+)", u.jobName)))
+			continue
+		}
+
+		job, usedLocal, unitFacts, ok, err := translateGenJob(ctx, u.fileName, u.jobName, u.gen, repl, l, tags, tagCache, stat)
+		if err != nil {
+			return nil, err
+		}
+		facts = append(facts, unitFacts...)
+		if usedLocal {
+			sawAnyLocal = true
+		}
+		if !ok {
+			continue
+		}
+		if u.jobName == "" {
+			gc.GenerateJob = job
+		} else {
+			if gc.Jobs == nil {
+				gc.Jobs = make(map[string]config.GenerateJob)
+			}
+			gc.Jobs[u.jobName] = job
+		}
+	}
+
+	if len(gc.Plugins) == 0 && len(gc.Jobs) == 0 {
+		return facts, nil
+	}
+
+	l.AttachGenerate(gc, sawAnyLocal)
+	if sawAnyLocal {
+		targetFile := config.ManifestFileName
+		if l.IsMultiModule() {
+			targetFile = config.WorkFileName
+		}
+		facts = append(facts, mapped("local plugin execution", targetFile+" trust.allow_local: true"))
+	}
+	return facts, nil
+}
+
+func translateGenJob(
+	ctx context.Context,
+	fileName string,
+	jobName string,
+	g *BufGen,
+	repl Replacements,
+	l *Layout,
+	tags TagLister,
+	tagCache map[string]tagListingResult,
+	stat StatFunc,
+) (config.GenerateJob, bool, []Fact, bool, error) {
+	var facts []Fact
+	report := func(f Fact) { facts = append(facts, f) }
+
+	targetPrefix := "generate"
+	if jobName != "" {
+		targetPrefix = "generate.jobs." + jobName
+		report(mapped(fileName, targetPrefix))
+	}
+
+	var inputFacts []Fact
+	inputs, hasExplicitInputs, inputsAllUnmapped, err := translateGenInputs(fileName, targetPrefix, g, l, stat, func(f Fact) {
+		inputFacts = append(inputFacts, f)
+	})
 	if err != nil {
-		return listing{err: err}
+		return config.GenerateJob{}, false, nil, false, err
 	}
-	return listing{highest: highestVersionTag(all)}
-}
 
-// scopePath is a managed path as buf matches it — a file's path
-// relative to its module, equal to it or under it — cleaned, "." for
-// the root; a path buf refuses, escaping or absolute, is refused too.
-func scopePath(spelled string) (string, error) {
-	return rootpath.Clean(spelled, "the module")
-}
-
-// scopeGlob is the generation file's glob over a path: the path and
-// everything under it, `**` for the root.
-func scopeGlob(p string) string {
-	if p == "." {
-		return "**"
+	// In multi-module workspaces, `./pb.yaml` is a consumer manifest without `module:`, so `inputs`
+	// must explicitly list the workspace modules when `buf.gen.yaml` omitted `inputs` (`REQ-codegen-inputs`).
+	if !hasExplicitInputs && !inputsAllUnmapped && l.IsMultiModule() {
+		for _, modPath := range l.OrderedModulePaths {
+			inputs = append(inputs, config.InputSpec{Module: modPath})
+		}
 	}
-	return glob.Quote(p) + "/**"
+
+	var plugins []config.PluginSpec
+	usedLocal := false
+	for i, p := range g.Plugins {
+		key := fmt.Sprintf("%s plugins[%d]", fileName, i)
+		var spec config.PluginSpec
+		kept := true
+
+		switch {
+		case p.Remote != "":
+			bsrName, ver := bsrSplit(p.Remote)
+			ref, fact := resolveOCIPluginRef(ctx, key+".remote "+p.Remote, bsrName, ver, repl, tags, tagCache)
+			report(fact)
+			spec.Ref = ref
+			kept = ref != ""
+
+		case len(p.Local) > 0:
+			if strings.TrimSpace(p.Local[0]) == "" {
+				report(unmapped(key+".local", "empty local command"))
+				kept = false
+				break
+			}
+			spec.Local = slices.Clone(p.Local)
+			usedLocal = true
+			report(mapped(key+".local "+strings.Join(p.Local, " "), targetPrefix+".plugins.local: "+strings.Join(p.Local, " ")))
+
+		case p.ProtocBuiltin != "":
+			report(unmapped(key+".protoc_builtin "+p.ProtocBuiltin, "pb executes standalone plugins without external protoc builtins; use an OCI plugin from ghcr.io/greatliontech/pb-plugins/protocolbuffers/"+p.ProtocBuiltin))
+			kept = false
+
+		default:
+			kept = false
+		}
+
+		if kept {
+			outRel := path.Join(l.Rel, p.Out)
+			if path.IsAbs(p.Out) || outRel == ".." || strings.HasPrefix(outRel, "../") {
+				report(unmapped(key+".out "+p.Out, "output path "+p.Out+" escapes the resolution root"))
+				kept = false
+			} else if cleanOut, vErr := config.ValidateCleanRelDir(outRel); vErr != nil {
+				report(unmapped(key+".out "+p.Out, "invalid output directory: "+vErr.Error()))
+				kept = false
+			} else {
+				spec.Out = cleanOut
+				report(mapped(key+".out "+p.Out, targetPrefix+".plugins.out: "+cleanOut))
+			}
+		}
+
+		if kept && p.Opt != "" {
+			spec.Opt = p.Opt
+			report(mapped(key+".opt "+p.Opt, targetPrefix+".plugins.opt: "+p.Opt))
+		}
+		if kept && p.IncludeImports {
+			spec.IncludeImports = true
+			report(mapped(key+".include_imports true", targetPrefix+".plugins.include_imports: true"))
+		}
+		if kept && p.IncludeWKT {
+			spec.IncludeWKT = true
+			report(mapped(key+".include_wkt true", targetPrefix+".plugins.include_wkt: true"))
+		}
+		if kept {
+			plugins = append(plugins, spec)
+		}
+
+		for _, uKey := range p.Unmodeled {
+			leaf := uKey
+			if dot := strings.LastIndexByte(leaf, '.'); dot >= 0 {
+				leaf = leaf[dot+1:]
+			}
+			reason, known := pluginUnmodeledReasons[leaf]
+			if !known {
+				reason = "unmodeled Buf plugin key"
+			}
+			report(unmapped(key+"."+leaf, reason))
+		}
+	}
+
+	facts = append(facts, inputFacts...)
+
+	if len(plugins) == 0 {
+		if g.Clean {
+			report(mapped(fileName+" clean true", "nothing: no plugins mapped in "+fileName))
+		}
+		if g.Managed != nil {
+			if !g.Managed.Enabled {
+				_, fs := translateManagedOverrides(fileName, targetPrefix, g.Managed, l)
+				facts = append(facts, fs...)
+			} else {
+				report(unmapped(fileName+" managed", "no plugins mapped in "+fileName))
+			}
+		}
+		report(unmapped(fileName+" plugins", "no plugin mapped in "+fileName))
+		return config.GenerateJob{}, false, facts, false, nil
+	}
+
+	if inputsAllUnmapped {
+		if g.Clean {
+			report(mapped(fileName+" clean true", "nothing: no inputs mapped in "+fileName))
+		}
+		if g.Managed != nil {
+			if !g.Managed.Enabled {
+				_, fs := translateManagedOverrides(fileName, targetPrefix, g.Managed, l)
+				facts = append(facts, fs...)
+			} else {
+				report(unmapped(fileName+" managed", "no inputs mapped in "+fileName))
+			}
+		}
+		return config.GenerateJob{}, false, facts, false, nil
+	}
+
+	if g.Clean {
+		report(mapped(fileName+" clean true", targetPrefix+".clean: true"))
+	}
+	overrides, mgFacts := translateManagedOverrides(fileName, targetPrefix, g.Managed, l)
+	facts = append(facts, mgFacts...)
+
+	job := config.GenerateJob{
+		Inputs:    inputs,
+		Clean:     g.Clean,
+		Plugins:   plugins,
+		Overrides: overrides,
+	}
+	return job, usedLocal, facts, true, nil
 }
 
-// scope is where a managed rule applies: the one module it names,
-// "" for every module, and a path within the module, "." for the
-// whole of it (generation.md REQ-gen-schema's module and files).
-type scope struct{ module, path string }
+func translateGenInputs(
+	fileName string,
+	targetPrefix string,
+	g *BufGen,
+	l *Layout,
+	stat StatFunc,
+	report func(Fact),
+) (inputs []config.InputSpec, hasExplicit bool, allUnmapped bool, err error) {
+	if len(g.Inputs) == 0 {
+		return nil, false, false, nil
+	}
 
-// contains reports whether s holds every file of t: a module holds
-// its own, "" every module; managed paths nest or lie apart.
-func (s scope) contains(t scope) bool {
-	return (s.module == "" || s.module == t.module) && (s.path == t.path || rootpath.Contains(s.path, t.path))
+	var out []config.InputSpec
+	rooted := func(p string) string { return path.Join(l.Rel, p) }
+
+	addModuleFiles := func(modPath string, fileGlobs []string) {
+		for i := range out {
+			if out[i].Module == modPath && out[i].Path == "" && out[i].DescriptorSet == "" {
+				if len(fileGlobs) == 0 || len(out[i].Files) == 0 {
+					out[i].Files = nil
+					return
+				}
+				for _, fg := range fileGlobs {
+					if !slices.Contains(out[i].Files, fg) {
+						out[i].Files = append(out[i].Files, fg)
+					}
+				}
+				return
+			}
+		}
+		out = append(out, config.InputSpec{Module: modPath, Files: slices.Clone(fileGlobs)})
+	}
+
+	for i, in := range g.Inputs {
+		key := fmt.Sprintf("%s inputs[%d]", fileName, i)
+		switch in.Kind {
+		case "directory":
+			base, err := cleanRelUnder(in.Value, "the configuration's directory")
+			if err != nil {
+				report(unmapped(key+".directory "+in.Value, "lies outside the resolution root"))
+				continue
+			}
+			paths := in.Paths
+			pkeys := make([]string, len(paths))
+			for j, p := range paths {
+				pkeys[j] = fmt.Sprintf("%s.paths[%d] %s", key, j, p)
+			}
+			if len(paths) == 0 {
+				if base == "." {
+					for _, mp := range l.OrderedModulePaths {
+						addModuleFiles(mp, nil)
+					}
+					report(mapped(key+".directory "+in.Value, targetPrefix+" default project inputs"))
+					for j, ep := range in.ExcludePaths {
+						report(unmapped(fmt.Sprintf("%s.exclude_paths[%d] %s", key, j, ep), "pb inputs use positive file globs without exclude_paths"))
+					}
+					reportUnmodeledInputKeys(report, key, in.Unmodeled)
+					continue
+				}
+				paths = []string{base}
+				pkeys = []string{key + ".directory " + in.Value}
+			}
+
+			for j, p := range paths {
+				pkey := pkeys[j]
+				relCfg, cErr := cleanRelUnder(p, "the configuration's directory")
+				if cErr != nil {
+					return nil, false, false, fmt.Errorf("%w: %s: %v", ErrInvalidBuf, pkey, cErr)
+				}
+				if base != "." && relCfg != base && !pathContains(base, relCfg) {
+					return nil, false, false, fmt.Errorf("%w: %s lies outside input directory %s", ErrInvalidBuf, pkey, base)
+				}
+				relRoot := rooted(relCfg)
+				ownerDir, ownerMod, modRel, matchedMod := l.findOwningModule(relRoot)
+				if !matchedMod {
+					// Check whether `relRoot` is a parent directory containing one or more declared modules.
+					var containedMods []string
+					for idx, modDir := range l.OrderedModuleDirs {
+						if modDir == relRoot || pathContains(relRoot, modDir) {
+							containedMods = append(containedMods, l.OrderedModulePaths[idx])
+						}
+					}
+					if len(containedMods) > 0 {
+						for _, cm := range containedMods {
+							addModuleFiles(cm, nil)
+						}
+						report(mapped(pkey, targetPrefix+".inputs: modules "+strings.Join(containedMods, ", ")))
+						continue
+					}
+					// Otherwise check if `relRoot` is an ad-hoc local directory inside the project root.
+					if exists, isDir := stat(relRoot); exists && isDir {
+						if cleanDir, vErr := config.ValidateCleanRelDir(relRoot); vErr == nil {
+							out = append(out, config.InputSpec{Path: cleanDir})
+							report(mapped(pkey, targetPrefix+".inputs: path "+cleanDir))
+							continue
+						}
+					}
+					report(unmapped(pkey, "matches no declared module or local directory"))
+					continue
+				}
+				if ownerDir == relRoot {
+					addModuleFiles(ownerMod, nil)
+					if !l.IsMultiModule() {
+						report(mapped(pkey, targetPrefix+" whole module "+ownerMod))
+					} else {
+						report(mapped(pkey, targetPrefix+".inputs: module "+ownerMod))
+					}
+					continue
+				}
+				exists, isDir := stat(relRoot)
+				if !exists {
+					report(unmapped(pkey, "path does not exist"))
+					continue
+				}
+				pattern := glob.Quote(modRel)
+				if isDir {
+					pattern += "/**"
+				}
+				addModuleFiles(ownerMod, []string{pattern})
+				report(mapped(pkey, fmt.Sprintf("%s.inputs: module %s files [%s]", targetPrefix, ownerMod, pattern)))
+			}
+
+		case "module":
+			bsrName, _ := bsrSplit(in.Value)
+			srcKey := key + ".module " + in.Value
+			modPath, ok := l.resolveBSRModulePath(bsrName)
+			switch {
+			case bsrName == WellKnownTypes:
+				report(unmapped(srcKey, "embedded well-known types cannot be selected as a standalone module input; use include_wkt: true on the plugin"))
+			case !ok:
+				if !l.UnresolvedGenSources[srcKey] {
+					if l.UnresolvedDeps[bsrName] {
+						report(unmapped(srcKey, "dependency "+bsrName+" failed module resolution"))
+					} else {
+						report(unmapped(srcKey, "not in the dependency table: pass --dep "+bsrName+"=<module-path>[@<version>]"))
+					}
+				}
+			case len(in.Paths) == 0:
+				addModuleFiles(modPath, nil)
+				report(mapped(srcKey, targetPrefix+".inputs: module "+modPath))
+			default:
+				var globs []string
+				for j, p := range in.Paths {
+					pkey := fmt.Sprintf("%s.paths[%d] %s", key, j, p)
+					c, cErr := cleanRelUnder(p, "the module")
+					if cErr != nil {
+						return nil, false, false, fmt.Errorf("%w: %s: %v", ErrInvalidBuf, pkey, cErr)
+					}
+					pat := bufSubpathGlob(c)
+					globs = append(globs, pat)
+					report(mapped(pkey, fmt.Sprintf("%s.inputs: module %s files [%s]", targetPrefix, modPath, pat)))
+				}
+				addModuleFiles(modPath, globs)
+			}
+
+		case "proto_file":
+			relCfg, cErr := cleanRelUnder(in.Value, "the configuration's directory")
+			if cErr != nil {
+				report(unmapped(key+".proto_file "+in.Value, "lies outside the resolution root"))
+			} else {
+				relRoot := rooted(relCfg)
+				_, ownerMod, modRel, matchedMod := l.findOwningModule(relRoot)
+				if exists, isDir := stat(relRoot); !exists || isDir {
+					report(unmapped(key+".proto_file "+in.Value, "file does not exist"))
+				} else if matchedMod {
+					pat := glob.Quote(modRel)
+					addModuleFiles(ownerMod, []string{pat})
+					report(mapped(key+".proto_file "+in.Value, fmt.Sprintf("%s.inputs: module %s files [%s]", targetPrefix, ownerMod, pat)))
+				} else {
+					dirPart := path.Dir(relRoot)
+					basePart := path.Base(relRoot)
+					out = append(out, config.InputSpec{Path: dirPart, Files: []string{glob.Quote(basePart)}})
+					report(mapped(key+".proto_file "+in.Value, fmt.Sprintf("%s.inputs: path %s files [%s]", targetPrefix, dirPart, glob.Quote(basePart))))
+				}
+			}
+
+		case "binary_image":
+			relCfg, cErr := cleanRelUnder(in.Value, "the configuration's directory")
+			if cErr != nil {
+				report(unmapped(key+".binary_image "+in.Value, "lies outside the resolution root"))
+			} else {
+				relRoot := rooted(relCfg)
+				if err := config.ValidateCleanSubpath(relRoot); err != nil {
+					report(unmapped(key+".binary_image "+in.Value, err.Error()))
+				} else {
+					var globs []string
+					for j, p := range in.Paths {
+						c, pErr := cleanRelUnder(p, "the descriptor set")
+						if pErr != nil {
+							return nil, false, false, fmt.Errorf("%w: %s.paths[%d]: %v", ErrInvalidBuf, key, j, pErr)
+						}
+						if c != "." {
+							globs = append(globs, bufSubpathGlob(c))
+						}
+					}
+					out = append(out, config.InputSpec{DescriptorSet: relRoot, Files: globs})
+					report(mapped(key+".binary_image "+in.Value, targetPrefix+".inputs: descriptor_set "+relRoot))
+				}
+			}
+
+		default:
+			report(unmapped(key+"."+in.Kind+" "+in.Value, "unsupported Buf input kind "+in.Kind))
+		}
+
+		for j, ep := range in.ExcludePaths {
+			report(unmapped(fmt.Sprintf("%s.exclude_paths[%d] %s", key, j, ep), "pb inputs use positive file globs without exclude_paths"))
+		}
+		reportUnmodeledInputKeys(report, key, in.Unmodeled)
+	}
+
+	if !l.IsMultiModule() && len(out) == 1 &&
+		out[0].Module == l.Modules["."].Module &&
+		out[0].Path == "" && out[0].DescriptorSet == "" && len(out[0].Files) == 0 {
+		return nil, false, false, nil
+	}
+	if len(out) == 0 {
+		return nil, false, true, nil
+	}
+	return out, true, false, nil
 }
 
-// meet is the files both scopes cover — the narrower path where they
-// nest, under the module either names — and false where they lie
-// apart.
-func (s scope) meet(t scope) (scope, bool) {
+func reportUnmodeledInputKeys(report func(Fact), key string, keys []string) {
+	for _, uKey := range keys {
+		leaf := uKey
+		if dot := strings.LastIndexByte(leaf, '.'); dot >= 0 {
+			leaf = leaf[dot+1:]
+		}
+		report(unmapped(key+"."+leaf, "unmodeled Buf input key"))
+	}
+}
+
+// --- Managed Mode -> `config.OverrideSpec` (`REQ-mig-generation`, `REQ-codegen-overrides`) ---
+
+func derivedAxisOf(bufOpt string) (baseOpt string, isPrefix bool, ok bool) {
+	switch bufOpt {
+	case "go_package_prefix":
+		return "go_package", true, true
+	case "csharp_namespace_prefix":
+		return "csharp_namespace", true, true
+	case "java_package_prefix":
+		return "java_package", true, true
+	case "java_package_suffix":
+		return "java_package", false, true
+	case "php_metadata_namespace_suffix":
+		return "php_metadata_namespace", false, true
+	case "ruby_package_suffix":
+		return "ruby_package", false, true
+	default:
+		return "", false, false
+	}
+}
+
+func scopePathGlob(p string) string {
+	return bufSubpathGlob(p)
+}
+
+type overrideScope struct {
+	module string
+	path   string
+}
+
+func (s overrideScope) contains(t overrideScope) bool {
+	return (s.module == "" || s.module == t.module) && (s.path == t.path || pathContains(s.path, t.path))
+}
+
+func (s overrideScope) meet(t overrideScope) (overrideScope, bool) {
 	m := s.module
 	if m == "" {
 		m = t.module
 	} else if t.module != "" && t.module != m {
-		return scope{}, false
+		return overrideScope{}, false
 	}
 	switch {
-	case s.path == t.path || rootpath.Contains(s.path, t.path):
-		return scope{m, t.path}, true
-	case rootpath.Contains(t.path, s.path):
-		return scope{m, s.path}, true
+	case s.path == t.path || pathContains(s.path, t.path):
+		return overrideScope{m, t.path}, true
+	case pathContains(t.path, s.path):
+		return overrideScope{m, s.path}, true
+	default:
+		return overrideScope{}, false
 	}
-	return scope{}, false
 }
 
-// override is an override of option over the scope, its value or
-// axes unset.
-func (s scope) override(option string) genfile.Override {
-	return genfile.Override{Files: scopeGlob(s.path), Module: s.module, Option: option}
+func (s overrideScope) toSpec(option string) config.OverrideSpec {
+	return config.OverrideSpec{
+		Files:  scopePathGlob(s.path),
+		Module: s.module,
+		Option: option,
+	}
 }
 
-// managedOverride is one override the managed mode gave, with the
-// scope it covers and the buf key that wrote it.
-type managedOverride struct {
-	o     genfile.Override
-	scope scope
-	key   string
-}
-
-// managedRule is one rule buf's managed mode reads, in buf's order:
-// buf's default for an option, a form's or an override's value, a
-// prefix or suffix rule, or a derivation from the file alone, over a
-// scope, with the buf key that wrote it.
-type managedRule struct {
-	key    string
-	sc     scope
-	option string // the option; for a prefix or suffix rule, the axis name buf spells (`<option>_prefix`)
-	value  string
-	kind   ruleKind
-	note   string // what the fact says beyond the override
-}
-
-type ruleKind int
+type managedRuleKind int
 
 const (
-	ruleValue  ruleKind = iota // a value for the option
-	ruleDerive                 // a prefix or suffix, option naming the axis
-	ruleBare                   // a derivation from the file alone, buf's computed default
+	mgRuleValue managedRuleKind = iota
+	mgRuleDeriveAxis
+	mgRuleBareDerived
 )
 
-// label names the rule in another fact: its key and the option it
-// sets, a default's key naming nine rules.
-func (r managedRule) label() string { return r.key + " for " + r.baseOption() }
+type managedRule struct {
+	key    string
+	sc     overrideScope
+	option string
+	value  string
+	kind   managedRuleKind
+	note   string
+}
 
-// baseOption is the option a rule sets, an axis name's base.
 func (r managedRule) baseOption() string {
-	if r.kind == ruleDerive {
-		o, _, _ := derivation(r.option)
-		return o
+	if r.kind == mgRuleDeriveAxis {
+		b, _, _ := derivedAxisOf(r.option)
+		return b
 	}
 	return r.option
 }
 
-// managedDefaults are buf's defaults under managed mode
-// (REQ-migrate-gen): each option's rule, in buf's order, over every
-// file.
-var managedDefaults = []managedRule{
-	{option: "cc_enable_arenas", value: "true", kind: ruleValue},
-	{option: "csharp_namespace", kind: ruleBare},
-	{option: "java_multiple_files", value: "true", kind: ruleValue},
-	{option: "java_outer_classname", kind: ruleBare},
-	{option: "java_package_prefix", value: "com", kind: ruleDerive},
-	{option: "objc_class_prefix", kind: ruleBare},
-	{option: "php_metadata_namespace", kind: ruleBare},
-	{option: "php_namespace", kind: ruleBare},
-	{option: "ruby_package", kind: ruleBare},
+func (r managedRule) label() string {
+	return r.key + " for " + r.baseOption()
 }
 
-// managedDisable is a disable buf judges before any rule
-// (REQ-migrate-gen): the option it names — an option, its prefix or
-// suffix axis, or every option — and the module it scopes to, every
-// module where "".
-type managedDisable struct {
+var bufManagedDefaults = []managedRule{
+	{option: "cc_enable_arenas", value: "true", kind: mgRuleValue},
+	{option: "csharp_namespace", kind: mgRuleBareDerived},
+	{option: "java_multiple_files", value: "true", kind: mgRuleValue},
+	{option: "java_outer_classname", kind: mgRuleBareDerived},
+	{option: "java_package_prefix", value: "com", kind: mgRuleDeriveAxis},
+	{option: "objc_class_prefix", kind: mgRuleBareDerived},
+	{option: "php_metadata_namespace", kind: mgRuleBareDerived},
+	{option: "php_namespace", kind: mgRuleBareDerived},
+	{option: "ruby_package", kind: mgRuleBareDerived},
+}
+
+type managedDisableRule struct {
 	key    string
-	option string // "" for every option
-	module string // "" for every module
+	option string // "" for all options
+	module string // "" for all modules
+	path   string // "." for whole module, else clean module-relative path
 }
 
-// drops reports whether the disable removes the rule from what a file
-// of its module sees: every rule, the option's rules whole, or the
-// rules of the one axis.
-func (d managedDisable) drops(r managedRule) bool {
-	switch {
-	case d.option == "":
+func (d managedDisableRule) drops(r managedRule) bool {
+	if d.option == "" {
 		return true
-	case r.kind == ruleDerive && r.option == d.option:
-		return true // the axis named
 	}
-	// An axis name equals no rule's option; an option name drops its
-	// values, derivations and default alike.
+	if r.kind == mgRuleDeriveAxis && r.option == d.option {
+		return true
+	}
 	return r.baseOption() == d.option
 }
 
-// managedOverrides maps buf's managed mode to overrides
-// (REQ-migrate-gen) exactly as buf reads it per file: the rules —
-// buf's defaults first, then each declarative entry, over every file
-// or the files its path names, scoped to the module a rule names —
-// are run once for every module under the disables naming none, and
-// once more for each module a disable names, under that module's
-// disables too, that module's overrides of the options affected
-// scoped to it and every module's overrides of those options
-// excepting it. A disable naming a path or a field option, and a rule
-// naming a module no path stands for, are unmapped facts. A BSR
-// module name is resolved through the layout's names and dependency
-// paths.
-func managedOverrides(file string, m *bufconfig.Managed, l *Layout) ([]genfile.Override, []Fact) {
+type emittedOverride struct {
+	spec  config.OverrideSpec
+	scope overrideScope
+	key   string
+}
+
+func isDerivedSpec(s config.OverrideSpec) bool {
+	return !s.Preserve && (!s.HasValue || s.Prefix != "" || s.Suffix != "")
+}
+
+func translateManagedOverrides(fileName, targetPrefix string, m *BufManaged, l *Layout) ([]config.OverrideSpec, []Fact) {
 	if m == nil {
 		return nil, nil
 	}
-	where := file + " managed"
+	where := fileName + " managed"
 	if !m.Enabled {
-		return nil, []Fact{mapped(where+".enabled false", "nothing: managed mode is disabled, its entries read for nothing")}
+		return nil, []Fact{mapped(where+".enabled false", "nothing: managed mode is disabled")}
 	}
 	var facts []Fact
 	report := func(f Fact) { facts = append(facts, f) }
-	modulePath := func(name string) (string, bool) {
-		if p, ok := l.Names[name]; ok {
+
+	resolveOverrideMod := func(key, bsrName string) (string, bool) {
+		if p, ok := l.resolveBSRModulePath(bsrName); ok {
 			return p, true
 		}
-		p, ok := l.DepPaths[name]
-		return p, ok
-	}
-	// A rule naming a module scopes to the module's path, resolved
-	// through the layout; a name no module bears is unmapped.
-	resolve := func(key, name string) (string, bool) {
-		p, ok := modulePath(name)
-		if !ok {
-			report(unmapped(key, "names the module "+name+", which the configuration declares nowhere: no module path stands for it"))
+		if bsrName == WellKnownTypes {
+			report(mapped(key, "nothing: embedded well-known types"))
+			return "", false
 		}
-		return p, ok
+		if _, inTable := Dependencies[bsrName]; inTable {
+			report(mapped(key, "nothing: module "+bsrName+" is absent from the build"))
+			return "", false
+		}
+		report(unmapped(key, "references undeclared BSR module "+bsrName))
+		return "", false
 	}
-	// The rules, in buf's order: the defaults, then v1's forms (its
-	// defaults; buf reads its booleans, then the forms, then the
-	// per-file map, whatever the document's order — forms and
-	// booleans name no option in common, so the forms go first here
-	// and the overrides, booleans then the map in buf's order, after;
-	// a form's except disables the form's option whole for the module,
-	// as buf reads it, and its override per module is a rule scoped to
-	// the module), then v2's overrides.
+
+	resolveDisableMod := func(key, bsrName string) (string, bool) {
+		if p, ok := l.resolveBSRModulePath(bsrName); ok {
+			return p, true
+		}
+		if bsrName == WellKnownTypes || isV1PluginRef(bsrName) {
+			report(mapped(key, "nothing: module "+bsrName+" is absent from the build"))
+			return "", false
+		}
+		report(unmapped(key, "references undeclared BSR module "+bsrName))
+		return "", false
+	}
+
 	var rules []managedRule
-	for _, d := range managedDefaults {
-		d.key, d.sc, d.note = where+".enabled true", scope{"", "."}, " (buf's default)"
+	for _, d := range bufManagedDefaults {
+		d.key = where + ".enabled true"
+		d.sc = overrideScope{"", "."}
+		d.note = " (Buf managed default)"
 		rules = append(rules, d)
 	}
-	var disables []managedDisable
+
+	var disables []managedDisableRule
 	for _, form := range m.Forms {
 		key := where + "." + form.Option
-		_, _, derived := derivation(form.Option)
-		kind := ruleValue
-		if derived {
-			kind = ruleDerive
+		_, _, isAxis := derivedAxisOf(form.Option)
+		rk := mgRuleValue
+		if isAxis {
+			rk = mgRuleDeriveAxis
 		}
 		if form.Default != "" {
-			rules = append(rules, managedRule{key: key + ".default " + form.Default, sc: scope{"", "."}, option: form.Option, value: form.Default, kind: kind})
+			rules = append(rules, managedRule{
+				key:    key + ".default " + form.Default,
+				sc:     overrideScope{"", "."},
+				option: form.Option,
+				value:  form.Default,
+				kind:   rk,
+			})
 		}
-		option := form.Option
-		if o, _, isAxis := derivation(form.Option); isAxis {
-			option = o
+		baseOpt := form.Option
+		if b, _, ok := derivedAxisOf(form.Option); ok {
+			baseOpt = b
 		}
-		for _, e := range form.Except {
-			if p, ok := resolve(key+".except "+e, e); ok {
-				disables = append(disables, managedDisable{key + ".except " + e, option, p})
+		for _, exc := range form.Except {
+			if p, ok := resolveDisableMod(key+".except "+exc, exc); ok {
+				disables = append(disables, managedDisableRule{
+					key:    key + ".except " + exc,
+					option: baseOpt,
+					module: p,
+					path:   ".",
+				})
 			}
 		}
-		for _, mod := range sortedKeys(form.Override) {
-			k := key + ".override " + mod + "=" + form.Override[mod]
-			if p, ok := resolve(k, mod); ok {
-				rules = append(rules, managedRule{key: k, sc: scope{p, "."}, option: form.Option, value: form.Override[mod], kind: kind})
+		for _, modName := range sortedKeys(form.Override) {
+			k := key + ".override " + modName + "=" + form.Override[modName]
+			if p, ok := resolveOverrideMod(k, modName); ok {
+				rules = append(rules, managedRule{
+					key:    k,
+					sc:     overrideScope{p, "."},
+					option: form.Option,
+					value:  form.Override[modName],
+					kind:   rk,
+				})
 			}
 		}
 	}
+
 	for i, o := range m.Overrides {
 		key := fmt.Sprintf("%s.override[%d]", where, i)
 		if o.FieldOption != "" {
-			report(unmapped(key+" field_option="+o.FieldOption, "a field option: pb's overrides are file options"))
+			report(unmapped(key+" field_option="+o.FieldOption, "field-level managed overrides have no file-option equivalent"))
 			continue
 		}
-		spelled, sc := "", scope{"", "."}
+		spelled := ""
+		sc := overrideScope{"", "."}
 		if o.Module != "" {
 			spelled = " module=" + o.Module
-			p, ok := resolve(key+" file_option="+o.FileOption+spelled, o.Module)
+			p, ok := resolveOverrideMod(key+" file_option="+o.FileOption+spelled, o.Module)
 			if !ok {
 				continue
 			}
 			sc.module = p
 		}
 		if o.Path != "" {
-			p, err := scopePath(o.Path)
-			if err != nil {
-				report(unmapped(key+" file_option="+o.FileOption+spelled+" path="+o.Path, "no path buf matches: "+err.Error()))
+			cleanP, pErr := cleanRelUnder(o.Path, "the module")
+			if pErr != nil {
+				report(unmapped(key+" file_option="+o.FileOption+spelled+" path="+o.Path, pErr.Error()))
 				continue
 			}
-			sc.path, spelled = p, spelled+" path="+o.Path
+			sc.path = cleanP
+			spelled += " path=" + o.Path
 		}
-		if _, _, isDerivation := derivation(o.FileOption); isDerivation {
-			rules = append(rules, managedRule{key: key + " file_option=" + o.FileOption + " value=" + o.Value + spelled, sc: sc, option: o.FileOption, value: o.Value, kind: ruleDerive})
+		if _, _, isAxis := derivedAxisOf(o.FileOption); isAxis {
+			rules = append(rules, managedRule{
+				key:    key + " file_option=" + o.FileOption + " value=" + o.Value + spelled,
+				sc:     sc,
+				option: o.FileOption,
+				value:  o.Value,
+				kind:   mgRuleDeriveAxis,
+			})
 			continue
 		}
-		rules = append(rules, managedRule{key: key + " file_option=" + o.FileOption + spelled, sc: sc, option: o.FileOption, value: o.Value, kind: ruleValue})
+		rules = append(rules, managedRule{
+			key:    key + " file_option=" + o.FileOption + spelled,
+			sc:     sc,
+			option: o.FileOption,
+			value:  o.Value,
+			kind:   mgRuleValue,
+		})
 	}
+
+	var pathDisables []managedDisableRule
 	for _, d := range m.Disables {
-		key := file + " " + d.Spelled
-		switch {
-		case d.FieldOption != "" || d.Field != "":
-			report(unmapped(key, "a field option: pb's overrides are file options"))
-			continue
-		case d.Path != "":
-			report(unmapped(key, "disables over a path: pb's overrides name what they set, excluding no path"))
+		key := fileName + " " + d.Spelled
+		if d.FieldOption != "" || d.Field != "" {
+			report(unmapped(key, "field-level managed disables have no file-option equivalent"))
 			continue
 		}
-		md := managedDisable{key: key, option: d.FileOption}
+		cleanP := "."
+		if d.Path != "" {
+			var pErr error
+			cleanP, pErr = cleanRelUnder(d.Path, "the module")
+			if pErr != nil {
+				report(unmapped(key, pErr.Error()))
+				continue
+			}
+		}
+		modPath := ""
 		if d.Module != "" {
-			p, ok := resolve(key, d.Module)
+			var ok bool
+			modPath, ok = resolveDisableMod(key, d.Module)
 			if !ok {
 				continue
 			}
-			md.module = p
 		}
-		disables = append(disables, md)
+		md := managedDisableRule{
+			key:    key,
+			option: d.FileOption,
+			module: modPath,
+			path:   cleanP,
+		}
+		if cleanP != "." {
+			pathDisables = append(pathDisables, md)
+		} else {
+			disables = append(disables, md)
+		}
 	}
-	// The classes: every module under the disables naming none, and
-	// each module a disable names under its own too.
-	var generic []managedDisable
-	byModule := map[string][]managedDisable{}
+
+	var genericDisables []managedDisableRule
+	byModule := make(map[string][]managedDisableRule)
 	for _, d := range disables {
 		if d.module == "" {
-			generic = append(generic, d)
+			genericDisables = append(genericDisables, d)
 		} else {
 			byModule[d.module] = append(byModule[d.module], d)
 		}
 	}
-	admitted := func(r managedRule, ds []managedDisable) bool {
+
+	admitted := func(r managedRule, ds []managedDisableRule) bool {
 		for _, d := range ds {
 			if d.drops(r) {
 				return false
@@ -907,7 +1043,7 @@ func managedOverrides(file string, m *bufconfig.Managed, l *Layout) ([]genfile.O
 		}
 		return true
 	}
-	// Each disable's fact names the rules it drops.
+
 	for _, d := range disables {
 		var dropped []string
 		for _, r := range rules {
@@ -921,127 +1057,177 @@ func managedOverrides(file string, m *bufconfig.Managed, l *Layout) ([]genfile.O
 		}
 		switch {
 		case len(dropped) == 0:
-			report(mapped(d.key, "nothing: no rule sets "+what+" there"))
+			report(mapped(d.key, "nothing: no rule sets "+what))
 		case d.module == "":
-			report(mapped(d.key, "nothing sets "+what+" beyond the rules left: "+strings.Join(dropped, ", ")+" dropped for every file"))
+			report(mapped(d.key, "dropped "+strings.Join(dropped, ", ")+" across all modules"))
 		default:
-			report(mapped(d.key, "the module "+d.module+" sees "+what+" without "+strings.Join(dropped, ", ")+": its overrides of the option recomputed, every module's excepting it"))
+			report(mapped(d.key, "module "+d.module+" exempted from "+strings.Join(dropped, ", ")))
 		}
 	}
+
 	var genericRules []managedRule
 	for _, r := range rules {
-		if admitted(r, generic) {
+		if admitted(r, genericDisables) {
 			genericRules = append(genericRules, r)
 		}
 	}
-	out, fs := runManagedRules(genericRules, "")
+
+	out, fs := evalManagedRuleSequence(targetPrefix, genericRules, "")
 	facts = append(facts, fs...)
-	for _, mod := range sortedKeys(byModule) {
-		ds := byModule[mod]
-		// The options the module's disables touch: every option, or
-		// the base of each named.
-		all := false
-		affected := map[string]bool{}
+
+	for _, modPath := range sortedKeys(byModule) {
+		ds := byModule[modPath]
+		allOpts := false
+		affected := make(map[string]bool)
 		for _, d := range ds {
 			if d.option == "" {
-				all = true
+				allOpts = true
 				continue
 			}
-			o, _, isAxis := derivation(d.option)
+			base, _, isAxis := derivedAxisOf(d.option)
 			if !isAxis {
-				o = d.option
+				base = d.option
 			}
-			affected[o] = true
+			affected[base] = true
 		}
 		var own []managedRule
 		for _, r := range genericRules {
-			if !admitted(r, ds) || r.sc.module != "" && r.sc.module != mod || !all && !affected[r.baseOption()] {
+			if !admitted(r, ds) || (r.sc.module != "" && r.sc.module != modPath) || (!allOpts && !affected[r.baseOption()]) {
 				continue
 			}
-			r.sc.module = mod
+			r.sc.module = modPath
 			own = append(own, r)
 		}
-		modOut, fs := runManagedRules(own, mod)
-		facts = append(facts, fs...)
-		// Every module's overrides of the affected options leave the
-		// module out; one scoped to it is the module's own, replaced.
-		var kept []managedOverride
-		for _, o := range out {
-			if !all && !affected[o.o.Option] {
-				kept = append(kept, o)
+		modOut, mfs := evalManagedRuleSequence(targetPrefix, own, modPath)
+		facts = append(facts, mfs...)
+
+		var kept []emittedOverride
+		for _, eo := range out {
+			if !allOpts && !affected[eo.spec.Option] {
+				kept = append(kept, eo)
 				continue
 			}
 			switch {
-			case o.o.Module == mod:
+			case eo.spec.Module == modPath:
 				continue
-			case o.o.Module == "":
-				o.o.Except = append(append([]string(nil), o.o.Except...), mod)
+			case eo.spec.Module == "":
+				eo.spec.Except = append(slices.Clone(eo.spec.Except), modPath)
 			}
-			kept = append(kept, o)
+			kept = append(kept, eo)
 		}
 		out = append(kept, modOut...)
 	}
-	overrides := make([]genfile.Override, len(out))
-	for i, m := range out {
-		overrides[i] = m.o
+
+	// Apply path-scoped `disable` entries using `preserve: true` (restoring `.proto` authored options)
+	// or recomputed remaining axis overrides (`REQ-mig-generation`, `REQ-codegen-overrides`).
+	for _, pd := range pathDisables {
+		pdScope := overrideScope{module: pd.module, path: pd.path}
+		var targetBaseOpts []string
+		if pd.option == "" {
+			seenOpt := make(map[string]bool)
+			for _, eo := range out {
+				if _, ok := eo.scope.meet(pdScope); ok && !seenOpt[eo.spec.Option] {
+					seenOpt[eo.spec.Option] = true
+					targetBaseOpts = append(targetBaseOpts, eo.spec.Option)
+				}
+			}
+			slices.Sort(targetBaseOpts)
+		} else {
+			base := pd.option
+			if b, _, isAxis := derivedAxisOf(pd.option); isAxis {
+				base = b
+			}
+			targetBaseOpts = []string{base}
+		}
+
+		if len(targetBaseOpts) == 0 {
+			report(mapped(pd.key, "nothing: no active override touches "+scopePathGlob(pd.path)))
+			continue
+		}
+
+		for _, baseOpt := range targetBaseOpts {
+			// Collect active rules for `(pd.module, pd.path)` that survive `genericDisables`, `byModule[pd.module]`, AND `pd`.
+			var surviving []managedRule
+			for _, r := range genericRules {
+				if r.baseOption() != baseOpt {
+					continue
+				}
+				if pd.module != "" && !admitted(r, byModule[pd.module]) {
+					continue
+				}
+				if pd.drops(r) {
+					continue
+				}
+				inter, ok := r.sc.meet(pdScope)
+				if !ok {
+					continue
+				}
+				rCopy := r
+				rCopy.sc = inter
+				surviving = append(surviving, rCopy)
+			}
+
+			// First restore `.proto` authored value on `pdScope`, then apply any surviving axis/value rule on `pdScope`.
+			pres := pdScope.toSpec(baseOpt)
+			pres.Preserve = true
+			out = append(out, emittedOverride{spec: pres, scope: pdScope, key: pd.key})
+			if len(surviving) == 0 {
+				report(mapped(pd.key, fmt.Sprintf("%s.overrides: files %s option %s preserve: true", targetPrefix, pres.Files, baseOpt)))
+			} else {
+				remOut, _ := evalManagedRuleSequence(targetPrefix, surviving, pd.module)
+				out = append(out, remOut...)
+				report(mapped(pd.key, fmt.Sprintf("%s.overrides: files %s option %s preserve: true + surviving rules", targetPrefix, pres.Files, baseOpt)))
+			}
+		}
 	}
-	return overrides, facts
+
+	specs := make([]config.OverrideSpec, len(out))
+	for i, eo := range out {
+		specs[i] = eo.spec
+	}
+	return specs, facts
 }
 
-// runManagedRules emits the overrides a sequence of rules gives, as
-// buf reads the rules per file (REQ-migrate-gen): a value rule an
-// override over its scope; a derivation from the file alone the
-// same; a prefix or suffix rule the state the files had with its
-// axis — one over its scope with the axis alone where no earlier
-// override of the option covers the scope whole, then one over the
-// meet with each earlier override of the option, in their order,
-// carrying that override's other axis — an override a later one of
-// the option covers whole dropped; a rule with an empty value, which
-// clears what earlier rules set, unmapped. For a module's own run,
-// each fact says so.
-func runManagedRules(rules []managedRule, forModule string) ([]managedOverride, []Fact) {
-	var out []managedOverride
+func evalManagedRuleSequence(targetPrefix string, rules []managedRule, forModule string) ([]emittedOverride, []Fact) {
+	var out []emittedOverride
 	var facts []Fact
 	report := func(f Fact) {
 		if forModule != "" {
-			f.Text += " (for the module " + forModule + ", under its disables)"
+			f.Text += " (for module " + forModule + ")"
 		}
 		facts = append(facts, f)
 	}
-	spell := func(o genfile.Override) string {
-		t := "overrides: files " + o.Files
-		if o.Module != "" {
-			t += " module " + o.Module
+	spellSpec := func(s config.OverrideSpec) string {
+		t := targetPrefix + ".overrides: files " + s.Files
+		if s.Module != "" {
+			t += " module " + s.Module
 		}
-		t += " option " + o.Option
-		if !o.Derived() {
-			return t + " value " + o.Value
+		t += " option " + s.Option
+		if !isDerivedSpec(s) {
+			return t + " value " + s.Value
 		}
-		if o.Prefix != "" {
-			t += " prefix " + o.Prefix
+		if s.Prefix != "" {
+			t += " prefix " + s.Prefix
 		}
-		if o.Suffix != "" {
-			t += " suffix " + o.Suffix
+		if s.Suffix != "" {
+			t += " suffix " + s.Suffix
 		}
 		return t
 	}
-	emit := func(key string, o genfile.Override, sc scope, note string) {
-		out = append(out, managedOverride{o, sc, key})
-		report(mapped(key, spell(o)+note))
+	emit := func(key string, s config.OverrideSpec, sc overrideScope, note string) {
+		out = append(out, emittedOverride{spec: s, scope: sc, key: key})
+		report(mapped(key, spellSpec(s)+note))
 	}
-	// settle drops every override of an option a later one covers whole
-	// — the later entry wins all its files — after a rule's overrides
-	// are written, saying which a rule replaced.
 	settle := func(key string) {
 		kept := out[:0]
 		var replaced []string
 		for i, m := range out {
 			covered := false
 			for j := i + 1; j < len(out) && !covered; j++ {
-				covered = out[j].o.Option == m.o.Option && out[j].scope.contains(m.scope)
+				covered = out[j].spec.Option == m.spec.Option && out[j].scope.contains(m.scope)
 			}
 			if covered {
-				replaced = append(replaced, m.key+"'s override of "+m.o.Option+" for files "+m.o.Files)
+				replaced = append(replaced, m.key+" ("+m.spec.Option+" on "+m.spec.Files+")")
 				continue
 			}
 			kept = append(kept, m)
@@ -1051,79 +1237,77 @@ func runManagedRules(rules []managedRule, forModule string) ([]managedOverride, 
 			report(mapped(key, "replacing "+strings.Join(replaced, ", ")))
 		}
 	}
+
 	for _, r := range rules {
 		switch r.kind {
-		case ruleValue:
-			o := r.sc.override(r.option)
-			o.Value = r.value
-			emit(r.key, o, r.sc, r.note)
+		case mgRuleValue:
+			s := r.sc.toSpec(r.option)
+			s.Value = r.value
+			s.HasValue = true
+			emit(r.key, s, r.sc, r.note)
 			settle(r.key)
-		case ruleBare:
-			o := r.sc.override(r.option)
-			o.Bare = true
-			emit(r.key, o, r.sc, r.note)
+
+		case mgRuleBareDerived:
+			s := r.sc.toSpec(r.option)
+			emit(r.key, s, r.sc, r.note)
 			settle(r.key)
-		case ruleDerive:
-			option, isPrefix, _ := derivation(r.option)
-			axis := "suffix"
+
+		case mgRuleDeriveAxis:
+			baseOpt, isPrefix, _ := derivedAxisOf(r.option)
+			axisName := "suffix"
 			if isPrefix {
-				axis = "prefix"
+				axisName = "prefix"
 			}
 			if r.value == "" {
-				report(unmapped(r.key, "an empty "+axis+", clearing what buf's earlier rules set for the files: pb clears no override"))
+				// Empty prefix/suffix clears the axis; if no other axis remains, `preserve: true` restores authored option!
+				s := r.sc.toSpec(baseOpt)
+				s.Preserve = true
+				emit(r.key, s, r.sc, " (empty "+axisName+" -> preserve: true)"+r.note)
+				settle(r.key)
 				continue
 			}
-			set := func(o *genfile.Override) {
+			setAxis := func(s *config.OverrideSpec) {
 				if isPrefix {
-					o.Prefix = r.value
+					s.Prefix = r.value
 				} else {
-					o.Suffix = r.value
+					s.Suffix = r.value
 				}
 			}
-			type emission struct {
-				o     genfile.Override
-				scope scope
+			type pending struct {
+				spec  config.OverrideSpec
+				scope overrideScope
 				note  string
 			}
-			other := map[bool]string{true: "suffix", false: "prefix"}[isPrefix]
-			var adds []emission
+			var adds []pending
 			covered := false
 			for _, m := range out {
-				covered = covered || m.o.Option == option && m.scope.contains(r.sc)
+				covered = covered || (m.spec.Option == baseOpt && m.scope.contains(r.sc))
 			}
 			if !covered {
-				start := r.sc.override(option)
-				set(&start)
-				adds = append(adds, emission{start, r.sc, r.note})
+				start := r.sc.toSpec(baseOpt)
+				setAxis(&start)
+				adds = append(adds, pending{spec: start, scope: r.sc, note: r.note})
 			}
 			for _, m := range out {
-				if m.o.Option != option {
+				if m.spec.Option != baseOpt {
 					continue
 				}
 				inter, ok := r.sc.meet(m.scope)
 				if !ok {
 					continue
 				}
-				o := inter.override(option)
-				note := " (after " + m.key + "'s value, clearing the " + other + ")"
-				if m.o.Derived() {
-					o.Prefix, o.Suffix = m.o.Prefix, m.o.Suffix
-					note = " (after " + m.key + ", which set no " + other + ")"
-					if isPrefix && o.Suffix != "" || !isPrefix && o.Prefix != "" {
-						note = " (with " + m.key + "'s " + other + ")"
-					}
+				s := inter.toSpec(baseOpt)
+				if isDerivedSpec(m.spec) {
+					s.Prefix, s.Suffix = m.spec.Prefix, m.spec.Suffix
 				}
-				set(&o)
-				// The last state over a scope is the files' state: an
-				// earlier emission over the same scope is superseded
-				// before it is written or reported.
+				setAxis(&s)
 				if n := len(adds); n > 0 && adds[n-1].scope == inter {
 					adds = adds[:n-1]
 				}
-				adds = append(adds, emission{o, inter, note + r.note})
+				adds = append(adds, pending{spec: s, scope: inter, note: r.note})
 			}
-			for _, e := range adds {
-				emit(r.key, e.o, e.scope, e.note)
+			for _, a := range adds {
+				emit(r.key, a.spec, a.scope, a.note)
 			}
 			settle(r.key)
 		}
