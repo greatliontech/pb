@@ -1,8 +1,0 @@
-# proto-file: proto/stipulator/v1/records.proto
-# proto-message: stipulator.v1.Gap
-
-requirement_id: "REQ-schema-registry-isolation"
-reason: "Design obligation scheduled for Chunk 3 (internal/schema & internal/format) in docs/plans/rederivation.md"
-content_hash: "a15a8c74d4710083a67f4faf96930b57efccc4918a8ca4330455ac73e274682b"
-source_hash: "844ace947b4223a051246a7072ea7ae9e019fc0f4eb863d4b794cd1d3936ee5a"
-lands { covered: "REQ-schema-registry-isolation" }

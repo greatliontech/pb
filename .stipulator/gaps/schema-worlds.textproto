@@ -1,8 +1,0 @@
-# proto-file: proto/stipulator/v1/records.proto
-# proto-message: stipulator.v1.Gap
-
-requirement_id: "REQ-schema-worlds"
-reason: "Design obligation scheduled for Chunk 3 (internal/schema & internal/format) in docs/plans/rederivation.md"
-content_hash: "2937bd5025569355f13c1028ca927c84d0d3f240f95ff221bab5799d5e318c05"
-source_hash: "1b35d0b8672402d89591f631c7e2a262e385bc64f1f4ae4ea5253362425969ab"
-lands { covered: "REQ-schema-worlds" }

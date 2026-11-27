@@ -551,7 +551,9 @@ func ValidateParamValue(p ParamValue, where string) error {
 	}
 }
 
-func formatCanonicalFloat(f float64) string {
+// FormatFloat formats a finite float64 into its canonical YAML decimal/scientific
+// literal spelling (`REQ-cfg-canonical-emission`).
+func FormatFloat(f float64) string {
 	s := strconv.FormatFloat(f, 'g', -1, 64)
 	if !strings.ContainsRune(s, '.') {
 		if idx := strings.IndexAny(s, "eE"); idx >= 0 {
@@ -576,7 +578,7 @@ func (w *Writer) Param(key string, p ParamValue) {
 	case ParamUint:
 		w.Literal(key, strconv.FormatUint(p.Uint, 10))
 	case ParamDouble:
-		w.Literal(key, formatCanonicalFloat(p.Double))
+		w.Literal(key, FormatFloat(p.Double))
 	case ParamString:
 		w.Scalar(key, p.Str)
 	case ParamList:
@@ -625,7 +627,7 @@ func (w *Writer) paramItem(p ParamValue) {
 		w.b.WriteString(w.prefix() + strconv.FormatUint(p.Uint, 10) + "\n")
 	case ParamDouble:
 		w.item = true
-		w.b.WriteString(w.prefix() + formatCanonicalFloat(p.Double) + "\n")
+		w.b.WriteString(w.prefix() + FormatFloat(p.Double) + "\n")
 	case ParamString:
 		w.item = true
 		w.b.WriteString(w.prefix() + Spell(p.Str) + "\n")

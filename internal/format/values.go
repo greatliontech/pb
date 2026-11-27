@@ -86,10 +86,9 @@ func (p *printer) fieldReference(n *ast.FieldReferenceNode) {
 	}
 }
 
-// compactOptions writes `[name = value]` for one option without a
-// compound string value and no comment after `[` or before the
-// name, else one option per line between `[` and `]`
-// (REQ-format-normalization).
+// compactOptions writes `[name = value]` for one option with no
+// comment after `[` or before the name, else one option per line
+// between `[` and `]` (REQ-fmt-normalization).
 func (p *printer) compactOptions(n *ast.CompactOptionsNode) {
 	p.inCompactOptions = true
 	defer func() { p.inCompactOptions = false }()

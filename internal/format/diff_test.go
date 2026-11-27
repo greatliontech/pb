@@ -15,7 +15,7 @@ import (
 // The unified diff is diff -u's: the two labels, hunks of three
 // context lines merged where closer than six equal lines, the ranges
 // one-based with a count but for one line, a missing final newline
-// noted (REQ-format-verb). Held against the host's diff over hand
+// noted (REQ-fmt-verb). Held against the host's diff over hand
 // cases with one shortest script, and, over generated pairs, applied
 // back to the old text to yield the new.
 func TestUnified(t *testing.T) {

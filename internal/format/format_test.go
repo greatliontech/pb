@@ -95,8 +95,8 @@ func pairs(t *testing.T) map[string][2][]byte {
 
 // Every corpus pair formats to its golden byte for byte, every golden
 // to itself, and every pair's two sides compile to one descriptor and
-// carry the same comments (REQ-format-corpus, REQ-format-idempotent,
-// REQ-format-tokens); a pair the corpus excepts is held to pb's pair
+// carry the same comments (REQ-fmt-normalization, REQ-fmt-layout-and-comments,
+// REQ-fmt-verb); a pair the corpus excepts is held to pb's pair
 // over its input instead.
 func TestCorpus(t *testing.T) {
 	ps := pairs(t)
@@ -114,8 +114,11 @@ func TestCorpus(t *testing.T) {
 			continue
 		}
 		if excepted[p] {
-			if _, ok := ps["testdata/pb/"+filepath.Base(p)]; !ok {
+			pbPair, ok := ps["testdata/pb/"+filepath.Base(p)]
+			if !ok {
 				t.Errorf("%s: excepted, but no pb pair over its input", p)
+			} else if !bytes.Equal(pbPair[0], in) {
+				t.Errorf("%s: excepted, but pb pair input differs", p)
 			}
 			delete(excepted, p)
 		} else {
@@ -315,7 +318,7 @@ func firstDifference(got, want []byte) string {
 	return "lengths differ"
 }
 
-// A file that does not parse is refused naming it (REQ-format-verb).
+// A file that does not parse is refused naming it (REQ-fmt-verb).
 func TestParseError(t *testing.T) {
 	_, err := Format("x.proto", []byte("syntax = \"proto3\";\nmessage {"))
 	if err == nil || !errors.Is(err, ErrParse) || !strings.Contains(err.Error(), "x.proto") {
@@ -324,11 +327,11 @@ func TestParseError(t *testing.T) {
 }
 
 // The canonical form is a pure function of the tokens and comments
-// (REQ-format-pure): over every corpus input, the whitespace between
+// (REQ-fmt-verb): over every corpus input, the whitespace between
 // tokens outside comments and strings redrawn at random with the
 // blank-line facts kept, the form is the same; the form of the form
-// is itself (REQ-format-idempotent); and the form compiles to the
-// input's descriptor and carries its comments (REQ-format-tokens).
+// is itself; and the form compiles to the input's descriptor and
+// carries its comments (REQ-fmt-normalization, REQ-fmt-layout-and-comments).
 func TestPureProperty(t *testing.T) {
 	ps := pairs(t)
 	names := make([]string, 0, len(ps))

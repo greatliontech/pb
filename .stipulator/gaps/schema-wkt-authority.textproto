@@ -1,8 +1,0 @@
-# proto-file: proto/stipulator/v1/records.proto
-# proto-message: stipulator.v1.Gap
-
-requirement_id: "REQ-schema-wkt-authority"
-reason: "Design obligation scheduled for Chunk 3 (internal/schema & internal/format) in docs/plans/rederivation.md"
-content_hash: "193993f417f5a760d6dc8b4619f2c7a767c7ffaa78c69a1ec63c1d1f4cf9264a"
-source_hash: "ba760e5337da3cec43addaf37af68676f610f2fc0bb249198971336428eb2057"
-lands { covered: "REQ-schema-wkt-authority" }

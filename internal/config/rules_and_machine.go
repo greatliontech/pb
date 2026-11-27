@@ -609,6 +609,62 @@ func DefaultMachineConfigPath(goos string, getenv func(string) string) (string, 
 	}
 }
 
+// DefaultCacheDir resolves `<UserCacheDir>/pb` across Linux, macOS, and Windows,
+// rejecting relative `$XDG_CACHE_HOME`, `$HOME`, or `%LocalAppData%` paths (`REQ-cfg-machine-settings`).
+func DefaultCacheDir(goos string, getenv func(string) string) (string, error) {
+	switch goos {
+	case "windows":
+		local := getenv("LocalAppData")
+		if local == "" {
+			return "", errors.New("%LocalAppData% is not set; set PBCACHE explicitly")
+		}
+		if !isWindowsAbsPath(local) {
+			return "", fmt.Errorf("%%LocalAppData%% %q must be an absolute path", local)
+		}
+		if runtime.GOOS == "windows" {
+			return filepath.Join(local, "pb"), nil
+		}
+		sep := `\`
+		if !strings.ContainsRune(local, '\\') {
+			sep = "/"
+		}
+		return strings.TrimRight(local, `\/`) + sep + "pb", nil
+	case "darwin":
+		home := getenv("HOME")
+		if home == "" {
+			return "", errors.New("$HOME is not set; set PBCACHE explicitly")
+		}
+		if !strings.HasPrefix(home, "/") {
+			return "", fmt.Errorf("$HOME %q must be an absolute path", home)
+		}
+		if runtime.GOOS == "windows" {
+			return strings.TrimRight(home, "/") + "/Library/Caches/pb", nil
+		}
+		return filepath.Join(home, "Library", "Caches", "pb"), nil
+	default:
+		if xdg := getenv("XDG_CACHE_HOME"); xdg != "" {
+			if !strings.HasPrefix(xdg, "/") && !filepath.IsAbs(xdg) {
+				return "", fmt.Errorf("$XDG_CACHE_HOME %q must be an absolute path", xdg)
+			}
+			if runtime.GOOS == "windows" && strings.HasPrefix(xdg, "/") {
+				return strings.TrimRight(xdg, "/") + "/pb", nil
+			}
+			return filepath.Join(xdg, "pb"), nil
+		}
+		home := getenv("HOME")
+		if home == "" {
+			return "", errors.New("$HOME is not set; set PBCACHE explicitly")
+		}
+		if !strings.HasPrefix(home, "/") && !filepath.IsAbs(home) {
+			return "", fmt.Errorf("$HOME %q must be an absolute path", home)
+		}
+		if runtime.GOOS == "windows" && strings.HasPrefix(home, "/") {
+			return strings.TrimRight(home, "/") + "/.cache/pb", nil
+		}
+		return filepath.Join(home, ".cache", "pb"), nil
+	}
+}
+
 // LoadMachineSettings loads `pb/config.yaml` from the platform user config dir (when present).
 func LoadMachineSettings() (*MachineSettings, error) {
 	return LoadMachineSettingsWithEnv(runtime.GOOS, os.Getenv)

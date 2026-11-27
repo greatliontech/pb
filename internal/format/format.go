@@ -1,6 +1,8 @@
-// Package format writes a protobuf file in its canonical form
-// (format.md): a fixed style, buf's, that is a pure function of the
-// file's tokens and comments. The file is parsed into protocompile's
+// Package format rewrites Protobuf source files (proto2, proto3, and
+// editions) and pb YAML contract files (pb.yaml, pb.work, *.rules.yaml)
+// in their canonical form (docs/specs/formatting.md): a fixed zero-config
+// style that is a pure idempotent function of each file's tokens and
+// comments. Protobuf files are parsed into protocompile's
 // AST, which carries every token and every comment with the whitespace
 // before it, and printed again by a writer that lays each
 // declaration out as the spec says, keeping only the blank-line facts
@@ -32,8 +34,8 @@ import (
 var ErrParse = errors.New("does not parse")
 
 // Format returns the canonical form of a protobuf file's source
-// (REQ-format-pure, REQ-format-idempotent, REQ-format-tokens), name
-// naming the file in a parse error.
+// (REQ-fmt-verb, REQ-fmt-normalization, REQ-fmt-layout-and-comments),
+// name naming the file in a parse error.
 func Format(name string, src []byte) ([]byte, error) {
 	var errs []error
 	handler := reporter.NewHandler(reporter.NewReporter(
@@ -84,7 +86,7 @@ type printer struct {
 	prev ast.Node
 	// Comments placed on a node by the printer, in place of the
 	// source's: those of a dropped token moved to the token standing
-	// for it (REQ-format-comments).
+	// for it (REQ-fmt-layout-and-comments).
 	leading, trailing map[ast.Node][]comment
 	// Compact options are being written, their first token's comments
 	// already placed.
@@ -155,7 +157,7 @@ func comments(cs ast.Comments) []comment {
 // moveSeparator gives an element's value every comment of the
 // separator the canonical form drops after it, the separator's
 // leading and trailing comments after the value's own trailing ones
-// (REQ-format-comments).
+// (REQ-fmt-layout-and-comments).
 func (p *printer) moveSeparator(sep, value ast.Node) {
 	i := p.info(sep)
 	p.appendTrailing(value, append(append([]comment(nil), i.leading...), i.trailing...))
@@ -177,7 +179,7 @@ func (p *printer) appendTrailing(to ast.Node, cs []comment) {
 // relocate moves the comments of every empty declaration — a bare
 // `;`, which the canonical form drops — before the leading comments
 // of the declaration after it, or of the closing delimiter of its
-// body, or of the end of the file (REQ-format-comments).
+// body, or of the end of the file (REQ-fmt-layout-and-comments).
 func (p *printer) relocate() {
 	var walk func(decls []ast.Node, closer ast.Node)
 	walk = func(decls []ast.Node, closer ast.Node) {
@@ -285,7 +287,7 @@ func lastToken(n ast.Node) ast.Node {
 // text writes s, a space before it where one is wanted and admitted:
 // never at the start of a line, after a space, or before a newline,
 // `,` or `;`; in line, never after an opening delimiter or before a
-// closing one either (REQ-format-layout).
+// closing one either (REQ-fmt-layout-and-comments).
 func (p *printer) text(s string) {
 	if p.spaceWanted {
 		p.spaceWanted = false
@@ -429,7 +431,7 @@ func (p *printer) interiorComments(nodes ...ast.Node) bool {
 	return false
 }
 
-// open writes a node that opens a line (REQ-format-comments): its
+// open writes a node that opens a line (REQ-fmt-layout-and-comments): its
 // leading comments on lines of their own above it — a blank line
 // kept where the source had one before a comment, or between the
 // last comment and the node, never before the first node of a body,
@@ -594,7 +596,7 @@ func (p *printer) end(n ast.Node) {
 }
 
 // ownLines writes comments on lines of their own, a blank line kept
-// between two where the source had one (REQ-format-comments).
+// between two where the source had one (REQ-fmt-layout-and-comments).
 func (p *printer) ownLines(cs []comment) { p.ownLinesMaybeCompact(cs, false) }
 
 func (p *printer) ownLinesMaybeCompact(cs []comment, compact bool) {
@@ -615,7 +617,7 @@ func (p *printer) ownLinesMaybeCompact(cs []comment, compact bool) {
 // whitespace before it, or after a `;` or `}`. A `//` comment whose
 // text holds `*/` can be no block comment: it is written as it is,
 // ending its line, the rest of the statement continuing on the next
-// (REQ-format-comments).
+// (REQ-fmt-layout-and-comments).
 func (p *printer) inlineComments(cs []comment) {
 	for k, c := range cs {
 		if k > 0 || c.ws != "" || p.last == ';' || p.last == '}' {
@@ -647,7 +649,7 @@ func (p *printer) inlineComments(cs []comment) {
 // from a dropped token, since the parser attaches one trailing
 // comment to a token — carried to the next line, where it opens on a
 // line of its own at that line's level, as the parser will read it
-// back, the leading comment of what follows (REQ-format-comments).
+// back, the leading comment of what follows (REQ-fmt-layout-and-comments).
 // The comments end the line whatever is being written in line
 // around them.
 func (p *printer) endComments(cs []comment) {
@@ -668,7 +670,7 @@ func (p *printer) endComments(cs []comment) {
 
 // comment writes one comment's text: a `//` comment or a one-line
 // block comment trimmed; a block comment spanning lines re-indented
-// (REQ-format-block-comment): the least-indented interior line's
+// (REQ-fmt-layout-and-comments): the least-indented interior line's
 // indentation dropped from each, every interior line then set three
 // spaces in — or one, keeping a prefix character every interior line
 // shares — and the closing `*/` on its own line set one space in

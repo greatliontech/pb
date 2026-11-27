@@ -6,8 +6,8 @@ import (
 	"strings"
 )
 
-// Unified is the unified diff from old to new as `pb format --diff`
-// prints it (REQ-format-verb): headed `--- path` and `+++ path`, hunks
+// Unified is the unified diff from old to new as `pb fmt --diff`
+// prints it (REQ-fmt-verb): headed `--- path` and `+++ path`, hunks
 // over the lines that differ with three lines of context, a last line
 // without a newline noted after it; empty where the two are equal.
 func Unified(path string, old, new []byte) []byte {

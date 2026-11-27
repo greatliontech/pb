@@ -1,8 +1,0 @@
-# proto-file: proto/stipulator/v1/records.proto
-# proto-message: stipulator.v1.Gap
-
-requirement_id: "REQ-schema-closure-compile"
-reason: "Design obligation scheduled for Chunk 3 (internal/schema & internal/format) in docs/plans/rederivation.md"
-content_hash: "55626b1c257421216c550fe4fbd5169455d72b7fa77a81e6f55c338b6f2e206a"
-source_hash: "12d496492dc40476aaa0c153f772c0c5890b253a2c1c7873cf9213d040a7b6f5"
-lands { covered: "REQ-schema-closure-compile" }

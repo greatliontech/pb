@@ -23,72 +23,10 @@ import (
 	"github.com/greatliontech/provenance"
 )
 
-func isWindowsAbsCachePath(p string) bool {
-	if len(p) >= 3 && ((p[0] >= 'a' && p[0] <= 'z') || (p[0] >= 'A' && p[0] <= 'Z')) && p[1] == ':' && (p[2] == '\\' || p[2] == '/') {
-		return true
-	}
-	if len(p) >= 5 && ((p[0] == '\\' && p[1] == '\\') || (p[0] == '/' && p[1] == '/')) {
-		rest := strings.ReplaceAll(p[2:], "\\", "/")
-		server, share, ok := strings.Cut(rest, "/")
-		return ok && server != "" && share != "" && share[0] != '/'
-	}
-	return false
-}
-
 // DefaultCacheDir resolves `<UserCacheDir>/pb` across Linux, macOS, and Windows,
 // rejecting relative `$XDG_CACHE_HOME`, `$HOME`, or `%LocalAppData%` paths.
 func DefaultCacheDir(goos string, getenv func(string) string) (string, error) {
-	switch goos {
-	case "windows":
-		local := getenv("LocalAppData")
-		if local == "" {
-			return "", errors.New("%LocalAppData% is not set; set PBCACHE explicitly")
-		}
-		if !isWindowsAbsCachePath(local) {
-			return "", fmt.Errorf("%%LocalAppData%% %q must be an absolute path", local)
-		}
-		if runtime.GOOS == "windows" {
-			return filepath.Join(local, "pb"), nil
-		}
-		sep := `\`
-		if !strings.ContainsRune(local, '\\') {
-			sep = "/"
-		}
-		return strings.TrimRight(local, `\/`) + sep + "pb", nil
-	case "darwin":
-		home := getenv("HOME")
-		if home == "" {
-			return "", errors.New("$HOME is not set; set PBCACHE explicitly")
-		}
-		if !strings.HasPrefix(home, "/") {
-			return "", fmt.Errorf("$HOME %q must be an absolute path", home)
-		}
-		if runtime.GOOS == "windows" {
-			return strings.TrimRight(home, "/") + "/Library/Caches/pb", nil
-		}
-		return filepath.Join(home, "Library", "Caches", "pb"), nil
-	default:
-		if xdg := getenv("XDG_CACHE_HOME"); xdg != "" {
-			if !strings.HasPrefix(xdg, "/") && !filepath.IsAbs(xdg) {
-				return "", fmt.Errorf("$XDG_CACHE_HOME %q must be an absolute path", xdg)
-			}
-			if runtime.GOOS == "windows" && strings.HasPrefix(xdg, "/") {
-				return strings.TrimRight(xdg, "/") + "/pb", nil
-			}
-			return filepath.Join(xdg, "pb"), nil
-		}
-		home := getenv("HOME")
-		if home == "" {
-			return "", errors.New("$HOME is not set; set PBCACHE explicitly")
-		}
-		if !strings.HasPrefix(home, "/") && !filepath.IsAbs(home) {
-			return "", fmt.Errorf("$HOME %q must be an absolute path", home)
-		}
-		if runtime.GOOS == "windows" && strings.HasPrefix(home, "/") {
-			return strings.TrimRight(home, "/") + "/.cache/pb", nil
-		}
-		return filepath.Join(home, ".cache", "pb"), nil
-	}
+	return config.DefaultCacheDir(goos, getenv)
 }
 
 // Cache manages content-addressed module artifacts at

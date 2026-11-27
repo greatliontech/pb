@@ -10,6 +10,8 @@ invocations {
     packages: "./internal/config"
     packages: "./internal/mod"
     packages: "./internal/fetch"
+    packages: "./internal/schema"
+    packages: "./internal/format"
     race: false
     plain_witness: true
     args: "-test.timeout=5m"

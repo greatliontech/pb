@@ -1,8 +1,0 @@
-# proto-file: proto/stipulator/v1/records.proto
-# proto-message: stipulator.v1.Gap
-
-requirement_id: "REQ-schema-ls-files"
-reason: "Design obligation scheduled for Chunk 3 (internal/schema & internal/format) in docs/plans/rederivation.md"
-content_hash: "69250c1dd826249f5af81650ff9f14259c722699f93014f95e81633a0ad67b06"
-source_hash: "d7c0f82a0ed5d2b20486f955044df7f72ee60f015e6773811c943c3f192c6c0f"
-lands { covered: "REQ-schema-ls-files" }

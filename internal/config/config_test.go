@@ -174,7 +174,7 @@ func TestCanonicalEmissionProperty(t *testing.T) {
 			Module: "github.com/acme/" + modSeg,
 			Root:   "proto",
 			Deps: map[string]string{
-				"github.com/googleapis/googleapis":   "v1.0.0",
+				"github.com/googleapis/googleapis":  "v1.0.0",
 				"github.com/bufbuild/protovalidate": "v0.9.0",
 			},
 			Lint: &config.LintConfig{

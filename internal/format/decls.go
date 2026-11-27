@@ -13,7 +13,7 @@ import (
 // file's order — a blank line between the header and the first, and
 // before one carrying a leading comment, the others separated as the
 // source separated them — then the comments before the end of the
-// file, and ends the last line (REQ-format-header, REQ-format-layout).
+// file, and ends the last line (REQ-fmt-normalization, REQ-fmt-layout-and-comments).
 func (p *printer) writeFile() {
 	p.header()
 	headed := p.prev != nil
@@ -39,7 +39,7 @@ func (p *printer) writeFile() {
 
 // header writes the edition or syntax statement, the package, the
 // imports sorted and the file options sorted, a blank line between
-// the groups (REQ-format-header).
+// the groups (REQ-fmt-normalization).
 func (p *printer) header() {
 	var pkg *ast.PackageNode
 	var imports []*ast.ImportNode
@@ -96,7 +96,7 @@ func (p *printer) header() {
 		if k == 0 && p.prev != nil && !p.blankLineBefore(imp) {
 			p.line("")
 		}
-		if k > 0 && imp.Name.AsString() == imports[k-1].Name.AsString() && !p.importHasComment(imp) {
+		if k > 0 && imp.Name.AsString() == imports[k-1].Name.AsString() && importRank(imp) == importRank(imports[k-1]) && !p.importHasComment(imp) {
 			continue
 		}
 		p.importDecl(imp, k > 0, first)
@@ -540,7 +540,7 @@ func (p *printer) compoundIdentOpening(n *ast.CompoundIdentNode) {
 }
 
 // decls is a body's declarations as a writer, nil for none; an empty
-// declaration, a bare `;`, is none (REQ-format-normalization).
+// declaration, a bare `;`, is none (REQ-fmt-normalization).
 func decls[T ast.Node](ds []T) func(*printer) {
 	var kept []ast.Node
 	for _, d := range ds {

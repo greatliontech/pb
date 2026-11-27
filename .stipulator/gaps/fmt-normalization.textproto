@@ -1,8 +1,0 @@
-# proto-file: proto/stipulator/v1/records.proto
-# proto-message: stipulator.v1.Gap
-
-requirement_id: "REQ-fmt-normalization"
-reason: "Design obligation scheduled for Chunk 3 (internal/schema & internal/format) in docs/plans/rederivation.md"
-content_hash: "a2798b9d19c04a1cb7249a76b472e539be9f2456095079d6e070ad1ac373c703"
-source_hash: "70d92f250a6320eab36bca9a924859184ed644d10fb3a65e075eecebc409431c"
-lands { covered: "REQ-fmt-normalization" }

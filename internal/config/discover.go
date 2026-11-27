@@ -37,34 +37,90 @@ type ProjectLayout struct {
 	EffectiveTrust *TrustConfig
 }
 
-// Discover walks upward from startDir to locate the governing workspace (`pb.work`)
+// ReadRegularFileFunc reads a regular file at `absPath`, reporting `(nil, false, true, nil)`
+// for symbolic links (`120000`) and `(nil, false, false, nil)` when absent or a directory.
+type ReadRegularFileFunc func(absPath string) (data []byte, exists bool, isSymlink bool, err error)
+
+func osReadRegularFile(absPath string) ([]byte, bool, bool, error) {
+	info, err := os.Lstat(absPath)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, false, false, nil
+	}
+	if err != nil {
+		return nil, false, false, err
+	}
+	if info.Mode()&fs.ModeSymlink != 0 {
+		return nil, false, true, nil
+	}
+	if info.IsDir() {
+		return nil, false, false, nil
+	}
+	if !info.Mode().IsRegular() {
+		return nil, false, false, fmt.Errorf("%s is not a regular file", absPath)
+	}
+	raw, err := os.ReadFile(absPath)
+	if err != nil {
+		return nil, false, false, err
+	}
+	return raw, true, false, nil
+}
+
+// Discover walks upward from startDir on disk to locate the governing workspace (`pb.work`)
 // or standalone manifest (`pb.yaml`) per `REQ-cfg-discovery`.
 func Discover(startDir string) (*ProjectLayout, error) {
+	layout, found, err := DiscoverWithReader(startDir, osReadRegularFile)
+	if err != nil {
+		return nil, err
+	}
+	if !found {
+		absStart, _ := filepath.Abs(startDir)
+		return nil, fmt.Errorf("%w: no %s or %s found in %s or any parent directory", ErrDiscovery, WorkFileName, ManifestFileName, absStart)
+	}
+	return layout, nil
+}
+
+// DiscoverWithReader performs upward project discovery (`REQ-cfg-discovery`) using `readFile`.
+// It returns `(nil, false, nil)` ONLY when neither `pb.work` nor `pb.yaml` exists in `startDir` or any ancestor.
+func DiscoverWithReader(startDir string, readFile ReadRegularFileFunc) (*ProjectLayout, bool, error) {
+	if readFile == nil {
+		readFile = osReadRegularFile
+	}
 	absStart, err := filepath.Abs(startDir)
 	if err != nil {
-		return nil, fmt.Errorf("%w: %v", ErrDiscovery, err)
+		return nil, false, fmt.Errorf("%w: %v", ErrDiscovery, err)
 	}
-	absStart, err = evalExistingPath(absStart)
+	absStart, err = EvalExistingPath(absStart)
 	if err != nil {
-		return nil, fmt.Errorf("%w: %v", ErrDiscovery, err)
+		return nil, false, fmt.Errorf("%w: %v", ErrDiscovery, err)
 	}
 
 	// First scan all ancestors for the nearest `pb.work`.
 	var nearestManifestDir string
 	for dir := absStart; ; {
 		workPath := filepath.Join(dir, WorkFileName)
-		if info, err := os.Stat(workPath); err == nil && !info.IsDir() {
-			return loadWorkspaceLayout(dir, absStart)
-		} else if err != nil && !errors.Is(err, fs.ErrNotExist) {
-			return nil, fmt.Errorf("%w: stat %s: %v", ErrDiscovery, workPath, err)
+		workBytes, workExists, workSym, rErr := readFile(workPath)
+		if rErr != nil {
+			return nil, true, fmt.Errorf("%w: reading %s: %v", ErrDiscovery, workPath, rErr)
+		}
+		if workSym {
+			return nil, true, fmt.Errorf("%w: %s must be a regular file, not a symbolic link", ErrDiscovery, workPath)
+		}
+		if workExists {
+			layout, lErr := loadWorkspaceLayout(dir, absStart, workBytes, readFile)
+			return layout, true, lErr
 		}
 
 		if nearestManifestDir == "" {
 			manifestPath := filepath.Join(dir, ManifestFileName)
-			if info, err := os.Stat(manifestPath); err == nil && !info.IsDir() {
+			_, mExists, mSym, mErr := readFile(manifestPath)
+			if mErr != nil {
+				return nil, true, fmt.Errorf("%w: reading %s: %v", ErrDiscovery, manifestPath, mErr)
+			}
+			if mSym {
+				return nil, true, fmt.Errorf("%w: %s must be a regular file, not a symbolic link", ErrDiscovery, manifestPath)
+			}
+			if mExists {
 				nearestManifestDir = dir
-			} else if err != nil && !errors.Is(err, fs.ErrNotExist) {
-				return nil, fmt.Errorf("%w: stat %s: %v", ErrDiscovery, manifestPath, err)
 			}
 		}
 
@@ -76,15 +132,23 @@ func Discover(startDir string) (*ProjectLayout, error) {
 	}
 
 	if nearestManifestDir == "" {
-		return nil, fmt.Errorf("%w: no %s or %s found in %s or any parent directory", ErrDiscovery, WorkFileName, ManifestFileName, absStart)
+		return nil, false, nil
 	}
-	return loadStandaloneLayout(nearestManifestDir)
+	layout, err := loadStandaloneLayout(nearestManifestDir, readFile)
+	return layout, true, err
 }
 
-func loadStandaloneLayout(rootDir string) (*ProjectLayout, error) {
-	manifestBytes, err := os.ReadFile(filepath.Join(rootDir, ManifestFileName))
+func loadStandaloneLayout(rootDir string, readFile ReadRegularFileFunc) (*ProjectLayout, error) {
+	manifestPath := filepath.Join(rootDir, ManifestFileName)
+	manifestBytes, exists, isSym, err := readFile(manifestPath)
 	if err != nil {
-		return nil, fmt.Errorf("%w: reading %s: %v", ErrDiscovery, filepath.Join(rootDir, ManifestFileName), err)
+		return nil, fmt.Errorf("%w: reading %s: %v", ErrDiscovery, manifestPath, err)
+	}
+	if isSym {
+		return nil, fmt.Errorf("%w: %s must be a regular file, not a symbolic link", ErrDiscovery, manifestPath)
+	}
+	if !exists {
+		return nil, fmt.Errorf("%w: missing readable %s in %s", ErrDiscovery, ManifestFileName, rootDir)
 	}
 	m, err := ParseManifest(manifestBytes)
 	if err != nil {
@@ -104,11 +168,7 @@ func loadStandaloneLayout(rootDir string) (*ProjectLayout, error) {
 	}, nil
 }
 
-func loadWorkspaceLayout(workRoot, startDir string) (*ProjectLayout, error) {
-	workBytes, err := os.ReadFile(filepath.Join(workRoot, WorkFileName))
-	if err != nil {
-		return nil, fmt.Errorf("%w: reading %s: %v", ErrDiscovery, filepath.Join(workRoot, WorkFileName), err)
-	}
+func loadWorkspaceLayout(workRoot, startDir string, workBytes []byte, readFile ReadRegularFileFunc) (*ProjectLayout, error) {
 	wf, err := ParseWork(workBytes)
 	if err != nil {
 		return nil, err
@@ -117,12 +177,15 @@ func loadWorkspaceLayout(workRoot, startDir string) (*ProjectLayout, error) {
 	// REQ-cfg-discovery: a directory holding both pb.work and pb.yaml is valid
 	// only when "." appears in pb.work's use list.
 	rootManifestPath := filepath.Join(workRoot, ManifestFileName)
-	if info, err := os.Stat(rootManifestPath); err == nil && !info.IsDir() {
-		if !slices.Contains(wf.Use, ".") {
-			return nil, fmt.Errorf("%w: %s holds both %s and %s, so '.' must be listed in %s use", ErrDiscovery, workRoot, WorkFileName, ManifestFileName, WorkFileName)
-		}
-	} else if err != nil && !errors.Is(err, fs.ErrNotExist) {
+	_, rootHasManifest, rootManifestSym, err := readFile(rootManifestPath)
+	if err != nil {
 		return nil, fmt.Errorf("%w: stat %s: %v", ErrDiscovery, rootManifestPath, err)
+	}
+	if rootManifestSym {
+		return nil, fmt.Errorf("%w: %s must be a regular file, not a symbolic link", ErrDiscovery, rootManifestPath)
+	}
+	if rootHasManifest && !slices.Contains(wf.Use, ".") {
+		return nil, fmt.Errorf("%w: %s holds both %s and %s, so '.' must be listed in %s use", ErrDiscovery, workRoot, WorkFileName, ManifestFileName, WorkFileName)
 	}
 
 	members := make([]MemberManifest, 0, len(wf.Use))
@@ -131,17 +194,28 @@ func loadWorkspaceLayout(workRoot, startDir string) (*ProjectLayout, error) {
 		if useDir != "." {
 			// Member directories cannot carry their own pb.lock (`REQ-cfg-lock-schema`).
 			memberLock := filepath.Join(memberDir, LockFileName)
-			if info, err := os.Stat(memberLock); err == nil && !info.IsDir() {
+			_, hasLock, lockSym, lErr := readFile(memberLock)
+			if lErr != nil {
+				return nil, fmt.Errorf("%w: stat %s: %v", ErrDiscovery, memberLock, lErr)
+			}
+			if hasLock || lockSym {
 				return nil, fmt.Errorf("%w: workspace member %q must not contain %s (only workspace root %s holds %s)", ErrDiscovery, useDir, LockFileName, workRoot, LockFileName)
 			}
 		}
-		mb, err := os.ReadFile(filepath.Join(memberDir, ManifestFileName))
-		if err != nil {
-			return nil, fmt.Errorf("%w: workspace member %q missing readable %s: %v", ErrDiscovery, useDir, ManifestFileName, err)
+		mPath := filepath.Join(memberDir, ManifestFileName)
+		mb, mExists, mSym, mErr := readFile(mPath)
+		if mErr != nil {
+			return nil, fmt.Errorf("%w: workspace member %q missing readable %s: %v", ErrDiscovery, useDir, ManifestFileName, mErr)
 		}
-		m, err := ParseManifest(mb)
-		if err != nil {
-			return nil, fmt.Errorf("member %s: %w", useDir, err)
+		if mSym {
+			return nil, fmt.Errorf("%w: %s must be a regular file, not a symbolic link", ErrDiscovery, mPath)
+		}
+		if !mExists {
+			return nil, fmt.Errorf("%w: workspace member %q missing readable %s", ErrDiscovery, useDir, ManifestFileName)
+		}
+		m, pErr := ParseManifest(mb)
+		if pErr != nil {
+			return nil, fmt.Errorf("member %s: %w", useDir, pErr)
 		}
 		members = append(members, MemberManifest{UseDir: useDir, Manifest: m})
 	}
@@ -174,11 +248,13 @@ func loadWorkspaceLayout(workRoot, startDir string) (*ProjectLayout, error) {
 		// Reject any unlisted nested `pb.yaml` between startDir and activeDir (`REQ-cfg-discovery`).
 		for cur := startDir; cur != activeDir; cur = filepath.Dir(cur) {
 			manifestPath := filepath.Join(cur, ManifestFileName)
-			if info, err := os.Stat(manifestPath); err == nil && !info.IsDir() {
+			_, hasM, mSym, mErr := readFile(manifestPath)
+			if mErr != nil {
+				return nil, fmt.Errorf("%w: stat %s: %v", ErrDiscovery, manifestPath, mErr)
+			}
+			if hasM || mSym {
 				unlistedRel, _ := filepath.Rel(workRoot, cur)
 				return nil, fmt.Errorf("%w: module directory %q lies beneath %s at %s but is not listed in use", ErrDiscovery, filepath.ToSlash(unlistedRel), WorkFileName, workRoot)
-			} else if err != nil && !errors.Is(err, fs.ErrNotExist) {
-				return nil, fmt.Errorf("%w: stat %s: %v", ErrDiscovery, manifestPath, err)
 			}
 		}
 		if bestLen < 0 {
@@ -204,27 +280,27 @@ func loadWorkspaceLayout(workRoot, startDir string) (*ProjectLayout, error) {
 	}, nil
 }
 
-func evalExistingPath(p string) (string, error) {
-	resolved, err := filepath.EvalSymlinks(p)
-	if err == nil {
-		return resolved, nil
-	}
-	if !errors.Is(err, fs.ErrNotExist) {
-		return p, nil
-	}
-	// Resolve symlinks on the deepest existing ancestor when leaf directories do not exist yet.
-	var suffix []string
-	cur := p
+// EvalExistingPath resolves symlinks along the deepest existing ancestor of `p`,
+// returning a clean path while preserving non-existent trailing path segments.
+func EvalExistingPath(p string) (string, error) {
+	cur := filepath.Clean(p)
+	var tail []string
 	for {
+		resolved, err := filepath.EvalSymlinks(cur)
+		if err == nil {
+			for i := len(tail) - 1; i >= 0; i-- {
+				resolved = filepath.Join(resolved, tail[i])
+			}
+			return filepath.Clean(resolved), nil
+		}
+		if !errors.Is(err, fs.ErrNotExist) {
+			return "", err
+		}
 		parent := filepath.Dir(cur)
 		if parent == cur {
-			return p, nil
+			return filepath.Clean(p), nil
 		}
-		suffix = append(suffix, filepath.Base(cur))
+		tail = append(tail, filepath.Base(cur))
 		cur = parent
-		if anc, err := filepath.EvalSymlinks(cur); err == nil {
-			slices.Reverse(suffix)
-			return filepath.Join(append([]string{anc}, suffix...)...), nil
-		}
 	}
 }

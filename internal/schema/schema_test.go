@@ -1,0 +1,1575 @@
+package schema
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"google.golang.org/protobuf/encoding/protowire"
+	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/reflect/protodesc"
+	"google.golang.org/protobuf/reflect/protoreflect"
+	"google.golang.org/protobuf/reflect/protoregistry"
+	"google.golang.org/protobuf/types/descriptorpb"
+	"google.golang.org/protobuf/types/dynamicpb"
+	"pgregory.net/rapid"
+
+	"github.com/greatliontech/pb/internal/config"
+	"github.com/greatliontech/pb/internal/fetch"
+	"github.com/greatliontech/pb/internal/mod"
+)
+
+func TestMain(m *testing.M) {
+	if os.Getenv("GOCACHE") == "" {
+		if out, err := exec.Command("go", "env", "GOCACHE").Output(); err == nil {
+			if gc := strings.TrimSpace(string(out)); gc != "" {
+				_ = os.Setenv("GOCACHE", gc)
+			}
+		}
+	}
+	os.Exit(m.Run())
+}
+
+// storeExternalModuleInCache builds a canonical module ZIP archive, stores it in `cache`,
+// and returns the corresponding `config.ModulePin` for `pb.lock`.
+func storeExternalModuleInCache(
+	t testing.TB,
+	cache *fetch.Cache,
+	modPath, verStr, root string,
+	deps map[string]string,
+	synthesized bool,
+	extraFiles []mod.ArchiveFile,
+) config.ModulePin {
+	t.Helper()
+	ver, err := mod.ParseVersion(verStr)
+	if err != nil {
+		t.Fatalf("ParseVersion(%q): %v", verStr, err)
+	}
+	var archiveFiles []mod.ArchiveFile
+	var modBytes []byte
+	var modHash string
+	normRoot := root
+	if normRoot == "" {
+		normRoot = "."
+	}
+	if !synthesized {
+		mf := &config.Manifest{
+			Module: modPath,
+			Root:   normRoot,
+			Deps:   deps,
+		}
+		mb, fErr := config.FormatManifest(mf)
+		if fErr != nil {
+			t.Fatalf("FormatManifest: %v", fErr)
+		}
+		modBytes = mb
+		sum := sha256.Sum256(mb)
+		modHash = "sha256:" + hex.EncodeToString(sum[:])
+		archiveFiles = append(archiveFiles, mod.ArchiveFile{
+			Path: config.ManifestFileName,
+			Kind: mod.KindFile,
+			Data: mb,
+		})
+	} else {
+		modBytes = []byte("module: " + modPath + "\n")
+	}
+	archiveFiles = append(archiveFiles, extraFiles...)
+
+	var zipBuf bytes.Buffer
+	digest, err := mod.WriteZip(&zipBuf, archiveFiles, normRoot)
+	if err != nil {
+		t.Fatalf("WriteZip(%s@%s): %v", modPath, verStr, err)
+	}
+	art := &fetch.FetchedArtifact{
+		ModulePath:  modPath,
+		Version:     ver,
+		CommitTime:  time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC),
+		ZipBytes:    zipBuf.Bytes(),
+		Digest:      digest,
+		ModBytes:    modBytes,
+		ModfileHash: modHash,
+		HasModfile:  !synthesized,
+		Root:        normRoot,
+		Deps:        deps,
+		Provenance:  config.ProvenanceRecord{Type: config.ProvNone},
+	}
+	if _, err := cache.Store(art); err != nil {
+		t.Fatalf("cache.Store(%s@%s): %v", modPath, verStr, err)
+	}
+	return config.ModulePin{
+		Path:       modPath,
+		Version:    verStr,
+		Digest:     digest,
+		Modfile:    modHash,
+		Provenance: config.ProvenanceRecord{Type: config.ProvNone},
+	}
+}
+
+func writeLockFile(t testing.TB, lockPath string, pins ...config.ModulePin) {
+	t.Helper()
+	sorted := slices.Clone(pins)
+	slices.SortFunc(sorted, func(a, b config.ModulePin) int {
+		if c := strings.Compare(a.Path, b.Path); c != 0 {
+			return c
+		}
+		return strings.Compare(a.Version, b.Version)
+	})
+	raw, err := config.FormatLock(&config.LockFile{Version: 1, Modules: sorted})
+	if err != nil {
+		t.Fatalf("FormatLock: %v", err)
+	}
+	if err := os.WriteFile(lockPath, raw, 0o644); err != nil {
+		t.Fatalf("writing %s: %v", lockPath, err)
+	}
+}
+
+func TestWorldsAndSnapshotOverlays(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("manifest-free mode uses -I or target directory with zero upward or downward guessing", func(t *testing.T) {
+		base := t.TempDir()
+		// Put a broken .proto in a parent AND in a child subdirectory when -I is omitted;
+		// targeting `sub` directly must NOT walk up into `base` (and does not synthesize pb.yaml).
+		if err := os.WriteFile(filepath.Join(base, "parent_only.proto"), []byte(`syntax = "proto3"; package parent; message ParentMsg {}`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		subDir := filepath.Join(base, "sub")
+		if err := os.MkdirAll(subDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		// `child.proto` tries to import `parent_only.proto`: without `-I base`, manifest-free mode rooted at `subDir`
+		// must NOT guess upward into `base`!
+		if err := os.WriteFile(filepath.Join(subDir, "child.proto"), []byte(`syntax = "proto3"; import "parent_only.proto"; message Child {}`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		wNoI, err := LoadWorld(ctx, WorldOptions{WorkingDir: subDir})
+		if err != nil {
+			t.Fatalf("LoadWorld(no -I): %v", err)
+		}
+		if wNoI.Mode != ModeManifestFree {
+			t.Fatalf("Mode = %v, want ModeManifestFree", wNoI.Mode)
+		}
+		_, err = wNoI.Compile(ctx)
+		var unsat *UnsatisfiedImportError
+		if !errors.As(err, &unsat) || len(unsat.Imports) != 1 || unsat.Imports[0].Import != "parent_only.proto" {
+			t.Fatalf("expected UnsatisfiedImportError for parent_only.proto without upward guessing, got %v", err)
+		}
+
+		// Passing explicit `-I` roots (`-I .` and `-I ..`) resolves `parent_only.proto` cleanly!
+		wWithI, err := LoadWorld(ctx, WorldOptions{
+			WorkingDir:  subDir,
+			IncludeDirs: []string{".", ".."},
+		})
+		if err != nil {
+			t.Fatalf("LoadWorld(-I): %v", err)
+		}
+		res, err := wWithI.Compile(ctx, "child.proto")
+		if err != nil {
+			t.Fatalf("Compile(child.proto with -I): %v", err)
+		}
+		if got := res.Closure(); !slices.Equal(got, []string{"child.proto", "parent_only.proto"}) {
+			t.Fatalf("Closure = %v, want [child.proto parent_only.proto]", got)
+		}
+	})
+
+	t.Run("standalone module (root subdir + deps + replace) and pb.work workspace + immutable snapshot overlays", func(t *testing.T) {
+		tmp := t.TempDir()
+		cache, err := fetch.NewCache(filepath.Join(tmp, "cache"))
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// Store external dep `github.com/acme/types@v1.0.0` with `root: proto` AND an unimported broken file + symlink!
+		typesPin := storeExternalModuleInCache(t, cache, "github.com/acme/types", "v1.0.0", "proto", nil, false, []mod.ArchiveFile{
+			{
+				Path: "proto/acme/types/v1/money.proto",
+				Kind: mod.KindFile,
+				Data: []byte("syntax = \"proto3\";\npackage acme.types.v1;\nmessage Money { int64 units = 1; }\n"),
+			},
+			{
+				Path: "proto/acme/types/v1/unimported_broken.proto",
+				Kind: mod.KindFile,
+				Data: []byte("syntax = \"proto3\"; {{{ BROKEN"),
+			},
+			{
+				Path: "proto/acme/types/v1/link.proto",
+				Kind: mod.KindSymlink,
+				Data: []byte("money.proto"),
+			},
+		})
+		// Store fork replacement `github.com/acme/fork-audit@v1.2.0` replacing `github.com/acme/audit@v1.0.0`.
+		auditForkPin := storeExternalModuleInCache(t, cache, "github.com/acme/fork-audit", "v1.2.0", ".", nil, false, []mod.ArchiveFile{
+			{
+				Path: "acme/audit/v1/event.proto",
+				Kind: mod.KindFile,
+				Data: []byte("syntax = \"proto3\";\npackage acme.audit.v1;\nmessage AuditEvent { string actor = 1; }\n"),
+			},
+		})
+
+		// Create local directory replacement `local-common` with `root: idl`.
+		localCommon := filepath.Join(tmp, "local-common")
+		if err := os.MkdirAll(filepath.Join(localCommon, "idl", "acme", "common", "v1"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(localCommon, "pb.yaml"), []byte("module: github.com/acme/common\nroot: idl\nlint:\n  disallow_comment_ignores: true\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(localCommon, "idl", "acme", "common", "v1", "id.proto"), []byte("syntax = \"proto3\";\npackage acme.common.v1;\nmessage ResourceId { string value = 1; }\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		// Create workspace with two members: `services/orders` (with `root: proto`) and `consumers/sdk` (module-less consumer!).
+		wsRoot := filepath.Join(tmp, "ws")
+		ordersDir := filepath.Join(wsRoot, "services", "orders")
+		sdkDir := filepath.Join(wsRoot, "consumers", "sdk")
+		if err := os.MkdirAll(filepath.Join(ordersDir, "proto", "acme", "orders", "v1"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(sdkDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		if err := os.WriteFile(filepath.Join(wsRoot, "pb.work"), []byte(
+			"use:\n  - consumers/sdk\n  - services/orders\nreplace:\n  github.com/acme/common: ../local-common\n  github.com/acme/audit: github.com/acme/fork-audit@v1.2.0\n",
+		), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(ordersDir, "pb.yaml"), []byte(
+			"module: github.com/acme/orders\nroot: proto\ndeps:\n  github.com/acme/audit: v1.0.0\n  github.com/acme/common: v1.0.0\n  github.com/acme/types: v1.0.0\n",
+		), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		orderProtoPath := filepath.Join(ordersDir, "proto", "acme", "orders", "v1", "order.proto")
+		if err := os.WriteFile(orderProtoPath, []byte(`syntax = "proto3";
+package acme.orders.v1;
+
+import "acme/audit/v1/event.proto";
+import "acme/common/v1/id.proto";
+import "acme/types/v1/money.proto";
+import "google/protobuf/timestamp.proto";
+
+message Order {
+  acme.common.v1.ResourceId id = 1;
+  acme.types.v1.Money total = 2;
+  acme.audit.v1.AuditEvent audit = 3;
+  google.protobuf.Timestamp created_at = 4;
+}
+`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		staleProtoPath := filepath.Join(ordersDir, "proto", "acme", "orders", "v1", "stale_broken.proto")
+		if err := os.WriteFile(staleProtoPath, []byte("syntax = \"proto3\"; BROKEN ON DISK"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(sdkDir, "pb.yaml"), []byte(
+			"deps:\n  github.com/acme/orders: v0.1.0\n",
+		), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		writeLockFile(t, filepath.Join(wsRoot, "pb.lock"), typesPin, auditForkPin)
+
+		// Layer an immutable snapshot overlay:
+		// 1. Delete `stale_broken.proto` (without modifying disk!)
+		// 2. Rename `order.proto` -> `order_v2.proto`
+		// 3. Create unsaved `unsaved_extra.proto` importing `order_v2.proto`
+		ov, err := NewOverlay().WithDeleted(staleProtoPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		renamedOrderPath := filepath.Join(ordersDir, "proto", "acme", "orders", "v1", "order_v2.proto")
+		ov, err = ov.WithRenamed(orderProtoPath, renamedOrderPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		unsavedPath := filepath.Join(ordersDir, "proto", "acme", "orders", "v1", "unsaved_extra.proto")
+		ov, err = ov.WithFile(unsavedPath, []byte(`syntax = "proto3";
+package acme.orders.v1;
+import "acme/orders/v1/order_v2.proto";
+message OrderBatch { repeated Order orders = 1; }
+`))
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		world, err := LoadWorld(ctx, WorldOptions{
+			WorkingDir:  wsRoot,
+			Overlay:     ov,
+			Cache:       cache,
+			Locked:      true,
+			OfflineOnly: true,
+		})
+		if err != nil {
+			t.Fatalf("LoadWorld(workspace + overlay): %v", err)
+		}
+		if world.Mode != ModeWorkspace {
+			t.Fatalf("Mode = %v, want ModeWorkspace", world.Mode)
+		}
+		if len(world.Unpinned) != 0 {
+			t.Fatalf("unexpected Unpinned modules: %v", world.Unpinned)
+		}
+
+		compiled, err := world.Compile(ctx)
+		if err != nil {
+			t.Fatalf("Compile(workspace + overlay): %v", err)
+		}
+		wantClosure := []string{
+			"acme/audit/v1/event.proto",
+			"acme/common/v1/id.proto",
+			"acme/orders/v1/order_v2.proto",
+			"acme/orders/v1/unsaved_extra.proto",
+			"acme/types/v1/money.proto",
+		}
+		if got := compiled.Closure(); !slices.Equal(got, wantClosure) {
+			t.Fatalf("Closure = %v, want %v", got, wantClosure)
+		}
+
+		// Verify disk was completely untouched by the overlay!
+		if _, err := os.Stat(staleProtoPath); err != nil {
+			t.Fatalf("disk stale_broken.proto vanished: %v", err)
+		}
+		if _, err := os.Stat(unsavedPath); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("unsaved_extra.proto should not exist on disk")
+		}
+
+		// Standalone mode check on a standalone root:
+		standaloneDir := filepath.Join(tmp, "standalone")
+		if err := os.MkdirAll(filepath.Join(standaloneDir, "apis", "v1"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(standaloneDir, "pb.yaml"), []byte(
+			"module: github.com/acme/standalone\nroot: apis\ndeps:\n  github.com/acme/types: v1.0.0\n",
+		), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(standaloneDir, "apis", "v1", "invoice.proto"), []byte(
+			"syntax = \"proto3\";\npackage v1;\nimport \"acme/types/v1/money.proto\";\nmessage Invoice { acme.types.v1.Money amount = 1; }\n",
+		), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		writeLockFile(t, filepath.Join(standaloneDir, "pb.lock"), typesPin)
+
+		sw, err := LoadWorld(ctx, WorldOptions{
+			WorkingDir: standaloneDir,
+			Cache:      cache,
+			Locked:     true,
+		})
+		if err != nil {
+			t.Fatalf("LoadWorld(standalone): %v", err)
+		}
+		if sw.Mode != ModeStandalone {
+			t.Fatalf("Mode = %v, want ModeStandalone", sw.Mode)
+		}
+		sres, err := sw.Compile(ctx)
+		if err != nil {
+			t.Fatalf("Compile(standalone): %v", err)
+		}
+		if got := sres.Closure(); !slices.Equal(got, []string{"acme/types/v1/money.proto", "v1/invoice.proto"}) {
+			t.Fatalf("standalone Closure = %v", got)
+		}
+	})
+
+	t.Run("snapshot overlay canonicalizes symlinked ancestor directories consistently", func(t *testing.T) {
+		tmp := t.TempDir()
+		realParent := filepath.Join(tmp, "real-parent")
+		realWS := filepath.Join(realParent, "proj")
+		if err := os.MkdirAll(filepath.Join(realWS, "proto", "v1"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		symParent := filepath.Join(tmp, "sym-parent")
+		if err := os.Symlink(realParent, symParent); err != nil {
+			t.Skipf("symlinks unavailable: %v", err)
+		}
+		symWS := filepath.Join(symParent, "proj")
+
+		if err := os.WriteFile(filepath.Join(realWS, "pb.yaml"), []byte("module: github.com/acme/symproj\nroot: proto\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(realWS, "proto", "v1", "orig.proto"), []byte("syntax = \"proto3\";\npackage v1;\nmessage Orig { string x = 1; }\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(realWS, "proto", "v1", "broken.proto"), []byte("syntax = \"proto3\"; {{{ BROKEN"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		// Mix `symWS` and `realWS` paths in the overlay while setting WorkingDir = symWS.
+		ov, err := NewOverlay().WithDeleted(filepath.Join(symWS, "proto", "v1", "broken.proto"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		ov, err = ov.WithRenamed(
+			filepath.Join(realWS, "proto", "v1", "orig.proto"),
+			filepath.Join(symWS, "proto", "v1", "renamed.proto"),
+		)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ov, err = ov.WithFile(
+			filepath.Join(symWS, "proto", "v1", "unsaved.proto"),
+			[]byte("syntax = \"proto3\";\npackage v1;\nimport \"v1/renamed.proto\";\nmessage Unsaved { Orig o = 1; }\n"),
+		)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		w, err := LoadWorld(ctx, WorldOptions{
+			WorkingDir: symWS,
+			Overlay:    ov,
+		})
+		if err != nil {
+			t.Fatalf("LoadWorld(symlinked ancestor + overlay): %v", err)
+		}
+		res, err := w.Compile(ctx)
+		if err != nil {
+			t.Fatalf("Compile(symlinked ancestor + overlay): %v", err)
+		}
+		if got := res.Closure(); !slices.Equal(got, []string{"v1/renamed.proto", "v1/unsaved.proto"}) {
+			t.Fatalf("Closure = %v, want [v1/renamed.proto v1/unsaved.proto]", got)
+		}
+	})
+
+	t.Run("--locked rejects missing pb.lock even when module has zero external deps", func(t *testing.T) {
+		dir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(dir, "pb.yaml"), []byte("module: github.com/acme/nodeps\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "ping.proto"), []byte("syntax = \"proto3\";\npackage acme.v1;\nmessage Ping {}\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		_, err := LoadWorld(ctx, WorldOptions{
+			WorkingDir: dir,
+			Locked:     true,
+		})
+		if !errors.Is(err, fetch.ErrLockedDrift) {
+			t.Fatalf("expected fetch.ErrLockedDrift when pb.lock is missing under --locked, got %v", err)
+		}
+	})
+
+	t.Run("-I default dot target, overlapping -I roots, host-first target matching, and ListFiles owned-only isolation", func(t *testing.T) {
+		base := t.TempDir()
+		work := filepath.Join(base, "work")
+		vendor := filepath.Join(base, "vendor")
+		if err := os.MkdirAll(work, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(vendor, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(vendor, "dep.proto"), []byte("syntax = \"proto3\";\npackage dep;\nmessage Dep {}\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(vendor, "unimported_broken.proto"), []byte("syntax = \"proto3\"; {{{ BROKEN VENDOR"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(work, "main.proto"), []byte("syntax = \"proto3\";\npackage work;\nimport \"dep.proto\";\nmessage Main { dep.Dep d = 1; }\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		// 1. `-I . -I ../vendor` with empty Targets compiles `.` (`main.proto` + imported `dep.proto`), ignoring `vendor/unimported_broken.proto`.
+		wVendor, err := LoadWorld(ctx, WorldOptions{
+			WorkingDir:  work,
+			IncludeDirs: []string{".", vendor},
+		})
+		if err != nil {
+			t.Fatalf("LoadWorld(-I . -I vendor): %v", err)
+		}
+		resVendor, err := wVendor.Compile(ctx)
+		if err != nil {
+			t.Fatalf("Compile(-I . -I vendor default target): %v", err)
+		}
+		if got := resVendor.Closure(); !slices.Equal(got, []string{"dep.proto", "main.proto"}) {
+			t.Fatalf("Closure = %v, want [dep.proto main.proto]", got)
+		}
+
+		// 2. Overlapping `-I . -I ..` with empty Targets deduplicates physical host files cleanly.
+		overlapChild := filepath.Join(base, "overlap", "sub")
+		if err := os.MkdirAll(overlapChild, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(overlapChild, "leaf.proto"), []byte("syntax = \"proto3\";\npackage leaf;\nmessage Leaf {}\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		wOverlap, err := LoadWorld(ctx, WorldOptions{
+			WorkingDir:  overlapChild,
+			IncludeDirs: []string{".", ".."},
+		})
+		if err != nil {
+			t.Fatalf("LoadWorld(overlapping -I): %v", err)
+		}
+		if _, err := wOverlap.Compile(ctx); err != nil {
+			t.Fatalf("Compile(overlapping -I): %v", err)
+		}
+
+		// 3. `ListFiles` on `r1` with `IncludeDirs: [r1, r2]` having duplicate `shared/dup.proto` lists ONLY `r1`'s owned file.
+		r1 := filepath.Join(base, "r1")
+		r2 := filepath.Join(base, "r2")
+		for _, r := range []string{r1, r2} {
+			if err := os.MkdirAll(filepath.Join(r, "shared"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(r, "shared", "dup.proto"), []byte("syntax = \"proto3\"; message Dup {}\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		gotList, err := ListFiles(ctx, ListFilesOptions{
+			World: WorldOptions{
+				WorkingDir:  r1,
+				IncludeDirs: []string{r1, r2},
+			},
+		}, nil)
+		if err != nil {
+			t.Fatalf("ListFiles(r1 with r2 duplicate): %v", err)
+		}
+		if !slices.Equal(gotList, []string{"shared/dup.proto"}) {
+			t.Fatalf("ListFiles = %v, want [shared/dup.proto]", gotList)
+		}
+
+		// 4. `root: proto` standalone module: targeting `"proto/foo.proto"` selects the local host file (`foo.proto` import path)
+		// rather than an external dependency file whose import path happens to be `"proto/foo.proto"`.
+		cache, err := fetch.NewCache(filepath.Join(base, "cache"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		extPin := storeExternalModuleInCache(t, cache, "github.com/acme/ext", "v1.0.0", ".", nil, false, []mod.ArchiveFile{
+			{
+				Path: "proto/foo.proto",
+				Kind: mod.KindFile,
+				Data: []byte("syntax = \"proto3\";\npackage ext;\nmessage ExtFoo {}\n"),
+			},
+		})
+		modDir := filepath.Join(base, "hostfirst")
+		if err := os.MkdirAll(filepath.Join(modDir, "proto"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(modDir, "pb.yaml"), []byte("module: github.com/acme/hostfirst\nroot: proto\ndeps:\n  github.com/acme/ext: v1.0.0\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		writeLockFile(t, filepath.Join(modDir, "pb.lock"), extPin)
+		if err := os.WriteFile(filepath.Join(modDir, "proto", "foo.proto"), []byte("syntax = \"proto3\";\npackage local;\nmessage LocalFoo {}\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		wHost, err := LoadWorld(ctx, WorldOptions{
+			WorkingDir: modDir,
+			Cache:      cache,
+			Locked:     true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		resHost, err := wHost.Compile(ctx, "proto/foo.proto")
+		if err != nil {
+			t.Fatalf("Compile(proto/foo.proto): %v", err)
+		}
+		if got := resHost.EntryFiles; !slices.Equal(got, []string{"foo.proto"}) {
+			t.Fatalf("EntryFiles = %v, want [foo.proto] (local host file)", got)
+		}
+
+		// 5. Logical import-path target (`v1/sub.proto`) under `root: proto` resolves via Step 3,
+		// non-existent targets (`does_not_exist.proto`, `bogus_dir`) fail closed instead of returning 0 files,
+		// and existing sibling directories outside `root: proto` (`./cmd`) fail closed.
+		if err := os.MkdirAll(filepath.Join(modDir, "proto", "v1"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(modDir, "proto", "v1", "sub.proto"), []byte("syntax = \"proto3\";\npackage local.v1;\nmessage Sub {}\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Join(modDir, "cmd"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		wSub, err := LoadWorld(ctx, WorldOptions{
+			WorkingDir: modDir,
+			Cache:      cache,
+			Locked:     true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		resLogical, err := wSub.Compile(ctx, "v1/sub.proto")
+		if err != nil {
+			t.Fatalf("Compile(logical import path v1/sub.proto under root: proto): %v", err)
+		}
+		if !slices.Equal(resLogical.EntryFiles, []string{"v1/sub.proto"}) {
+			t.Fatalf("EntryFiles = %v, want [v1/sub.proto]", resLogical.EntryFiles)
+		}
+		for _, badTarget := range []string{"does_not_exist.proto", "bogus_dir", "proto/does_not_exist.proto", "proto/bogus_dir", "./cmd"} {
+			if _, err := wSub.Compile(ctx, badTarget); err == nil {
+				t.Fatalf("Compile(%q) unexpectedly succeeded with 0 files instead of failing", badTarget)
+			}
+			if _, err := ListFiles(ctx, ListFilesOptions{
+				World:   WorldOptions{WorkingDir: modDir},
+				Targets: []string{badTarget},
+			}, nil); err == nil {
+				t.Fatalf("ListFiles(%q) unexpectedly succeeded instead of failing", badTarget)
+			}
+		}
+	})
+}
+
+func TestWellKnownAuthorityInvariant(t *testing.T) {
+	ctx := context.Background()
+	wktPaths := WellKnownPaths()
+	if len(wktPaths) != 14 {
+		t.Fatalf("WellKnownPaths length = %d, want 14", len(wktPaths))
+	}
+	if IsWellKnownImport("google/protobuf/go_features.proto") {
+		t.Fatal("google/protobuf/go_features.proto must NOT be in the embedded 14-WKT set")
+	}
+
+	rapid.Check(t, func(rt *rapid.T) {
+		wktPath := rapid.SampledFrom(wktPaths).Draw(rt, "wktPath")
+		shadowInRoot1 := rapid.Bool().Draw(rt, "shadowRoot1")
+		shadowInRoot2 := rapid.Bool().Draw(rt, "shadowRoot2")
+		provideGoFeatures := rapid.Bool().Draw(rt, "provideGoFeatures")
+
+		root1 := filepath.Join(t.TempDir(), "r1")
+		root2 := filepath.Join(t.TempDir(), "r2")
+		if err := os.MkdirAll(root1, 0o755); err != nil {
+			rt.Fatal(err)
+		}
+		if err := os.MkdirAll(root2, 0o755); err != nil {
+			rt.Fatal(err)
+		}
+
+		// Attempt to shadow or corrupt `wktPath` in one or BOTH `-I` roots!
+		corruptedWKT := []byte("THIS IS NOT VALID PROTOBUF {{{ SHADOW ATTEMPT")
+		if shadowInRoot1 {
+			p := filepath.Join(root1, filepath.FromSlash(wktPath))
+			if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+				rt.Fatal(err)
+			}
+			if err := os.WriteFile(p, corruptedWKT, 0o644); err != nil {
+				rt.Fatal(err)
+			}
+		}
+		if shadowInRoot2 {
+			p := filepath.Join(root2, filepath.FromSlash(wktPath))
+			if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+				rt.Fatal(err)
+			}
+			if err := os.WriteFile(p, corruptedWKT, 0o644); err != nil {
+				rt.Fatal(err)
+			}
+		}
+
+		// External language feature file `google/protobuf/go_features.proto` is NOT one of the 14 WKTs,
+		// so it MUST resolve through explicit `-I` roots when provided and fail as unsatisfied when omitted!
+		if provideGoFeatures {
+			gp := filepath.Join(root2, "google", "protobuf", "go_features.proto")
+			if err := os.MkdirAll(filepath.Dir(gp), 0o755); err != nil {
+				rt.Fatal(err)
+			}
+			goFeatSrc := []byte(`syntax = "proto2";
+package pb;
+import "google/protobuf/descriptor.proto";
+message GoFeatures { optional bool legacy_unmarshal_json_enum = 1; }
+extend google.protobuf.FeatureSet { optional GoFeatures go = 1002; }
+`)
+			if err := os.WriteFile(gp, goFeatSrc, 0o644); err != nil {
+				rt.Fatal(err)
+			}
+		}
+
+		entrySrc := "edition = \"2023\";\npackage test.v1;\nimport \"" + wktPath + "\";\nimport \"google/protobuf/go_features.proto\";\nmessage Probe { string x = 1; }\n"
+		if err := os.WriteFile(filepath.Join(root1, "probe.proto"), []byte(entrySrc), 0o644); err != nil {
+			rt.Fatal(err)
+		}
+
+		world, err := LoadWorld(ctx, WorldOptions{
+			WorkingDir:  root1,
+			IncludeDirs: []string{root1, root2},
+		})
+		if err != nil {
+			rt.Fatalf("LoadWorld: %v", err)
+		}
+		res, err := world.Compile(ctx, "probe.proto")
+		if !provideGoFeatures {
+			var unsat *UnsatisfiedImportError
+			if !errors.As(err, &unsat) || len(unsat.Imports) != 1 || unsat.Imports[0].Import != "google/protobuf/go_features.proto" {
+				rt.Fatalf("expected missing go_features.proto error, got %v", err)
+			}
+			return
+		}
+		if err != nil {
+			rt.Fatalf("Compile failed despite embedded WKT authority and provided go_features.proto: %v", err)
+		}
+		// Prove `wktPath` came from embedded WKT bundle (never in non-WKT Closure(), while `go_features.proto` IS in Closure()!).
+		closure := res.Closure()
+		if slices.Contains(closure, wktPath) {
+			rt.Fatalf("embedded WKT %q leaked into non-WKT closure %v", wktPath, closure)
+		}
+		if !slices.Contains(closure, "google/protobuf/go_features.proto") {
+			rt.Fatalf("external feature file missing from closure %v", closure)
+		}
+	})
+}
+
+func TestClosureCompileProto2Proto3EditionsAndDiagnostics(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("compiles proto2, proto3, and editions 2023 preserving SourceCodeInfo and RETENTION_SOURCE while ignoring broken unimported files", func(t *testing.T) {
+		dir := t.TempDir()
+		files := map[string]string{
+			"opts.proto": `syntax = "proto3";
+package acme.v1;
+import "google/protobuf/descriptor.proto";
+
+extend google.protobuf.MessageOptions {
+  string internal_doc = 51001 [retention = RETENTION_SOURCE];
+  string runtime_tag = 51002;
+}
+`,
+			"legacy_p2.proto": `syntax = "proto2";
+package acme.v1;
+
+message LegacyRecord {
+  required string key = 1 [default = "k0"];
+  optional group Details = 2 {
+    optional int32 code = 1;
+  }
+}
+`,
+			"editions_2023.proto": `edition = "2023";
+package acme.v1;
+
+import "legacy_p2.proto";
+import "opts.proto";
+
+// Leading comment preserved in SourceCodeInfo.
+message ModernOrder {
+  option (acme.v1.internal_doc) = "retained in source descriptor";
+  option (acme.v1.runtime_tag) = "v1";
+
+  string id = 1 [features.field_presence = EXPLICIT];
+  LegacyRecord legacy = 2;
+}
+`,
+			"broken_outside_closure.proto": `syntax = "proto3"; {{{ COMPLETELY INVALID UNIMPORTED FILE`,
+		}
+		for name, body := range files {
+			if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		w, err := LoadWorld(ctx, WorldOptions{
+			WorkingDir: dir,
+			Targets:    []string{"editions_2023.proto"},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		res, err := w.Compile(ctx, "editions_2023.proto")
+		if err != nil {
+			t.Fatalf("Compile(editions_2023.proto): %v", err)
+		}
+		fds := res.DescriptorSet(DescriptorSetOptions{})
+		var modernFDP *descriptorpb.FileDescriptorProto
+		for _, f := range fds.File {
+			if f.GetName() == "editions_2023.proto" {
+				modernFDP = f
+				break
+			}
+		}
+		if modernFDP == nil {
+			t.Fatal("editions_2023.proto missing from FileDescriptorSet")
+		}
+		if modernFDP.GetSourceCodeInfo() == nil || len(modernFDP.GetSourceCodeInfo().GetLocation()) == 0 {
+			t.Fatal("SourceCodeInfo was not preserved")
+		}
+		// Verify source-retention custom option `(acme.v1.internal_doc)` (tag 51001) is retained on ModernOrder's MessageOptions!
+		_, typesReg, err := res.IsolatedRegistry()
+		if err != nil {
+			t.Fatal(err)
+		}
+		extType, err := typesReg.FindExtensionByName("acme.v1.internal_doc")
+		if err != nil {
+			t.Fatalf("FindExtensionByName(acme.v1.internal_doc): %v", err)
+		}
+		msgOpts := proto.Clone(modernFDP.MessageType[0].GetOptions()).(*descriptorpb.MessageOptions)
+		rawOpts, err := proto.Marshal(msgOpts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		decodedOpts := &descriptorpb.MessageOptions{}
+		if err := (proto.UnmarshalOptions{Resolver: typesReg}).Unmarshal(rawOpts, decodedOpts); err != nil {
+			t.Fatal(err)
+		}
+		gotDoc := decodedOpts.ProtoReflect().Get(extType.TypeDescriptor()).String()
+		if gotDoc != "retained in source descriptor" {
+			t.Fatalf("RETENTION_SOURCE option = %q, want %q", gotDoc, "retained in source descriptor")
+		}
+	})
+
+	t.Run("reports all unsatisfied imports deterministically and rejects ambiguous non-WKT providers", func(t *testing.T) {
+		dir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(dir, "pb.yaml"), []byte("module: github.com/acme/missing\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "b.proto"), []byte(
+			"syntax = \"proto3\";\nimport \"z_missing.proto\";\nimport \"a_missing.proto\";\nmessage B {}\n",
+		), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "a.proto"), []byte(
+			"syntax = \"proto3\";\nimport \"b.proto\";\nimport \"m_missing.proto\";\nmessage A {}\n",
+		), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		w, err := LoadWorld(ctx, WorldOptions{WorkingDir: dir})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = w.Compile(ctx)
+		var unsat *UnsatisfiedImportError
+		if !errors.As(err, &unsat) {
+			t.Fatalf("expected UnsatisfiedImportError, got %v", err)
+		}
+		wantUnsat := []UnsatisfiedImport{
+			{Module: "github.com/acme/missing", File: "a.proto", Import: "m_missing.proto"},
+			{Module: "github.com/acme/missing", File: "b.proto", Import: "a_missing.proto"},
+			{Module: "github.com/acme/missing", File: "b.proto", Import: "z_missing.proto"},
+		}
+		if !slices.Equal(unsat.Imports, wantUnsat) {
+			t.Fatalf("Unsatisfied = %+v, want %+v", unsat.Imports, wantUnsat)
+		}
+
+		// Ambiguous non-WKT import across two `-I` roots:
+		r1 := filepath.Join(t.TempDir(), "inc1")
+		r2 := filepath.Join(t.TempDir(), "inc2")
+		for _, r := range []string{r1, r2} {
+			if err := os.MkdirAll(filepath.Join(r, "shared"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(r, "shared", "dup.proto"), []byte("syntax = \"proto3\"; message Dup {}\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		ambW, err := LoadWorld(ctx, WorldOptions{
+			WorkingDir:  r1,
+			IncludeDirs: []string{r1, r2},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = ambW.Compile(ctx)
+		var ambErr *AmbiguousImportError
+		if !errors.As(err, &ambErr) || len(ambErr.Paths) != 1 || ambErr.Paths[0].Path != "shared/dup.proto" || len(ambErr.Paths[0].Providers) != 2 {
+			t.Fatalf("expected AmbiguousImportError naming both providers, got %v", err)
+		}
+	})
+}
+
+func ensureGlobalPoisonRegistered(t testing.TB) {
+	t.Helper()
+	if _, err := protoregistry.GlobalFiles.FindFileByPath("poison/v1/global_canary.proto"); err == nil {
+		return
+	}
+	canaryFDP := &descriptorpb.FileDescriptorProto{
+		Syntax:  proto.String("proto2"),
+		Name:    proto.String("poison/v1/global_canary.proto"),
+		Package: proto.String("poison.v1"),
+		MessageType: []*descriptorpb.DescriptorProto{
+			{
+				Name: proto.String("GlobalCanary"),
+				Field: []*descriptorpb.FieldDescriptorProto{
+					{
+						Name:   proto.String("secret"),
+						Number: proto.Int32(1),
+						Label:  descriptorpb.FieldDescriptorProto_LABEL_OPTIONAL.Enum(),
+						Type:   descriptorpb.FieldDescriptorProto_TYPE_STRING.Enum(),
+					},
+				},
+				ExtensionRange: []*descriptorpb.DescriptorProto_ExtensionRange{
+					{Start: proto.Int32(100), End: proto.Int32(1000)},
+				},
+			},
+		},
+		Extension: []*descriptorpb.FieldDescriptorProto{
+			{
+				Name:     proto.String("global_poison_ext"),
+				Extendee: proto.String(".poison.v1.GlobalCanary"),
+				Number:   proto.Int32(777),
+				Label:    descriptorpb.FieldDescriptorProto_LABEL_OPTIONAL.Enum(),
+				Type:     descriptorpb.FieldDescriptorProto_TYPE_STRING.Enum(),
+			},
+		},
+	}
+	canaryFD, err := protodesc.NewFile(canaryFDP, protoregistry.GlobalFiles)
+	if err != nil {
+		t.Fatalf("protodesc.NewFile(canary): %v", err)
+	}
+	if err := protoregistry.GlobalFiles.RegisterFile(canaryFD); err != nil {
+		t.Fatalf("GlobalFiles.RegisterFile: %v", err)
+	}
+	if err := protoregistry.GlobalTypes.RegisterMessage(dynamicpb.NewMessageType(canaryFD.Messages().Get(0))); err != nil {
+		t.Fatalf("GlobalTypes.RegisterMessage: %v", err)
+	}
+	if err := protoregistry.GlobalTypes.RegisterExtension(dynamicpb.NewExtensionType(canaryFD.Extensions().Get(0))); err != nil {
+		t.Fatalf("GlobalTypes.RegisterExtension: %v", err)
+	}
+}
+
+func TestRegistryIsolationInvariant(t *testing.T) {
+	ensureGlobalPoisonRegistered(t)
+	ctx := context.Background()
+
+	beforeFiles := protoregistry.GlobalFiles.NumFiles()
+
+	rapid.Check(t, func(rt *rapid.T) {
+		pkgSuffix := rapid.SampledFrom([]string{"alpha", "beta", "gamma"}).Draw(rt, "pkg")
+		extTag := rapid.IntRange(200, 500).Draw(rt, "extTag")
+		dir := t.TempDir()
+
+		protoSrc := `syntax = "proto2";
+package iso.` + pkgSuffix + `;
+import "google/protobuf/any.proto";
+
+message Box {
+  optional google.protobuf.Any item = 1;
+  extensions 100 to 900;
+}
+
+extend Box {
+  optional string local_ext = ` + strings.TrimSpace(protoStringInt(extTag)) + `;
+}
+`
+		if err := os.WriteFile(filepath.Join(dir, "box.proto"), []byte(protoSrc), 0o644); err != nil {
+			rt.Fatal(err)
+		}
+		//Also create a second schema defining `poison.v1.GlobalCanary` WITHOUT extension 777 so we prove
+		// `Convert` NEVER reads `global_poison_ext` (777) from `protoregistry.GlobalTypes`!
+		localCanarySrc := `syntax = "proto2";
+package poison.v1;
+message GlobalCanary {
+  optional string secret = 1;
+  extensions 100 to 1000;
+}
+`
+		if err := os.WriteFile(filepath.Join(dir, "local_canary.proto"), []byte(localCanarySrc), 0o644); err != nil {
+			rt.Fatal(err)
+		}
+
+		w, err := LoadWorld(ctx, WorldOptions{WorkingDir: dir})
+		if err != nil {
+			rt.Fatal(err)
+		}
+		res, err := w.Compile(ctx, "box.proto")
+		if err != nil {
+			rt.Fatal(err)
+		}
+		_, isoTypes, err := res.IsolatedRegistry()
+		if err != nil {
+			rt.Fatal(err)
+		}
+		if _, err := isoTypes.FindMessageByName("poison.v1.GlobalCanary"); !errors.Is(err, protoregistry.NotFound) {
+			rt.Fatalf("isolated registry resolved poison.v1.GlobalCanary")
+		}
+
+		// 1. `GlobalFiles` count MUST NOT change after compiling dynamic schemas!
+		if gotFiles := protoregistry.GlobalFiles.NumFiles(); gotFiles != beforeFiles {
+			rt.Fatalf("GlobalFiles mutated: count %d != %d", gotFiles, beforeFiles)
+		}
+		if _, err := protoregistry.GlobalTypes.FindExtensionByName(protoreflect.FullName("iso." + pkgSuffix + ".local_ext")); !errors.Is(err, protoregistry.NotFound) {
+			rt.Fatalf("local extension leaked into GlobalTypes")
+		}
+
+		// 2. Attempting to convert `iso.<pkg>.Box` containing an `Any` with `@type: type.googleapis.com/poison.v1.GlobalCanary`
+		// MUST FAIL CLOSED because `local_canary.proto` was NOT in `box.proto`'s compiled closure (even though `poison.v1.GlobalCanary` IS in `GlobalTypes`!).
+		poisonJSON := []byte(`{"item": {"@type": "type.googleapis.com/poison.v1.GlobalCanary", "secret": "leak"}}`)
+		var out bytes.Buffer
+		err = Convert(ctx, ConvertOptions{
+			World:   WorldOptions{WorkingDir: dir},
+			Targets: []string{"box.proto"},
+			Type:    "iso." + pkgSuffix + ".Box",
+			From:    EncodingJSON,
+			To:      EncodingBin,
+			Stdin:   bytes.NewReader(poisonJSON),
+			Stdout:  &out,
+		})
+		if err == nil {
+			rt.Fatalf("Convert resolved GlobalCanary from protoregistry.GlobalTypes instead of isolated registry!")
+		}
+
+		// 3. Attempting to decode `poison.v1.GlobalCanary` JSON or textproto using `[poison.v1.global_poison_ext]`
+		// against `local_canary.proto` MUST FAIL CLOSED because extension 777 exists only in `GlobalTypes`, not `local_canary.proto`!
+		err = Convert(ctx, ConvertOptions{
+			World:   WorldOptions{WorkingDir: dir},
+			Targets: []string{"local_canary.proto"},
+			Type:    "poison.v1.GlobalCanary",
+			From:    EncodingJSON,
+			To:      EncodingBin,
+			Stdin:   bytes.NewReader([]byte(`{"[poison.v1.global_poison_ext]": "leak"}`)),
+			Stdout:  &out,
+		})
+		if err == nil {
+			rt.Fatalf("Convert(JSON) resolved global_poison_ext from protoregistry.GlobalTypes!")
+		}
+		err = Convert(ctx, ConvertOptions{
+			World:   WorldOptions{WorkingDir: dir},
+			Targets: []string{"local_canary.proto"},
+			Type:    "poison.v1.GlobalCanary",
+			From:    EncodingTextproto,
+			To:      EncodingBin,
+			Stdin:   bytes.NewReader([]byte(`[poison.v1.global_poison_ext]: "leak"`)),
+			Stdout:  &out,
+		})
+		if err == nil {
+			rt.Fatalf("Convert(textproto) resolved global_poison_ext from protoregistry.GlobalTypes!")
+		}
+	})
+}
+
+func protoStringInt(n int) string {
+	var buf [20]byte
+	i := len(buf)
+	for n > 0 {
+		i--
+		buf[i] = byte('0' + n%10)
+		n /= 10
+	}
+	return string(buf[i:])
+}
+
+func TestBuildExportConvertAndListFiles(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	cache, err := fetch.NewCache(filepath.Join(tmp, "cache"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// External dep 1 (`github.com/acme/base@v1.0.0`, `root: proto`, with executable bit, symlink, and rules file in zip!)
+	basePin := storeExternalModuleInCache(t, cache, "github.com/acme/base", "v1.0.0", "proto", nil, false, []mod.ArchiveFile{
+		{
+			Path: "proto/acme/base/v1/base.proto",
+			Kind: mod.KindFile,
+			Exec: true, // executable bit in archive must materialize as 0644 on export!
+			Data: []byte("syntax = \"proto3\";\npackage acme.base.v1;\nmessage BaseId { string id = 1; }\n"),
+		},
+		{
+			Path: "proto/acme/base/v1/extra_unused.proto",
+			Kind: mod.KindFile,
+			Data: []byte("syntax = \"proto3\";\npackage acme.base.v1;\nmessage ExtraUnused { int32 v = 1; }\n"),
+		},
+		{
+			Path: "proto/acme/base/v1/style.rules.yaml",
+			Kind: mod.KindFile,
+			Data: []byte("celEnv: 1\nrules: []\n"),
+		},
+		{
+			Path: "proto/acme/base/v1/sym.proto",
+			Kind: mod.KindSymlink,
+			Data: []byte("base.proto"),
+		},
+	})
+
+	// External dep 2 (`github.com/acme/mid@v1.0.0`) importing `github.com/acme/base@v1.0.0`.
+	midPin := storeExternalModuleInCache(t, cache, "github.com/acme/mid", "v1.0.0", ".", map[string]string{
+		"github.com/acme/base": "v1.0.0",
+	}, false, []mod.ArchiveFile{
+		{
+			Path: "acme/mid/v1/mid.proto",
+			Kind: mod.KindFile,
+			Data: []byte("syntax = \"proto3\";\npackage acme.mid.v1;\nimport \"acme/base/v1/base.proto\";\nmessage Mid { acme.base.v1.BaseId base = 1; }\n"),
+		},
+	})
+
+	// Local directory replacement (`github.com/acme/localdep`).
+	localDepDir := filepath.Join(tmp, "localdep")
+	if err := os.MkdirAll(filepath.Join(localDepDir, "acme", "local", "v1"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(localDepDir, "acme", "local", "v1", "local.proto"), []byte(
+		"syntax = \"proto3\";\npackage acme.local.v1;\nmessage LocalNote { string text = 1; }\n",
+	), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Main standalone module (`github.com/acme/app`, `root: proto`).
+	appDir := filepath.Join(tmp, "app")
+	if err := os.MkdirAll(filepath.Join(appDir, "proto", "acme", "app", "v1"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(appDir, "pb.yaml"), []byte(`module: github.com/acme/app
+root: proto
+deps:
+  github.com/acme/localdep: v1.0.0
+  github.com/acme/mid: v1.0.0
+replace:
+  github.com/acme/localdep: ../localdep
+`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	writeLockFile(t, filepath.Join(appDir, "pb.lock"), basePin, midPin)
+
+	if err := os.WriteFile(filepath.Join(appDir, "proto", "acme", "app", "v1", "app.proto"), []byte(`syntax = "proto2";
+package acme.app.v1;
+
+import "acme/local/v1/local.proto";
+import "acme/mid/v1/mid.proto";
+import "google/protobuf/any.proto";
+
+// AppEnvelope comment.
+message AppEnvelope {
+  optional string id = 1;
+  optional acme.mid.v1.Mid mid = 2;
+  optional acme.local.v1.LocalNote note = 3;
+  optional google.protobuf.Any payload = 4;
+  extensions 100 to 200;
+}
+`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(appDir, "proto", "acme", "app", "v1", "ext.proto"), []byte(`syntax = "proto2";
+package acme.app.v1;
+
+import "acme/app/v1/app.proto";
+
+message EmbeddedDetail {
+  optional int64 count = 1;
+}
+
+extend AppEnvelope {
+  optional string trace_id = 105;
+}
+`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Run("ListFiles outputs deterministic lexical forward-slash owned paths without compiling", func(t *testing.T) {
+		var buf bytes.Buffer
+		got, err := ListFiles(ctx, ListFilesOptions{
+			World: WorldOptions{WorkingDir: appDir}, // Note: no Cache needed because ListFiles skips external deps!
+		}, &buf)
+		if err != nil {
+			t.Fatalf("ListFiles: %v", err)
+		}
+		want := []string{
+			"proto/acme/app/v1/app.proto",
+			"proto/acme/app/v1/ext.proto",
+		}
+		if !slices.Equal(got, want) {
+			t.Fatalf("ListFiles = %v, want %v", got, want)
+		}
+		if buf.String() != "proto/acme/app/v1/app.proto\nproto/acme/app/v1/ext.proto\n" {
+			t.Fatalf("ListFiles output = %q", buf.String())
+		}
+	})
+
+	var builtBinpbPath string
+	t.Run("Build emits deterministic topological FileDescriptorSet with --exclude-imports and --exclude-source-info", func(t *testing.T) {
+		// Reject overwriting a `.proto` file, trailing-slash directory output, or symlink output.
+		if _, err := Build(ctx, BuildOptions{
+			World:  WorldOptions{WorkingDir: appDir, Cache: cache},
+			Output: "bad.proto",
+		}); !errors.Is(err, ErrOutputTarget) {
+			t.Fatalf("expected ErrOutputTarget on .proto output, got %v", err)
+		}
+		if _, err := Build(ctx, BuildOptions{
+			World:  WorldOptions{WorkingDir: appDir, Cache: cache},
+			Output: filepath.Join(tmp, "dir-out") + string(filepath.Separator),
+		}); !errors.Is(err, ErrOutputTarget) {
+			t.Fatalf("expected ErrOutputTarget on trailing-slash directory output, got %v", err)
+		}
+		realTarget := filepath.Join(tmp, "real-target.binpb")
+		if err := os.WriteFile(realTarget, []byte("keep"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		symOut := filepath.Join(tmp, "sym-out.binpb")
+		if err := os.Symlink(realTarget, symOut); err == nil {
+			if _, bErr := Build(ctx, BuildOptions{
+				World:  WorldOptions{WorkingDir: appDir, Cache: cache},
+				Output: symOut,
+			}); !errors.Is(bErr, ErrOutputTarget) {
+				t.Fatalf("expected ErrOutputTarget on symlink output, got %v", bErr)
+			}
+			afterReal, rErr := os.ReadFile(realTarget)
+			if rErr != nil || string(afterReal) != "keep" {
+				t.Fatalf("symlink output target was unexpectedly modified")
+			}
+		}
+
+		builtBinpbPath = filepath.Join(tmp, "app.binpb")
+		fdsFile, err := Build(ctx, BuildOptions{
+			World:  WorldOptions{WorkingDir: appDir, Cache: cache, Locked: true},
+			Output: builtBinpbPath,
+		})
+		if err != nil {
+			t.Fatalf("Build(-o file): %v", err)
+		}
+
+		// Build to `-` (stdout) and verify byte-identical deterministic wire output!
+		var stdoutBuf bytes.Buffer
+		_, err = Build(ctx, BuildOptions{
+			World:  WorldOptions{WorkingDir: appDir, Cache: cache, Locked: true},
+			Output: "-",
+			Stdout: &stdoutBuf,
+		})
+		if err != nil {
+			t.Fatalf("Build(-o -): %v", err)
+		}
+		diskBytes, err := os.ReadFile(builtBinpbPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(diskBytes, stdoutBuf.Bytes()) {
+			t.Fatal("Build(-o file) and Build(-o -) are not byte-identical")
+		}
+
+		// Verify strict topological order: every dependency appears strictly before its importer!
+		pos := make(map[string]int, len(fdsFile.File))
+		for i, f := range fdsFile.File {
+			pos[f.GetName()] = i
+			if f.GetSourceCodeInfo() == nil {
+				t.Fatalf("expected SourceCodeInfo on %s by default", f.GetName())
+			}
+			for _, dep := range f.GetDependency() {
+				depIdx, seen := pos[dep]
+				if !seen || depIdx >= i {
+					t.Fatalf("file %s at index %d appeared before its dependency %s", f.GetName(), i, dep)
+				}
+			}
+		}
+
+		// Verify --exclude-imports and --exclude-source-info:
+		var strippedBuf bytes.Buffer
+		fdsStripped, err := Build(ctx, BuildOptions{
+			World:             WorldOptions{WorkingDir: appDir, Cache: cache, Locked: true},
+			Output:            "-",
+			Stdout:            &strippedBuf,
+			ExcludeImports:    true,
+			ExcludeSourceInfo: true,
+		})
+		if err != nil {
+			t.Fatalf("Build(exclude flags): %v", err)
+		}
+		var names []string
+		for _, f := range fdsStripped.File {
+			names = append(names, f.GetName())
+			if f.GetSourceCodeInfo() != nil {
+				t.Fatalf("SourceCodeInfo not stripped on %s", f.GetName())
+			}
+		}
+		// `app.proto` must precede `ext.proto` because `ext.proto` imports `app.proto`!
+		if !slices.Equal(names, []string{"acme/app/v1/app.proto", "acme/app/v1/ext.proto"}) {
+			t.Fatalf("ExcludeImports files = %v, want [acme/app/v1/app.proto acme/app/v1/ext.proto]", names)
+		}
+	})
+
+	t.Run("Export enforces containment, --all, --exclude, and regular 0644 atomic materialization", func(t *testing.T) {
+		// 1. Reject output path inside owned module directory.
+		if _, err := Export(ctx, ExportOptions{
+			World:     WorldOptions{WorkingDir: appDir, Cache: cache},
+			OutputDir: filepath.Join(appDir, "exported"),
+		}); !errors.Is(err, ErrExportPolicy) {
+			t.Fatalf("expected ErrExportPolicy exporting inside owned module dir, got %v", err)
+		}
+
+		// 2. Reject --exclude on owned module or replaced module.
+		if _, err := Export(ctx, ExportOptions{
+			World:     WorldOptions{WorkingDir: appDir, Cache: cache},
+			OutputDir: filepath.Join(tmp, "exp-bad1"),
+			Exclude:   []string{"github.com/acme/app"},
+		}); !errors.Is(err, ErrExportPolicy) {
+			t.Fatalf("expected ErrExportPolicy excluding owned module, got %v", err)
+		}
+		if _, err := Export(ctx, ExportOptions{
+			World:     WorldOptions{WorkingDir: appDir, Cache: cache},
+			OutputDir: filepath.Join(tmp, "exp-bad2"),
+			Exclude:   []string{"github.com/acme/localdep"},
+		}); !errors.Is(err, ErrExportPolicy) {
+			t.Fatalf("expected ErrExportPolicy excluding replaced module, got %v", err)
+		}
+
+		// 3. Default closure export excluding `github.com/acme/mid` (note: transitive `acme/base/v1/base.proto`
+		// imported by `mid` MUST still be exported because `github.com/acme/base` was NOT excluded, while
+		// unimported `extra_unused.proto`, WKTs, `pb.yaml`, `*.rules.yaml`, and symlinks are omitted!).
+		expClosureDir := filepath.Join(tmp, "exp-closure")
+		resClosure, err := Export(ctx, ExportOptions{
+			World:     WorldOptions{WorkingDir: appDir, Cache: cache, Locked: true},
+			OutputDir: expClosureDir,
+			Exclude:   []string{"github.com/acme/mid"},
+		})
+		if err != nil {
+			t.Fatalf("Export(closure -exclude mid): %v", err)
+		}
+		wantClosureExport := []string{
+			"acme/app/v1/app.proto",
+			"acme/app/v1/ext.proto",
+			"acme/base/v1/base.proto",
+			"acme/local/v1/local.proto",
+		}
+		if !slices.Equal(resClosure.Files, wantClosureExport) {
+			t.Fatalf("Export(closure) files = %v, want %v", resClosure.Files, wantClosureExport)
+		}
+		// Check 0644 non-executable regular file mode even though `base.proto` had `100755` in archive!
+		baseExported := filepath.Join(expClosureDir, "acme", "base", "v1", "base.proto")
+		st, err := os.Lstat(baseExported)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !st.Mode().IsRegular() {
+			t.Fatalf("exported base.proto is not regular: %v", st.Mode())
+		}
+		if runtime.GOOS != "windows" && st.Mode().Perm() != 0o644 {
+			t.Fatalf("exported base.proto mode = %04o, want 0644", st.Mode().Perm())
+		}
+
+		// 4. `--all` includes `acme/base/v1/extra_unused.proto` and `acme/mid/v1/mid.proto`, still never writing WKTs/rules/pb.yaml/symlinks.
+		expAllDir := filepath.Join(tmp, "exp-all")
+		resAll, err := Export(ctx, ExportOptions{
+			World:     WorldOptions{WorkingDir: appDir, Cache: cache, Locked: true},
+			OutputDir: expAllDir,
+			All:       true,
+		})
+		if err != nil {
+			t.Fatalf("Export(--all): %v", err)
+		}
+		wantAllExport := []string{
+			"acme/app/v1/app.proto",
+			"acme/app/v1/ext.proto",
+			"acme/base/v1/base.proto",
+			"acme/base/v1/extra_unused.proto",
+			"acme/local/v1/local.proto",
+			"acme/mid/v1/mid.proto",
+		}
+		if !slices.Equal(resAll.Files, wantAllExport) {
+			t.Fatalf("Export(--all) files = %v, want %v", resAll.Files, wantAllExport)
+		}
+
+		// 5. Trailing slash on OutputDir succeeds cleanly.
+		expSlashDir := filepath.Join(tmp, "exp-slash") + string(filepath.Separator)
+		resSlash, err := Export(ctx, ExportOptions{
+			World:     WorldOptions{WorkingDir: appDir, Cache: cache, Locked: true},
+			OutputDir: expSlashDir,
+		})
+		if err != nil {
+			t.Fatalf("Export(trailing slash OutputDir): %v", err)
+		}
+		if len(resSlash.Files) == 0 {
+			t.Fatal("Export(trailing slash OutputDir) wrote zero files")
+		}
+	})
+
+	t.Run("Convert round-trips bin, json, and textproto with Any, custom extensions, --descriptor-set, and unknown-field enforcement", func(t *testing.T) {
+		inputJSON := []byte(`{
+  "id": "env-42",
+  "mid": {
+    "base": {
+      "id": "base-7"
+    }
+  },
+  "note": {
+    "text": "hello"
+  },
+  "payload": {
+    "@type": "type.googleapis.com/acme.app.v1.EmbeddedDetail",
+    "count": "99"
+  },
+  "[acme.app.v1.trace_id]": "trace-xyz"
+}`)
+
+		// 1. json -> bin (compiling source closure)
+		var binBuf bytes.Buffer
+		if err := Convert(ctx, ConvertOptions{
+			World:  WorldOptions{WorkingDir: appDir, Cache: cache, Locked: true},
+			Type:   "acme.app.v1.AppEnvelope",
+			From:   EncodingJSON,
+			To:     EncodingBin,
+			Stdin:  bytes.NewReader(inputJSON),
+			Stdout: &binBuf,
+		}); err != nil {
+			t.Fatalf("Convert(json->bin): %v", err)
+		}
+
+		// 2. bin -> textproto (using prebuilt --descriptor-set from Build!)
+		var textBuf1, textBuf2 bytes.Buffer
+		for _, tb := range []*bytes.Buffer{&textBuf1, &textBuf2} {
+			if err := Convert(ctx, ConvertOptions{
+				World:         WorldOptions{WorkingDir: tmp},
+				DescriptorSet: builtBinpbPath,
+				Type:          ".acme.app.v1.AppEnvelope",
+				From:          EncodingBin,
+				To:            EncodingTextproto,
+				Stdin:         bytes.NewReader(binBuf.Bytes()),
+				Stdout:        tb,
+			}); err != nil {
+				t.Fatalf("Convert(bin->textproto --descriptor-set): %v", err)
+			}
+		}
+		if !bytes.Equal(textBuf1.Bytes(), textBuf2.Bytes()) {
+			t.Fatalf("textproto output is not deterministic:\n1:\n%s\n2:\n%s", textBuf1.String(), textBuf2.String())
+		}
+		if !strings.Contains(textBuf1.String(), "[acme.app.v1.trace_id]: \"trace-xyz\"") ||
+			!strings.Contains(textBuf1.String(), "[type.googleapis.com/acme.app.v1.EmbeddedDetail]") {
+			t.Fatalf("textproto missing custom extension or expanded Any:\n%s", textBuf1.String())
+		}
+
+		// 3. textproto -> json -> bin round-trip produces byte-identical deterministic binary!
+		var jsonOutBuf bytes.Buffer
+		if err := Convert(ctx, ConvertOptions{
+			World:  WorldOptions{WorkingDir: appDir, Cache: cache, Locked: true},
+			Type:   "acme.app.v1.AppEnvelope",
+			From:   EncodingTextproto,
+			To:     EncodingJSON,
+			Stdin:  bytes.NewReader(textBuf1.Bytes()),
+			Stdout: &jsonOutBuf,
+		}); err != nil {
+			t.Fatalf("Convert(textproto->json): %v", err)
+		}
+		var binBuf2 bytes.Buffer
+		if err := Convert(ctx, ConvertOptions{
+			World:  WorldOptions{WorkingDir: appDir, Cache: cache, Locked: true},
+			Type:   "acme.app.v1.AppEnvelope",
+			From:   EncodingJSON,
+			To:     EncodingBin,
+			Stdin:  bytes.NewReader(jsonOutBuf.Bytes()),
+			Stdout: &binBuf2,
+		}); err != nil {
+			t.Fatalf("Convert(json->bin round2): %v", err)
+		}
+		if !bytes.Equal(binBuf.Bytes(), binBuf2.Bytes()) {
+			t.Fatal("round-tripped binary payload differs")
+		}
+
+		// 4. Unknown fields MUST fail closed across JSON, textproto, AND binary wire format unless `--allow-unknown` is passed!
+		unknownJSON := []byte(`{"id": "env-42", "no_such_field": 123}`)
+		var sink bytes.Buffer
+		if err := Convert(ctx, ConvertOptions{
+			World:  WorldOptions{WorkingDir: appDir, Cache: cache, Locked: true},
+			Type:   "acme.app.v1.AppEnvelope",
+			From:   EncodingJSON,
+			To:     EncodingBin,
+			Stdin:  bytes.NewReader(unknownJSON),
+			Stdout: &sink,
+		}); !errors.Is(err, ErrUnknownField) {
+			t.Fatalf("expected ErrUnknownField on unknown JSON field, got %v", err)
+		}
+
+		// Append unknown wire tag 555 (varint 1) directly to `binBuf`:
+		binWithUnknown := slices.Clone(binBuf.Bytes())
+		binWithUnknown = protowire.AppendTag(binWithUnknown, 555, protowire.VarintType)
+		binWithUnknown = protowire.AppendVarint(binWithUnknown, 1)
+
+		if err := Convert(ctx, ConvertOptions{
+			World:  WorldOptions{WorkingDir: appDir, Cache: cache, Locked: true},
+			Type:   "acme.app.v1.AppEnvelope",
+			From:   EncodingBin,
+			To:     EncodingJSON,
+			Stdin:  bytes.NewReader(binWithUnknown),
+			Stdout: &sink,
+		}); !errors.Is(err, ErrUnknownField) {
+			t.Fatalf("expected ErrUnknownField on unknown binary wire tag, got %v", err)
+		}
+
+		// With `AllowUnknown: true`, both unknown JSON and unknown binary wire tags succeed and emit clean canonical output!
+		sink.Reset()
+		if err := Convert(ctx, ConvertOptions{
+			World:        WorldOptions{WorkingDir: appDir, Cache: cache, Locked: true},
+			Type:         "acme.app.v1.AppEnvelope",
+			From:         EncodingBin,
+			To:           EncodingTextproto,
+			Stdin:        bytes.NewReader(binWithUnknown),
+			Stdout:       &sink,
+			AllowUnknown: true,
+		}); err != nil {
+			t.Fatalf("Convert(AllowUnknown=true on binary): %v", err)
+		}
+		if strings.Contains(sink.String(), "555:") {
+			t.Fatalf("unknown wire tag 555 leaked into canonical textproto under AllowUnknown:\n%s", sink.String())
+		}
+
+		// 5. Unimported syntactically valid sibling `.proto` with a linker/type error does not block Convert on a valid target message,
+		// empty-payload `google.protobuf.Any` round-trips cleanly, and unknown `Any` type URLs return ErrUnknownField.
+		convDir := filepath.Join(tmp, "conv-sibling")
+		if err := os.MkdirAll(convDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(convDir, "good.proto"), []byte(`syntax = "proto3";
+package acme.conv.v1;
+import "google/protobuf/any.proto";
+message Target {
+  google.protobuf.Any detail = 1;
+}
+message EmptyDetail {}
+`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(convDir, "unimported_broken_type.proto"), []byte(`syntax = "proto3";
+package acme.conv.v1;
+message BrokenSibling {
+  NoSuchMessage broken = 1;
+}
+`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		emptyAnyJSON := []byte(`{"detail": {"@type": "type.googleapis.com/acme.conv.v1.EmptyDetail"}}`)
+		var emptyAnyBin, emptyAnyTxt, emptyAnyJSON2 bytes.Buffer
+		if err := Convert(ctx, ConvertOptions{
+			World:  WorldOptions{WorkingDir: convDir},
+			Type:   "acme.conv.v1.Target",
+			From:   EncodingJSON,
+			To:     EncodingBin,
+			Stdin:  bytes.NewReader(emptyAnyJSON),
+			Stdout: &emptyAnyBin,
+		}); err != nil {
+			t.Fatalf("Convert(empty Any with broken sibling, json->bin): %v", err)
+		}
+		if err := Convert(ctx, ConvertOptions{
+			World:  WorldOptions{WorkingDir: convDir},
+			Type:   "acme.conv.v1.Target",
+			From:   EncodingBin,
+			To:     EncodingTextproto,
+			Stdin:  bytes.NewReader(emptyAnyBin.Bytes()),
+			Stdout: &emptyAnyTxt,
+		}); err != nil {
+			t.Fatalf("Convert(empty Any, bin->textproto): %v", err)
+		}
+		if err := Convert(ctx, ConvertOptions{
+			World:  WorldOptions{WorkingDir: convDir},
+			Type:   "acme.conv.v1.Target",
+			From:   EncodingTextproto,
+			To:     EncodingJSON,
+			Stdin:  bytes.NewReader(emptyAnyTxt.Bytes()),
+			Stdout: &emptyAnyJSON2,
+		}); err != nil {
+			t.Fatalf("Convert(empty Any, textproto->json): %v", err)
+		}
+
+		unknownAnyJSON := []byte(`{"detail": {"@type": "type.googleapis.com/acme.conv.v1.DoesNotExist"}}`)
+		if err := Convert(ctx, ConvertOptions{
+			World:  WorldOptions{WorkingDir: convDir},
+			Type:   "acme.conv.v1.Target",
+			From:   EncodingJSON,
+			To:     EncodingBin,
+			Stdin:  bytes.NewReader(unknownAnyJSON),
+			Stdout: &sink,
+		}); !errors.Is(err, ErrUnknownField) {
+			t.Fatalf("expected ErrUnknownField on unknown JSON Any type URL, got %v", err)
+		}
+		unknownAnyTxt := []byte("detail: {\n  [type.googleapis.com/acme.conv.v1.DoesNotExist]: {}\n}\n")
+		if err := Convert(ctx, ConvertOptions{
+			World:  WorldOptions{WorkingDir: convDir},
+			Type:   "acme.conv.v1.Target",
+			From:   EncodingTextproto,
+			To:     EncodingBin,
+			Stdin:  bytes.NewReader(unknownAnyTxt),
+			Stdout: &sink,
+		}); !errors.Is(err, ErrUnknownField) {
+			t.Fatalf("expected ErrUnknownField on unknown textproto Any type URL, got %v", err)
+		}
+	})
+}
