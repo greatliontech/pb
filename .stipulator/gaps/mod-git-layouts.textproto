@@ -1,8 +1,0 @@
-# proto-file: proto/stipulator/v1/records.proto
-# proto-message: stipulator.v1.Gap
-
-requirement_id: "REQ-mod-git-layouts"
-reason: "Design obligation scheduled for Chunk 2 (internal/fetch & provenance) in docs/plans/rederivation.md"
-content_hash: "ce6251c5d869259208e8cae5ff86ac38c760918515ad8e93e9262ef7a99eaa9f"
-source_hash: "1c73bf54c18e4df405355eefe933115ce3f5012668575e02a01be87f7a154bae"
-lands { covered: "REQ-mod-git-layouts" }

@@ -9,6 +9,7 @@ invocations {
   go {
     packages: "./internal/config"
     packages: "./internal/mod"
+    packages: "./internal/fetch"
     race: false
     plain_witness: true
     args: "-test.timeout=5m"

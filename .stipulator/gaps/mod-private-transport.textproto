@@ -1,8 +1,0 @@
-# proto-file: proto/stipulator/v1/records.proto
-# proto-message: stipulator.v1.Gap
-
-requirement_id: "REQ-mod-private-transport"
-reason: "Design obligation scheduled for Chunk 2 (internal/fetch & provenance) in docs/plans/rederivation.md"
-content_hash: "027d5bced0b4c36ca5ce6b26d9ec55e28969d3f8f09118aeec6d24bd7bcfbf7c"
-source_hash: "1ab0de5ddebe762e0691604bc62e2e22b70b04a24fdd502df5ecfbeac1110e23"
-lands { covered: "REQ-mod-private-transport" }

@@ -1,0 +1,934 @@
+package fetch
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io/fs"
+	"net/http"
+	"os"
+	"path/filepath"
+	"runtime"
+	"slices"
+	"strings"
+
+	"github.com/greatliontech/git-go/transport"
+	"github.com/greatliontech/pb/internal/config"
+	"github.com/greatliontech/pb/internal/mod"
+	"github.com/greatliontech/provenance"
+)
+
+func isWindowsAbsCachePath(p string) bool {
+	if len(p) >= 3 && ((p[0] >= 'a' && p[0] <= 'z') || (p[0] >= 'A' && p[0] <= 'Z')) && p[1] == ':' && (p[2] == '\\' || p[2] == '/') {
+		return true
+	}
+	if len(p) >= 5 && ((p[0] == '\\' && p[1] == '\\') || (p[0] == '/' && p[1] == '/')) {
+		rest := strings.ReplaceAll(p[2:], "\\", "/")
+		server, share, ok := strings.Cut(rest, "/")
+		return ok && server != "" && share != "" && share[0] != '/'
+	}
+	return false
+}
+
+// DefaultCacheDir resolves `<UserCacheDir>/pb` across Linux, macOS, and Windows,
+// rejecting relative `$XDG_CACHE_HOME`, `$HOME`, or `%LocalAppData%` paths.
+func DefaultCacheDir(goos string, getenv func(string) string) (string, error) {
+	switch goos {
+	case "windows":
+		local := getenv("LocalAppData")
+		if local == "" {
+			return "", errors.New("%LocalAppData% is not set; set PBCACHE explicitly")
+		}
+		if !isWindowsAbsCachePath(local) {
+			return "", fmt.Errorf("%%LocalAppData%% %q must be an absolute path", local)
+		}
+		if runtime.GOOS == "windows" {
+			return filepath.Join(local, "pb"), nil
+		}
+		sep := `\`
+		if !strings.ContainsRune(local, '\\') {
+			sep = "/"
+		}
+		return strings.TrimRight(local, `\/`) + sep + "pb", nil
+	case "darwin":
+		home := getenv("HOME")
+		if home == "" {
+			return "", errors.New("$HOME is not set; set PBCACHE explicitly")
+		}
+		if !strings.HasPrefix(home, "/") {
+			return "", fmt.Errorf("$HOME %q must be an absolute path", home)
+		}
+		if runtime.GOOS == "windows" {
+			return strings.TrimRight(home, "/") + "/Library/Caches/pb", nil
+		}
+		return filepath.Join(home, "Library", "Caches", "pb"), nil
+	default:
+		if xdg := getenv("XDG_CACHE_HOME"); xdg != "" {
+			if !strings.HasPrefix(xdg, "/") && !filepath.IsAbs(xdg) {
+				return "", fmt.Errorf("$XDG_CACHE_HOME %q must be an absolute path", xdg)
+			}
+			if runtime.GOOS == "windows" && strings.HasPrefix(xdg, "/") {
+				return strings.TrimRight(xdg, "/") + "/pb", nil
+			}
+			return filepath.Join(xdg, "pb"), nil
+		}
+		home := getenv("HOME")
+		if home == "" {
+			return "", errors.New("$HOME is not set; set PBCACHE explicitly")
+		}
+		if !strings.HasPrefix(home, "/") && !filepath.IsAbs(home) {
+			return "", fmt.Errorf("$HOME %q must be an absolute path", home)
+		}
+		if runtime.GOOS == "windows" && strings.HasPrefix(home, "/") {
+			return strings.TrimRight(home, "/") + "/.cache/pb", nil
+		}
+		return filepath.Join(home, ".cache", "pb"), nil
+	}
+}
+
+// Cache manages content-addressed module artifacts at
+// `<cache>/<esc-path>/@v/<esc-ver>.<safe-digest>.<kind>` (`REQ-mod-proxy-protocol`).
+type Cache struct {
+	root string
+}
+
+// NewCache creates a Cache rooted at `dir`.
+func NewCache(dir string) (*Cache, error) {
+	if strings.TrimSpace(dir) == "" {
+		return nil, errors.New("module cache directory must not be empty")
+	}
+	abs, err := filepath.Abs(dir)
+	if err != nil {
+		return nil, err
+	}
+	return &Cache{root: abs}, nil
+}
+
+// Root returns the cache root directory.
+func (c *Cache) Root() string { return c.root }
+
+// ArtifactPath returns `<cache>/<esc-path>/@v/<esc-ver>.<safe-digest>.<kind>` (`REQ-mod-proxy-protocol`).
+func (c *Cache) ArtifactPath(modulePath, version, h1Digest, kind string) (string, error) {
+	escPath, err := mod.EscapePath(modulePath)
+	if err != nil {
+		return "", err
+	}
+	escVer, err := mod.EscapePath(version)
+	if err != nil {
+		return "", err
+	}
+	safeDig, err := mod.SafeCacheDigest(h1Digest)
+	if err != nil {
+		return "", err
+	}
+	if kind == "" || strings.ContainsAny(kind, `/\.`) {
+		return "", fmt.Errorf("invalid cache artifact kind %q", kind)
+	}
+	return filepath.Join(c.root, filepath.FromSlash(escPath), "@v", fmt.Sprintf("%s.%s.%s", escVer, safeDig, kind)), nil
+}
+
+// ExtractedDir returns the read-only materialized directory `<cache>/<esc-path>/@v/<esc-ver>.<safe-digest>.dir`.
+func (c *Cache) ExtractedDir(modulePath, version, h1Digest string) (string, error) {
+	return c.ArtifactPath(modulePath, version, h1Digest, "dir")
+}
+
+// Store persists `.zip`, `.mod`, `.info`, and optional `.prov` atomically and materializes
+// the read-only `.dir` tree (`REQ-mod-archive-format`, `REQ-mod-proxy-protocol`).
+func (c *Cache) Store(art *FetchedArtifact) (string, error) {
+	verStr := art.Version.String()
+	zipPath, err := c.ArtifactPath(art.ModulePath, verStr, art.Digest, "zip")
+	if err != nil {
+		return "", err
+	}
+	modPath, err := c.ArtifactPath(art.ModulePath, verStr, art.Digest, "mod")
+	if err != nil {
+		return "", err
+	}
+	infoPath, err := c.ArtifactPath(art.ModulePath, verStr, art.Digest, "info")
+	if err != nil {
+		return "", err
+	}
+	provPath, err := c.ArtifactPath(art.ModulePath, verStr, art.Digest, "prov")
+	if err != nil {
+		return "", err
+	}
+	dirPath, err := c.ExtractedDir(art.ModulePath, verStr, art.Digest)
+	if err != nil {
+		return "", err
+	}
+
+	infos, _, _, err := mod.VerifyZip(bytes.NewReader(art.ZipBytes), int64(len(art.ZipBytes)), art.Digest)
+	if err != nil {
+		return "", err
+	}
+	if err := os.MkdirAll(filepath.Dir(zipPath), 0o755); err != nil {
+		return "", err
+	}
+	infoBytes, err := FormatVersionInfoJSON(art.Version, art.CommitTime)
+	if err != nil {
+		return "", err
+	}
+	if err := writeAtomicFile(zipPath, art.ZipBytes); err != nil {
+		return "", err
+	}
+	if err := writeAtomicFile(modPath, art.ModBytes); err != nil {
+		return "", err
+	}
+	if err := writeAtomicFile(infoPath, infoBytes); err != nil {
+		return "", err
+	}
+	if len(art.ProvBytes) > 0 {
+		if err := writeAtomicFile(provPath, art.ProvBytes); err != nil {
+			return "", err
+		}
+	}
+
+	if err := verifyMaterializedDir(dirPath, infos); err != nil {
+		if _, stErr := os.Lstat(dirPath); stErr == nil {
+			_ = chmodWritableAll(dirPath)
+			_ = os.RemoveAll(dirPath)
+		}
+		if err := materializeDirAtomically(dirPath, art.ZipBytes, art.Digest, infos); err != nil {
+			return "", err
+		}
+	}
+	return dirPath, nil
+}
+
+func materializeDirAtomically(dirPath string, zipBytes []byte, digest string, infos []mod.FileInfo) error {
+	stageDir, err := os.MkdirTemp(filepath.Dir(dirPath), ".pb-extract-*")
+	if err != nil {
+		return err
+	}
+	if err := mod.MaterializeReadOnly(bytes.NewReader(zipBytes), int64(len(zipBytes)), digest, stageDir); err != nil {
+		_ = chmodWritableAll(stageDir)
+		_ = os.RemoveAll(stageDir)
+		return err
+	}
+	if err := os.Rename(stageDir, dirPath); err != nil {
+		_ = chmodWritableAll(stageDir)
+		_ = os.RemoveAll(stageDir)
+		if vErr := verifyMaterializedDir(dirPath, infos); vErr == nil {
+			return nil
+		}
+		return err
+	}
+	return nil
+}
+
+func verifyMaterializedDir(dirPath string, infos []mod.FileInfo) error {
+	st, err := os.Lstat(dirPath)
+	if err != nil {
+		return err
+	}
+	if !st.IsDir() {
+		return fmt.Errorf("%w: cached .dir %s is not a directory", mod.ErrDigestMismatch, dirPath)
+	}
+	wantFiles := make(map[string][32]byte, len(infos))
+	for _, fi := range infos {
+		if fi.Kind == mod.KindFile {
+			wantFiles[fi.Path] = fi.SHA256
+		}
+	}
+	seenFiles := make(map[string]bool, len(wantFiles))
+	walkErr := filepath.WalkDir(dirPath, func(p string, d fs.DirEntry, wErr error) error {
+		if wErr != nil {
+			return wErr
+		}
+		if p == dirPath {
+			return nil
+		}
+		rel, rErr := filepath.Rel(dirPath, p)
+		if rErr != nil {
+			return rErr
+		}
+		relSlash := filepath.ToSlash(rel)
+		if d.IsDir() {
+			return nil
+		}
+		if !d.Type().IsRegular() {
+			return fmt.Errorf("%w: cached .dir entry %s is non-regular (%s)", mod.ErrDigestMismatch, relSlash, d.Type())
+		}
+		fiStat, sErr := d.Info()
+		if sErr != nil {
+			return sErr
+		}
+		if runtime.GOOS != "windows" && fiStat.Mode().Perm()&0o333 != 0 {
+			return fmt.Errorf("%w: cached .dir file %s has writable/executable permissions %04o", mod.ErrDigestMismatch, relSlash, fiStat.Mode().Perm())
+		}
+		wantSum, ok := wantFiles[relSlash]
+		if !ok {
+			return fmt.Errorf("%w: unexpected file %s in cached .dir", mod.ErrDigestMismatch, relSlash)
+		}
+		raw, readErr := os.ReadFile(p)
+		if readErr != nil {
+			return readErr
+		}
+		if sha256.Sum256(raw) != wantSum {
+			return fmt.Errorf("%w: cached .dir file %s content modified", mod.ErrDigestMismatch, relSlash)
+		}
+		seenFiles[relSlash] = true
+		return nil
+	})
+	if walkErr != nil {
+		return walkErr
+	}
+	if len(seenFiles) != len(wantFiles) {
+		return fmt.Errorf("%w: cached .dir %s is missing %d expected regular file(s)", mod.ErrDigestMismatch, dirPath, len(wantFiles)-len(seenFiles))
+	}
+	return nil
+}
+
+// LoadVerified verifies a cached module artifact completely offline against `pin`, `tc`, and `tr`
+// (`REQ-mod-proxy-protocol`, `REQ-trust-offline-root`, `REQ-trust-no-downgrade`).
+func (c *Cache) LoadVerified(
+	ctx context.Context,
+	originalModulePath string,
+	pin config.ModulePin,
+	tc *config.TrustConfig,
+	tr *provenance.TrustedRoot,
+	extraOriginalPaths ...string,
+) (*FetchedArtifact, string, error) {
+	ver, err := mod.ParseVersion(pin.Version)
+	if err != nil {
+		return nil, "", err
+	}
+	if err := VerifyLockedModulePin(tc, pin); err != nil {
+		return nil, "", err
+	}
+
+	zipPath, err := c.ArtifactPath(pin.Path, pin.Version, pin.Digest, "zip")
+	if err != nil {
+		return nil, "", err
+	}
+	modPath, err := c.ArtifactPath(pin.Path, pin.Version, pin.Digest, "mod")
+	if err != nil {
+		return nil, "", err
+	}
+	infoPath, err := c.ArtifactPath(pin.Path, pin.Version, pin.Digest, "info")
+	if err != nil {
+		return nil, "", err
+	}
+	provPath, err := c.ArtifactPath(pin.Path, pin.Version, pin.Digest, "prov")
+	if err != nil {
+		return nil, "", err
+	}
+
+	zipRaw, err := os.ReadFile(zipPath)
+	if err != nil {
+		return nil, "", err
+	}
+	infos, zipModBytes, hasMod, err := mod.VerifyZip(bytes.NewReader(zipRaw), int64(len(zipRaw)), pin.Digest)
+	if err != nil {
+		return nil, "", err
+	}
+
+	modRaw, err := os.ReadFile(modPath)
+	if err != nil {
+		return nil, "", err
+	}
+
+	normRoot := "."
+	var deps map[string]string
+	if hasMod {
+		if !bytes.Equal(modRaw, zipModBytes) {
+			return nil, "", fmt.Errorf("%w: cached .mod for %s@%s differs from archive pb.yaml", mod.ErrDigestMismatch, pin.Path, pin.Version)
+		}
+		sum := sha256.Sum256(zipModBytes)
+		gotModHash := "sha256:" + hex.EncodeToString(sum[:])
+		if pin.Modfile != gotModHash {
+			return nil, "", fmt.Errorf("%w: cached pb.yaml hash %s != pb.lock modfile %s on %s@%s", mod.ErrDigestMismatch, gotModHash, pin.Modfile, pin.Path, pin.Version)
+		}
+		ext, pErr := config.ParseExternalManifest(zipModBytes)
+		if pErr != nil {
+			return nil, "", pErr
+		}
+		allowedDecl := ext.Module == pin.Path ||
+			(originalModulePath != "" && ext.Module == originalModulePath) ||
+			slices.Contains(extraOriginalPaths, ext.Module)
+		if !allowedDecl {
+			return nil, "", fmt.Errorf("%w: cached %s@%s declares module %q", config.ErrInvalidSchema, pin.Path, pin.Version, ext.Module)
+		}
+		normRoot = ext.Root
+		deps = ext.Deps
+	} else {
+		if pin.Modfile != "" {
+			return nil, "", fmt.Errorf("%w: %s@%s has no pb.yaml in archive, but pb.lock sets modfile %s", mod.ErrDigestMismatch, pin.Path, pin.Version, pin.Modfile)
+		}
+		wantSynth := []byte("module: " + pin.Path + "\n")
+		if !bytes.Equal(modRaw, wantSynth) {
+			return nil, "", fmt.Errorf("%w: cached synthesized .mod for %s@%s is %q, want %q", mod.ErrDigestMismatch, pin.Path, pin.Version, string(modRaw), string(wantSynth))
+		}
+	}
+
+	infoRaw, err := os.ReadFile(infoPath)
+	if err != nil {
+		return nil, "", err
+	}
+	vi, err := parseVersionInfoJSON(infoRaw, pin.Version)
+	if err != nil {
+		return nil, "", fmt.Errorf("%w: invalid cached .info for %s@%s: %v", mod.ErrDigestMismatch, pin.Path, pin.Version, err)
+	}
+	commitTime := vi.Time
+
+	var provRaw []byte
+	if pin.Provenance.Type != "" && pin.Provenance.Type != config.ProvNone {
+		provRaw, err = os.ReadFile(provPath)
+		if err != nil {
+			return nil, "", fmt.Errorf("%w: cached provenance envelope missing for %s@%s: %w", ErrProvenanceRejected, pin.Path, pin.Version, err)
+		}
+		evList, pErr := ParseProvenanceEnvelope(provRaw)
+		if pErr != nil {
+			return nil, "", pErr
+		}
+		rule, rErr := EvaluateModuleTrustRule(tc, pin.Path, pin.Provenance.Repo)
+		if rErr != nil {
+			return nil, "", rErr
+		}
+		expectedTag := ""
+		if !ver.IsPseudo() {
+			if pin.Provenance.Subtree != "" && hasMod {
+				expectedTag = pin.Provenance.Subtree + "/" + ver.String()
+			} else {
+				expectedTag = ver.String()
+			}
+		}
+		strictRule := rule
+		strictRule.Posture = config.PostureRequireProvenance
+		reverified, vErr := VerifyGitProvenance(ctx, GitVerifySubject{
+			ModulePath:       pin.Path,
+			Version:          ver,
+			CanonicalRepoURL: pin.Provenance.Repo,
+			ModuleSubpath:    pin.Provenance.Subtree,
+			Root:             normRoot,
+			ExpectedTag:      expectedTag,
+		}, evList, strictRule, tr, bytes.NewReader(zipRaw), int64(len(zipRaw)))
+		if vErr != nil {
+			return nil, "", vErr
+		}
+		if err := config.VerifyNoDowngrade(pin.Provenance, reverified, pin.Path+"@"+pin.Version); err != nil {
+			return nil, "", fmt.Errorf("%w: %v", ErrNoDowngrade, err)
+		}
+	}
+
+	art := &FetchedArtifact{
+		ModulePath:  pin.Path,
+		Version:     ver,
+		CommitTime:  commitTime,
+		ZipBytes:    zipRaw,
+		Digest:      pin.Digest,
+		ModBytes:    modRaw,
+		ModfileHash: pin.Modfile,
+		HasModfile:  hasMod,
+		Root:        normRoot,
+		Deps:        deps,
+		ProvBytes:   provRaw,
+		Provenance:  pin.Provenance,
+	}
+	dirPath, err := c.ExtractedDir(pin.Path, pin.Version, pin.Digest)
+	if err != nil {
+		return nil, "", err
+	}
+	if _, lErr := os.Lstat(dirPath); errors.Is(lErr, os.ErrNotExist) {
+		if err := materializeDirAtomically(dirPath, zipRaw, pin.Digest, infos); err != nil {
+			return nil, "", err
+		}
+	} else if vErr := verifyMaterializedDir(dirPath, infos); vErr != nil {
+		return nil, "", vErr
+	}
+	return art, dirPath, nil
+}
+
+func writeAtomicFile(destPath string, data []byte) error {
+	if st, err := os.Lstat(destPath); err == nil {
+		if !st.Mode().IsRegular() {
+			return fmt.Errorf("cache destination %s exists and is not a regular file", destPath)
+		}
+		if existing, rErr := os.ReadFile(destPath); rErr == nil && bytes.Equal(existing, data) {
+			_ = os.Chmod(destPath, 0o444)
+			return nil
+		}
+		_ = os.Chmod(destPath, 0o644)
+	}
+	f, err := os.CreateTemp(filepath.Dir(destPath), ".pb-tmp-*")
+	if err != nil {
+		return err
+	}
+	tmpName := f.Name()
+	_, werr := f.Write(data)
+	cerr := f.Close()
+	if werr != nil || cerr != nil {
+		_ = os.Remove(tmpName)
+		return errors.Join(werr, cerr)
+	}
+	_ = os.Chmod(tmpName, 0o444)
+	if err := os.Rename(tmpName, destPath); err != nil {
+		if runtime.GOOS == "windows" {
+			_ = os.Chmod(destPath, 0o644)
+			_ = os.Remove(destPath)
+			if rErr := os.Rename(tmpName, destPath); rErr == nil {
+				return nil
+			}
+		}
+		_ = os.Chmod(tmpName, 0o644)
+		_ = os.Remove(tmpName)
+		if dstSt, sErr := os.Lstat(destPath); sErr == nil && dstSt.Mode().IsRegular() {
+			if existing, rErr := os.ReadFile(destPath); rErr == nil && bytes.Equal(existing, data) {
+				return nil
+			}
+		}
+		return err
+	}
+	return nil
+}
+
+func chmodWritableAll(root string) error {
+	return filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return nil
+		}
+		if d.IsDir() {
+			_ = os.Chmod(p, 0o755)
+		} else {
+			_ = os.Chmod(p, 0o644)
+		}
+		return nil
+	})
+}
+
+// ClientOptions configures `Client`.
+type ClientOptions struct {
+	Cache         *Cache
+	ProxySources  []ProxySource
+	NoProxy       PathMatcherList
+	SSHMatchers   PathMatcherList
+	SSHCarrier    transport.Carrier
+	Netrc         *HTTPSNetrc
+	TrustedRoot   *provenance.TrustedRoot
+	TrustConfig   *config.TrustConfig
+	Replacements  map[string]mod.ResolvedReplace
+	Direct        *DirectGitSource
+	HTTPClient    *http.Client
+	TLSConfig     *tls.Config
+	RootCAs       *x509.CertPool
+	MetaURLMapper func(modulePath string) string
+}
+
+// Client orchestrates module acquisition across the local content-addressed cache,
+// comma-separated stateless HTTP proxies (`proxy` + `noproxy`), and `DirectGitSource` (`REQ-mod-proxy-protocol`).
+type Client struct {
+	cache         *Cache
+	sources       []ProxySource
+	noProxy       PathMatcherList
+	sshMatchers   PathMatcherList
+	netrc         *HTTPSNetrc
+	trustedRoot   *provenance.TrustedRoot
+	trustConfig   *config.TrustConfig
+	replacements  map[string]mod.ResolvedReplace
+	direct        *DirectGitSource
+	httpClient    *http.Client
+	tlsConfig     *tls.Config
+	metaURLMapper func(string) string
+}
+
+// NewClient constructs a `Client`, defaulting `TrustedRoot` to `EmbeddedTrustedRoot()`
+// and `ProxySources` to `[direct]` when unset.
+func NewClient(opts ClientOptions) (*Client, error) {
+	if opts.Cache == nil {
+		return nil, errors.New("fetch.NewClient requires a non-nil Cache")
+	}
+	tr := opts.TrustedRoot
+	if tr == nil {
+		var err error
+		tr, err = EmbeddedTrustedRoot()
+		if err != nil {
+			return nil, err
+		}
+	}
+	sources := opts.ProxySources
+	if len(sources) == 0 {
+		sources = []ProxySource{{Kind: ProxyDirect}}
+	}
+	direct := opts.Direct
+	if direct == nil {
+		direct = NewDirectGitSource(DirectGitOptions{
+			Netrc:       opts.Netrc,
+			RootCAs:     opts.RootCAs,
+			SSHCarrier:  opts.SSHCarrier,
+			SSHMatchers: opts.SSHMatchers,
+		})
+	}
+	httpClient := opts.HTTPClient
+	if httpClient == nil && opts.TLSConfig != nil {
+		if defTr, ok := http.DefaultTransport.(*http.Transport); ok {
+			cloned := defTr.Clone()
+			cloned.TLSClientConfig = opts.TLSConfig.Clone()
+			httpClient = &http.Client{Transport: cloned}
+		}
+	}
+	var reps map[string]mod.ResolvedReplace
+	if len(opts.Replacements) > 0 {
+		reps = make(map[string]mod.ResolvedReplace, len(opts.Replacements))
+		for k, v := range opts.Replacements {
+			reps[k] = v
+		}
+	}
+	return &Client{
+		cache:         opts.Cache,
+		sources:       sources,
+		noProxy:       opts.NoProxy,
+		sshMatchers:   opts.SSHMatchers,
+		netrc:         opts.Netrc,
+		trustedRoot:   tr,
+		trustConfig:   opts.TrustConfig,
+		replacements:  reps,
+		direct:        direct,
+		httpClient:    httpClient,
+		tlsConfig:     opts.TLSConfig,
+		metaURLMapper: opts.MetaURLMapper,
+	}, nil
+}
+
+func (c *Client) effectiveSources(modulePath string) []ProxySource {
+	if len(c.sources) > 0 && c.sources[0].Kind == ProxyOff {
+		return c.sources
+	}
+	if c.noProxy.Match(modulePath) {
+		return []ProxySource{{Kind: ProxyDirect}}
+	}
+	return c.sources
+}
+
+func (c *Client) discoverOrigin(ctx context.Context, modulePath string) (Origin, error) {
+	return DiscoverOrigin(ctx, modulePath, OriginDiscoveryOptions{
+		HTTPClient:    c.httpClient,
+		TLSRootCAs:    c.tlsConfig,
+		Netrc:         c.netrc,
+		SSHMatchers:   c.sshMatchers,
+		ProbeGitRepo:  c.direct.ProbeRepo,
+		MetaURLMapper: c.metaURLMapper,
+	})
+}
+
+// ListVersions resolves `@v/list` across configured `proxy` / `noproxy` / `direct` sources,
+// falling through to later sources ONLY on HTTP 404/410 (`REQ-mod-proxy-protocol`).
+func (c *Client) ListVersions(ctx context.Context, modulePath string) ([]mod.Version, error) {
+	if err := config.ValidateModulePath(modulePath); err != nil {
+		return nil, err
+	}
+	for _, src := range c.effectiveSources(modulePath) {
+		switch src.Kind {
+		case ProxyOff:
+			return nil, fmt.Errorf("%w: cannot list %s", ErrProxyOff, modulePath)
+		case ProxyHTTPS:
+			pc := NewHTTPProxyClient(src.BaseURL, HTTPProxyOptions{
+				HTTPClient: c.httpClient,
+				TLSConfig:  c.tlsConfig,
+				Netrc:      c.netrc,
+			})
+			vers, err := pc.ListVersions(ctx, modulePath)
+			if errors.Is(err, errProxyNotFound) {
+				continue
+			}
+			return vers, err
+		case ProxyDirect:
+			origin, err := c.discoverOrigin(ctx, modulePath)
+			if err != nil {
+				return nil, err
+			}
+			return c.direct.ListVersions(ctx, modulePath, origin)
+		}
+	}
+	return nil, fmt.Errorf("%w: %s not found across configured proxy sources", ErrVersionNotFound, modulePath)
+}
+
+// Latest resolves `@latest` across configured `proxy` / `noproxy` / `direct` sources (`REQ-mod-proxy-protocol`).
+func (c *Client) Latest(ctx context.Context, modulePath string) (VersionInfo, error) {
+	if err := config.ValidateModulePath(modulePath); err != nil {
+		return VersionInfo{}, err
+	}
+	for _, src := range c.effectiveSources(modulePath) {
+		switch src.Kind {
+		case ProxyOff:
+			return VersionInfo{}, fmt.Errorf("%w: cannot resolve @latest for %s", ErrProxyOff, modulePath)
+		case ProxyHTTPS:
+			pc := NewHTTPProxyClient(src.BaseURL, HTTPProxyOptions{
+				HTTPClient: c.httpClient,
+				TLSConfig:  c.tlsConfig,
+				Netrc:      c.netrc,
+			})
+			vi, err := pc.Latest(ctx, modulePath)
+			if errors.Is(err, errProxyNotFound) {
+				continue
+			}
+			return vi, err
+		case ProxyDirect:
+			origin, err := c.discoverOrigin(ctx, modulePath)
+			if err != nil {
+				return VersionInfo{}, err
+			}
+			return c.direct.Latest(ctx, modulePath, origin)
+		}
+	}
+	return VersionInfo{}, fmt.Errorf("%w: @latest for %s not found across configured proxy sources", ErrVersionNotFound, modulePath)
+}
+
+// FetchRequest specifies a module or external ruleset acquisition request.
+type FetchRequest struct {
+	ModulePath         string
+	OriginalModulePath string // set when fetched via `replace <Original> => <ModulePath>@<Version>`
+	Version            mod.Version
+	ExistingPin        *config.ModulePin // existing `pb.lock` pin if already locked
+	AllowPinUpdate     bool              // true ONLY on explicit `pb dep update <target>` (`REQ-trust-no-downgrade`)
+}
+
+func hasDotGitSegment(modulePath string) bool {
+	_, rest, _ := strings.Cut(modulePath, "/")
+	for seg := range strings.SplitSeq(rest, "/") {
+		if len(seg) > len(".git") && strings.HasSuffix(seg, ".git") {
+			return true
+		}
+	}
+	return false
+}
+
+func isGitHubTwoSegmentRepoPath(modulePath string) bool {
+	host, rest, ok := strings.Cut(modulePath, "/")
+	if !ok || host != "github.com" {
+		return false
+	}
+	segs := strings.Split(rest, "/")
+	return len(segs) >= 2 && segs[0] != "" && segs[1] != ""
+}
+
+func (c *Client) resolveProxyKnownOrigin(ctx context.Context, req FetchRequest) (*Origin, error) {
+	if hasDotGitSegment(req.ModulePath) {
+		orig := fallbackOriginFromModulePath(req.ModulePath)
+		return &orig, nil
+	}
+	if isGitHubTwoSegmentRepoPath(req.ModulePath) && c.metaURLMapper == nil {
+		orig := fallbackOriginFromModulePath(req.ModulePath)
+		return &orig, nil
+	}
+	hasOff := slices.ContainsFunc(c.sources, func(s ProxySource) bool { return s.Kind == ProxyOff })
+	if !hasOff || c.metaURLMapper != nil {
+		orig, ok, metaErr := discoverViaMetaTag(ctx, req.ModulePath, OriginDiscoveryOptions{
+			HTTPClient:    c.httpClient,
+			TLSRootCAs:    c.tlsConfig,
+			Netrc:         c.netrc,
+			MetaURLMapper: c.metaURLMapper,
+		})
+		if metaErr != nil {
+			return nil, metaErr
+		}
+		if ok {
+			return &orig, nil
+		}
+		return nil, nil
+	}
+	// Air-gapped proxy mode (`proxy=...,off` with no outbound meta discovery): consult `ExistingPin.Provenance.Repo`
+	// only after validating canonical HTTPS syntax and GitLab path consistency.
+	if req.ExistingPin != nil && !req.AllowPinUpdate && req.ExistingPin.Provenance.Repo != "" {
+		canURL, dialURL, host, rPath, dPath, err := ParseCanonicalRepoURL(req.ExistingPin.Provenance.Repo)
+		if err != nil || canURL != req.ExistingPin.Provenance.Repo {
+			return nil, fmt.Errorf("%w: %s@%s has non-canonical provenance repo URL %q",
+				ErrTrustPolicy, req.ModulePath, req.Version, req.ExistingPin.Provenance.Repo)
+		}
+		sub := req.ExistingPin.Provenance.Subtree
+		if strings.HasPrefix(req.ModulePath, "gitlab.com/") {
+			joined := canURL
+			if sub != "" {
+				joined = canURL + "/" + sub
+			}
+			if !strings.HasPrefix(canURL, "https://gitlab.com/") || joined != "https://"+req.ModulePath {
+				return nil, fmt.Errorf("%w: %s@%s provenance origin (%s, subtree %q) does not match GitLab module path",
+					ErrTrustPolicy, req.ModulePath, req.Version, canURL, sub)
+			}
+		}
+		orig := Origin{
+			CanonicalRepoURL: canURL,
+			HTTPSDialURL:     dialURL,
+			Host:             host,
+			RepoPath:         rPath,
+			DialRepoPath:     dPath,
+			Subpath:          sub,
+		}
+		return &orig, nil
+	}
+	return nil, nil
+}
+
+// Fetch resolves, verifies, caches, materializes, and returns `(artifact, extractedDir, lockPin, err)`.
+func (c *Client) Fetch(ctx context.Context, req FetchRequest) (*FetchedArtifact, string, config.ModulePin, error) {
+	if err := config.ValidateModulePath(req.ModulePath); err != nil {
+		return nil, "", config.ModulePin{}, err
+	}
+	if !req.Version.IsValid() {
+		return nil, "", config.ModulePin{}, fmt.Errorf("%w: invalid version %q", mod.ErrInvalidVersion, req.Version)
+	}
+	if req.ExistingPin != nil {
+		if req.ExistingPin.Path != req.ModulePath || req.ExistingPin.Version != req.Version.String() {
+			return nil, "", config.ModulePin{}, fmt.Errorf("existing pb.lock pin %s@%s does not match requested %s@%s",
+				req.ExistingPin.Path, req.ExistingPin.Version, req.ModulePath, req.Version)
+		}
+	}
+
+	// Fast path: if already pinned in `pb.lock` and cached locally (and not explicitly re-updating),
+	// verify completely offline against `Cache.LoadVerified`!
+	if req.ExistingPin != nil && !req.AllowPinUpdate {
+		if art, dir, err := c.cache.LoadVerified(ctx, req.OriginalModulePath, *req.ExistingPin, c.trustConfig, c.trustedRoot, c.originalPathsForPin(*req.ExistingPin)...); err == nil {
+			return art, dir, *req.ExistingPin, nil
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return nil, "", config.ModulePin{}, err
+		}
+	}
+
+	var fetched *FetchedArtifact
+	for _, src := range c.effectiveSources(req.ModulePath) {
+		switch src.Kind {
+		case ProxyOff:
+			return nil, "", config.ModulePin{}, fmt.Errorf("%w: %s@%s is not in local cache and proxy=off", ErrProxyOff, req.ModulePath, req.Version)
+		case ProxyHTTPS:
+			pc := NewHTTPProxyClient(src.BaseURL, HTTPProxyOptions{
+				HTTPClient: c.httpClient,
+				TLSConfig:  c.tlsConfig,
+				Netrc:      c.netrc,
+			})
+			knownOrigin, kErr := c.resolveProxyKnownOrigin(ctx, req)
+			if kErr != nil {
+				return nil, "", config.ModulePin{}, kErr
+			}
+			art, err := pc.FetchModule(ctx, ProxyFetchRequest{
+				ModulePath:         req.ModulePath,
+				OriginalModulePath: req.OriginalModulePath,
+				Version:            req.Version,
+				KnownOrigin:        knownOrigin,
+				TrustConfig:        c.trustConfig,
+				TrustedRoot:        c.trustedRoot,
+			})
+			if errors.Is(err, errProxyNotFound) {
+				continue
+			}
+			if err != nil {
+				return nil, "", config.ModulePin{}, err
+			}
+			fetched = art
+		case ProxyDirect:
+			origin, err := c.discoverOrigin(ctx, req.ModulePath)
+			if err != nil {
+				return nil, "", config.ModulePin{}, err
+			}
+			rule, err := EvaluateModuleTrustRule(c.trustConfig, req.ModulePath, origin.CanonicalRepoURL)
+			if err != nil {
+				return nil, "", config.ModulePin{}, err
+			}
+			art, err := c.direct.FetchModule(ctx, DirectFetchRequest{
+				ModulePath:         req.ModulePath,
+				OriginalModulePath: req.OriginalModulePath,
+				Version:            req.Version,
+				Origin:             origin,
+				TrustRule:          rule,
+				TrustedRoot:        c.trustedRoot,
+			})
+			if err != nil {
+				return nil, "", config.ModulePin{}, err
+			}
+			fetched = art
+		}
+		if fetched != nil {
+			break
+		}
+	}
+	if fetched == nil {
+		return nil, "", config.ModulePin{}, fmt.Errorf("%w: %s@%s not found across configured proxy sources", ErrVersionNotFound, req.ModulePath, req.Version)
+	}
+
+	// Enforce existing `pb.lock` digest, modfile, and no-downgrade hold unless explicitly updating (`REQ-trust-no-downgrade`).
+	if req.ExistingPin != nil && !req.AllowPinUpdate {
+		if fetched.Digest != req.ExistingPin.Digest {
+			return nil, "", config.ModulePin{}, fmt.Errorf("%w: %s@%s fetched digest %s != locked digest %s", mod.ErrDigestMismatch, req.ModulePath, req.Version, fetched.Digest, req.ExistingPin.Digest)
+		}
+		if fetched.ModfileHash != req.ExistingPin.Modfile {
+			return nil, "", config.ModulePin{}, fmt.Errorf("%w: %s@%s fetched modfile %s != locked modfile %s", mod.ErrDigestMismatch, req.ModulePath, req.Version, fetched.ModfileHash, req.ExistingPin.Modfile)
+		}
+		if err := config.VerifyNoDowngrade(req.ExistingPin.Provenance, fetched.Provenance, req.ModulePath+"@"+req.Version.String()); err != nil {
+			return nil, "", config.ModulePin{}, fmt.Errorf("%w: %v", ErrNoDowngrade, err)
+		}
+	}
+
+	dirPath, err := c.cache.Store(fetched)
+	if err != nil {
+		return nil, "", config.ModulePin{}, err
+	}
+	pin := config.ModulePin{
+		Path:       fetched.ModulePath,
+		Version:    fetched.Version.String(),
+		Digest:     fetched.Digest,
+		Modfile:    fetched.ModfileHash,
+		Provenance: fetched.Provenance,
+	}
+	return fetched, dirPath, pin, nil
+}
+
+func (c *Client) originalPathsForPin(pin config.ModulePin) []string {
+	if len(c.replacements) == 0 {
+		return nil
+	}
+	var out []string
+	for origPath, rr := range c.replacements {
+		if !rr.IsDir() && rr.Module == pin.Path && rr.Version.String() == pin.Version {
+			out = append(out, origPath)
+		}
+	}
+	slices.Sort(out)
+	return out
+}
+
+// VerifyLock verifies all cached module, ruleset, and plugin pins in `lf` offline against
+// the active `TrustConfig` and `TrustedRoot` (`pb dep verify`, `REQ-mod-minimal-deps`, `REQ-trust-no-downgrade`).
+func (c *Client) VerifyLock(ctx context.Context, lf *config.LockFile) error {
+	if lf == nil {
+		return nil
+	}
+	for _, pin := range lf.Modules {
+		if _, _, err := c.cache.LoadVerified(ctx, "", pin, c.trustConfig, c.trustedRoot, c.originalPathsForPin(pin)...); err != nil {
+			return fmt.Errorf("modules %s@%s: %w", pin.Path, pin.Version, err)
+		}
+	}
+	for _, pin := range lf.Rulesets {
+		if _, _, err := c.cache.LoadVerified(ctx, "", pin, c.trustConfig, c.trustedRoot, c.originalPathsForPin(pin)...); err != nil {
+			return fmt.Errorf("rulesets %s@%s: %w", pin.Path, pin.Version, err)
+		}
+	}
+	for _, ppin := range lf.Plugins {
+		if err := VerifyLockedPluginPin(c.trustConfig, ppin); err != nil {
+			return fmt.Errorf("plugins %s: %w", ppin.Ref, err)
+		}
+	}
+	return nil
+}
+
+// CheckLockedFile enforces `--locked` (`REQ-mod-proxy-protocol`): fails with `ErrLockedDrift`
+// if `lockPath` does not exist on disk or differs from the canonical serialization of `expected`.
+func CheckLockedFile(lockPath string, expected *config.LockFile) error {
+	diskBytes, err := os.ReadFile(lockPath)
+	if err != nil {
+		return fmt.Errorf("%w: reading %s: %v", ErrLockedDrift, lockPath, err)
+	}
+	if _, err := config.ParseLock(diskBytes); err != nil {
+		return fmt.Errorf("%w: invalid %s: %v", ErrLockedDrift, lockPath, err)
+	}
+	wantBytes, err := config.FormatLock(expected)
+	if err != nil {
+		return err
+	}
+	if !bytes.Equal(diskBytes, wantBytes) {
+		return fmt.Errorf("%w: %s would change (run `pb dep tidy` without --locked)", ErrLockedDrift, lockPath)
+	}
+	return nil
+}

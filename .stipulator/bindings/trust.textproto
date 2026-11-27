@@ -1,0 +1,162 @@
+# proto-file: proto/stipulator/v1/records.proto
+# proto-message: stipulator.v1.BindingSet
+
+bindings {
+  requirement_id: "REQ-trust-offline-root"
+  content_hash: "7e8f579af17dd157a873bda7e7de713970f85fc2123aa3445064c298a32bba57"
+  source_hash: "2ecf1f12d324ff6b5ab71b652ee2317ac85cac609a2b7aeb1bfe52da58d2dbd8"
+  backend: "go"
+  symbol: "github.com/greatliontech/pb/internal/fetch.LoadTrustedRoot"
+  role: BINDING_ROLE_IMPLEMENTS
+  shape_hash: "3da586d5355e34c34ea998df536d0682db272664ef863d61dc49bf1c87e56af6"
+}
+
+bindings {
+  requirement_id: "REQ-trust-offline-root"
+  content_hash: "7e8f579af17dd157a873bda7e7de713970f85fc2123aa3445064c298a32bba57"
+  source_hash: "2ecf1f12d324ff6b5ab71b652ee2317ac85cac609a2b7aeb1bfe52da58d2dbd8"
+  backend: "go"
+  symbol: "github.com/greatliontech/pb/internal/fetch.TestOfflineTrustedRootInvariant"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "9c94eb006d873aa276de0702b62ec6346f500fbba57ac414e41f55f4a2ad3802"
+}
+
+bindings {
+  requirement_id: "REQ-trust-git-evidence"
+  content_hash: "3b60fd1aef799cd0fb316a10617ba9288463ade741d7e814426e3e88aa2dc366"
+  source_hash: "d91697bce243bd9a3c3a5fa612a5e2c16faecaacad06114260248e35c2b1050b"
+  backend: "go"
+  symbol: "github.com/greatliontech/pb/internal/fetch.ParseProvenanceEnvelope"
+  role: BINDING_ROLE_IMPLEMENTS
+  shape_hash: "eb961d3723f086e40fd7ea575266d7c3ce8d772f0024c4b324292042b1d12f20"
+}
+
+bindings {
+  requirement_id: "REQ-trust-git-evidence"
+  content_hash: "3b60fd1aef799cd0fb316a10617ba9288463ade741d7e814426e3e88aa2dc366"
+  source_hash: "d91697bce243bd9a3c3a5fa612a5e2c16faecaacad06114260248e35c2b1050b"
+  backend: "go"
+  symbol: "github.com/greatliontech/pb/internal/fetch.FormatProvenanceEnvelope"
+  role: BINDING_ROLE_IMPLEMENTS
+  shape_hash: "138b92f750ccf1bde6c66f993d5c823fe0478e08ec87e16ce3affb2fe42bae80"
+}
+
+bindings {
+  requirement_id: "REQ-trust-git-evidence"
+  content_hash: "3b60fd1aef799cd0fb316a10617ba9288463ade741d7e814426e3e88aa2dc366"
+  source_hash: "d91697bce243bd9a3c3a5fa612a5e2c16faecaacad06114260248e35c2b1050b"
+  backend: "go"
+  symbol: "github.com/greatliontech/pb/internal/fetch.TestGitEvidenceEnvelopeAndMerkleSkeletonInvariant"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "ec01c96898354d12e40102c5a5478273d26f05b85757f147060b9d9b6b5e3cbf"
+}
+
+bindings {
+  requirement_id: "REQ-trust-merkle-skeleton"
+  content_hash: "6c00d31da47b3498eb93e56d7c8e58db148ecbad3c5ad72c2c8b4488fb2b0e6b"
+  source_hash: "ff9c2fc07f7bdaa9378beca0532420a79b38ccd4a6aab147a13db1d77cfe76fc"
+  backend: "go"
+  symbol: "github.com/greatliontech/pb/internal/fetch.VerifyGitProvenance"
+  role: BINDING_ROLE_IMPLEMENTS
+  shape_hash: "6f88e73e6ece8fcfa3019ae3562d77dd2fd720d7d9609a009db435b7aedcc6db"
+}
+
+bindings {
+  requirement_id: "REQ-trust-merkle-skeleton"
+  content_hash: "6c00d31da47b3498eb93e56d7c8e58db148ecbad3c5ad72c2c8b4488fb2b0e6b"
+  source_hash: "ff9c2fc07f7bdaa9378beca0532420a79b38ccd4a6aab147a13db1d77cfe76fc"
+  backend: "go"
+  symbol: "github.com/greatliontech/pb/internal/fetch.TestGitEvidenceEnvelopeAndMerkleSkeletonInvariant"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "ec01c96898354d12e40102c5a5478273d26f05b85757f147060b9d9b6b5e3cbf"
+}
+
+bindings {
+  requirement_id: "REQ-trust-existential"
+  content_hash: "732a7b652a881e662052ee87adfecd128713fccd11c482970c94756808723448"
+  source_hash: "614529453279e66de0cc595e4b7546f76779ed354abedcff9960814b9c5ae68c"
+  backend: "go"
+  symbol: "github.com/greatliontech/pb/internal/fetch.VerifyGitProvenance"
+  role: BINDING_ROLE_IMPLEMENTS
+  shape_hash: "6f88e73e6ece8fcfa3019ae3562d77dd2fd720d7d9609a009db435b7aedcc6db"
+}
+
+bindings {
+  requirement_id: "REQ-trust-existential"
+  content_hash: "732a7b652a881e662052ee87adfecd128713fccd11c482970c94756808723448"
+  source_hash: "614529453279e66de0cc595e4b7546f76779ed354abedcff9960814b9c5ae68c"
+  backend: "go"
+  symbol: "github.com/greatliontech/pb/internal/fetch.TestExistentialMultiSignatureInvariant"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "9ff115479d192ae97ec6ed80e3897813c33bcaf1aeade84e6926b067e4a8c674"
+}
+
+bindings {
+  requirement_id: "REQ-trust-policy-eval"
+  content_hash: "066c8436dac8fda1aa1f97cc595ba8d4ccabc2aef96304fd575d06ec15fc14b2"
+  source_hash: "ddc95977df78190401664e13ee79210e7ae5a89c5b22a43ce103c4df11af6173"
+  backend: "go"
+  symbol: "github.com/greatliontech/pb/internal/fetch.EvaluateModuleTrustRule"
+  role: BINDING_ROLE_IMPLEMENTS
+  shape_hash: "d4d8afe2c93eeb60593fc7e177594cd26a76c8aba2b67c091f752e153cbf7c1a"
+}
+
+bindings {
+  requirement_id: "REQ-trust-policy-eval"
+  content_hash: "066c8436dac8fda1aa1f97cc595ba8d4ccabc2aef96304fd575d06ec15fc14b2"
+  source_hash: "ddc95977df78190401664e13ee79210e7ae5a89c5b22a43ce103c4df11af6173"
+  backend: "go"
+  symbol: "github.com/greatliontech/pb/internal/fetch.EvaluatePluginTrustRule"
+  role: BINDING_ROLE_IMPLEMENTS
+  shape_hash: "83ad8edf62081fcde9b9293737613bae6066a8ae214648767b4457412232b8a5"
+}
+
+bindings {
+  requirement_id: "REQ-trust-policy-eval"
+  content_hash: "066c8436dac8fda1aa1f97cc595ba8d4ccabc2aef96304fd575d06ec15fc14b2"
+  source_hash: "ddc95977df78190401664e13ee79210e7ae5a89c5b22a43ce103c4df11af6173"
+  backend: "go"
+  symbol: "github.com/greatliontech/pb/internal/fetch.TestTrustPolicyEvaluationAndNoDowngradeInvariant"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "a74107ad618b70f74b947c6326beee6f346d3aa6c8e9e8239d953d728c417b8b"
+}
+
+bindings {
+  requirement_id: "REQ-trust-no-downgrade"
+  content_hash: "36402dce4cb112979b223be3cea21496e5f0fc0c6d7085a53b99d81e4b3ce213"
+  source_hash: "d1c95be4779b83163543cca023debef11f1ea89d4d65d14cbdc645dbf3a07a0e"
+  backend: "go"
+  symbol: "github.com/greatliontech/pb/internal/fetch.VerifyLockedModulePin"
+  role: BINDING_ROLE_IMPLEMENTS
+  shape_hash: "c56e98842e4112e457fa06c7a6e436fda311ba93795d9e580b04f4ff203938a7"
+}
+
+bindings {
+  requirement_id: "REQ-trust-no-downgrade"
+  content_hash: "36402dce4cb112979b223be3cea21496e5f0fc0c6d7085a53b99d81e4b3ce213"
+  source_hash: "d1c95be4779b83163543cca023debef11f1ea89d4d65d14cbdc645dbf3a07a0e"
+  backend: "go"
+  symbol: "github.com/greatliontech/pb/internal/fetch.VerifyLockedPluginPin"
+  role: BINDING_ROLE_IMPLEMENTS
+  shape_hash: "d5a6d2d3cab34db8604aab350dbf5e650ddc4f0921b03dcc66faac5a3bc367c6"
+}
+
+bindings {
+  requirement_id: "REQ-trust-no-downgrade"
+  content_hash: "36402dce4cb112979b223be3cea21496e5f0fc0c6d7085a53b99d81e4b3ce213"
+  source_hash: "d1c95be4779b83163543cca023debef11f1ea89d4d65d14cbdc645dbf3a07a0e"
+  backend: "go"
+  symbol: "github.com/greatliontech/pb/internal/config.VerifyNoDowngrade"
+  role: BINDING_ROLE_IMPLEMENTS
+  shape_hash: "9ebe431867ef44e44c824f760de96356323f3f77266d75a8ea36af30c82902f7"
+}
+
+bindings {
+  requirement_id: "REQ-trust-no-downgrade"
+  content_hash: "36402dce4cb112979b223be3cea21496e5f0fc0c6d7085a53b99d81e4b3ce213"
+  source_hash: "d1c95be4779b83163543cca023debef11f1ea89d4d65d14cbdc645dbf3a07a0e"
+  backend: "go"
+  symbol: "github.com/greatliontech/pb/internal/fetch.TestTrustPolicyEvaluationAndNoDowngradeInvariant"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "a74107ad618b70f74b947c6326beee6f346d3aa6c8e9e8239d953d728c417b8b"
+}

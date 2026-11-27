@@ -1,8 +1,0 @@
-# proto-file: proto/stipulator/v1/records.proto
-# proto-message: stipulator.v1.Gap
-
-requirement_id: "REQ-trust-policy-eval"
-reason: "Design obligation scheduled for Chunk 2 (internal/fetch & provenance) in docs/plans/rederivation.md"
-content_hash: "066c8436dac8fda1aa1f97cc595ba8d4ccabc2aef96304fd575d06ec15fc14b2"
-source_hash: "ddc95977df78190401664e13ee79210e7ae5a89c5b22a43ce103c4df11af6173"
-lands { covered: "REQ-trust-policy-eval" }

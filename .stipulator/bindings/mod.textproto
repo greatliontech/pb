@@ -160,3 +160,123 @@ bindings {
   role: BINDING_ROLE_TESTS
   shape_hash: "7cf3d5234f18df1daa9aeffdcb8fe86fb72a3e2e0a20e142bf41482f449916b4"
 }
+
+bindings {
+  requirement_id: "REQ-mod-origin-discovery"
+  content_hash: "393bc85392c17ecbac6cd1c7215a1c3656d94f1b7e67edc7593dedf8367acf2a"
+  source_hash: "2fca0229d2e58bc904897837e6d4cc730a50d6d0261871db578d5be75347ed18"
+  backend: "go"
+  symbol: "github.com/greatliontech/pb/internal/fetch.DiscoverOrigin"
+  role: BINDING_ROLE_IMPLEMENTS
+  shape_hash: "56525d34d6c4274c03eec760ab39c539e91a63fded606dd7b1abfbb5af5151f2"
+}
+
+bindings {
+  requirement_id: "REQ-mod-origin-discovery"
+  content_hash: "393bc85392c17ecbac6cd1c7215a1c3656d94f1b7e67edc7593dedf8367acf2a"
+  source_hash: "2fca0229d2e58bc904897837e6d4cc730a50d6d0261871db578d5be75347ed18"
+  backend: "go"
+  symbol: "github.com/greatliontech/pb/internal/fetch.TestOriginDiscovery"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "a611b7d5265379a349291f72afc09ef71446bac7f0bfd9aec585c8899bfa3809"
+}
+
+bindings {
+  requirement_id: "REQ-mod-private-transport"
+  content_hash: "027d5bced0b4c36ca5ce6b26d9ec55e28969d3f8f09118aeec6d24bd7bcfbf7c"
+  source_hash: "1ab0de5ddebe762e0691604bc62e2e22b70b04a24fdd502df5ecfbeac1110e23"
+  backend: "go"
+  symbol: "github.com/greatliontech/pb/internal/fetch.LoadHTTPSNetrc"
+  role: BINDING_ROLE_IMPLEMENTS
+  shape_hash: "6b04889a7d2905d463538ad7f7948930d43a52c60701fe1e5ebe92d85fd7857e"
+}
+
+bindings {
+  requirement_id: "REQ-mod-private-transport"
+  content_hash: "027d5bced0b4c36ca5ce6b26d9ec55e28969d3f8f09118aeec6d24bd7bcfbf7c"
+  source_hash: "1ab0de5ddebe762e0691604bc62e2e22b70b04a24fdd502df5ecfbeac1110e23"
+  backend: "go"
+  symbol: "github.com/greatliontech/pb/internal/fetch.DefaultSSHCarrier"
+  role: BINDING_ROLE_IMPLEMENTS
+  shape_hash: "a3137088cde06bc1ac83cff35ed71e0a6fdbefd124bcaa1b66c4ba4bb880ef0d"
+}
+
+bindings {
+  requirement_id: "REQ-mod-private-transport"
+  content_hash: "027d5bced0b4c36ca5ce6b26d9ec55e28969d3f8f09118aeec6d24bd7bcfbf7c"
+  source_hash: "1ab0de5ddebe762e0691604bc62e2e22b70b04a24fdd502df5ecfbeac1110e23"
+  backend: "go"
+  symbol: "github.com/greatliontech/pb/internal/fetch.TestPrivateTransportNetrcAndSSH"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "c5e4fe587f1c021345537a71bb845ed49fd68737b6be0bd5ffa93c41ff5a4497"
+}
+
+bindings {
+  requirement_id: "REQ-mod-git-layouts"
+  content_hash: "ce6251c5d869259208e8cae5ff86ac38c760918515ad8e93e9262ef7a99eaa9f"
+  source_hash: "1c73bf54c18e4df405355eefe933115ce3f5012668575e02a01be87f7a154bae"
+  backend: "go"
+  symbol: "github.com/greatliontech/pb/internal/fetch.DirectGitSource"
+  role: BINDING_ROLE_IMPLEMENTS
+  shape_hash: "33b9b409a17959fa11cc1bdf1bb8c2264f138826787be43c42515e63bc47940b"
+}
+
+bindings {
+  requirement_id: "REQ-mod-git-layouts"
+  content_hash: "ce6251c5d869259208e8cae5ff86ac38c760918515ad8e93e9262ef7a99eaa9f"
+  source_hash: "1c73bf54c18e4df405355eefe933115ce3f5012668575e02a01be87f7a154bae"
+  backend: "go"
+  symbol: "github.com/greatliontech/pb/internal/fetch.TestGitLayoutsPseudoVersionsAndSelectiveFetch"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "c7a6ebf9c19fe75c0978f3a26b831da5854a2c1b9234047fdd49edb099c466a0"
+}
+
+bindings {
+  requirement_id: "REQ-mod-proxy-protocol"
+  content_hash: "471597bd72bd8933d174cc8429ba4b22a8601010b3d612b24645281a09fd6ef0"
+  source_hash: "1df5daec6af2cb3486ae03addc254f292f4e68e2d5c007cdd5900d870b18c7c6"
+  backend: "go"
+  symbol: "github.com/greatliontech/pb/internal/fetch.Client"
+  role: BINDING_ROLE_IMPLEMENTS
+  shape_hash: "a7c9f34c87ac30ca14feb84fe7fbf44fd11e5ded1ec8d7d337e48d93e70e8f1c"
+}
+
+bindings {
+  requirement_id: "REQ-mod-proxy-protocol"
+  content_hash: "471597bd72bd8933d174cc8429ba4b22a8601010b3d612b24645281a09fd6ef0"
+  source_hash: "1df5daec6af2cb3486ae03addc254f292f4e68e2d5c007cdd5900d870b18c7c6"
+  backend: "go"
+  symbol: "github.com/greatliontech/pb/internal/fetch.HTTPProxyClient"
+  role: BINDING_ROLE_IMPLEMENTS
+  shape_hash: "301c1d1060872b1c7fe5516a9f94c5a3e223c6b8e3bd73e528853d12f4c91a75"
+}
+
+bindings {
+  requirement_id: "REQ-mod-proxy-protocol"
+  content_hash: "471597bd72bd8933d174cc8429ba4b22a8601010b3d612b24645281a09fd6ef0"
+  source_hash: "1df5daec6af2cb3486ae03addc254f292f4e68e2d5c007cdd5900d870b18c7c6"
+  backend: "go"
+  symbol: "github.com/greatliontech/pb/internal/fetch.Cache"
+  role: BINDING_ROLE_IMPLEMENTS
+  shape_hash: "b47fa9ad400d4d1ff7fbc5d3ca726885602ac99a4a0cef1e5d5470b82955e04f"
+}
+
+bindings {
+  requirement_id: "REQ-mod-proxy-protocol"
+  content_hash: "471597bd72bd8933d174cc8429ba4b22a8601010b3d612b24645281a09fd6ef0"
+  source_hash: "1df5daec6af2cb3486ae03addc254f292f4e68e2d5c007cdd5900d870b18c7c6"
+  backend: "go"
+  symbol: "github.com/greatliontech/pb/internal/fetch.CheckLockedFile"
+  role: BINDING_ROLE_IMPLEMENTS
+  shape_hash: "a5feebeac632b2b495ca1c85bef7d0b08a23f0478196b5f1f81dcc7cfc963e9f"
+}
+
+bindings {
+  requirement_id: "REQ-mod-proxy-protocol"
+  content_hash: "471597bd72bd8933d174cc8429ba4b22a8601010b3d612b24645281a09fd6ef0"
+  source_hash: "1df5daec6af2cb3486ae03addc254f292f4e68e2d5c007cdd5900d870b18c7c6"
+  backend: "go"
+  symbol: "github.com/greatliontech/pb/internal/fetch.TestProxyProtocolCacheAndLockedMode"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "72b24926bbbc469beb942eb17c59de2e49a79437f307495ce55d8af484ead86c"
+}

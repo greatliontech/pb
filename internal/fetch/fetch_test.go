@@ -1,0 +1,2922 @@
+package fetch
+
+import (
+	"bytes"
+	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/greatliontech/git-go/credential"
+	"github.com/greatliontech/git-go/object"
+	"github.com/greatliontech/git-go/reference"
+	objmem "github.com/greatliontech/git-go/stores/object/mem"
+	"github.com/greatliontech/git-go/transport"
+	tssh "github.com/greatliontech/git-go/transport/ssh"
+	"github.com/greatliontech/pb/internal/config"
+	"github.com/greatliontech/pb/internal/mod"
+	"github.com/greatliontech/provenance"
+	"github.com/greatliontech/provenance/provtest"
+	gossh "golang.org/x/crypto/ssh"
+	sshagent "golang.org/x/crypto/ssh/agent"
+	"golang.org/x/crypto/ssh/knownhosts"
+	"pgregory.net/rapid"
+)
+
+func TestMain(m *testing.M) {
+	flag.Parse()
+	if f := flag.Lookup("rapid.seed"); f != nil && f.Value.String() == "0" {
+		_ = flag.Set("rapid.seed", "1")
+	}
+	if flag.Lookup("rapid.nofailfile") != nil {
+		_ = flag.Set("rapid.nofailfile", "true")
+	}
+	os.Exit(m.Run())
+}
+
+// repoFile describes one file/symlink/gitlink entry when building an in-memory Git tree.
+type repoFile struct {
+	path string
+	mode object.Mode
+	data []byte
+	link object.ID // used for ModeGitlink
+}
+
+// testGitRepo builds real SHA-1 or SHA-256 Git objects in an `objmem.Store` and exposes
+// them via `git-go`'s `ServeUploadPack` over HTTPS and/or SSH.
+type testGitRepo struct {
+	t      testing.TB
+	format object.Format
+	store  *objmem.Store
+
+	mu        sync.Mutex
+	refs      map[string]transport.ServedRef
+	approvals []transport.UploadApprovalRequest
+}
+
+func newTestGitRepo(t testing.TB, format object.Format) *testGitRepo {
+	t.Helper()
+	return &testGitRepo{
+		t:      t,
+		format: format,
+		store:  objmem.NewStore(format),
+		refs:   make(map[string]transport.ServedRef),
+	}
+}
+
+func (r *testGitRepo) putBlob(data []byte) object.Blob {
+	r.t.Helper()
+	ctx := context.Background()
+	b, err := object.NewBlob(ctx, r.format, object.NewBytesContent(data))
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	if err := r.store.Persist(ctx, b); err != nil {
+		r.t.Fatal(err)
+	}
+	return b
+}
+
+func (r *testGitRepo) buildTree(files []repoFile) object.Tree {
+	r.t.Helper()
+	ctx := context.Background()
+	type dirNode struct {
+		files map[string]repoFile
+		dirs  map[string]*dirNode
+	}
+	newNode := func() *dirNode {
+		return &dirNode{
+			files: make(map[string]repoFile),
+			dirs:  make(map[string]*dirNode),
+		}
+	}
+	root := newNode()
+	for _, f := range files {
+		segs := strings.Split(f.path, "/")
+		cur := root
+		for _, d := range segs[:len(segs)-1] {
+			next, ok := cur.dirs[d]
+			if !ok {
+				next = newNode()
+				cur.dirs[d] = next
+			}
+			cur = next
+		}
+		cur.files[segs[len(segs)-1]] = f
+	}
+
+	var persistNode func(n *dirNode) object.Tree
+	persistNode = func(n *dirNode) object.Tree {
+		var entries []object.Entry
+		for name, child := range n.dirs {
+			sub := persistNode(child)
+			ent, err := object.NewEntry(name, object.ModeDir, sub)
+			if err != nil {
+				r.t.Fatal(err)
+			}
+			entries = append(entries, ent)
+		}
+		for name, f := range n.files {
+			if f.mode == object.ModeGitlink {
+				ent, err := object.NewGitlink(r.format, name, f.link)
+				if err != nil {
+					r.t.Fatal(err)
+				}
+				entries = append(entries, ent)
+				continue
+			}
+			b := r.putBlob(f.data)
+			ent, err := object.NewEntry(name, f.mode, b)
+			if err != nil {
+				r.t.Fatal(err)
+			}
+			entries = append(entries, ent)
+		}
+		tr, err := object.NewTree(ctx, r.format, entries)
+		if err != nil {
+			r.t.Fatal(err)
+		}
+		if err := r.store.Persist(ctx, tr); err != nil {
+			r.t.Fatal(err)
+		}
+		return tr
+	}
+	return persistNode(root)
+}
+
+func formatUnsignedCommitPayload(treeID object.ID, parents []object.ID, when time.Time, msg string) []byte {
+	var buf bytes.Buffer
+	fmt.Fprintf(&buf, "tree %s\n", treeID)
+	for _, p := range parents {
+		fmt.Fprintf(&buf, "parent %s\n", p)
+	}
+	sec := when.UTC().Unix()
+	fmt.Fprintf(&buf, "author Test Author <author@example.com> %d +0000\n", sec)
+	fmt.Fprintf(&buf, "committer Test Committer <committer@example.com> %d +0000\n\n%s", sec, msg)
+	return buf.Bytes()
+}
+
+func formatUnsignedTagPayload(targetCommitID object.ID, tagName string, when time.Time, msg string) []byte {
+	var buf bytes.Buffer
+	sec := when.UTC().Unix()
+	fmt.Fprintf(&buf, "object %s\ntype commit\ntag %s\ntagger Test Tagger <tagger@example.com> %d +0000\n\n%s",
+		targetCommitID, tagName, sec, msg)
+	return buf.Bytes()
+}
+
+func (r *testGitRepo) persistRawCommit(raw []byte) object.Commit {
+	r.t.Helper()
+	ctx := context.Background()
+	id, err := object.HashObject(ctx, r.format, object.KindCommit, int64(len(raw)), bytes.NewReader(raw))
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	lazy, err := object.NewLazyObject(id, object.KindCommit, object.NewBytesContent(raw), r.store)
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	if err := r.store.Persist(ctx, lazy); err != nil {
+		r.t.Fatal(err)
+	}
+	obj, err := r.store.Object(ctx, id)
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	return obj.(object.Commit)
+}
+
+func (r *testGitRepo) persistRawTag(raw []byte) object.Tag {
+	r.t.Helper()
+	ctx := context.Background()
+	id, err := object.HashObject(ctx, r.format, object.KindTag, int64(len(raw)), bytes.NewReader(raw))
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	lazy, err := object.NewLazyObject(id, object.KindTag, object.NewBytesContent(raw), r.store)
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	if err := r.store.Persist(ctx, lazy); err != nil {
+		r.t.Fatal(err)
+	}
+	obj, err := r.store.Object(ctx, id)
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	return obj.(object.Tag)
+}
+
+func (r *testGitRepo) setRef(name string, id object.ID, peeled *object.ID) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	sr := transport.ServedRef{
+		Name: reference.MustNewName(name),
+		ID:   id,
+	}
+	if peeled != nil {
+		sr.PeeledID = *peeled
+		sr.HasPeeled = true
+		sr.PeeledCertified = true
+	}
+	r.refs[name] = sr
+}
+
+func (r *testGitRepo) resetApprovals() {
+	r.mu.Lock()
+	r.approvals = nil
+	r.mu.Unlock()
+}
+
+func (r *testGitRepo) snapshotApprovals() []transport.UploadApprovalRequest {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return slices.Clone(r.approvals)
+}
+
+func (r *testGitRepo) serviceHandler() transport.ServiceHandler {
+	return transport.ServiceHandlerFunc(func(ctx context.Context, req transport.ServiceServerRequest, streams *transport.ServiceStreams) error {
+		r.mu.Lock()
+		refs := make([]transport.ServedRef, 0, len(r.refs))
+		for _, sr := range r.refs {
+			refs = append(refs, sr)
+		}
+		r.mu.Unlock()
+
+		view, err := transport.NewServedView(r.format, refs...)
+		if err != nil {
+			return err
+		}
+		uopts := transport.DefaultUploadPackOptions()
+		uopts.Format = r.format
+		uopts.Objects = r.store
+		uopts.References = view
+		// Allow direct blob/commit/tag fetches in Round 2 selective quarantine fetch (`UnpromotedDelivery`).
+		uopts.IDPolicy = transport.IDPolicyWithinView
+		uopts.Approver = transport.RequestApproverFunc(func(_ context.Context, areq transport.UploadApprovalRequest) (transport.UploadApprovalDecision, error) {
+			r.mu.Lock()
+			r.approvals = append(r.approvals, areq)
+			r.mu.Unlock()
+			return transport.UploadApprovalDecision{Approved: true}, nil
+		})
+		return transport.NewUploadPackHandler(uopts).ServeGitService(ctx, req, streams)
+	})
+}
+
+func (r *testGitRepo) httpHandler(basePath string) http.Handler {
+	opts := transport.DefaultHTTPServerOptions()
+	opts.BasePath = basePath
+	opts.SmartHandler = r.serviceHandler()
+	return transport.NewHTTPHandler(opts, nil)
+}
+
+func serverRootPool(t testing.TB, srv *httptest.Server) *x509.CertPool {
+	t.Helper()
+	pool := x509.NewCertPool()
+	pool.AddCert(srv.Certificate())
+	return pool
+}
+
+func TestOriginDiscovery(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	// 1. Precedence 1: Explicit `.git` path segment resolves without ANY HTTP `?pb-get=1` or `ls-remote` network calls.
+	metaCalled := false
+	probeCalled := false
+	got, err := DiscoverOrigin(ctx, "git.corp.internal/platform/protos.git/payments/v1", OriginDiscoveryOptions{
+		MetaURLMapper: func(string) string {
+			metaCalled = true
+			return "https://127.0.0.1:1/unreachable"
+		},
+		ProbeGitRepo: func(context.Context, Origin, bool) (bool, error) {
+			probeCalled = true
+			return false, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("DiscoverOrigin(.git segment) unexpected error: %v", err)
+	}
+	if metaCalled || probeCalled {
+		t.Fatalf(".git segment must not perform HTTP meta or ls-remote probes (meta=%v, probe=%v)", metaCalled, probeCalled)
+	}
+	if got.CanonicalRepoURL != "https://git.corp.internal/platform/protos" ||
+		got.HTTPSDialURL != "https://git.corp.internal/platform/protos.git" ||
+		got.DialRepoPath != "platform/protos.git" ||
+		got.Subpath != "payments/v1" {
+		t.Fatalf("unexpected .git Origin: %+v", got)
+	}
+
+	// Root `.git` segment without subpath.
+	gotRootGit, err := DiscoverOrigin(ctx, "git.corp.internal/platform/protos.git", OriginDiscoveryOptions{})
+	if err != nil || gotRootGit.Subpath != "" || gotRootGit.CanonicalRepoURL != "https://git.corp.internal/platform/protos" {
+		t.Fatalf("unexpected root .git Origin: %+v, err=%v", gotRootGit, err)
+	}
+
+	// 2. Precedence 2: `?pb-get=1` `<head>` HTML discovery (longest segment-exact prefix, `<body>` ignored,
+	// bounded HTTPS redirects with zero cookies, conflicting/malformed tags rejected).
+	var sawCookieHeader bool
+	var mux http.ServeMux
+	var tlsSrv *httptest.Server
+	mux.HandleFunc("/vanity-longest", func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("pb-get") != "1" {
+			http.Error(w, "missing pb-get=1", http.StatusBadRequest)
+			return
+		}
+		_, _ = fmt.Fprint(w, `<!doctype html><html><head>
+			<meta name="pb-import" content="acme.dev/apis git https://github.com/acme/umbrella.git">
+			<meta name="pb-import" content="acme.dev/apis/billing git https://github.com/acme/billing-protos.git">
+			<meta name="pb-import" content="acme.dev/apis/billing-extra git https://github.com/acme/other">
+		</head><body>
+			<meta name="pb-import" content="acme.dev/apis/billing/v1 git https://github.com/evil/body-injection">
+		</body></html>`)
+	})
+	mux.HandleFunc("/redirect-start", func(w http.ResponseWriter, r *http.Request) {
+		http.SetCookie(w, &http.Cookie{Name: "session", Value: "secret-cookie"})
+		http.Redirect(w, r, tlsSrv.URL+"/redirect-hop", http.StatusFound)
+	})
+	mux.HandleFunc("/redirect-hop", func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Cookie") != "" {
+			sawCookieHeader = true
+		}
+		_, _ = fmt.Fprint(w, `<html><head><meta name="pb-import" content="vanity.example/pkg git https://gitlab.com/org/sub/pkg.git"/></head></html>`)
+	})
+	mux.HandleFunc("/redirect-cleartext", func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "http://cleartext.example/evil", http.StatusFound)
+	})
+	mux.HandleFunc("/redirect-loop", func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, tlsSrv.URL+"/redirect-loop", http.StatusFound)
+	})
+	mux.HandleFunc("/conflict", func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = fmt.Fprint(w, `<html><head>
+			<meta name="pb-import" content="acme.dev/conflict git https://github.com/acme/one">
+			<meta name="pb-import" content="acme.dev/conflict git https://github.com/acme/two">
+		</head></html>`)
+	})
+	mux.HandleFunc("/bad-vcs", func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = fmt.Fprint(w, `<html><head><meta name="pb-import" content="acme.dev/svn git-svn https://github.com/acme/svn"></head></html>`)
+	})
+	mux.HandleFunc("/bad-http-repo", func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = fmt.Fprint(w, `<html><head><meta name="pb-import" content="acme.dev/http git http://github.com/acme/insecure"></head></html>`)
+	})
+	tlsSrv = httptest.NewTLSServer(&mux)
+	t.Cleanup(tlsSrv.Close)
+	tlsCfg := &tls.Config{RootCAs: serverRootPool(t, tlsSrv)}
+
+	gotMeta, err := DiscoverOrigin(ctx, "acme.dev/apis/billing/v1", OriginDiscoveryOptions{
+		TLSRootCAs: tlsCfg,
+		MetaURLMapper: func(string) string {
+			return tlsSrv.URL + "/vanity-longest?pb-get=1"
+		},
+		ProbeGitRepo: func(context.Context, Origin, bool) (bool, error) {
+			t.Fatal("ls-remote must not be called when ?pb-get=1 succeeds")
+			return false, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("DiscoverOrigin(?pb-get=1) error: %v", err)
+	}
+	if gotMeta.CanonicalRepoURL != "https://github.com/acme/billing-protos" || gotMeta.Subpath != "v1" {
+		t.Fatalf("expected longest head prefix https://github.com/acme/billing-protos + subpath v1, got %+v", gotMeta)
+	}
+
+	// Segment-exact boundary: `acme.dev/apis2/foo` must NOT match `acme.dev/apis`!
+	var probed []string
+	_, err = DiscoverOrigin(ctx, "acme.dev/apis2/foo", OriginDiscoveryOptions{
+		TLSRootCAs: tlsCfg,
+		MetaURLMapper: func(string) string {
+			return tlsSrv.URL + "/vanity-longest?pb-get=1"
+		},
+		ProbeGitRepo: func(_ context.Context, cand Origin, _ bool) (bool, error) {
+			probed = append(probed, cand.CanonicalRepoURL)
+			return cand.RepoPath == "apis2/foo", nil
+		},
+	})
+	if err != nil || !slices.Equal(probed, []string{"https://acme.dev/apis2", "https://acme.dev/apis2/foo"}) {
+		t.Fatalf("segment-boundary mismatch fell through unexpectedly: err=%v, probed=%v", err, probed)
+	}
+
+	// Redirect over HTTPS with zero cookies.
+	gotRedir, err := DiscoverOrigin(ctx, "vanity.example/pkg/sub", OriginDiscoveryOptions{
+		TLSRootCAs: tlsCfg,
+		MetaURLMapper: func(string) string {
+			return tlsSrv.URL + "/redirect-start?pb-get=1"
+		},
+	})
+	if err != nil || sawCookieHeader || gotRedir.CanonicalRepoURL != "https://gitlab.com/org/sub/pkg" || gotRedir.Subpath != "sub" {
+		t.Fatalf("redirect meta discovery failed: got=%+v, cookie=%v, err=%v", gotRedir, sawCookieHeader, err)
+	}
+
+	// Cleartext HTTP redirect and redirect loops in `doBoundedHTTPSGet` fail closed (falling through to ProbeGitRepo, which finds nothing).
+	for _, endpoint := range []string{"/redirect-cleartext", "/redirect-loop"} {
+		if _, err := DiscoverOrigin(ctx, "vanity.example/pkg", OriginDiscoveryOptions{
+			TLSRootCAs:    tlsCfg,
+			MetaURLMapper: func(string) string { return tlsSrv.URL + endpoint },
+		}); !errors.Is(err, ErrOriginNotFound) {
+			t.Fatalf("expected ErrOriginNotFound on %s, got %v", endpoint, err)
+		}
+	}
+
+	// Conflicting and malformed `<meta name="pb-import">` tags MUST fail closed immediately without falling through to ls-remote.
+	for _, tc := range []struct {
+		modPath  string
+		endpoint string
+	}{
+		{"acme.dev/conflict/v1", "/conflict"},
+		{"acme.dev/svn", "/bad-vcs"},
+		{"acme.dev/http", "/bad-http-repo"},
+	} {
+		if _, err := DiscoverOrigin(ctx, tc.modPath, OriginDiscoveryOptions{
+			TLSRootCAs:    tlsCfg,
+			MetaURLMapper: func(string) string { return tlsSrv.URL + tc.endpoint },
+			ProbeGitRepo: func(context.Context, Origin, bool) (bool, error) {
+				t.Fatalf("must not fall through to ls-remote on malformed pb-import (%s)", tc.endpoint)
+				return true, nil
+			},
+		}); err == nil {
+			t.Fatalf("expected error on %s, got nil", tc.endpoint)
+		}
+	}
+
+	// 3. Precedence 3: Increasing-prefix `ls-remote` probing never probes bare hostname and stops at first answering prefix.
+	var lsProbes []string
+	gotPrefix, err := DiscoverOrigin(ctx, "forge.example/team/monorepo/apis/orders/v2", OriginDiscoveryOptions{
+		MetaURLMapper: func(string) string { return "" },
+		ProbeGitRepo: func(_ context.Context, cand Origin, _ bool) (bool, error) {
+			if cand.RepoPath == "" {
+				t.Fatal("DiscoverOrigin MUST NEVER probe bare hostname")
+			}
+			lsProbes = append(lsProbes, cand.RepoPath)
+			return cand.RepoPath == "team/monorepo", nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("DiscoverOrigin(ls-remote prefix) error: %v", err)
+	}
+	if !slices.Equal(lsProbes, []string{"team", "team/monorepo"}) {
+		t.Fatalf("expected increasing prefix probes [team, team/monorepo], got %v", lsProbes)
+	}
+	if gotPrefix.CanonicalRepoURL != "https://forge.example/team/monorepo" || gotPrefix.Subpath != "apis/orders/v2" {
+		t.Fatalf("unexpected prefix origin: %+v", gotPrefix)
+	}
+}
+
+func TestPrivateTransportNetrcAndSSH(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	// Part A: `.netrc` host-exact Basic auth over HTTPS (`default` ignored, cleartext HTTP refused).
+	repo := newTestGitRepo(t, object.SHA1)
+	when := time.Date(2026, 5, 10, 12, 0, 0, 0, time.UTC)
+	modYAML := []byte("module: priv.example/sec/api\n")
+	tree := repo.buildTree([]repoFile{
+		{path: "pb.yaml", mode: object.ModeRegular, data: modYAML},
+		{path: "sec/v1/sec.proto", mode: object.ModeRegular, data: []byte("syntax = \"proto3\";\npackage sec.v1;\n")},
+	})
+	c := repo.persistRawCommit(formatUnsignedCommitPayload(tree.ID(), nil, when, "initial\n"))
+	repo.setRef("HEAD", c.ID(), nil)
+	repo.setRef("refs/tags/v1.0.0", c.ID(), nil)
+
+	gitHandler := repo.httpHandler("/sec/api")
+	authSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		user, pass, ok := r.BasicAuth()
+		if !ok || user != "deploy-bot" || pass != "s3cr3t-token" {
+			w.Header().Set("WWW-Authenticate", `Basic realm="git"`)
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		gitHandler.ServeHTTP(w, r)
+	}))
+	t.Cleanup(authSrv.Close)
+
+	srvURL, err := url.Parse(authSrv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	homeDir := t.TempDir()
+	// Write a `.netrc` containing a `default` stanza first and a host-exact stanza for `srvURL.Host` + `priv.example`.
+	netrcText := fmt.Sprintf(
+		"default login wrong-default password should-be-ignored\nmachine %s login deploy-bot password s3cr3t-token\nmachine other.example login alice password wonderland\n",
+		srvURL.Host,
+	)
+	if err := os.WriteFile(filepath.Join(homeDir, ".netrc"), []byte(netrcText), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	netrc, err := LoadHTTPSNetrc("", homeDir)
+	if err != nil {
+		t.Fatalf("LoadHTTPSNetrc error: %v", err)
+	}
+
+	// Verify `default` is ignored for unlisted HTTPS hosts, and cleartext HTTP NEVER receives credentials!
+	unlistedHTTPS, _ := url.Parse("https://unlisted.example/repo")
+	if _, _, ok := netrc.LookupHTTPS(unlistedHTTPS); ok {
+		t.Fatal("HTTPSNetrc MUST ignore default entries")
+	}
+	cleartextURL, _ := url.Parse("http://" + srvURL.Host + "/sec/api")
+	if _, _, ok := netrc.LookupHTTPS(cleartextURL); ok {
+		t.Fatal("HTTPSNetrc MUST refuse cleartext HTTP URLs")
+	}
+	httpDest, err := credential.NewDestination("http", srvURL.Host, "sec/api")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok, err := netrc.GitCredentialSource().Get(ctx, credential.Request{Destination: httpDest}); err != nil || ok {
+		t.Fatalf("GitCredentialSource MUST refuse cleartext HTTP destination (ok=%v, err=%v)", ok, err)
+	}
+
+	// Fetch from `authSrv` over HTTPS using `DirectGitSource` + `netrc`: succeeds with Basic auth, fails without `netrc`!
+	unauthDirect := NewDirectGitSource(DirectGitOptions{
+		RootCAs:            serverRootPool(t, authSrv),
+		HTTPSDialURLMapper: func(Origin) string { return authSrv.URL + "/sec/api" },
+	})
+	orig := Origin{
+		CanonicalRepoURL: "https://priv.example/sec/api",
+		HTTPSDialURL:     "https://priv.example/sec/api",
+		Host:             "priv.example",
+		RepoPath:         "sec/api",
+		DialRepoPath:     "sec/api",
+	}
+	if _, err := unauthDirect.FetchModule(ctx, DirectFetchRequest{
+		ModulePath: "priv.example/sec/api",
+		Version:    mustVer(t, "v1.0.0"),
+		Origin:     orig,
+		TrustRule:  EffectiveTrustRule{Posture: config.PostureAllowUnsigned},
+	}); err == nil {
+		t.Fatal("expected unauthorized fetch without netrc to fail")
+	}
+
+	authedDirect := NewDirectGitSource(DirectGitOptions{
+		Netrc:              netrc,
+		RootCAs:            serverRootPool(t, authSrv),
+		HTTPSDialURLMapper: func(Origin) string { return authSrv.URL + "/sec/api" },
+	})
+	art, err := authedDirect.FetchModule(ctx, DirectFetchRequest{
+		ModulePath: "priv.example/sec/api",
+		Version:    mustVer(t, "v1.0.0"),
+		Origin:     orig,
+		TrustRule:  EffectiveTrustRule{Posture: config.PostureAllowUnsigned},
+	})
+	if err != nil || !art.HasModfile {
+		t.Fatalf("authenticated HTTPS netrc fetch failed: art=%+v, err=%v", art, err)
+	}
+
+	// Part B: In-process `git-go` SSH transport with real Unix-socket SSH agent (`SSH_AUTH_SOCK`)
+	// and OpenSSH `known_hosts` verification, retaining canonical `https://` repo URL in `pb.lock`!
+	sshSigningKey := provtest.NewSSHKey(t)
+	sshRepo := newTestGitRepo(t, object.SHA1)
+	sshModYAML := []byte("module: github.com/private-org/protos\n")
+	sshTree := sshRepo.buildTree([]repoFile{
+		{path: "pb.yaml", mode: object.ModeRegular, data: sshModYAML},
+		{path: "private/v1/msg.proto", mode: object.ModeRegular, data: []byte("syntax = \"proto3\";\npackage private.v1;\n")},
+	})
+	sshCommit := sshRepo.persistRawCommit(formatUnsignedCommitPayload(sshTree.ID(), nil, when, "ssh release\n"))
+	signedTagRaw := sshSigningKey.SignedTag(t, formatUnsignedTagPayload(sshCommit.ID(), "v1.1.0", when, "release v1.1.0\n"), provtest.SSHOptions{})
+	sshTag := sshRepo.persistRawTag(signedTagRaw)
+	peeled := sshCommit.ID()
+	sshRepo.setRef("HEAD", sshCommit.ID(), nil)
+	sshRepo.setRef("refs/tags/v1.1.0", sshTag.ID(), &peeled)
+
+	// Start in-process SSH agent on a short `/tmp` Unix domain socket (macOS/Linux sun_path <= 104 bytes).
+	sockDir, err := os.MkdirTemp("", "pbagent")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+	sockPath := filepath.Join(sockDir, "a.sock")
+
+	_, clientAuthPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	clientAuthSigner, err := gossh.NewSignerFromKey(clientAuthPriv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyring := sshagent.NewKeyring()
+	if err := keyring.Add(sshagent.AddedKey{PrivateKey: clientAuthPriv}); err != nil {
+		t.Fatal(err)
+	}
+	agentLn, err := net.Listen("unix", sockPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = agentLn.Close() })
+	go func() {
+		for {
+			conn, aErr := agentLn.Accept()
+			if aErr != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				_ = sshagent.ServeAgent(keyring, c)
+			}(conn)
+		}
+	}()
+
+	// Start in-process `git-go` SSH server on `127.0.0.1:0`.
+	_, hostPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hostSigner, err := gossh.NewSignerFromKey(hostPriv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sshCfg := &gossh.ServerConfig{
+		PublicKeyCallback: func(meta gossh.ConnMetadata, pub gossh.PublicKey) (*gossh.Permissions, error) {
+			if meta.User() == "git" && bytes.Equal(pub.Marshal(), clientAuthSigner.PublicKey().Marshal()) {
+				return &gossh.Permissions{}, nil
+			}
+			return nil, errors.New("unauthorized ssh public key")
+		},
+	}
+	sshCfg.AddHostKey(hostSigner)
+
+	sshLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = sshLn.Close() })
+	srvCtx, cancelSrv := context.WithCancel(ctx)
+	t.Cleanup(cancelSrv)
+	go func() {
+		for {
+			tcpConn, lErr := sshLn.Accept()
+			if lErr != nil {
+				return
+			}
+			go func(c net.Conn) {
+				sopts := tssh.DefaultServerConnOptions()
+				sopts.ServerConfig = sshCfg
+				sopts.Handler = transport.ServiceHandlerFunc(func(sCtx context.Context, req transport.ServiceServerRequest, streams *transport.ServiceStreams) error {
+					if strings.Trim(req.RepositoryPath, "/") != "private-org/protos" {
+						return errors.New("repository not found")
+					}
+					return sshRepo.serviceHandler().ServeGitService(sCtx, req, streams)
+				})
+				_ = tssh.ServeConn(srvCtx, c, sopts)
+			}(tcpConn)
+		}
+	}()
+
+	sshAddr := sshLn.Addr().String()
+	knownHostsPath := filepath.Join(t.TempDir(), "known_hosts")
+	khLine := knownhosts.Line([]string{knownhosts.Normalize(sshAddr)}, hostSigner.PublicKey()) + "\n"
+	if err := os.WriteFile(knownHostsPath, []byte(khLine), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1) Wrong `known_hosts` key MUST fail closed before opening any Git channel!
+	_, wrongHostPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wrongHostSigner, err := gossh.NewSignerFromKey(wrongHostPriv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wrongKHPath := filepath.Join(t.TempDir(), "wrong_known_hosts")
+	if err := os.WriteFile(wrongKHPath, []byte(knownhosts.Line([]string{knownhosts.Normalize(sshAddr)}, wrongHostSigner.PublicKey())+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	badSSHCarrier, err := DefaultSSHCarrier(sockPath, wrongKHPath, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sshMatchers, err := CompilePathMatchers("github.com/private-org/*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	badSSHDirect := NewDirectGitSource(DirectGitOptions{
+		SSHCarrier:          badSSHCarrier,
+		SSHMatchers:         sshMatchers,
+		SSHDialHostOverride: sshAddr,
+	})
+	sshOrigin := Origin{
+		CanonicalRepoURL: "https://github.com/private-org/protos",
+		HTTPSDialURL:     "https://github.com/private-org/protos",
+		Host:             "github.com",
+		RepoPath:         "private-org/protos",
+		DialRepoPath:     "private-org/protos",
+	}
+	if _, err := badSSHDirect.FetchModule(ctx, DirectFetchRequest{
+		ModulePath: "github.com/private-org/protos",
+		Version:    mustVer(t, "v1.1.0"),
+		Origin:     sshOrigin,
+		TrustRule:  EffectiveTrustRule{Posture: config.PostureAllowUnsigned},
+	}); err == nil {
+		t.Fatal("expected SSH host key mismatch to fail closed")
+	}
+	if len(sshRepo.snapshotApprovals()) != 0 {
+		t.Fatal("SSH host key mismatch MUST fail before any upload-pack request reaches server")
+	}
+
+	// 2) Matching `known_hosts` + `SSH_AUTH_SOCK` agent succeeds over SSH while recording canonical HTTPS `repo` in `pb.lock`!
+	goodSSHCarrier, err := DefaultSSHCarrier(sockPath, knownHostsPath, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	goodSSHDirect := NewDirectGitSource(DirectGitOptions{
+		SSHCarrier:          goodSSHCarrier,
+		SSHMatchers:         sshMatchers,
+		SSHDialHostOverride: sshAddr,
+	})
+	tc := &config.TrustConfig{
+		Posture: config.PostureRequireProvenance,
+		Modules: []config.TrustRule{{
+			Prefix:  "github.com/private-org",
+			Posture: config.PostureRequireProvenance,
+			Keys:    []string{sshSigningKey.Public()},
+		}},
+	}
+	cache, err := NewCache(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	cl, err := NewClient(ClientOptions{
+		Cache:         cache,
+		SSHMatchers:   sshMatchers,
+		TrustConfig:   tc,
+		Direct:        goodSSHDirect,
+		MetaURLMapper: func(string) string { return "" },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sshArt, _, sshPin, err := cl.Fetch(ctx, FetchRequest{
+		ModulePath: "github.com/private-org/protos",
+		Version:    mustVer(t, "v1.1.0"),
+	})
+	if err != nil {
+		t.Fatalf("SSH Client.Fetch error: %v", err)
+	}
+	if sshPin.Provenance.Repo != "https://github.com/private-org/protos" {
+		t.Fatalf("SSH transport MUST retain canonical HTTPS repo URL in pb.lock, got %q", sshPin.Provenance.Repo)
+	}
+	if sshPin.Provenance.Type != config.ProvGitPinnedKey || sshPin.Provenance.Key == nil || sshPin.Provenance.Key.Fingerprint != sshSigningKey.Fingerprint() {
+		t.Fatalf("unexpected SSH provenance record: %+v (art=%+v)", sshPin.Provenance, sshArt.Provenance)
+	}
+
+	// Verify `~/_netrc` fallback works across all platforms when `.netrc` is absent,
+	// `ProbeRepo` preserves underlying SSH host-key errors in `DiscoverOrigin`,
+	// `DiscoverOrigin` honors context cancellation promptly, and `ClientOptions.SSHCarrier` wires through `NewClient`.
+	altHome := t.TempDir()
+	if err := os.WriteFile(filepath.Join(altHome, "_netrc"), []byte(fmt.Sprintf("machine %s login deploy-bot password s3cr3t-token\n", srvURL.Host)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	altNetrc, err := LoadHTTPSNetrc("", altHome)
+	if err != nil {
+		t.Fatalf("LoadHTTPSNetrc(_netrc fallback) error: %v", err)
+	}
+	if u, p, ok := altNetrc.LookupHTTPS(srvURL); !ok || u != "deploy-bot" || p != "s3cr3t-token" {
+		t.Fatalf("_netrc fallback LookupHTTPS = (%q, %q, %v)", u, p, ok)
+	}
+
+	var hostKeyErr *tssh.HostKeyRejectedError
+	if _, err := DiscoverOrigin(ctx, "github.com/private-org/protos", OriginDiscoveryOptions{
+		SSHMatchers:   sshMatchers,
+		ProbeGitRepo:  badSSHDirect.ProbeRepo,
+		MetaURLMapper: func(string) string { return "" },
+	}); !errors.Is(err, ErrOriginNotFound) || !errors.As(err, &hostKeyErr) {
+		t.Fatalf("expected DiscoverOrigin to wrap SSH HostKeyRejectedError under ErrOriginNotFound, got %v", err)
+	}
+
+	canceledCtx, cancelNow := context.WithCancel(ctx)
+	cancelNow()
+	if _, err := DiscoverOrigin(canceledCtx, "github.com/private-org/protos", OriginDiscoveryOptions{
+		ProbeGitRepo: goodSSHDirect.ProbeRepo,
+	}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected canceled DiscoverOrigin to return context.Canceled, got %v", err)
+	}
+
+	clViaOpts, err := NewClient(ClientOptions{
+		Cache:       mustCache(t),
+		SSHMatchers: sshMatchers,
+		SSHCarrier:  badSSHCarrier,
+	})
+	if err != nil || clViaOpts.direct.opts.SSHCarrier != badSSHCarrier {
+		t.Fatalf("NewClient must forward ClientOptions.SSHCarrier into DirectGitSource, err=%v", err)
+	}
+}
+
+func TestGitLayoutsPseudoVersionsAndSelectiveFetch(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	when1 := time.Date(2026, 6, 1, 9, 30, 0, 0, time.UTC)
+	when2 := time.Date(2026, 6, 2, 14, 15, 20, 0, time.UTC)
+	sshKey := provtest.NewSSHKey(t)
+
+	// --- Layout 1: Root `pb.yaml` with `root: proto`, executable file, symlink, gitlink, and unrelated sibling blobs ---
+	repo1 := newTestGitRepo(t, object.SHA1)
+	siblingBlob := repo1.putBlob(bytes.Repeat([]byte("UNRELATED_MONOREPO_ASSET\n"), 200))
+	pbBlobBytes := []byte("module: github.com/acme/rootmod\nroot: proto\n")
+	protoBytes := []byte("syntax = \"proto3\";\npackage acme.v1;\n")
+	execHelperBytes := []byte("#!/bin/sh\necho hi\n")
+	symlinkBytes := []byte("v1/api.proto")
+	gitlinkTarget, err := object.ParseID(object.SHA1, strings.Repeat("ab", 20))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t1 := repo1.buildTree([]repoFile{
+		{path: "pb.yaml", mode: object.ModeRegular, data: pbBlobBytes},
+		{path: "proto/acme/v1/api.proto", mode: object.ModeRegular, data: protoBytes},
+		{path: "proto/acme/v1/gen.sh", mode: object.ModeExecutable, data: execHelperBytes},
+		{path: "proto/acme/latest.proto", mode: object.ModeSymlink, data: symlinkBytes},
+		{path: "proto/third_party/submod", mode: object.ModeGitlink, link: gitlinkTarget},
+		{path: "cmd/server/main.go", mode: object.ModeRegular, data: bytes.Repeat([]byte("UNRELATED_MONOREPO_ASSET\n"), 200)},
+		{path: "docs/huge.bin", mode: object.ModeRegular, data: []byte("NEVER_FETCH_ME")},
+	})
+	hugeDocBlob := repo1.putBlob([]byte("NEVER_FETCH_ME"))
+	c1Unsigned := repo1.persistRawCommit(formatUnsignedCommitPayload(t1.ID(), nil, when1, "v1.0.0 unsigned\n"))
+	c1SignedRaw := sshKey.SignedCommit(t, formatUnsignedCommitPayload(t1.ID(), []object.ID{c1Unsigned.ID()}, when2, "v1.2.0 signed\n"), provenance.SHA1, provtest.SSHOptions{})
+	c1Signed := repo1.persistRawCommit(c1SignedRaw)
+	repo1.setRef("HEAD", c1Signed.ID(), nil)
+	repo1.setRef("refs/tags/v1.0.0", c1Unsigned.ID(), nil)
+	repo1.setRef("refs/tags/v1.2.0", c1Signed.ID(), nil)
+
+	srv1 := httptest.NewTLSServer(repo1.httpHandler("/acme/rootmod"))
+	t.Cleanup(srv1.Close)
+	direct1 := NewDirectGitSource(DirectGitOptions{
+		RootCAs:            serverRootPool(t, srv1),
+		HTTPSDialURLMapper: func(Origin) string { return srv1.URL + "/acme/rootmod" },
+	})
+	orig1 := Origin{
+		CanonicalRepoURL: "https://github.com/acme/rootmod",
+		HTTPSDialURL:     "https://github.com/acme/rootmod",
+		Host:             "github.com",
+		RepoPath:         "acme/rootmod",
+		DialRepoPath:     "acme/rootmod",
+	}
+
+	// Verify Round 1 preflight rejection downloads ZERO subtree blobs (`pb.yaml` only, never `proto/**` or `cmd/**`)!
+	repo1.resetApprovals()
+	pinnedKey, err := provenance.ParsePinnedKey(provenance.SSH, sshKey.Public())
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = direct1.FetchModule(ctx, DirectFetchRequest{
+		ModulePath: "github.com/acme/rootmod",
+		Version:    mustVer(t, "v1.0.0"),
+		Origin:     orig1,
+		TrustRule: EffectiveTrustRule{
+			Posture: config.PostureRequireProvenance,
+			Keys:    []provenance.PinnedKey{pinnedKey},
+		},
+	})
+	if !errors.Is(err, ErrProvenanceRejected) {
+		t.Fatalf("expected ErrProvenanceRejected on unsigned v1.0.0, got %v", err)
+	}
+	appsPreflight := repo1.snapshotApprovals()
+	for _, a := range appsPreflight {
+		if a.Command == "fetch" && a.FilterSpec == "" {
+			// Only the single `pb.yaml` blob was fetched before preflight rejected!
+			if len(a.Wants) != 1 {
+				t.Fatalf("preflight rejection must not fetch subtree blobs, got wants=%v", a.Wants)
+			}
+		}
+	}
+
+	// Now fetch signed `v1.2.0` and verify Round 1 (`blob:none`) + Round 2 (module blobs ONLY, never `siblingBlob` or `hugeDocBlob`)!
+	repo1.resetApprovals()
+	art1, err := direct1.FetchModule(ctx, DirectFetchRequest{
+		ModulePath: "github.com/acme/rootmod",
+		Version:    mustVer(t, "v1.2.0"),
+		Origin:     orig1,
+		TrustRule: EffectiveTrustRule{
+			Posture: config.PostureRequireProvenance,
+			Keys:    []provenance.PinnedKey{pinnedKey},
+		},
+	})
+	if err != nil {
+		t.Fatalf("Layout 1 FetchModule(v1.2.0) error: %v", err)
+	}
+	if art1.Root != "proto" || art1.Provenance.Root != "proto" || art1.Provenance.Type != config.ProvGitPinnedKey {
+		t.Fatalf("unexpected Layout 1 artifact: root=%q, prov=%+v", art1.Root, art1.Provenance)
+	}
+	apps1 := repo1.snapshotApprovals()
+	sawBlobNone := false
+	for _, a := range apps1 {
+		if a.FilterSpec == "blob:none" {
+			sawBlobNone = true
+		}
+		for _, wid := range a.Wants {
+			if wid == siblingBlob.ID() || wid == hugeDocBlob.ID() {
+				t.Fatalf("selective fetch MUST NEVER request sibling blob %s outside <root>", wid)
+			}
+		}
+	}
+	if !sawBlobNone {
+		t.Fatal("expected Round 1 skeleton fetch to use FilterSpec=blob:none")
+	}
+
+	// --- Layout 2 (`<subpath>/pb.yaml` with `<subpath>/vX.Y.Z`) & Layout 3 (synthesized `<subpath>` with `vX.Y.Z`) ---
+	repo2 := newTestGitRepo(t, object.SHA256)
+	subModYAML := []byte("module: github.com/acme/mono/services/billing\nroot: api\ndeps:\n  github.com/acme/common: v1.0.0\n")
+	t2Good := repo2.buildTree([]repoFile{
+		{path: "services/billing/pb.yaml", mode: object.ModeRegular, data: subModYAML},
+		{path: "services/billing/api/billing/v1/bill.proto", mode: object.ModeRegular, data: protoBytes},
+		{path: "thirdparty/googleapis/google/type/money.proto", mode: object.ModeRegular, data: protoBytes},
+	})
+	t2NoSubManifest := repo2.buildTree([]repoFile{
+		{path: "thirdparty/googleapis/google/type/money.proto", mode: object.ModeRegular, data: protoBytes},
+	})
+	c2Base := repo2.persistRawCommit(formatUnsignedCommitPayload(t2Good.ID(), nil, when1, "monorepo v1.0.0\n"))
+	c2Next := repo2.persistRawCommit(formatUnsignedCommitPayload(t2Good.ID(), []object.ID{c2Base.ID()}, when2, "monorepo post-v1.0.0\n"))
+	c2NoManifest := repo2.persistRawCommit(formatUnsignedCommitPayload(t2NoSubManifest.ID(), nil, when1, "no billing manifest\n"))
+
+	repo2.setRef("HEAD", c2Next.ID(), nil)
+	repo2.setRef("refs/tags/services/billing/v1.0.0", c2Base.ID(), nil)
+	// Root `v1.4.0` points to `c2NoManifest` (valid for synthesized `thirdparty/googleapis`, while `c2Base` at `v2.0.0` tests `<subpath>/pb.yaml` tagged at root!).
+	repo2.setRef("refs/tags/v1.4.0", c2NoManifest.ID(), nil)
+	repo2.setRef("refs/tags/v2.0.0", c2Base.ID(), nil)
+	// Ambiguous pair: BOTH `services/billing/v3.0.0` and `v3.0.0` point to `c2Base` (which has `services/billing/pb.yaml`)!
+	repo2.setRef("refs/tags/services/billing/v3.0.0", c2Base.ID(), nil)
+	repo2.setRef("refs/tags/v3.0.0", c2Base.ID(), nil)
+	// Broken subpath tag: `services/billing/v0.5.0` points to `c2NoManifest` where `services/billing/pb.yaml` is absent!
+	repo2.setRef("refs/tags/services/billing/v0.5.0", c2NoManifest.ID(), nil)
+	// Sibling branch tag `services/billing/v9.0.0` NOT in `c2Next`'s ancestor graph!
+	c2Sibling := repo2.persistRawCommit(formatUnsignedCommitPayload(t2Good.ID(), nil, when2, "unrelated branch\n"))
+	repo2.setRef("refs/tags/services/billing/v9.0.0", c2Sibling.ID(), nil)
+
+	srv2 := httptest.NewTLSServer(repo2.httpHandler("/acme/mono"))
+	t.Cleanup(srv2.Close)
+	direct2 := NewDirectGitSource(DirectGitOptions{
+		RootCAs:            serverRootPool(t, srv2),
+		HTTPSDialURLMapper: func(Origin) string { return srv2.URL + "/acme/mono" },
+	})
+	billingOrigin := Origin{
+		CanonicalRepoURL: "https://github.com/acme/mono",
+		HTTPSDialURL:     "https://github.com/acme/mono",
+		Host:             "github.com",
+		RepoPath:         "acme/mono",
+		DialRepoPath:     "acme/mono",
+		Subpath:          "services/billing",
+	}
+
+	// Layout 2 valid fetch at `v1.0.0` (`refs/tags/services/billing/v1.0.0`) over SHA-256!
+	art2, err := direct2.FetchModule(ctx, DirectFetchRequest{
+		ModulePath: "github.com/acme/mono/services/billing",
+		Version:    mustVer(t, "v1.0.0"),
+		Origin:     billingOrigin,
+		TrustRule:  EffectiveTrustRule{Posture: config.PostureAllowUnsigned},
+	})
+	if err != nil {
+		t.Fatalf("Layout 2 SHA-256 FetchModule error: %v", err)
+	}
+	if !art2.HasModfile || art2.Root != "api" || art2.Deps["github.com/acme/common"] != "v1.0.0" {
+		t.Fatalf("unexpected Layout 2 artifact: %+v", art2)
+	}
+
+	// Layout 2 rejections:
+	// - `v2.0.0`: `<subpath>/pb.yaml` exists, so root tag `v2.0.0` alone is invalid!
+	// - `v3.0.0`: ambiguous `services/billing/v3.0.0` + `v3.0.0`!
+	// - `v0.5.0`: `services/billing/v0.5.0` exists, but `services/billing/pb.yaml` is absent!
+	for _, badVer := range []string{"v2.0.0", "v3.0.0", "v0.5.0"} {
+		if _, err := direct2.FetchModule(ctx, DirectFetchRequest{
+			ModulePath: "github.com/acme/mono/services/billing",
+			Version:    mustVer(t, badVer),
+			Origin:     billingOrigin,
+			TrustRule:  EffectiveTrustRule{Posture: config.PostureAllowUnsigned},
+		}); !errors.Is(err, ErrVersionNotFound) {
+			t.Fatalf("expected ErrVersionNotFound for %s, got %v", badVer, err)
+		}
+	}
+
+	// Layout 3 valid synthesized fetch (`thirdparty/googleapis` has NO `pb.yaml` at `v1.4.0`):
+	synthOrigin := billingOrigin
+	synthOrigin.Subpath = "thirdparty/googleapis"
+	art3, err := direct2.FetchModule(ctx, DirectFetchRequest{
+		ModulePath: "github.com/acme/mono/thirdparty/googleapis",
+		Version:    mustVer(t, "v1.4.0"),
+		Origin:     synthOrigin,
+		TrustRule:  EffectiveTrustRule{Posture: config.PostureAllowUnsigned},
+	})
+	if err != nil {
+		t.Fatalf("Layout 3 synthesized FetchModule error: %v", err)
+	}
+	if art3.HasModfile || art3.ModfileHash != "" || string(art3.ModBytes) != "module: github.com/acme/mono/thirdparty/googleapis\n" || len(art3.Deps) != 0 {
+		t.Fatalf("unexpected Layout 3 synthesized artifact: %+v", art3)
+	}
+
+	// Layout 3 missing subpath at `v1.4.0` MUST fail!
+	missingOrigin := billingOrigin
+	missingOrigin.Subpath = "does/not/exist"
+	if _, err := direct2.FetchModule(ctx, DirectFetchRequest{
+		ModulePath: "github.com/acme/mono/does/not/exist",
+		Version:    mustVer(t, "v1.4.0"),
+		Origin:     missingOrigin,
+		TrustRule:  EffectiveTrustRule{Posture: config.PostureAllowUnsigned},
+	}); !errors.Is(err, ErrVersionNotFound) {
+		t.Fatalf("expected ErrVersionNotFound for missing subpath, got %v", err)
+	}
+
+	// Verify `ListVersions` and `Latest` on `services/billing` filter out invalid/ambiguous tags (`v0.5.0`, `v1.4.0`, `v2.0.0`, `v3.0.0`)
+	// and ignore sibling-branch `v9.0.0`? Wait: `services/billing/v9.0.0` IS a valid release tag on `c2Sibling` (`t2Good`),
+	// so `ListVersions` returns `[v1.0.0, v9.0.0]` and `Latest` returns `v9.0.0` (never `v0.5.0`, `v1.4.0`, `v2.0.0`, or `v3.0.0`!).
+	billingVers, err := direct2.ListVersions(ctx, "github.com/acme/mono/services/billing", billingOrigin)
+	if err != nil {
+		t.Fatalf("Layout 2 ListVersions error: %v", err)
+	}
+	if len(billingVers) != 2 || billingVers[0].String() != "v1.0.0" || billingVers[1].String() != "v9.0.0" {
+		t.Fatalf("Layout 2 ListVersions must return [v1.0.0, v9.0.0], got %v", billingVers)
+	}
+	billingLatest, err := direct2.Latest(ctx, "github.com/acme/mono/services/billing", billingOrigin)
+	if err != nil || billingLatest.Version.String() != "v9.0.0" {
+		t.Fatalf("Layout 2 Latest must return v9.0.0, got %+v, err=%v", billingLatest, err)
+	}
+
+	// Layout 3 `ListVersions` on `thirdparty/googleapis` returns `[v1.4.0, v2.0.0, v3.0.0]` (commits where `thirdparty/googleapis` exists without `pb.yaml`).
+	synthVers, err := direct2.ListVersions(ctx, "github.com/acme/mono/thirdparty/googleapis", synthOrigin)
+	if err != nil || len(synthVers) != 3 || synthVers[0].String() != "v1.4.0" {
+		t.Fatalf("Layout 3 ListVersions got %v, err=%v", synthVers, err)
+	}
+
+	// Pseudo-version resolution on SHA-256: `c2Next` has valid ancestor `services/billing/v1.0.0`
+	// (ambiguous `services/billing/v3.0.0` + `v3.0.0` is ignored, and `services/billing/v9.0.0` is on sibling `c2Sibling`!).
+	v1Base := mustVer(t, "v1.0.0")
+	goodPseudo, err := mod.PseudoVersion(&v1Base, when2, c2Next.ID().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	artPseudo, err := direct2.FetchModule(ctx, DirectFetchRequest{
+		ModulePath: "github.com/acme/mono/services/billing",
+		Version:    goodPseudo,
+		Origin:     billingOrigin,
+		TrustRule:  EffectiveTrustRule{Posture: config.PostureAllowUnsigned},
+	})
+	if err != nil || artPseudo.Version != goodPseudo {
+		t.Fatalf("SHA-256 pseudo-version fetch failed: art=%+v, err=%v", artPseudo, err)
+	}
+
+	// Wrong pseudo-version base (`v0.0.0-...` when `v1.0.0` IS an ancestor, `v3.0.1-0...` from ambiguous tag, or `v9.0.1-0...` from non-ancestor sibling branch) MUST fail!
+	v3Base := mustVer(t, "v3.0.0")
+	v9Base := mustVer(t, "v9.0.0")
+	wrongNoBase, _ := mod.PseudoVersion(nil, when2, c2Next.ID().String())
+	wrongAmbigBase, _ := mod.PseudoVersion(&v3Base, when2, c2Next.ID().String())
+	wrongSiblingBase, _ := mod.PseudoVersion(&v9Base, when2, c2Next.ID().String())
+	wrongTimestamp, _ := mod.PseudoVersion(&v1Base, when2.Add(time.Second), c2Next.ID().String())
+	unknownCommit, _ := mod.PseudoVersion(&v1Base, when2, "deadbeefcafe")
+	for _, badPV := range []mod.Version{wrongNoBase, wrongAmbigBase, wrongSiblingBase, wrongTimestamp, unknownCommit} {
+		if _, err := direct2.FetchModule(ctx, DirectFetchRequest{
+			ModulePath: "github.com/acme/mono/services/billing",
+			Version:    badPV,
+			Origin:     billingOrigin,
+			TrustRule:  EffectiveTrustRule{Posture: config.PostureAllowUnsigned},
+		}); err == nil {
+			t.Fatalf("expected invalid pseudo-version %s to fail resolution", badPV)
+		}
+	}
+
+	// Monorepo with root `v1.0.0` (for root module) AND unreleased `<subpath>/pb.yaml` on `HEAD`:
+	// `ListVersions` for `<subpath>` MUST return `[]` (NOT root `v1.0.0`!) and `Latest` MUST return `HEAD`'s pseudo-version,
+	// while `Latest` for a missing subpath at `HEAD` MUST fail with `ErrVersionNotFound`!
+	repoUnreleasedSub := newTestGitRepo(t, object.SHA1)
+	tUnrel := repoUnreleasedSub.buildTree([]repoFile{
+		{path: "pb.yaml", mode: object.ModeRegular, data: []byte("module: github.com/acme/umbrella\n")},
+		{path: "root.proto", mode: object.ModeRegular, data: protoBytes},
+		{path: "sub/newsvc/pb.yaml", mode: object.ModeRegular, data: []byte("module: github.com/acme/umbrella/sub/newsvc\n")},
+		{path: "sub/newsvc/new.proto", mode: object.ModeRegular, data: protoBytes},
+	})
+	cUnrel := repoUnreleasedSub.persistRawCommit(formatUnsignedCommitPayload(tUnrel.ID(), nil, when2, "root v1.0.0, sub unreleased\n"))
+	repoUnreleasedSub.setRef("HEAD", cUnrel.ID(), nil)
+	repoUnreleasedSub.setRef("refs/tags/v1.0.0", cUnrel.ID(), nil)
+	srvUnrel := httptest.NewTLSServer(repoUnreleasedSub.httpHandler("/acme/umbrella"))
+	t.Cleanup(srvUnrel.Close)
+	directUnrel := NewDirectGitSource(DirectGitOptions{
+		RootCAs:            serverRootPool(t, srvUnrel),
+		HTTPSDialURLMapper: func(Origin) string { return srvUnrel.URL + "/acme/umbrella" },
+	})
+	unrelOrigin := Origin{
+		CanonicalRepoURL: "https://github.com/acme/umbrella",
+		HTTPSDialURL:     "https://github.com/acme/umbrella",
+		Host:             "github.com",
+		RepoPath:         "acme/umbrella",
+		DialRepoPath:     "acme/umbrella",
+		Subpath:          "sub/newsvc",
+	}
+	unrelVers, err := directUnrel.ListVersions(ctx, "github.com/acme/umbrella/sub/newsvc", unrelOrigin)
+	if err != nil || len(unrelVers) != 0 {
+		t.Fatalf("unreleased subpath module MUST list [] versions despite root v1.0.0, got %v, err=%v", unrelVers, err)
+	}
+
+	// Non-commit Git tags (`blob` and annotated `tree` targets) MUST be ignored by `ListVersions` and `Latest`
+	// and MUST NOT poison a valid `<subpath>/vX.Y.Z` release!
+	nonCommitBlob := repoUnreleasedSub.putBlob([]byte("blob-tag-target"))
+	repoUnreleasedSub.setRef("refs/tags/v99.0.0", nonCommitBlob.ID(), nil)
+	rawTreeTag := fmt.Sprintf("object %s\ntype tree\ntag v98.0.0\ntagger T <t@example.com> %d +0000\n\ntree tag\n", tUnrel.ID(), when2.Unix())
+	treeTagObj := repoUnreleasedSub.persistRawTag([]byte(rawTreeTag))
+	peeledTree := tUnrel.ID()
+	repoUnreleasedSub.setRef("refs/tags/v98.0.0", treeTagObj.ID(), &peeledTree)
+	repoUnreleasedSub.setRef("refs/tags/sub/newsvc/v99.0.0", cUnrel.ID(), nil) // valid Layout 2 tag alongside blob `refs/tags/v99.0.0`!
+
+	rootUmbrellaOrigin := unrelOrigin
+	rootUmbrellaOrigin.Subpath = ""
+	rootVers, err := directUnrel.ListVersions(ctx, "github.com/acme/umbrella", rootUmbrellaOrigin)
+	if err != nil || len(rootVers) != 1 || rootVers[0].String() != "v1.0.0" {
+		t.Fatalf("root ListVersions must skip blob/tree tags [v98.0.0, v99.0.0] and return [v1.0.0], got %v, err=%v", rootVers, err)
+	}
+	rootLatest, err := directUnrel.Latest(ctx, "github.com/acme/umbrella", rootUmbrellaOrigin)
+	if err != nil || rootLatest.Version.String() != "v1.0.0" {
+		t.Fatalf("root Latest must skip blob/tree tags and return v1.0.0, got %+v, err=%v", rootLatest, err)
+	}
+	if _, err := directUnrel.FetchModule(ctx, DirectFetchRequest{
+		ModulePath: "github.com/acme/umbrella/sub/newsvc",
+		Version:    mustVer(t, "v99.0.0"),
+		Origin:     unrelOrigin,
+		TrustRule:  EffectiveTrustRule{Posture: config.PostureAllowUnsigned},
+	}); err != nil {
+		t.Fatalf("valid subpath v99.0.0 must succeed even when root v99.0.0 targets a blob: %v", err)
+	}
+	// Reset `sub/newsvc/v99.0.0` for the untagged subpath `Latest` check below.
+	delete(repoUnreleasedSub.refs, "refs/tags/sub/newsvc/v99.0.0")
+	unrelLatest, err := directUnrel.Latest(ctx, "github.com/acme/umbrella/sub/newsvc", unrelOrigin)
+	if err != nil || !unrelLatest.Version.IsPseudo() {
+		t.Fatalf("unreleased subpath Latest MUST return HEAD pseudo-version, got %+v, err=%v", unrelLatest, err)
+	}
+	absentHeadOrigin := unrelOrigin
+	absentHeadOrigin.Subpath = "sub/nonexistent"
+	if _, err := directUnrel.Latest(ctx, "github.com/acme/umbrella/sub/nonexistent", absentHeadOrigin); !errors.Is(err, ErrVersionNotFound) {
+		t.Fatalf("missing subpath at HEAD must return ErrVersionNotFound, got %v", err)
+	}
+
+	// Cross-namespace pseudo-version isolation: if ancestor `cUnrel` had `refs/tags/sub/newsvc/v1.0.0` (with `pb.yaml`),
+	// an unrelated commit `cOtherBranch` had `refs/tags/v1.0.0` (without `pb.yaml`), and child `cSynthChild` removed `sub/newsvc/pb.yaml`
+	// (`tagNamespace == ""`), `resolvePseudoCommit` MUST NOT count `sub/newsvc/v1.0.0` as an ancestor in `tagNamespace == ""`!
+	repoCrossNS := newTestGitRepo(t, object.SHA1)
+	tWithMod := repoCrossNS.buildTree([]repoFile{
+		{path: "sub/newsvc/pb.yaml", mode: object.ModeRegular, data: []byte("module: github.com/acme/umbrella/sub/newsvc\n")},
+		{path: "sub/newsvc/new.proto", mode: object.ModeRegular, data: protoBytes},
+	})
+	tWithoutMod := repoCrossNS.buildTree([]repoFile{
+		{path: "sub/newsvc/new.proto", mode: object.ModeRegular, data: protoBytes},
+	})
+	cAncWithMod := repoCrossNS.persistRawCommit(formatUnsignedCommitPayload(tWithMod.ID(), nil, when1, "anc with mod\n"))
+	cOtherBranch := repoCrossNS.persistRawCommit(formatUnsignedCommitPayload(tWithoutMod.ID(), nil, when1, "unrelated root v1.0.0\n"))
+	cSynthChild := repoCrossNS.persistRawCommit(formatUnsignedCommitPayload(tWithoutMod.ID(), []object.ID{cAncWithMod.ID()}, when2, "removed pb.yaml\n"))
+	repoCrossNS.setRef("HEAD", cSynthChild.ID(), nil)
+	repoCrossNS.setRef("refs/tags/sub/newsvc/v1.0.0", cAncWithMod.ID(), nil)
+	repoCrossNS.setRef("refs/tags/v1.0.0", cOtherBranch.ID(), nil)
+	srvCross := httptest.NewTLSServer(repoCrossNS.httpHandler("/acme/umbrella"))
+	t.Cleanup(srvCross.Close)
+	directCross := NewDirectGitSource(DirectGitOptions{
+		RootCAs:            serverRootPool(t, srvCross),
+		HTTPSDialURLMapper: func(Origin) string { return srvCross.URL + "/acme/umbrella" },
+	})
+	crossZeroPV, _ := mod.PseudoVersion(nil, when2, cSynthChild.ID().String())
+	if _, err := directCross.FetchModule(ctx, DirectFetchRequest{
+		ModulePath: "github.com/acme/umbrella/sub/newsvc",
+		Version:    crossZeroPV,
+		Origin:     unrelOrigin,
+		TrustRule:  EffectiveTrustRule{Posture: config.PostureAllowUnsigned},
+	}); err != nil {
+		t.Fatalf("expected v0.0.0 pseudo-version when only cross-namespace tag is ancestor: %v", err)
+	}
+
+	// Prerelease ancestor pseudo-version + untagged `@latest` fallback.
+	repoPre := newTestGitRepo(t, object.SHA1)
+	tPre := repoPre.buildTree([]repoFile{
+		{path: "pb.yaml", mode: object.ModeRegular, data: []byte("module: github.com/acme/premod\n")},
+		{path: "pre.proto", mode: object.ModeRegular, data: protoBytes},
+	})
+	cUntagged := repoPre.persistRawCommit(formatUnsignedCommitPayload(tPre.ID(), nil, when1, "untagged head\n"))
+	repoPre.setRef("HEAD", cUntagged.ID(), nil)
+
+	srvPre := httptest.NewTLSServer(repoPre.httpHandler("/acme/premod"))
+	t.Cleanup(srvPre.Close)
+	directPre := NewDirectGitSource(DirectGitOptions{
+		RootCAs:            serverRootPool(t, srvPre),
+		HTTPSDialURLMapper: func(Origin) string { return srvPre.URL + "/acme/premod" },
+	})
+	preOrigin := Origin{
+		CanonicalRepoURL: "https://github.com/acme/premod",
+		HTTPSDialURL:     "https://github.com/acme/premod",
+		Host:             "github.com",
+		RepoPath:         "acme/premod",
+		DialRepoPath:     "acme/premod",
+	}
+	latestUntagged, err := directPre.Latest(ctx, "github.com/acme/premod", preOrigin)
+	if err != nil || !latestUntagged.Version.IsPseudo() {
+		t.Fatalf("expected untagged @latest to return v0.0.0 pseudo-version, got %+v, err=%v", latestUntagged, err)
+	}
+
+	// Add prerelease tag `v2.0.0-rc.1` on `cUntagged` and child commit `cAfterPre`.
+	repoPre.setRef("refs/tags/v2.0.0-rc.1", cUntagged.ID(), nil)
+	cAfterPre := repoPre.persistRawCommit(formatUnsignedCommitPayload(tPre.ID(), []object.ID{cUntagged.ID()}, when2, "post rc1\n"))
+	repoPre.setRef("HEAD", cAfterPre.ID(), nil)
+	rcBase := mustVer(t, "v2.0.0-rc.1")
+	rcPV, err := mod.PseudoVersion(&rcBase, when2, cAfterPre.ID().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := directPre.FetchModule(ctx, DirectFetchRequest{
+		ModulePath: "github.com/acme/premod",
+		Version:    rcPV,
+		Origin:     preOrigin,
+		TrustRule:  EffectiveTrustRule{Posture: config.PostureAllowUnsigned},
+	}); err != nil {
+		t.Fatalf("prerelease-based pseudo-version fetch failed: %v", err)
+	}
+}
+
+func TestProxyProtocolCacheAndLockedMode(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	// 1. ParseProxyList validation.
+	if srcs, err := ParseProxyList(""); err != nil || len(srcs) != 1 || srcs[0].Kind != ProxyDirect {
+		t.Fatalf("empty proxy must default to [direct], got %+v, err=%v", srcs, err)
+	}
+	for _, invalid := range []string{
+		"http://insecure-proxy.example",
+		"https://user:pass@proxy.example",
+		"https://proxy.example?foo=bar",
+		"https://proxy.example#frag",
+		"   ,   ",
+	} {
+		if _, err := ParseProxyList(invalid); err == nil {
+			t.Fatalf("expected ParseProxyList(%q) to fail", invalid)
+		}
+	}
+
+	// Build a real mixed-case signed module artifact (`github.com/AcmeCorp/PayProto@v1.0.0-RC.1`) and a synthesized module (`github.com/SynthOrg/RawProto@v1.0.0`).
+	sig := provtest.New(t)
+	leaf, leafKey := sig.Leaf(t, "https://github.com/AcmeCorp/PayProto/.github/workflows/release.yml@refs/tags/v1.0.0-RC.1", gitHubActionsOIDCIssuer)
+	when := time.Date(2026, 7, 4, 10, 0, 0, 0, time.UTC)
+
+	modPath := "github.com/AcmeCorp/PayProto"
+	verStr := "v1.0.0-RC.1"
+	modYAML := []byte("module: github.com/AcmeCorp/PayProto\n")
+	protoData := []byte("syntax = \"proto3\";\npackage acme.pay.v1;\n")
+
+	gitRepo := newTestGitRepo(t, object.SHA1)
+	gitTree := gitRepo.buildTree([]repoFile{
+		{path: "pb.yaml", mode: object.ModeRegular, data: modYAML},
+		{path: "pay.proto", mode: object.ModeRegular, data: protoData},
+	})
+	gitCommit := gitRepo.persistRawCommit(formatUnsignedCommitPayload(gitTree.ID(), nil, when, "release\n"))
+	signedTag := sig.SignedTag(t, leaf, leafKey, formatUnsignedTagPayload(gitCommit.ID(), verStr, when, "tag\n"), provtest.TagOptions{})
+	rawCommitBytes, err := object.ReadAll(ctx, gitCommit)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var zipBuf bytes.Buffer
+	h1Digest, err := mod.WriteZip(&zipBuf, []mod.ArchiveFile{
+		{Path: "pb.yaml", Kind: mod.KindFile, Data: modYAML},
+		{Path: "pay.proto", Kind: mod.KindFile, Data: protoData},
+	}, ".")
+	if err != nil {
+		t.Fatal(err)
+	}
+	zipBytes := zipBuf.Bytes()
+	provBytes, err := FormatProvenanceEnvelope([]GitEvidence{{
+		Type:         EvidenceGitSignedTag,
+		ObjectFormat: mod.ObjectSHA1,
+		Tag:          signedTag,
+		Commit:       rawCommitBytes,
+		TreePath:     nil,
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	infoBytes, err := FormatVersionInfoJSON(mustVer(t, verStr), when)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Synthesized module archive (no `pb.yaml`).
+	synthPath := "github.com/SynthOrg/RawProto"
+	var synthZipBuf bytes.Buffer
+	if _, err := mod.WriteZip(&synthZipBuf, []mod.ArchiveFile{
+		{Path: "raw.proto", Kind: mod.KindFile, Data: protoData},
+	}, "."); err != nil {
+		t.Fatal(err)
+	}
+	synthZipBytes := synthZipBuf.Bytes()
+	synthInfoBytes, _ := FormatVersionInfoJSON(mustVer(t, "v1.0.0"), when)
+
+	// Proxy 1 returns 404/410 for `AcmeCorp/PayProto` and `SynthOrg/RawProto`, and 500 for `github.com/BoomOrg/FailClosed`.
+	proxy1 := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.Contains(r.URL.Path, "!boom!org") {
+			http.Error(w, "upstream failure", http.StatusInternalServerError)
+			return
+		}
+		if strings.HasSuffix(r.URL.Path, ".info") {
+			http.Error(w, "gone", http.StatusGone)
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	t.Cleanup(proxy1.Close)
+
+	// Proxy 2 serves `AcmeCorp/PayProto` (with `.prov`), `SynthOrg/RawProto` (404 on `.prov`, canonical `module: <path>\n` on `.mod`),
+	// and `BadMod` (mismatched `.mod`).
+	const escAcme = "/github.com/!acme!corp/!pay!proto"
+	const escVer = "!r!c.1"
+	_ = escVer
+	proxy2 := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case escAcme + "/@v/list":
+			_, _ = fmt.Fprint(w, "v0.9.0\nv1.0.0-RC.1\n")
+		case escAcme + "/@latest":
+			_, _ = w.Write(infoBytes)
+		case escAcme + "/@v/v1.0.0-!r!c.1.info":
+			_, _ = w.Write(infoBytes)
+		case escAcme + "/@v/v1.0.0-!r!c.1.mod":
+			_, _ = w.Write(modYAML)
+		case escAcme + "/@v/v1.0.0-!r!c.1.zip":
+			_, _ = w.Write(zipBytes)
+		case escAcme + "/@v/v1.0.0-!r!c.1.prov":
+			w.Header().Set("Content-Type", ProvenanceMediaType)
+			_, _ = w.Write(provBytes)
+
+		case "/github.com/!synth!org/!raw!proto/@v/v1.0.0.info":
+			_, _ = w.Write(synthInfoBytes)
+		case "/github.com/!synth!org/!raw!proto/@v/v1.0.0.mod":
+			_, _ = fmt.Fprintf(w, "module: %s\n", synthPath)
+		case "/github.com/!synth!org/!raw!proto/@v/v1.0.0.zip":
+			_, _ = w.Write(synthZipBytes)
+		case "/github.com/!synth!org/!raw!proto/@v/v1.0.0.prov":
+			http.NotFound(w, r)
+
+		case "/github.com/!bad!mod/!mismatch/@v/v1.0.0.info":
+			_, _ = w.Write(synthInfoBytes)
+		case "/github.com/!bad!mod/!mismatch/@v/v1.0.0.mod":
+			_, _ = fmt.Fprint(w, "module: github.com/BadMod/Mismatch\ndeps:\n  github.com/evil/dep: v1.0.0\n")
+		case "/github.com/!bad!mod/!mismatch/@v/v1.0.0.zip":
+			_, _ = w.Write(synthZipBytes)
+
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(proxy2.Close)
+
+	// Direct Git source for `noproxy` module `github.com/DirectOnly/Mod`.
+	directRepo := newTestGitRepo(t, object.SHA1)
+	directTree := directRepo.buildTree([]repoFile{
+		{path: "pb.yaml", mode: object.ModeRegular, data: []byte("module: github.com/DirectOnly/Mod\n")},
+		{path: "d.proto", mode: object.ModeRegular, data: protoData},
+	})
+	directCommit := directRepo.persistRawCommit(formatUnsignedCommitPayload(directTree.ID(), nil, when, "direct\n"))
+	directRepo.setRef("HEAD", directCommit.ID(), nil)
+	directRepo.setRef("refs/tags/v1.0.0", directCommit.ID(), nil)
+	directSrv := httptest.NewTLSServer(directRepo.httpHandler("/DirectOnly/Mod"))
+	t.Cleanup(directSrv.Close)
+
+	pool := x509.NewCertPool()
+	pool.AddCert(proxy1.Certificate())
+	pool.AddCert(proxy2.Certificate())
+	pool.AddCert(directSrv.Certificate())
+
+	sources, err := ParseProxyList(proxy1.URL + "," + proxy2.URL + ",direct")
+	if err != nil {
+		t.Fatal(err)
+	}
+	noProxy, err := CompilePathMatchers("github.com/DirectOnly/*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cacheDir := t.TempDir()
+	cache, err := NewCache(cacheDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tc := &config.TrustConfig{
+		Posture: config.PostureAllowUnsigned,
+		Modules: []config.TrustRule{{
+			Prefix:  "github.com/AcmeCorp",
+			Posture: config.PostureRequireProvenance,
+		}},
+	}
+	directSrc := NewDirectGitSource(DirectGitOptions{
+		RootCAs:            pool,
+		HTTPSDialURLMapper: func(o Origin) string { return directSrv.URL + "/" + o.DialRepoPath },
+	})
+	cl, err := NewClient(ClientOptions{
+		Cache:         cache,
+		ProxySources:  sources,
+		NoProxy:       noProxy,
+		TrustedRoot:   sig.TrustedRoot(),
+		TrustConfig:   tc,
+		Direct:        directSrc,
+		TLSConfig:     &tls.Config{RootCAs: pool},
+		RootCAs:       pool,
+		MetaURLMapper: func(string) string { return "" },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. `@v/list`, `@latest`, and `Fetch` fall through 404/410 on `proxy1` to `proxy2` with `!<lower>` escaping and keyless GitHub provenance!
+	vers, err := cl.ListVersions(ctx, modPath)
+	if err != nil || len(vers) != 2 || vers[1].String() != verStr {
+		t.Fatalf("ListVersions got %v, err=%v", vers, err)
+	}
+	latest, err := cl.Latest(ctx, modPath)
+	if err != nil || latest.Version.String() != verStr {
+		t.Fatalf("Latest got %+v, err=%v", latest, err)
+	}
+	acmeArt, acmeDir, acmePin, err := cl.Fetch(ctx, FetchRequest{
+		ModulePath: modPath,
+		Version:    mustVer(t, verStr),
+	})
+	if err != nil {
+		t.Fatalf("Fetch(AcmeCorp/PayProto) error: %v", err)
+	}
+	if acmeArt.Digest != h1Digest || acmePin.Modfile == "" || acmePin.Provenance.Type != config.ProvGitSignedTag {
+		t.Fatalf("unexpected proxy artifact/pin: art=%+v, pin=%+v", acmeArt, acmePin)
+	}
+
+	// Check exact content-addressed cache paths (`!<lower>` + `<safe-digest>`) and read-only `.dir` permissions!
+	safeDig, err := mod.SafeCacheDigest(h1Digest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantPrefix := filepath.Join(cacheDir, "github.com", "!acme!corp", "!pay!proto", "@v", "v1.0.0-!r!c.1."+safeDig)
+	for _, kind := range []string{"zip", "mod", "info", "prov", "dir"} {
+		if _, err := os.Stat(wantPrefix + "." + kind); err != nil {
+			t.Fatalf("expected cache artifact %s.%s: %v", wantPrefix, kind, err)
+		}
+	}
+	protoSt, err := os.Stat(filepath.Join(acmeDir, "pay.proto"))
+	if err != nil || protoSt.Mode().Perm()&0o222 != 0 {
+		t.Fatalf("materialized cache file must be read-only, got stat=%v, err=%v", protoSt, err)
+	}
+
+	// 3. Synthesized module on `proxy2` (`200 OK` `.mod` == `"module: <path>\n"`, `404` on `.prov`, `Modfile == ""` in `pb.lock`).
+	_, _, synthPin, err := cl.Fetch(ctx, FetchRequest{
+		ModulePath: synthPath,
+		Version:    mustVer(t, "v1.0.0"),
+	})
+	if err != nil {
+		t.Fatalf("Fetch(synthesized proxy module) error: %v", err)
+	}
+	if synthPin.Modfile != "" || synthPin.Provenance.Type != config.ProvNone {
+		t.Fatalf("synthesized module pin must omit modfile and have ProvNone, got %+v", synthPin)
+	}
+
+	// 4. Non-404/410 HTTP 500 on `proxy1` MUST fail closed immediately WITHOUT falling through to `proxy2` or `direct`!
+	if _, _, _, err := cl.Fetch(ctx, FetchRequest{
+		ModulePath: "github.com/BoomOrg/FailClosed",
+		Version:    mustVer(t, "v1.0.0"),
+	}); err == nil || !strings.Contains(err.Error(), "HTTP 500") {
+		t.Fatalf("expected HTTP 500 to fail closed without fallthrough, got %v", err)
+	}
+	if _, err := cl.ListVersions(ctx, "github.com/BoomOrg/FailClosed"); err == nil || !strings.Contains(err.Error(), "HTTP 500") {
+		t.Fatalf("expected ListVersions HTTP 500 to fail closed, got %v", err)
+	}
+
+	// 5. `.mod` mismatch against archive fails closed!
+	if _, _, _, err := cl.Fetch(ctx, FetchRequest{
+		ModulePath: "github.com/BadMod/Mismatch",
+		Version:    mustVer(t, "v1.0.0"),
+	}); err == nil {
+		t.Fatal("expected .mod mismatch to fail closed")
+	}
+
+	// 6. `noproxy` routes `github.com/DirectOnly/Mod` straight to `direct`!
+	_, _, directPin, err := cl.Fetch(ctx, FetchRequest{
+		ModulePath: "github.com/DirectOnly/Mod",
+		Version:    mustVer(t, "v1.0.0"),
+	})
+	if err != nil {
+		t.Fatalf("noproxy direct Fetch error: %v", err)
+	}
+
+	// 7. `proxy=off` serves already-cached `ExistingPin` completely offline and fails with `ErrProxyOff` on cache miss!
+	offSources, _ := ParseProxyList("off")
+	offClient, err := NewClient(ClientOptions{
+		Cache:        cache,
+		ProxySources: offSources,
+		TrustedRoot:  sig.TrustedRoot(),
+		TrustConfig:  tc,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, _, err := offClient.Fetch(ctx, FetchRequest{
+		ModulePath:  modPath,
+		Version:     mustVer(t, verStr),
+		ExistingPin: &acmePin,
+	}); err != nil {
+		t.Fatalf("proxy=off offline cache hit failed: %v", err)
+	}
+	if _, _, _, err := offClient.Fetch(ctx, FetchRequest{
+		ModulePath: "github.com/Uncached/Module",
+		Version:    mustVer(t, "v1.0.0"),
+	}); !errors.Is(err, ErrProxyOff) {
+		t.Fatalf("expected ErrProxyOff on uncached module, got %v", err)
+	}
+
+	// 8. Offline `Client.VerifyLock` (`pb dep verify`) and `--locked` (`CheckLockedFile`).
+	lf := &config.LockFile{
+		Version: 1,
+		Modules: []config.ModulePin{acmePin, directPin, synthPin},
+	}
+	if err := offClient.VerifyLock(ctx, lf); err != nil {
+		t.Fatalf("VerifyLock error: %v", err)
+	}
+
+	lockPath := filepath.Join(t.TempDir(), "pb.lock")
+	if err := CheckLockedFile(lockPath, lf); !errors.Is(err, ErrLockedDrift) {
+		t.Fatalf("missing pb.lock under --locked must return ErrLockedDrift, got %v", err)
+	}
+	lockBytes, err := config.FormatLock(lf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(lockPath, lockBytes, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := CheckLockedFile(lockPath, lf); err != nil {
+		t.Fatalf("matching pb.lock under --locked failed: %v", err)
+	}
+	drifted := &config.LockFile{Version: 1, Modules: []config.ModulePin{acmePin}}
+	if err := CheckLockedFile(lockPath, drifted); !errors.Is(err, ErrLockedDrift) {
+		t.Fatalf("stale pb.lock under --locked must return ErrLockedDrift, got %v", err)
+	}
+
+	// Corrupting cached `.mod` is caught by `VerifyLock`!
+	cachedModPath, _ := cache.ArtifactPath(modPath, verStr, acmePin.Digest, "mod")
+	_ = os.Chmod(cachedModPath, 0o644)
+	if err := os.WriteFile(cachedModPath, []byte("module: github.com/AcmeCorp/PayProto\nroot: tampered\n"), 0o444); err != nil {
+		t.Fatal(err)
+	}
+	if err := offClient.VerifyLock(ctx, lf); !errors.Is(err, mod.ErrDigestMismatch) {
+		t.Fatalf("expected VerifyLock to detect tampered cached .mod, got %v", err)
+	}
+
+	// Overwriting read-only (`0444`) cached `.mod` via `cache.Store` repairs it atomically!
+	if _, err := cache.Store(acmeArt); err != nil {
+		t.Fatalf("cache.Store repairing existing 0444 file failed: %v", err)
+	}
+	if err := offClient.VerifyLock(ctx, lf); err != nil {
+		t.Fatalf("VerifyLock after cache.Store repair failed: %v", err)
+	}
+
+	// Corrupting cached `.info` or modifying/adding a file inside `.dir` MUST also fail `VerifyLock`!
+	cachedInfoPath, _ := cache.ArtifactPath(modPath, verStr, acmePin.Digest, "info")
+	_ = os.Chmod(cachedInfoPath, 0o644)
+	if err := os.WriteFile(cachedInfoPath, []byte(`{"Version":"v9.9.9"}`), 0o444); err != nil {
+		t.Fatal(err)
+	}
+	if err := offClient.VerifyLock(ctx, lf); !errors.Is(err, mod.ErrDigestMismatch) {
+		t.Fatalf("expected VerifyLock to detect corrupted .info, got %v", err)
+	}
+	if _, err := cache.Store(acmeArt); err != nil {
+		t.Fatal(err)
+	}
+
+	tamperedProtoInDir := filepath.Join(acmeDir, "pay.proto")
+	_ = os.Chmod(tamperedProtoInDir, 0o644)
+	if err := os.WriteFile(tamperedProtoInDir, []byte("syntax = \"proto3\";\n// tampered in .dir!\n"), 0o444); err != nil {
+		t.Fatal(err)
+	}
+	if err := offClient.VerifyLock(ctx, lf); !errors.Is(err, mod.ErrDigestMismatch) {
+		t.Fatalf("expected VerifyLock to detect tampered file in .dir, got %v", err)
+	}
+	if _, err := cache.Store(acmeArt); err != nil {
+		t.Fatal(err)
+	}
+
+	// Deleting cached `.prov` preserves `os.ErrNotExist` so `cl.Fetch` re-fetches cleanly from `proxy2`!
+	cachedProvPath, _ := cache.ArtifactPath(modPath, verStr, acmePin.Digest, "prov")
+	_ = os.Chmod(cachedProvPath, 0o644)
+	if err := os.Remove(cachedProvPath); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, _, err := cl.Fetch(ctx, FetchRequest{
+		ModulePath:  modPath,
+		Version:     mustVer(t, verStr),
+		ExistingPin: &acmePin,
+	}); err != nil {
+		t.Fatalf("cl.Fetch must re-fetch when cached .prov is missing: %v", err)
+	}
+
+	// Mismatched `ExistingPin` coordinate in `Client.Fetch` MUST fail immediately!
+	if _, _, _, err := cl.Fetch(ctx, FetchRequest{
+		ModulePath:  modPath,
+		Version:     mustVer(t, "v2.0.0"),
+		ExistingPin: &acmePin,
+	}); err == nil {
+		t.Fatal("mismatched ExistingPin version MUST be rejected")
+	}
+
+	// `proxy="off,direct"` with `noproxy="*"` MUST still fail closed with `ErrProxyOff`!
+	offFirstSources, err := ParseProxyList("off,direct")
+	if err != nil {
+		t.Fatal(err)
+	}
+	starMatcher, _ := CompilePathMatchers("*")
+	offFirstClient, err := NewClient(ClientOptions{
+		Cache:        cache,
+		ProxySources: offFirstSources,
+		NoProxy:      starMatcher,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, _, err := offFirstClient.Fetch(ctx, FetchRequest{
+		ModulePath: "github.com/DirectOnly/Mod",
+		Version:    mustVer(t, "v1.0.0"),
+	}); !errors.Is(err, ErrProxyOff) {
+		t.Fatalf("proxy='off,direct' + noproxy='*' MUST fail with ErrProxyOff, got %v", err)
+	}
+
+	// Replaced fork module (`replace github.com/orig/api => github.com/fork/api@v1.0.0` whose `pb.yaml` declares `github.com/orig/api`)
+	// MUST pass `Client.VerifyLock` when `ClientOptions.Replacements` is supplied!
+	forkModYAML := []byte("module: github.com/orig/api\n")
+	var forkZipBuf bytes.Buffer
+	forkH1, err := mod.WriteZip(&forkZipBuf, []mod.ArchiveFile{
+		{Path: "pb.yaml", Kind: mod.KindFile, Data: forkModYAML},
+		{Path: "orig.proto", Kind: mod.KindFile, Data: protoData},
+	}, ".")
+	if err != nil {
+		t.Fatal(err)
+	}
+	forkModSum := sha256.Sum256(forkModYAML)
+	forkArt := &FetchedArtifact{
+		ModulePath:  "github.com/fork/api",
+		Version:     mustVer(t, "v1.0.0"),
+		CommitTime:  when,
+		ZipBytes:    forkZipBuf.Bytes(),
+		Digest:      forkH1,
+		ModBytes:    forkModYAML,
+		ModfileHash: "sha256:" + hex.EncodeToString(forkModSum[:]),
+		HasModfile:  true,
+		Root:        ".",
+		Provenance:  config.ProvenanceRecord{Type: config.ProvNone},
+	}
+	if _, err := cache.Store(forkArt); err != nil {
+		t.Fatal(err)
+	}
+	forkPin := config.ModulePin{
+		Path:       "github.com/fork/api",
+		Version:    "v1.0.0",
+		Digest:     forkH1,
+		Modfile:    forkArt.ModfileHash,
+		Provenance: config.ProvenanceRecord{Type: config.ProvNone},
+	}
+	forkLock := &config.LockFile{Version: 1, Modules: []config.ModulePin{forkPin}}
+	if err := offClient.VerifyLock(ctx, forkLock); !errors.Is(err, config.ErrInvalidSchema) {
+		t.Fatalf("VerifyLock without Replacements must reject mismatched pb.yaml module name, got %v", err)
+	}
+	repClient, err := NewClient(ClientOptions{
+		Cache:        cache,
+		ProxySources: offSources,
+		TrustConfig:  &config.TrustConfig{Posture: config.PostureAllowUnsigned},
+		Replacements: map[string]mod.ResolvedReplace{
+			"github.com/orig/api": {Module: "github.com/fork/api", Version: mustVer(t, "v1.0.0")},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := repClient.VerifyLock(ctx, forkLock); err != nil {
+		t.Fatalf("VerifyLock with Replacements failed on fork pin: %v", err)
+	}
+
+	// Vanity module `vanity.example/mono/services/billing@v1.0.0` backed by monorepo `https://github.com/acme/mono` subpath `services/billing`
+	// fetched over `ProxyHTTPS`: resolves `?pb-get=1`, verifies default GitHub Actions OIDC `.prov`, supports air-gapped `ExistingPin` `KnownOrigin`,
+	// and fails closed on conflicting `pb-import`!
+	const vanityModPath = "vanity.example/mono/services/billing"
+	vanityLeaf, vanityLeafKey := sig.Leaf(t, "https://github.com/acme/mono/.github/workflows/ci.yml@refs/tags/services/billing/v1.0.0", gitHubActionsOIDCIssuer)
+	vanityModYAML := []byte("module: " + vanityModPath + "\n")
+	vanityGit := newTestGitRepo(t, object.SHA1)
+	vanityRootTree := vanityGit.buildTree([]repoFile{
+		{path: "services/billing/pb.yaml", mode: object.ModeRegular, data: vanityModYAML},
+		{path: "services/billing/bill.proto", mode: object.ModeRegular, data: protoData},
+	})
+	rawRootTree, _ := object.ReadAll(ctx, vanityRootTree)
+	svcEnt, _ := vanityRootTree.Entry(ctx, "services")
+	svcObj, _ := vanityGit.store.Object(ctx, svcEnt.TargetID())
+	rawServicesTree, _ := object.ReadAll(ctx, svcObj)
+	vanityCommit := vanityGit.persistRawCommit(formatUnsignedCommitPayload(vanityRootTree.ID(), nil, when, "vanity\n"))
+	rawVanityCommit, _ := object.ReadAll(ctx, vanityCommit)
+	vanitySignedTag := sig.SignedTag(t, vanityLeaf, vanityLeafKey, formatUnsignedTagPayload(vanityCommit.ID(), "services/billing/v1.0.0", when, "tag\n"), provtest.TagOptions{})
+	var vanityZipBuf bytes.Buffer
+	vanityH1, err := mod.WriteZip(&vanityZipBuf, []mod.ArchiveFile{
+		{Path: "pb.yaml", Kind: mod.KindFile, Data: vanityModYAML},
+		{Path: "bill.proto", Kind: mod.KindFile, Data: protoData},
+	}, ".")
+	if err != nil {
+		t.Fatal(err)
+	}
+	vanityProvBytes, err := FormatProvenanceEnvelope([]GitEvidence{{
+		Type:         EvidenceGitSignedTag,
+		ObjectFormat: mod.ObjectSHA1,
+		Tag:          vanitySignedTag,
+		Commit:       rawVanityCommit,
+		TreePath:     [][]byte{rawRootTree, rawServicesTree},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	vanityInfoBytes, _ := FormatVersionInfoJSON(mustVer(t, "v1.0.0"), when)
+	vanityProxy := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/meta-good":
+			_, _ = fmt.Fprint(w, `<html><head><meta name="pb-import" content="vanity.example/mono git https://github.com/acme/mono"></head></html>`)
+		case "/meta-conflict":
+			_, _ = fmt.Fprint(w, `<html><head><meta name="pb-import" content="vanity.example/mono git https://github.com/acme/one"><meta name="pb-import" content="vanity.example/mono git https://github.com/acme/two"></head></html>`)
+		case "/vanity.example/mono/services/billing/@v/v1.0.0.info":
+			_, _ = w.Write(vanityInfoBytes)
+		case "/vanity.example/mono/services/billing/@v/v1.0.0.mod":
+			_, _ = w.Write(vanityModYAML)
+		case "/vanity.example/mono/services/billing/@v/v1.0.0.zip":
+			_, _ = w.Write(vanityZipBuf.Bytes())
+		case "/vanity.example/mono/services/billing/@v/v1.0.0.prov":
+			_, _ = w.Write(vanityProvBytes)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(vanityProxy.Close)
+	vanityPool := serverRootPool(t, vanityProxy)
+	vanitySources, _ := ParseProxyList(vanityProxy.URL)
+	vanityClient, err := NewClient(ClientOptions{
+		Cache:        mustCache(t),
+		ProxySources: vanitySources,
+		TrustedRoot:  sig.TrustedRoot(),
+		TrustConfig:  &config.TrustConfig{Posture: config.PostureRequireProvenance},
+		TLSConfig:    &tls.Config{RootCAs: vanityPool},
+		MetaURLMapper: func(string) string {
+			return vanityProxy.URL + "/meta-good?pb-get=1"
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _, freshVanityPin, err := vanityClient.Fetch(ctx, FetchRequest{
+		ModulePath: vanityModPath,
+		Version:    mustVer(t, "v1.0.0"),
+	})
+	if err != nil || freshVanityPin.Provenance.Repo != "https://github.com/acme/mono" || freshVanityPin.Provenance.Subtree != "services/billing" {
+		t.Fatalf("fresh vanity ProxyHTTPS fetch failed: pin=%+v, err=%v", freshVanityPin, err)
+	}
+
+	airgapSources, _ := ParseProxyList(vanityProxy.URL + ",off")
+	airgapClient, err := NewClient(ClientOptions{
+		Cache:        mustCache(t),
+		ProxySources: airgapSources,
+		TrustedRoot:  sig.TrustedRoot(),
+		TrustConfig:  &config.TrustConfig{Posture: config.PostureRequireProvenance},
+		TLSConfig:    &tls.Config{RootCAs: vanityPool},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = vanityH1
+	if _, _, gotVPin, err := airgapClient.Fetch(ctx, FetchRequest{
+		ModulePath:  vanityModPath,
+		Version:     mustVer(t, "v1.0.0"),
+		ExistingPin: &freshVanityPin,
+	}); err != nil || gotVPin.Provenance.Repo != "https://github.com/acme/mono" {
+		t.Fatalf("air-gapped proxy fetch with ExistingPin KnownOrigin failed: pin=%+v, err=%v", gotVPin, err)
+	}
+
+	// Spoofed `ExistingPin.Provenance.Repo` on a `ProxyHTTPS` fetch (non-air-gapped) MUST NOT override deterministic or `?pb-get=1` origin!
+	spoofedVanityPin := freshVanityPin
+	spoofedVanityPin.Provenance.Repo = "https://github.com/attacker-org/evil-repo"
+	spoofedVanityPin.Provenance.Identity = &config.OIDCIdentity{
+		Issuer: gitHubActionsOIDCIssuer,
+		SAN:    "https://github.com/attacker-org/evil-repo/.github/workflows/ci.yml@refs/tags/services/billing/v1.0.0",
+	}
+	freshCacheVanityClient, err := NewClient(ClientOptions{
+		Cache:         mustCache(t),
+		ProxySources:  vanitySources,
+		TrustedRoot:   sig.TrustedRoot(),
+		TrustConfig:   &config.TrustConfig{Posture: config.PostureRequireProvenance},
+		TLSConfig:     &tls.Config{RootCAs: vanityPool},
+		MetaURLMapper: func(string) string { return vanityProxy.URL + "/meta-good?pb-get=1" },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, _, err := freshCacheVanityClient.Fetch(ctx, FetchRequest{
+		ModulePath:  vanityModPath,
+		Version:     mustVer(t, "v1.0.0"),
+		ExistingPin: &spoofedVanityPin,
+	}); err == nil {
+		t.Fatal("spoofed ExistingPin.Provenance.Repo on ProxyHTTPS fetch MUST be rejected")
+	}
+
+	badMetaClient, err := NewClient(ClientOptions{
+		Cache:        mustCache(t),
+		ProxySources: vanitySources,
+		TrustedRoot:  sig.TrustedRoot(),
+		TLSConfig:    &tls.Config{RootCAs: vanityPool},
+		MetaURLMapper: func(string) string {
+			return vanityProxy.URL + "/meta-conflict?pb-get=1"
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, _, err := badMetaClient.Fetch(ctx, FetchRequest{
+		ModulePath: vanityModPath,
+		Version:    mustVer(t, "v1.0.0"),
+	}); err == nil || !strings.Contains(err.Error(), "conflicting pb-import") {
+		t.Fatalf("conflicting pb-import during ProxyHTTPS fetch MUST fail closed, got %v", err)
+	}
+
+	// Also verify `DefaultCacheDir` across Linux, macOS, and Windows (including exact Windows separator and relative-path rejections).
+	if p, err := DefaultCacheDir("linux", func(k string) string {
+		if k == "XDG_CACHE_HOME" {
+			return "/var/cache/user"
+		}
+		return ""
+	}); err != nil || p != filepath.Join("/var/cache/user", "pb") {
+		t.Fatalf("linux XDG_CACHE_HOME DefaultCacheDir = %q, %v", p, err)
+	}
+	for _, badGOOS := range []struct {
+		goos string
+		key  string
+		val  string
+	}{
+		{"linux", "XDG_CACHE_HOME", "relative/cache"},
+		{"linux", "HOME", "relative/home"},
+		{"darwin", "HOME", "relative/home"},
+		{"windows", "LocalAppData", `relative\local`},
+	} {
+		if _, err := DefaultCacheDir(badGOOS.goos, func(k string) string {
+			if k == badGOOS.key {
+				return badGOOS.val
+			}
+			return ""
+		}); err == nil {
+			t.Fatalf("relative %s on %s must fail", badGOOS.key, badGOOS.goos)
+		}
+	}
+	if p, err := DefaultCacheDir("darwin", func(k string) string {
+		if k == "HOME" {
+			return "/Users/dev"
+		}
+		return ""
+	}); err != nil || p != "/Users/dev/Library/Caches/pb" {
+		t.Fatalf("darwin DefaultCacheDir = %q, %v", p, err)
+	}
+	if p, err := DefaultCacheDir("windows", func(k string) string {
+		if k == "LocalAppData" {
+			return `C:\Users\dev\AppData\Local`
+		}
+		return ""
+	}); err != nil || p != `C:\Users\dev\AppData\Local\pb` {
+		t.Fatalf("windows DefaultCacheDir = %q, %v", p, err)
+	}
+}
+
+// Note: Intentionally NOT calling `t.Parallel()` here because `provtest.RefuseNetwork(t)`
+// replaces process-global `http.DefaultTransport` to prove zero network I/O (`REQ-trust-offline-root`).
+func TestOfflineTrustedRootInvariant(t *testing.T) {
+	provtest.RefuseNetwork(t)
+	ctx := context.Background()
+
+	embRoot, err := EmbeddedTrustedRoot()
+	if err != nil || embRoot == nil {
+		t.Fatalf("EmbeddedTrustedRoot() failed: %v", err)
+	}
+	// Ensure embedded `trusted_root.json` carries current Sigstore Public Good Instance Rekor v1/v2, Fulcio, CTFE, and TSA material.
+	for _, wantURI := range []string{
+		"https://rekor.sigstore.dev",
+		"https://log2025-1.rekor.sigstore.dev",
+		"https://fulcio.sigstore.dev",
+		"https://ctfe.sigstore.dev/2022",
+		"https://timestamp.sigstore.dev/api/v1/timestamp",
+	} {
+		if !bytes.Contains(embeddedTrustedRootBytes, []byte(wantURI)) {
+			t.Fatalf("embedded trusted_root.json is missing expected Sigstore Public Good URI %q", wantURI)
+		}
+	}
+	defRoot, err := LoadTrustedRoot("")
+	if err != nil || defRoot != embRoot {
+		t.Fatalf("LoadTrustedRoot(\"\") must return EmbeddedTrustedRoot, got %v", err)
+	}
+
+	// Missing or malformed `trusted_root` (`PBTRUSTEDROOT`) MUST fail closed (`ErrTrustPolicy`).
+	tmpDir := t.TempDir()
+	if _, err := LoadTrustedRoot(filepath.Join(tmpDir, "missing.json")); !errors.Is(err, ErrTrustPolicy) {
+		t.Fatalf("missing trusted_root must fail with ErrTrustPolicy, got %v", err)
+	}
+	corruptPath := filepath.Join(tmpDir, "corrupt.json")
+	if err := os.WriteFile(corruptPath, []byte(`{"not":"a trusted root"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadTrustedRoot(corruptPath); !errors.Is(err, ErrTrustPolicy) {
+		t.Fatalf("corrupt trusted_root must fail with ErrTrustPolicy, got %v", err)
+	}
+
+	sig := provtest.New(t)
+	otherSig := provtest.New(t)
+	overridePath := filepath.Join(tmpDir, "custom_trusted_root.json")
+	if err := os.WriteFile(overridePath, sig.RootJSON(), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	loadedOverride, err := LoadTrustedRoot(overridePath)
+	if err != nil {
+		t.Fatalf("LoadTrustedRoot(override) failed: %v", err)
+	}
+
+	const san = "https://github.com/acme/offline/.github/workflows/release.yml@refs/tags/v1.0.0"
+	leaf, leafKey := sig.Leaf(t, san, gitHubActionsOIDCIssuer)
+	otherLeaf, otherKey := otherSig.Leaf(t, san, gitHubActionsOIDCIssuer)
+
+	rapid.Check(t, func(rt *rapid.T) {
+		useSHA256 := rapid.Bool().Draw(rt, "sha256")
+		useSignedTag := rapid.Bool().Draw(rt, "signedTag")
+		useWrongRoot := rapid.Bool().Draw(rt, "wrongRoot")
+		bodyByte := rapid.Byte().Draw(rt, "bodyByte")
+
+		gitFmt := object.SHA1
+		modFmt := mod.ObjectSHA1
+		provFmt := provenance.SHA1
+		if useSHA256 {
+			gitFmt = object.SHA256
+			modFmt = mod.ObjectSHA256
+			provFmt = provenance.SHA256
+		}
+
+		repo := newTestGitRepo(t, gitFmt)
+		modYAML := []byte("module: github.com/acme/offline\n")
+		protoContent := []byte(fmt.Sprintf("syntax = \"proto3\";\n// %02x\n", bodyByte))
+		tr := repo.buildTree([]repoFile{
+			{path: "pb.yaml", mode: object.ModeRegular, data: modYAML},
+			{path: "a.proto", mode: object.ModeRegular, data: protoContent},
+		})
+		when := time.Date(2026, 8, 1, 12, 0, 0, 0, time.UTC)
+		unsignedCommit := formatUnsignedCommitPayload(tr.ID(), nil, when, "offline\n")
+
+		var zipBuf bytes.Buffer
+		if _, err := mod.WriteZip(&zipBuf, []mod.ArchiveFile{
+			{Path: "pb.yaml", Kind: mod.KindFile, Data: modYAML},
+			{Path: "a.proto", Kind: mod.KindFile, Data: protoContent},
+		}, "."); err != nil {
+			rt.Fatal(err)
+		}
+		zipBytes := zipBuf.Bytes()
+
+		chosenLeaf, chosenKey, chosenSig := leaf, leafKey, sig
+		if useWrongRoot {
+			chosenLeaf, chosenKey, chosenSig = otherLeaf, otherKey, otherSig
+		}
+
+		var ev GitEvidence
+		if useSignedTag {
+			c := repo.persistRawCommit(unsignedCommit)
+			cBytes, _ := object.ReadAll(ctx, c)
+			tagRaw := chosenSig.SignedTag(t, chosenLeaf, chosenKey, formatUnsignedTagPayload(c.ID(), "v1.0.0", when, "tag\n"), provtest.TagOptions{})
+			ev = GitEvidence{Type: EvidenceGitSignedTag, ObjectFormat: modFmt, Tag: tagRaw, Commit: cBytes}
+		} else {
+			cRaw := chosenSig.SignedCommit(t, chosenLeaf, chosenKey, unsignedCommit, provFmt, provtest.TagOptions{})
+			ev = GitEvidence{Type: EvidenceGitSignedCommit, ObjectFormat: modFmt, Commit: cRaw}
+		}
+
+		rule, err := EvaluateModuleTrustRule(&config.TrustConfig{Posture: config.PostureRequireProvenance}, "github.com/acme/offline", "https://github.com/acme/offline")
+		if err != nil {
+			rt.Fatal(err)
+		}
+		rec, vErr := VerifyGitProvenance(ctx, GitVerifySubject{
+			ModulePath:       "github.com/acme/offline",
+			Version:          mustVer(t, "v1.0.0"),
+			CanonicalRepoURL: "https://github.com/acme/offline",
+			Root:             ".",
+			ExpectedTag:      "v1.0.0",
+		}, []GitEvidence{ev}, rule, loadedOverride, bytes.NewReader(zipBytes), int64(len(zipBytes)))
+
+		if useWrongRoot {
+			if vErr == nil {
+				rt.Fatal("signature under untrusted Sigstore root MUST fail against override TrustedRoot")
+			}
+		} else {
+			if vErr != nil || rec.Identity == nil || rec.Identity.SAN != san {
+				rt.Fatalf("offline verification against override TrustedRoot failed: rec=%+v, err=%v", rec, vErr)
+			}
+		}
+	})
+}
+
+func TestGitEvidenceEnvelopeAndMerkleSkeletonInvariant(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	// 1. Wire envelope validation (`REQ-trust-git-evidence`):
+	//    - `formatVersion != 1` -> `ErrFormatVersion`
+	//    - missing fields, unknown fields, trailing JSON, non-canonical Base64 -> `ErrProvenanceEnvelope`
+	//    - unknown `evidence[].type` entries -> ignored cleanly!
+	if _, err := ParseProvenanceEnvelope([]byte(`{"formatVersion":2,"evidence":[]}`)); !errors.Is(err, ErrFormatVersion) {
+		t.Fatalf("expected ErrFormatVersion, got %v", err)
+	}
+	for _, malformed := range []string{
+		`{"evidence":[]}`,
+		`{"formatVersion":1}`,
+		`{"formatVersion":1,"evidence":[],"extra":1}`,
+		`{"formatVersion":1,"evidence":[]}{"trailing":1}`,
+		`{"formatVersion":1,"evidence":[{"type":""}]}`,
+		`{"formatVersion":1,"evidence":["not-an-object"]}`,
+		`{"formatVersion":1,"evidence":[{"type":"git-signed-commit","objectFormat":"md5","commit":"YWJj","treePath":[]}]}`,
+		// Non-canonical Base64 (`YWJjZA=` missing `==` or non-zero pad bits `YWI=` vs `YWF=`).
+		`{"formatVersion":1,"evidence":[{"type":"git-signed-commit","objectFormat":"sha1","commit":"YWF=","treePath":[]}]}`,
+		`{"formatVersion":1,"evidence":[{"type":"git-signed-tag","objectFormat":"sha1","tag":"YWJj","commit":"YWJj","treePath":[],"unknownField":true}]}`,
+	} {
+		if _, err := ParseProvenanceEnvelope([]byte(malformed)); !errors.Is(err, ErrProvenanceEnvelope) {
+			t.Fatalf("expected ErrProvenanceEnvelope on %s, got %v", malformed, err)
+		}
+	}
+
+	unknownEnv := `{"formatVersion":1,"evidence":[{"type":"future-slsa-v9","arbitrary":{"nested":[1,2,3]}},{"type":"git-signed-commit","objectFormat":"sha256","commit":"` +
+		base64.StdEncoding.EncodeToString([]byte("commit-bytes")) + `","treePath":["` + base64.StdEncoding.EncodeToString([]byte("tree-0")) + `"]}]}`
+	parsedUnknown, err := ParseProvenanceEnvelope([]byte(unknownEnv))
+	if err != nil || len(parsedUnknown) != 1 || parsedUnknown[0].Type != EvidenceGitSignedCommit || parsedUnknown[0].ObjectFormat != mod.ObjectSHA256 {
+		t.Fatalf("unknown evidence[].type must be ignored cleanly, got %+v, err=%v", parsedUnknown, err)
+	}
+
+	// 2. Property witness (`REQ-trust-git-evidence`, `REQ-trust-merkle-skeleton`):
+	//    Verify end-to-end Merkle skeleton & signature binding across SHA-1/SHA-256, signed tags/commits,
+	//    Sigstore keyless (`RequireTransparency: true`) / SSH / OpenPGP, repo root vs nested subpath,
+	//    `root: "."` vs `root: "idl/proto"`, with/without `pb.yaml`, and adversarial tampering!
+	sig := provtest.New(t)
+	const san = "https://github.com/acme/merkle/.github/workflows/ci.yml@refs/heads/main"
+	leaf, leafKey := sig.Leaf(t, san, gitHubActionsOIDCIssuer)
+	sshKey := provtest.NewSSHKey(t)
+	sshPinned, err := provenance.ParsePinnedKey(provenance.SSH, sshKey.Public())
+	if err != nil {
+		t.Fatal(err)
+	}
+	pgpKey := provtest.NewOpenPGPKey(t)
+	pgpPinned, err := provenance.ParsePinnedKey(provenance.OpenPGP, pgpKey.Public(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	rapid.Check(t, func(rt *rapid.T) {
+		useSHA256 := rapid.Bool().Draw(rt, "sha256")
+		useTag := rapid.Bool().Draw(rt, "useTag")
+		sigKind := rapid.IntRange(0, 2).Draw(rt, "sigKind") // 0=Sigstore, 1=SSH, 2=OpenPGP
+		subpath := rapid.SampledFrom([]string{"", "apis", "services/payments"}).Draw(rt, "subpath")
+		hasMod := rapid.Bool().Draw(rt, "hasMod")
+		normRoot := "."
+		if hasMod && rapid.Bool().Draw(rt, "customRoot") {
+			normRoot = rapid.SampledFrom([]string{"proto", "idl/proto"}).Draw(rt, "rootDir")
+		}
+		tamperKind := rapid.IntRange(0, 6).Draw(rt, "tamperKind")
+		// 0 = valid
+		// 1 = Sigstore NoEntry (missing embedded Rekor transparency proof -> rejected by RequireTransparency: true)
+		// 2 = mutate archive proto file bytes
+		// 3 = mutate archive pb.yaml bytes (or inject extra file into archive)
+		// 4 = corrupt treePath entry (or inject unexpected treePath when empty)
+		// 5 = mismatch tag name / pseudo-version commit timestamp
+		// 6 = corrupt signature bytes
+
+		gitFmt := object.SHA1
+		modFmt := mod.ObjectSHA1
+		provFmt := provenance.SHA1
+		if useSHA256 {
+			gitFmt = object.SHA256
+			modFmt = mod.ObjectSHA256
+			provFmt = provenance.SHA256
+		}
+
+		modPath := "github.com/acme/merkle"
+		if subpath != "" {
+			modPath += "/" + subpath
+		}
+		var modYAML []byte
+		if hasMod {
+			if normRoot == "." {
+				modYAML = []byte("module: " + modPath + "\n")
+			} else {
+				modYAML = []byte("module: " + modPath + "\nroot: " + normRoot + "\n")
+			}
+		}
+
+		protoPayload := []byte(fmt.Sprintf("syntax = \"proto3\";\npackage p%d;\n", rapid.IntRange(1, 99).Draw(rt, "pkgNum")))
+		var repoFiles []repoFile
+		var archFiles []mod.ArchiveFile
+		modPrefix := ""
+		if subpath != "" {
+			modPrefix = subpath + "/"
+		}
+		if hasMod {
+			repoFiles = append(repoFiles, repoFile{path: modPrefix + "pb.yaml", mode: object.ModeRegular, data: modYAML})
+			archFiles = append(archFiles, mod.ArchiveFile{Path: "pb.yaml", Kind: mod.KindFile, Data: modYAML})
+		}
+		relProto := "svc/v1/svc.proto"
+		repoProtoPath := modPrefix + relProto
+		archProtoPath := relProto
+		if normRoot != "." {
+			repoProtoPath = modPrefix + normRoot + "/" + relProto
+			archProtoPath = normRoot + "/" + relProto
+		}
+		repoFiles = append(repoFiles,
+			repoFile{path: repoProtoPath, mode: object.ModeRegular, data: protoPayload},
+		)
+		if subpath != "" || normRoot != "." {
+			repoFiles = append(repoFiles, repoFile{path: "unrelated_dir/readme.md", mode: object.ModeRegular, data: []byte("outside module")})
+		}
+		archFiles = append(archFiles, mod.ArchiveFile{Path: archProtoPath, Kind: mod.KindFile, Data: protoPayload})
+
+		repo := newTestGitRepo(t, gitFmt)
+		rootTree := repo.buildTree(repoFiles)
+
+		// Collect authentic `treePath` from `rootTree` down to parent of `<subpath>/<normRoot>`.
+		segs, err := mod.AncestorSegments(subpath, normRoot)
+		if err != nil {
+			rt.Fatal(err)
+		}
+		treePath := make([][]byte, 0, len(segs))
+		curTree := rootTree
+		for _, seg := range segs {
+			rawT, _ := object.ReadAll(ctx, curTree)
+			treePath = append(treePath, rawT)
+			ent, _ := curTree.Entry(ctx, seg)
+			nextObj, _ := repo.store.Object(ctx, ent.TargetID())
+			curTree = nextObj.(object.Tree)
+		}
+
+		when := time.Date(2026, 8, 15, 16, 45, 0, 0, time.UTC)
+		expectedTag := "v1.0.0"
+		if subpath != "" && hasMod {
+			expectedTag = subpath + "/v1.0.0"
+		}
+		tagHeaderName := expectedTag
+		if tamperKind == 5 && useTag {
+			tagHeaderName = "v9.9.9"
+		}
+
+		unsignedCommit := formatUnsignedCommitPayload(rootTree.ID(), nil, when, "release\n")
+		noRekor := tamperKind == 1 && sigKind == 0
+
+		var rule EffectiveTrustRule
+		rule.Posture = config.PostureRequireProvenance
+		switch sigKind {
+		case 0:
+			rule.IssuerGlob = gitHubActionsOIDCIssuer
+			rule.SANGlob = "https://github.com/acme/merkle/.github/workflows/*@refs/**"
+		case 1:
+			rule.Keys = []provenance.PinnedKey{sshPinned}
+		case 2:
+			rule.Keys = []provenance.PinnedKey{pgpPinned}
+		}
+
+		var ev GitEvidence
+		var ver mod.Version
+		if useTag {
+			ver = mustVer(t, "v1.0.0")
+			cObj := repo.persistRawCommit(unsignedCommit)
+			cBytes, _ := object.ReadAll(ctx, cObj)
+			uTag := formatUnsignedTagPayload(cObj.ID(), tagHeaderName, when, "annotated\n")
+			var signedTag []byte
+			switch sigKind {
+			case 0:
+				signedTag = sig.SignedTag(t, leaf, leafKey, uTag, provtest.TagOptions{NoEntry: noRekor})
+			case 1:
+				signedTag = sshKey.SignedTag(t, uTag, provtest.SSHOptions{})
+			case 2:
+				signedTag = pgpKey.SignedTag(t, uTag, provtest.OpenPGPOptions{})
+			}
+			if tamperKind == 6 {
+				signedTag = bytes.Replace(signedTag, []byte("release"), []byte("tamperd"), 1)
+				// Also mutate tagger message so signed payload mismatches signature!
+				signedTag = bytes.Replace(signedTag, []byte("annotated\n"), []byte("tampered!\n"), 1)
+			}
+			ev = GitEvidence{Type: EvidenceGitSignedTag, ObjectFormat: modFmt, Tag: signedTag, Commit: cBytes, TreePath: treePath}
+		} else {
+			var signedCommit []byte
+			switch sigKind {
+			case 0:
+				signedCommit = sig.SignedCommit(t, leaf, leafKey, unsignedCommit, provFmt, provtest.TagOptions{NoEntry: noRekor})
+			case 1:
+				signedCommit = sshKey.SignedCommit(t, unsignedCommit, provFmt, provtest.SSHOptions{})
+			case 2:
+				signedCommit = pgpKey.SignedCommit(t, unsignedCommit, provFmt, provtest.OpenPGPOptions{})
+			}
+			if tamperKind == 6 {
+				signedCommit = bytes.Replace(signedCommit, []byte("\n\nrelease\n"), []byte("\n\ntampered\n"), 1)
+			}
+			cIDRaw, hErr := mod.GitObjectHash(modFmt, "commit", signedCommit)
+			if hErr != nil {
+				rt.Fatal(hErr)
+			}
+			pvTime := when
+			if tamperKind == 5 {
+				pvTime = when.Add(10 * time.Second)
+			}
+			var pvErr error
+			ver, pvErr = mod.PseudoVersion(nil, pvTime, hex.EncodeToString(cIDRaw))
+			if pvErr != nil {
+				rt.Fatal(pvErr)
+			}
+			expectedTag = ""
+			ev = GitEvidence{Type: EvidenceGitSignedCommit, ObjectFormat: modFmt, Commit: signedCommit, TreePath: treePath}
+		}
+
+		// Apply archive / treePath mutations for tamperKinds 2, 3, 4.
+		switch tamperKind {
+		case 2:
+			archFiles[len(archFiles)-1].Data = append([]byte(nil), protoPayload...)
+			archFiles[len(archFiles)-1].Data[0] ^= 0xff
+		case 3:
+			if hasMod {
+				tamperedMod := append([]byte(nil), modYAML...)
+				tamperedMod = append(tamperedMod, []byte("deps:\n  github.com/evil/injected: v1.0.0\n")...)
+				archFiles[0].Data = tamperedMod
+			} else {
+				extraPath := "injected.proto"
+				if normRoot != "." {
+					extraPath = normRoot + "/injected.proto"
+				}
+				archFiles = append(archFiles, mod.ArchiveFile{Path: extraPath, Kind: mod.KindFile, Data: []byte("syntax = \"proto3\";\n")})
+			}
+		case 4:
+			if len(ev.TreePath) > 0 {
+				corrupt := append([]byte(nil), ev.TreePath[len(ev.TreePath)-1]...)
+				corrupt[len(corrupt)-1] ^= 0xff
+				ev.TreePath = slices.Clone(ev.TreePath)
+				ev.TreePath[len(ev.TreePath)-1] = corrupt
+			} else {
+				ev.TreePath = [][]byte{[]byte("unexpected-non-empty-tree-path")}
+			}
+		}
+
+		// Round-trip `ev` through `FormatProvenanceEnvelope` -> `ParseProvenanceEnvelope`!
+		envWire, err := FormatProvenanceEnvelope([]GitEvidence{ev})
+		if err != nil {
+			rt.Fatal(err)
+		}
+		decodedEvs, err := ParseProvenanceEnvelope(envWire)
+		if err != nil || len(decodedEvs) != 1 {
+			rt.Fatalf("ProvenanceEnvelope round-trip failed: %v", err)
+		}
+
+		var zipBuf bytes.Buffer
+		if _, err := mod.WriteZip(&zipBuf, archFiles, normRoot); err != nil {
+			rt.Fatal(err)
+		}
+		zipBytes := zipBuf.Bytes()
+
+		rec, vErr := VerifyGitProvenance(ctx, GitVerifySubject{
+			ModulePath:       modPath,
+			Version:          ver,
+			CanonicalRepoURL: "https://github.com/acme/merkle",
+			ModuleSubpath:    subpath,
+			Root:             normRoot,
+			ExpectedTag:      expectedTag,
+		}, decodedEvs, rule, sig.TrustedRoot(), bytes.NewReader(zipBytes), int64(len(zipBytes)))
+
+		expectValid := tamperKind == 0 || (tamperKind == 1 && sigKind != 0)
+		if expectValid {
+			if vErr != nil {
+				rt.Fatalf("valid Merkle skeleton + signature rejected: %v", vErr)
+			}
+			if rec.ObjectFormat != string(modFmt) || rec.Subtree != subpath {
+				rt.Fatalf("unexpected ProvenanceRecord metadata: %+v", rec)
+			}
+		} else {
+			if vErr == nil {
+				rt.Fatalf("tampered case (tamperKind=%d, sigKind=%d, useTag=%v) MUST be rejected, got %+v", tamperKind, sigKind, useTag, rec)
+			}
+		}
+	})
+}
+
+func TestExistentialMultiSignatureInvariant(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	sig := provtest.New(t)
+	goodSAN := "https://github.com/acme/multi/.github/workflows/release.yml@refs/tags/v1.0.0"
+	wrongSAN := "https://github.com/evil/fork/.github/workflows/release.yml@refs/tags/v1.0.0"
+	goodLeaf, goodLeafKey := sig.Leaf(t, goodSAN, gitHubActionsOIDCIssuer)
+	wrongLeaf, wrongLeafKey := sig.Leaf(t, wrongSAN, gitHubActionsOIDCIssuer)
+
+	goodSSH := provtest.NewSSHKey(t)
+	unpinnedSSH := provtest.NewSSHKey(t)
+	goodSSHPinned, _ := provenance.ParsePinnedKey(provenance.SSH, goodSSH.Public())
+
+	expiredPGP := provtest.NewOpenPGPKeyWith(t, provtest.OpenPGPKeyOptions{
+		Created:  time.Now().Add(-48 * time.Hour),
+		Lifetime: time.Hour,
+	})
+
+	when := time.Date(2026, 9, 1, 8, 0, 0, 0, time.UTC)
+	repo := newTestGitRepo(t, object.SHA1)
+	modYAML := []byte("module: github.com/acme/multi\n")
+	protoData := []byte("syntax = \"proto3\";\npackage multi.v1;\n")
+	goodTree := repo.buildTree([]repoFile{
+		{path: "pb.yaml", mode: object.ModeRegular, data: modYAML},
+		{path: "m.proto", mode: object.ModeRegular, data: protoData},
+	})
+	staleTree := repo.buildTree([]repoFile{
+		{path: "pb.yaml", mode: object.ModeRegular, data: modYAML},
+		{path: "m.proto", mode: object.ModeRegular, data: []byte("syntax = \"proto3\";\n// stale\n")},
+	})
+
+	var zipBuf bytes.Buffer
+	if _, err := mod.WriteZip(&zipBuf, []mod.ArchiveFile{
+		{Path: "pb.yaml", Kind: mod.KindFile, Data: modYAML},
+		{Path: "m.proto", Kind: mod.KindFile, Data: protoData},
+	}, "."); err != nil {
+		t.Fatal(err)
+	}
+	zipBytes := zipBuf.Bytes()
+
+	uCommit := formatUnsignedCommitPayload(goodTree.ID(), nil, when, "multi\n")
+	uStaleCommit := formatUnsignedCommitPayload(staleTree.ID(), nil, when, "stale\n")
+
+	rapid.Check(t, func(rt *rapid.T) {
+		policyUsesSSH := rapid.Bool().Draw(rt, "policyUsesSSH")
+		includeValidInCommit := rapid.Bool().Draw(rt, "includeValidInCommit")
+		includeValidInTag := rapid.Bool().Draw(rt, "includeValidInTag")
+		includeNoiseBefore := rapid.Bool().Draw(rt, "noiseBefore")
+		includeNoiseAfter := rapid.Bool().Draw(rt, "noiseAfter")
+		includeStaleTreeFirst := rapid.Bool().Draw(rt, "staleTreeFirst")
+
+		var rule EffectiveTrustRule
+		rule.Posture = config.PostureRequireProvenance
+		if policyUsesSSH {
+			rule.Keys = []provenance.PinnedKey{goodSSHPinned}
+		} else {
+			rule.IssuerGlob = gitHubActionsOIDCIssuer
+			rule.SANGlob = "https://github.com/acme/multi/.github/workflows/*@refs/**"
+		}
+
+		// Build multi-header signed commit (`provtest.JoinCommit`).
+		var commitHeaders []provtest.CommitHeader
+		if includeNoiseBefore {
+			commitHeaders = append(commitHeaders,
+				provtest.CommitHeader{Format: provenance.SHA1, Signature: sig.SigstoreSignatureOver(t, wrongLeaf, wrongLeafKey, uCommit, provtest.TagOptions{})},
+				provtest.CommitHeader{Format: provenance.SHA1, Signature: unpinnedSSH.SignatureOver(t, uCommit, provtest.SSHOptions{})},
+				provtest.CommitHeader{Format: provenance.SHA1, Signature: expiredPGP.SignatureOver(t, uCommit, provtest.OpenPGPOptions{Forced: true})},
+			)
+		}
+		if includeValidInCommit {
+			if policyUsesSSH {
+				commitHeaders = append(commitHeaders, provtest.CommitHeader{Format: provenance.SHA1, Signature: goodSSH.SignatureOver(t, uCommit, provtest.SSHOptions{})})
+			} else {
+				commitHeaders = append(commitHeaders, provtest.CommitHeader{Format: provenance.SHA1, Signature: sig.SigstoreSignatureOver(t, goodLeaf, goodLeafKey, uCommit, provtest.TagOptions{})})
+			}
+		}
+		if includeNoiseAfter {
+			commitHeaders = append(commitHeaders,
+				provtest.CommitHeader{Format: provenance.SHA1, Signature: sig.SigstoreSignatureOver(t, goodLeaf, goodLeafKey, uCommit, provtest.TagOptions{NoEntry: true})},
+			)
+		}
+		if len(commitHeaders) == 0 {
+			commitHeaders = append(commitHeaders, provtest.CommitHeader{Format: provenance.SHA1, Signature: unpinnedSSH.SignatureOver(t, uCommit, provtest.SSHOptions{})})
+		}
+		rawCommit := provtest.JoinCommit(uCommit, commitHeaders...)
+		cIDRaw, err := mod.GitObjectHash(mod.ObjectSHA1, "commit", rawCommit)
+		if err != nil {
+			rt.Fatal(err)
+		}
+		cID, err := object.ParseID(object.SHA1, hex.EncodeToString(cIDRaw))
+		if err != nil {
+			rt.Fatal(err)
+		}
+
+		// Build multi-block signed tag (`provtest.JoinTag`) pointing to `cID`.
+		uTag := formatUnsignedTagPayload(cID, "v1.0.0", when, "tag multi\n")
+		var tagSigs [][]byte
+		if includeNoiseBefore {
+			tagSigs = append(tagSigs, unpinnedSSH.SignatureOver(t, uTag, provtest.SSHOptions{}))
+		}
+		if includeValidInTag {
+			if policyUsesSSH {
+				tagSigs = append(tagSigs, goodSSH.SignatureOver(t, uTag, provtest.SSHOptions{}))
+			} else {
+				tagSigs = append(tagSigs, sig.SigstoreSignatureOver(t, goodLeaf, goodLeafKey, uTag, provtest.TagOptions{}))
+			}
+		}
+		if includeNoiseAfter || len(tagSigs) == 0 {
+			tagSigs = append(tagSigs, sig.SigstoreSignatureOver(t, wrongLeaf, wrongLeafKey, uTag, provtest.TagOptions{}))
+		}
+		rawTag := provtest.JoinTag(uTag, tagSigs...)
+
+		var evs []GitEvidence
+		if includeStaleTreeFirst {
+			// Stale signed commit whose signature is valid under `rule`, while its tree does NOT match `zipBytes`:
+			// existential evaluation MUST NOT abort before checking later valid evidence!
+			var staleRaw []byte
+			if policyUsesSSH {
+				staleRaw = goodSSH.SignedCommit(t, uStaleCommit, provenance.SHA1, provtest.SSHOptions{})
+			} else {
+				staleRaw = sig.SignedCommit(t, goodLeaf, goodLeafKey, uStaleCommit, provenance.SHA1, provtest.TagOptions{})
+			}
+			evs = append(evs, GitEvidence{Type: EvidenceGitSignedCommit, ObjectFormat: mod.ObjectSHA1, Commit: staleRaw})
+		}
+		evs = append(evs,
+			GitEvidence{Type: EvidenceGitSignedTag, ObjectFormat: mod.ObjectSHA1, Tag: rawTag, Commit: rawCommit},
+			GitEvidence{Type: EvidenceGitSignedCommit, ObjectFormat: mod.ObjectSHA1, Commit: rawCommit},
+		)
+
+		_, vErr := VerifyGitProvenance(ctx, GitVerifySubject{
+			ModulePath:       "github.com/acme/multi",
+			Version:          mustVer(t, "v1.0.0"),
+			CanonicalRepoURL: "https://github.com/acme/multi",
+			Root:             ".",
+			ExpectedTag:      "v1.0.0",
+		}, evs, rule, sig.TrustedRoot(), bytes.NewReader(zipBytes), int64(len(zipBytes)))
+
+		wantSuccess := includeValidInCommit || includeValidInTag
+		if wantSuccess && vErr != nil {
+			rt.Fatalf("existential verification MUST succeed when >= 1 valid signature matches (commit=%v, tag=%v, ssh=%v): %v",
+				includeValidInCommit, includeValidInTag, policyUsesSSH, vErr)
+		}
+		if !wantSuccess && vErr == nil {
+			rt.Fatal("existential verification MUST fail when 0 valid tree-bound signatures match policy")
+		}
+	})
+}
+
+func TestTrustPolicyEvaluationAndNoDowngradeInvariant(t *testing.T) {
+	t.Parallel()
+
+	// 1. Default OIDC identity derivation (`REQ-trust-policy-eval`):
+	//    - GitHub `<owner>/<repo>` -> `https://token.actions.githubusercontent.com` + `https://github.com/<owner>/<repo>/.github/workflows/*@refs/**`
+	//    - GitLab `<ns>/<subns>/<proj>` -> `https://gitlab.com` + `https://gitlab.com/<ns>/<subns>/<proj>//.gitlab-ci.yml@refs/**`
+	//    - Custom Git forge & OCI plugins -> NO implicit default OIDC identity (`ErrTrustPolicy` under `require-provenance`)!
+	issGH, sanGH, okGH := DeriveDefaultOIDCIdentity("https://github.com/greatliontech/buf-rules")
+	if !okGH || issGH != "https://token.actions.githubusercontent.com" || sanGH != "https://github.com/greatliontech/buf-rules/.github/workflows/*@refs/**" {
+		t.Fatalf("unexpected GitHub default OIDC: ok=%v iss=%q san=%q", okGH, issGH, sanGH)
+	}
+	issGL, sanGL, okGL := DeriveDefaultOIDCIdentity("https://gitlab.com/acme/platform/protos")
+	if !okGL || issGL != "https://gitlab.com" || sanGL != "https://gitlab.com/acme/platform/protos//.gitlab-ci.yml@refs/**" {
+		t.Fatalf("unexpected GitLab default OIDC: ok=%v iss=%q san=%q", okGL, issGL, sanGL)
+	}
+	if _, _, ok := DeriveDefaultOIDCIdentity("https://git.corp.internal/acme/protos"); ok {
+		t.Fatal("custom Git hosts MUST NOT derive an implicit default OIDC identity")
+	}
+
+	reqPolicy := &config.TrustConfig{Posture: config.PostureRequireProvenance}
+	if _, err := EvaluateModuleTrustRule(reqPolicy, "git.corp.internal/acme/protos", "https://git.corp.internal/acme/protos"); !errors.Is(err, ErrTrustPolicy) {
+		t.Fatalf("custom host under require-provenance without explicit identity/keys must fail with ErrTrustPolicy, got %v", err)
+	}
+	if _, err := EvaluatePluginTrustRule(reqPolicy, "ghcr.io/greatliontech/pb-plugins/go:v1.36.0"); !errors.Is(err, ErrTrustPolicy) {
+		t.Fatalf("OCI plugin under require-provenance without explicit identity/keys must fail with ErrTrustPolicy, got %v", err)
+	}
+
+	// 2. Longest-prefix segment matching across `trust.modules` and `trust.plugins` (never matching partial segment `acmecorp` for `acme`).
+	sshKey1 := provtest.NewSSHKey(t)
+	sshKey2 := provtest.NewSSHKey(t)
+	pkixCert, pkixPriv := provtest.New(t).Leaf(t, "https://example.com/plugin", "https://issuer.example")
+	_ = pkixCert
+	spkiDER, err := x509.MarshalPKIXPublicKey(&pkixPriv.PublicKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	spkiPEM := "-----BEGIN PUBLIC KEY-----\n" + base64.StdEncoding.EncodeToString(spkiDER) + "\n-----END PUBLIC KEY-----"
+	pkixSum := sha256.Sum256(spkiDER)
+	pkixFP := "sha256:" + hex.EncodeToString(pkixSum[:])
+
+	layeredTC := &config.TrustConfig{
+		Posture: config.PostureAllowUnsigned,
+		Modules: []config.TrustRule{
+			{Prefix: "github.com/acme", Posture: config.PostureRequireProvenance, Keys: []string{sshKey1.Public()}},
+			{Prefix: "github.com/acme/payments", Posture: config.PostureRequireProvenance, Keys: []string{sshKey2.Public()}},
+			{Prefix: "github.com/acme/payments/sandbox", Posture: config.PostureAllowUnsigned},
+		},
+		Plugins: []config.TrustRule{
+			{Prefix: "ghcr.io/acme", Posture: config.PostureRequireProvenance, Issuer: "https://token.actions.githubusercontent.com", SAN: "https://github.com/acme/plugins/.github/workflows/*@refs/**"},
+			{Prefix: "ghcr.io/acme/custom-plugin", Posture: config.PostureRequireProvenance, Keys: []string{spkiPEM}},
+		},
+	}
+
+	rPay, err := EvaluateModuleTrustRule(layeredTC, "github.com/acme/payments/v1", "https://github.com/acme/payments")
+	if err != nil || rPay.Posture != config.PostureRequireProvenance || len(rPay.Keys) != 1 || rPay.Keys[0].Fingerprint() != sshKey2.Fingerprint() {
+		t.Fatalf("longest-prefix payments rule mismatch: %+v, err=%v", rPay, err)
+	}
+	rSandbox, err := EvaluateModuleTrustRule(layeredTC, "github.com/acme/payments/sandbox/exp", "https://github.com/acme/payments")
+	if err != nil || rSandbox.Posture != config.PostureAllowUnsigned {
+		t.Fatalf("longest-prefix sandbox override mismatch: %+v, err=%v", rSandbox, err)
+	}
+	rOtherOrg, err := EvaluateModuleTrustRule(layeredTC, "github.com/acmecorp/api", "https://github.com/acmecorp/api")
+	if err != nil || rOtherOrg.Posture != config.PostureAllowUnsigned || len(rOtherOrg.Keys) != 0 {
+		t.Fatalf("partial segment acmecorp MUST NOT match github.com/acme: %+v, err=%v", rOtherOrg, err)
+	}
+	rPluginTag, err := EvaluatePluginTrustRule(layeredTC, "ghcr.io/acme/custom-plugin:v1.2.3")
+	if err != nil || len(rPluginTag.Keys) != 1 || rPluginTag.Keys[0].Fingerprint() != pkixFP {
+		t.Fatalf("plugin :tag longest-prefix rule mismatch: %+v, err=%v", rPluginTag, err)
+	}
+	// Digest-pinned (`@sha256:...` and `:tag@sha256:...`) plugin references MUST match `ghcr.io/acme/custom-plugin`!
+	for _, digestRef := range []string{
+		"ghcr.io/acme/custom-plugin@sha256:" + strings.Repeat("ab", 32),
+		"ghcr.io/acme/custom-plugin:v1.2.3@sha256:" + strings.Repeat("ab", 32),
+	} {
+		rDigest, err := EvaluatePluginTrustRule(layeredTC, digestRef)
+		if err != nil || len(rDigest.Keys) != 1 || rDigest.Keys[0].Fingerprint() != pkixFP {
+			t.Fatalf("plugin digest ref %q failed to match custom-plugin rule: %+v, err=%v", digestRef, rDigest, err)
+		}
+	}
+	// Omitted `TrustRule.Posture` (`""`) MUST default to `PostureRequireProvenance` (matching `internal/config`),
+	// and half-specified `{Issuer}`/`{SAN}` or invalid globs MUST fail with `ErrTrustPolicy`!
+	omittedPostureTC := &config.TrustConfig{
+		Posture: config.PostureAllowUnsigned,
+		Modules: []config.TrustRule{{Prefix: "github.com/strict-org"}}, // Posture == "" -> require-provenance
+	}
+	rStrict, err := EvaluateModuleTrustRule(omittedPostureTC, "github.com/strict-org/api", "https://github.com/strict-org/api")
+	if err != nil || rStrict.Posture != config.PostureRequireProvenance {
+		t.Fatalf("omitted TrustRule.Posture must default to require-provenance, got %+v, err=%v", rStrict, err)
+	}
+	for _, badTC := range []*config.TrustConfig{
+		{Modules: []config.TrustRule{{Prefix: "github.com/acme", Issuer: "https://issuer.example"}}},
+		{Modules: []config.TrustRule{{Prefix: "github.com/acme", Issuer: "https://issuer.example", SAN: "[unclosed"}}},
+	} {
+		if _, err := EvaluateModuleTrustRule(badTC, "github.com/acme/api", "https://github.com/acme/api"); !errors.Is(err, ErrTrustPolicy) {
+			t.Fatalf("expected ErrTrustPolicy on malformed TrustRule, got %v", err)
+		}
+	}
+
+	// Verify strict `parseRawGitCommitTimestamp` rejections (duplicate committer, signed/leading-zero seconds, invalid timezone).
+	for _, badCommit := range []string{
+		"tree deadbeef\ncommitter A <a@b> 1700000000 +0000\ncommitter B <b@c> 1700000001 +0000\n\nmsg\n",
+		"tree deadbeef\ncommitter A <a@b> +1700000000 +0000\n\nmsg\n",
+		"tree deadbeef\ncommitter A <a@b> 01700000000 +0000\n\nmsg\n",
+		"tree deadbeef\ncommitter A <a@b> 1700000000 +0099\n\nmsg\n",
+	} {
+		if _, err := parseRawGitCommitTimestamp([]byte(badCommit)); err == nil {
+			t.Fatalf("expected parseRawGitCommitTimestamp(%q) to fail", badCommit)
+		}
+	}
+
+	// 3. Property witness (`REQ-trust-no-downgrade`):
+	//    Verify `VerifyLockedModulePin`, `VerifyLockedPluginPin`, and `config.VerifyNoDowngrade`
+	//    across randomized provenance record classes, active policies, and drift axes!
+	rapid.Check(t, func(rt *rapid.T) {
+		isPlugin := rapid.Bool().Draw(rt, "isPlugin")
+		mutation := rapid.IntRange(0, 7).Draw(rt, "mutation")
+		// 0 = exact match under matching policy -> valid
+		// 1 = unsigned pin under newly tightened `require-provenance` -> ErrTrustPolicy
+		// 2 = verified pin under policy whose keys/identity rotated to another key/SAN -> ErrTrustPolicy
+		// 3 = verified pin on custom host/plugin when policy drops keys/identity under allow-unsigned -> ErrNoDowngrade!
+		// 4 = silent downgrade of verified pin to `none` on re-fetch -> ErrNoDowngrade
+		// 5 = drift in signed Git object OID or objectFormat -> ErrNoDowngrade
+		// 6 = drift in repo / subtree / root -> ErrNoDowngrade
+		// 7 = drift in signer identity or key fingerprint -> ErrNoDowngrade
+
+		if isPlugin {
+			useKey := rapid.Bool().Draw(rt, "pluginKey")
+			pin := config.PluginPin{
+				Ref:    "ghcr.io/acme/protoc-gen-go:v1.0.0",
+				Digest: "sha256:" + strings.Repeat("a1", 32),
+			}
+			var pol *config.TrustConfig
+			if useKey {
+				pin.Provenance = config.ProvenanceRecord{
+					Type: config.ProvImagePinnedKey,
+					Key:  &config.KeyRecord{Kind: "pkix", Fingerprint: pkixFP},
+				}
+				pol = &config.TrustConfig{
+					Posture: config.PostureRequireProvenance,
+					Plugins: []config.TrustRule{{Prefix: "ghcr.io/acme", Posture: config.PostureRequireProvenance, Keys: []string{spkiPEM}}},
+				}
+			} else {
+				pin.Provenance = config.ProvenanceRecord{
+					Type:     config.ProvImageSignature,
+					Identity: &config.OIDCIdentity{Issuer: gitHubActionsOIDCIssuer, SAN: "https://github.com/acme/plugins/.github/workflows/release.yml@refs/tags/v1.0.0"},
+				}
+				pol = &config.TrustConfig{
+					Posture: config.PostureRequireProvenance,
+					Plugins: []config.TrustRule{{
+						Prefix:  "ghcr.io/acme",
+						Posture: config.PostureRequireProvenance,
+						Issuer:  gitHubActionsOIDCIssuer,
+						SAN:     "https://github.com/acme/plugins/.github/workflows/*@refs/**",
+					}},
+				}
+			}
+
+			switch mutation {
+			case 0:
+				if err := VerifyLockedPluginPin(pol, pin); err != nil {
+					rt.Fatalf("valid plugin pin rejected: %v", err)
+				}
+			case 1:
+				pin.Provenance = config.ProvenanceRecord{Type: config.ProvNone}
+				if err := VerifyLockedPluginPin(pol, pin); !errors.Is(err, ErrTrustPolicy) {
+					rt.Fatalf("unsigned plugin pin under require-provenance must return ErrTrustPolicy, got %v", err)
+				}
+			case 2:
+				wrongPol := &config.TrustConfig{
+					Posture: config.PostureRequireProvenance,
+					Plugins: []config.TrustRule{{
+						Prefix:  "ghcr.io/acme",
+						Posture: config.PostureRequireProvenance,
+						Issuer:  "https://gitlab.com",
+						SAN:     "https://gitlab.com/other/repo//.gitlab-ci.yml@refs/**",
+					}},
+				}
+				if err := VerifyLockedPluginPin(wrongPol, pin); !errors.Is(err, ErrTrustPolicy) {
+					rt.Fatalf("plugin pin mismatching active policy must return ErrTrustPolicy, got %v", err)
+				}
+			case 3:
+				emptyAllowPol := &config.TrustConfig{Posture: config.PostureAllowUnsigned}
+				if err := VerifyLockedPluginPin(emptyAllowPol, pin); !errors.Is(err, ErrNoDowngrade) {
+					rt.Fatalf("verified plugin pin under verifier-less allow-unsigned must return ErrNoDowngrade, got %v", err)
+				}
+			default:
+				cand := pin.Provenance
+				if mutation == 4 {
+					cand = config.ProvenanceRecord{Type: config.ProvNone}
+				} else {
+					cand.Identity = &config.OIDCIdentity{Issuer: "https://evil.example", SAN: "https://evil.example/ci"}
+					cand.Key = nil
+					cand.Type = config.ProvImageSignature
+				}
+				if err := config.VerifyNoDowngrade(pin.Provenance, cand, pin.Ref); err == nil {
+					rt.Fatalf("plugin VerifyNoDowngrade MUST reject mutation %d", mutation)
+				}
+			}
+			return
+		}
+
+		// Module / ruleset pin cases.
+		useKey := rapid.Bool().Draw(rt, "modKey")
+		pin := config.ModulePin{
+			Path:    "git.corp.internal/acme/orders",
+			Version: "v1.2.3",
+			Digest:  "h1:" + base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{0x42}, 32)),
+		}
+		var pol *config.TrustConfig
+		if useKey {
+			pin.Provenance = config.ProvenanceRecord{
+				Type:         config.ProvGitPinnedKey,
+				ObjectFormat: "sha1",
+				Object:       strings.Repeat("ab", 20),
+				Repo:         "https://git.corp.internal/acme/orders",
+				Subtree:      "sub",
+				Root:         "proto",
+				Key:          &config.KeyRecord{Kind: "ssh", Fingerprint: sshKey1.Fingerprint()},
+			}
+			pol = &config.TrustConfig{
+				Posture: config.PostureRequireProvenance,
+				Modules: []config.TrustRule{{Prefix: "git.corp.internal/acme", Posture: config.PostureRequireProvenance, Keys: []string{sshKey1.Public()}}},
+			}
+		} else {
+			pin.Provenance = config.ProvenanceRecord{
+				Type:         config.ProvGitSignedTag,
+				ObjectFormat: "sha256",
+				Object:       strings.Repeat("cd", 32),
+				Repo:         "https://git.corp.internal/acme/orders",
+				Subtree:      "sub",
+				Root:         "proto",
+				Identity:     &config.OIDCIdentity{Issuer: gitHubActionsOIDCIssuer, SAN: "https://github.com/acme/orders/.github/workflows/ci.yml@refs/tags/v1.2.3"},
+			}
+			pol = &config.TrustConfig{
+				Posture: config.PostureRequireProvenance,
+				Modules: []config.TrustRule{{
+					Prefix:  "git.corp.internal/acme",
+					Posture: config.PostureRequireProvenance,
+					Issuer:  gitHubActionsOIDCIssuer,
+					SAN:     "https://github.com/acme/orders/.github/workflows/*@refs/**",
+				}},
+			}
+		}
+
+		switch mutation {
+		case 0:
+			if err := VerifyLockedModulePin(pol, pin); err != nil {
+				rt.Fatalf("valid module pin rejected: %v", err)
+			}
+			if err := config.VerifyNoDowngrade(pin.Provenance, pin.Provenance, pin.Path); err != nil {
+				rt.Fatalf("identical provenance rejected: %v", err)
+			}
+		case 1:
+			pin.Provenance = config.ProvenanceRecord{Type: config.ProvNone}
+			if err := VerifyLockedModulePin(pol, pin); !errors.Is(err, ErrTrustPolicy) {
+				rt.Fatalf("unsigned module pin under require-provenance must return ErrTrustPolicy, got %v", err)
+			}
+		case 2:
+			rotatedPol := &config.TrustConfig{
+				Posture: config.PostureRequireProvenance,
+				Modules: []config.TrustRule{{Prefix: "git.corp.internal/acme", Posture: config.PostureRequireProvenance, Keys: []string{sshKey2.Public()}}},
+			}
+			if err := VerifyLockedModulePin(rotatedPol, pin); !errors.Is(err, ErrTrustPolicy) {
+				rt.Fatalf("module pin mismatching rotated policy keys must return ErrTrustPolicy, got %v", err)
+			}
+		case 3:
+			emptyAllowPol := &config.TrustConfig{Posture: config.PostureAllowUnsigned}
+			if err := VerifyLockedModulePin(emptyAllowPol, pin); !errors.Is(err, ErrNoDowngrade) {
+				rt.Fatalf("verified module pin on custom host under verifier-less allow-unsigned must return ErrNoDowngrade, got %v", err)
+			}
+		case 4:
+			if err := config.VerifyNoDowngrade(pin.Provenance, config.ProvenanceRecord{Type: config.ProvNone}, pin.Path); err == nil {
+				rt.Fatal("silent downgrade to ProvNone MUST be rejected")
+			}
+		case 5:
+			cand := pin.Provenance
+			if rapid.Bool().Draw(rt, "flipFmt") {
+				cand.ObjectFormat = "sha1"
+				if pin.Provenance.ObjectFormat == "sha1" {
+					cand.ObjectFormat = "sha256"
+				}
+			} else {
+				cand.Object = strings.Repeat("ef", len(cand.Object)/2)
+			}
+			if err := config.VerifyNoDowngrade(pin.Provenance, cand, pin.Path); err == nil {
+				rt.Fatal("object/objectFormat drift MUST be rejected")
+			}
+		case 6:
+			cand := pin.Provenance
+			axis := rapid.IntRange(0, 2).Draw(rt, "coordAxis")
+			switch axis {
+			case 0:
+				cand.Repo = "https://git.corp.internal/evil/fork"
+			case 1:
+				cand.Subtree = "other"
+			case 2:
+				cand.Root = "other_root"
+			}
+			if err := config.VerifyNoDowngrade(pin.Provenance, cand, pin.Path); err == nil {
+				rt.Fatal("repo/subtree/root drift MUST be rejected")
+			}
+		case 7:
+			cand := pin.Provenance
+			if useKey {
+				cand.Key = &config.KeyRecord{Kind: "ssh", Fingerprint: sshKey2.Fingerprint()}
+			} else {
+				cand.Identity = &config.OIDCIdentity{Issuer: gitHubActionsOIDCIssuer, SAN: "https://github.com/acme/orders/.github/workflows/other.yml@refs/tags/v1.2.3"}
+			}
+			if err := config.VerifyNoDowngrade(pin.Provenance, cand, pin.Path); err == nil {
+				rt.Fatal("signer key/identity drift MUST be rejected")
+			}
+		}
+	})
+
+	// Spoofed `pb.lock` `provenance.repo` MUST fail closed in `VerifyLockedModulePin` (for `.git`, `github.com`, `gitlab.com`,
+	// and non-canonical URLs) AND MUST NOT steer `ProxyHTTPS` origin resolution!
+	for _, spoofPin := range []config.ModulePin{
+		{
+			Path: "github.com/victim-org/victim-proto", Version: "v1.0.0", Digest: "h1:" + strings.Repeat("A", 43) + "=",
+			Provenance: config.ProvenanceRecord{
+				Type: config.ProvGitSignedTag, ObjectFormat: "sha1", Object: strings.Repeat("aa", 20),
+				Repo:     "https://github.com/attacker-org/evil-repo",
+				Identity: &config.OIDCIdentity{Issuer: gitHubActionsOIDCIssuer, SAN: "https://github.com/attacker-org/evil-repo/.github/workflows/ci.yml@refs/tags/v1.0.0"},
+			},
+		},
+		{
+			Path: "git.corp.io/victim/repo.git/sub", Version: "v1.0.0", Digest: "h1:" + strings.Repeat("A", 43) + "=",
+			Provenance: config.ProvenanceRecord{
+				Type: config.ProvGitPinnedKey, ObjectFormat: "sha1", Object: strings.Repeat("aa", 20),
+				Repo: "https://git.corp.io/attacker/other", Subtree: "sub",
+				Key: &config.KeyRecord{Kind: "ssh", Fingerprint: sshKey1.Fingerprint()},
+			},
+		},
+		{
+			Path: "gitlab.com/victim-org/victim-proto", Version: "v1.0.0", Digest: "h1:" + strings.Repeat("A", 43) + "=",
+			Provenance: config.ProvenanceRecord{
+				Type: config.ProvGitSignedTag, ObjectFormat: "sha1", Object: strings.Repeat("aa", 20),
+				Repo:     "https://gitlab.com/attacker-org/evil-repo",
+				Identity: &config.OIDCIdentity{Issuer: gitLabCIOIDCIssuer, SAN: "https://gitlab.com/attacker-org/evil-repo//.gitlab-ci.yml@refs/tags/v1.0.0"},
+			},
+		},
+		{
+			Path: "vanity.example/pkg", Version: "v1.0.0", Digest: "h1:" + strings.Repeat("A", 43) + "=",
+			Provenance: config.ProvenanceRecord{
+				Type: config.ProvGitPinnedKey, ObjectFormat: "sha1", Object: strings.Repeat("aa", 20),
+				Repo: "https://github.com/acme/pkg.git", // non-canonical `.git` suffix!
+				Key:  &config.KeyRecord{Kind: "ssh", Fingerprint: sshKey1.Fingerprint()},
+			},
+		},
+	} {
+		if err := VerifyLockedModulePin(&config.TrustConfig{Posture: config.PostureRequireProvenance}, spoofPin); !errors.Is(err, ErrTrustPolicy) {
+			t.Fatalf("expected spoofed/non-canonical provenance.repo on %s to fail with ErrTrustPolicy, got %v", spoofPin.Path, err)
+		}
+	}
+
+	// Unknown or empty `TrustPosture`, or `allow-unsigned` combined with `Keys` / `{Issuer, SAN}`, MUST fail closed with `ErrTrustPolicy`!
+	for _, invalidTC := range []*config.TrustConfig{
+		{Posture: "require_provenance"},
+		{Modules: []config.TrustRule{{Prefix: "github.com/acme", Posture: "strict"}}},
+		{Modules: []config.TrustRule{{Prefix: "github.com/acme", Posture: config.PostureAllowUnsigned, Keys: []string{sshKey1.Public()}}}},
+		{Plugins: []config.TrustRule{{Prefix: "ghcr.io/acme", Posture: config.PostureAllowUnsigned, Keys: []string{spkiPEM}}}},
+	} {
+		if len(invalidTC.Plugins) > 0 {
+			if _, err := EvaluatePluginTrustRule(invalidTC, "ghcr.io/acme/p:v1"); !errors.Is(err, ErrTrustPolicy) {
+				t.Fatalf("expected ErrTrustPolicy on invalid plugin TrustConfig, got %v", err)
+			}
+		} else {
+			if _, err := EvaluateModuleTrustRule(invalidTC, "github.com/acme/api", "https://github.com/acme/api"); !errors.Is(err, ErrTrustPolicy) {
+				t.Fatalf("expected ErrTrustPolicy on invalid module TrustConfig, got %v", err)
+			}
+		}
+	}
+	if _, err := VerifyGitProvenance(context.Background(), GitVerifySubject{Root: "."}, nil, EffectiveTrustRule{}, nil, nil, 0); !errors.Is(err, ErrTrustPolicy) {
+		t.Fatalf("zero-value EffectiveTrustRule (empty Posture) must return ErrTrustPolicy, got %v", err)
+	}
+
+	// Also verify end-to-end `Client.Fetch` with `ExistingPin`: refuses downgrade when `AllowPinUpdate == false`,
+	// and succeeds when `AllowPinUpdate == true` (`pb dep update <target>`)!
+	ctx := context.Background()
+	repo := newTestGitRepo(t, object.SHA1)
+	when := time.Date(2026, 9, 5, 12, 0, 0, 0, time.UTC)
+	modYAML := []byte("module: git.corp.internal/acme/updateme\n")
+	tr := repo.buildTree([]repoFile{
+		{path: "pb.yaml", mode: object.ModeRegular, data: modYAML},
+		{path: "u.proto", mode: object.ModeRegular, data: []byte("syntax = \"proto3\";\n")},
+	})
+	c := repo.persistRawCommit(formatUnsignedCommitPayload(tr.ID(), nil, when, "unsigned retag\n"))
+	repo.setRef("HEAD", c.ID(), nil)
+	repo.setRef("refs/tags/v1.0.0", c.ID(), nil)
+	srv := httptest.NewTLSServer(repo.httpHandler("/acme/updateme"))
+	t.Cleanup(srv.Close)
+
+	direct := NewDirectGitSource(DirectGitOptions{
+		RootCAs:            serverRootPool(t, srv),
+		HTTPSDialURLMapper: func(o Origin) string { return srv.URL + "/" + o.DialRepoPath },
+	})
+	cl, err := NewClient(ClientOptions{
+		Cache:         mustCache(t),
+		TrustConfig:   &config.TrustConfig{Posture: config.PostureAllowUnsigned},
+		Direct:        direct,
+		RootCAs:       serverRootPool(t, srv),
+		MetaURLMapper: func(string) string { return "" },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// First fetch establishes baseline digest/modfile, then simulate an existing pin that previously had `git-pinned-key` provenance!
+	art, _, basePin, err := cl.Fetch(ctx, FetchRequest{
+		ModulePath: "git.corp.internal/acme/updateme",
+		Version:    mustVer(t, "v1.0.0"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Fresh empty cache so `Client.Fetch` re-fetches from origin against `signedPin`:
+	clFresh, err := NewClient(ClientOptions{
+		Cache:         mustCache(t),
+		TrustConfig:   &config.TrustConfig{Posture: config.PostureAllowUnsigned},
+		Direct:        direct,
+		RootCAs:       serverRootPool(t, srv),
+		MetaURLMapper: func(string) string { return "" },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	signedPin := basePin
+	signedPin.Provenance = config.ProvenanceRecord{
+		Type:         config.ProvGitPinnedKey,
+		ObjectFormat: "sha1",
+		Object:       strings.Repeat("11", 20),
+		Repo:         "https://git.corp.internal/acme/updateme",
+		Key:          &config.KeyRecord{Kind: "ssh", Fingerprint: sshKey1.Fingerprint()},
+	}
+	if _, _, _, err := clFresh.Fetch(ctx, FetchRequest{
+		ModulePath:     "git.corp.internal/acme/updateme",
+		Version:        mustVer(t, "v1.0.0"),
+		ExistingPin:    &signedPin,
+		AllowPinUpdate: false,
+	}); !errors.Is(err, ErrNoDowngrade) {
+		t.Fatalf("expected Client.Fetch(AllowPinUpdate=false) to refuse downgrade to ProvNone, got %v (art=%v)", err, art.Digest)
+	}
+	if _, _, updatedPin, err := clFresh.Fetch(ctx, FetchRequest{
+		ModulePath:     "git.corp.internal/acme/updateme",
+		Version:        mustVer(t, "v1.0.0"),
+		ExistingPin:    &signedPin,
+		AllowPinUpdate: true,
+	}); err != nil || updatedPin.Provenance.Type != config.ProvNone {
+		t.Fatalf("expected Client.Fetch(AllowPinUpdate=true) to allow explicit pin update, got pin=%+v, err=%v", updatedPin, err)
+	}
+}
+
+func mustVer(t testing.TB, raw string) mod.Version {
+	t.Helper()
+	v, err := mod.ParseVersion(raw)
+	if err != nil {
+		t.Fatalf("ParseVersion(%q): %v", raw, err)
+	}
+	return v
+}
+
+func mustCache(t testing.TB) *Cache {
+	t.Helper()
+	c, err := NewCache(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return c
+}
+
+// Keep json import used cleanly for future wire assertions.
+var _ = json.Valid

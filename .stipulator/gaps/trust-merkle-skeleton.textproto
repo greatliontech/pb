@@ -1,8 +1,0 @@
-# proto-file: proto/stipulator/v1/records.proto
-# proto-message: stipulator.v1.Gap
-
-requirement_id: "REQ-trust-merkle-skeleton"
-reason: "Design obligation scheduled for Chunk 2 (internal/fetch & provenance) in docs/plans/rederivation.md"
-content_hash: "6c00d31da47b3498eb93e56d7c8e58db148ecbad3c5ad72c2c8b4488fb2b0e6b"
-source_hash: "ff9c2fc07f7bdaa9378beca0532420a79b38ccd4a6aab147a13db1d77cfe76fc"
-lands { covered: "REQ-trust-merkle-skeleton" }
