@@ -1,0 +1,8 @@
+# proto-file: proto/stipulator/v1/records.proto
+# proto-message: stipulator.v1.Gap
+
+requirement_id: "REQ-mod-minimal-deps"
+reason: "Design obligation scheduled for Chunk 1 (internal/config & internal/mod) in docs/plans/rederivation.md"
+content_hash: "6c5208952a06852748ff2b35eb753d6d14c04f9e6355ebff908f760b73eeba7f"
+source_hash: "5f052ea3621f31d3aa848d5bef2da8ec792512b131c8e2231e7d7aaccd45f2e1"
+lands { covered: "REQ-mod-minimal-deps" }

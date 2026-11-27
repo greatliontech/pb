@@ -15,8 +15,8 @@ appends.
 
 The contracts in force decide this by default: the catalog's README
 (a published tree is the pipeline's at its publish) and pb's
-REQ-publish-immutable (a tag means one image forever, as a
-lockfile's pin has it) both keep the tag as it stands. What is asked
+`REQ-codegen-plugin-publish` (`docs/specs/generation.md`: a tag is not
+overwritten with a different digest unless `--force` is passed) both keep the tag as it stands. What is asked
 is whether to waive them once, which is the user's: the tag was
 published on 2026-10-03, hours before the static rule, pb is
 pre-v1 (`.semrel.yaml` `development: true`), and no lockfile
@@ -30,12 +30,12 @@ Two defensible contracts:
    tag ever published.
 2. v0.9.0's package version is deleted from the registry by hand and
    the next publish run builds it again, static: pb's own
-   tag-permanence invariant (REQ-publish-immutable, a tag meaning
+   tag-permanence invariant (`docs/specs/generation.md` `REQ-codegen-plugin-publish`, a tag meaning
    one image forever, as a lockfile's pin has it) is broken once,
    stepped around rather than through pb's refusal to publish over
    a tag, and every lockfile pinning the first publish's digest
-   (REQ-lock-plugin-entry) refuses generation under
-   REQ-lock-digest-enforcement until re-resolved, the tag now naming
+   (`docs/specs/config.md` `REQ-cfg-lock-schema`) refuses generation under
+   `REQ-codegen-oci-verify` (`docs/specs/generation.md`) until re-resolved, the tag now naming
    another image.
 
 The tradeoff is the user's: a tag's permanence, waived once while

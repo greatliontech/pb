@@ -1,0 +1,8 @@
+# proto-file: proto/stipulator/v1/records.proto
+# proto-message: stipulator.v1.Gap
+
+requirement_id: "REQ-cfg-manifest-schema"
+reason: "Design obligation scheduled for Chunk 1 (internal/config & internal/mod) in docs/plans/rederivation.md"
+content_hash: "ae4aace97514b1089de5367ccbc7759ef14dcfff583a6e8c22747bf09f991497"
+source_hash: "3cfefe40890f9e5746f2f129f0d77fb6ad64c1032bfa0e70c0f6062288191d82"
+lands { covered: "REQ-cfg-manifest-schema" }

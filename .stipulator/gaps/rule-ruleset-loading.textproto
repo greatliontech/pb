@@ -1,0 +1,8 @@
+# proto-file: proto/stipulator/v1/records.proto
+# proto-message: stipulator.v1.Gap
+
+requirement_id: "REQ-rule-ruleset-loading"
+reason: "Design obligation scheduled for Chunk 4 (internal/check) in docs/plans/rederivation.md"
+content_hash: "f6c2bc353e09e6bc0802a3e2f02eccbc914b955e4144022a14ca86f6b3b2627e"
+source_hash: "0bafa1d3595ab477be17d9a15504bf6aca63ff56b223f5debaf3e7b1cfd05e34"
+lands { covered: "REQ-rule-ruleset-loading" }

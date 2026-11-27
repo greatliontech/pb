@@ -1,0 +1,8 @@
+# proto-file: proto/stipulator/v1/records.proto
+# proto-message: stipulator.v1.Gap
+
+requirement_id: "REQ-cfg-external-projection"
+reason: "Design obligation scheduled for Chunk 1 (internal/config & internal/mod) in docs/plans/rederivation.md"
+content_hash: "cebf97cf565b030cb180feea78d46815901286b16159e80ff29ee630c1e35a92"
+source_hash: "29e39241fe72f0e8319810fd3b55113b49f1645cef24900ab438ae5dd1d0e58e"
+lands { covered: "REQ-cfg-external-projection" }

@@ -1,0 +1,8 @@
+# proto-file: proto/stipulator/v1/records.proto
+# proto-message: stipulator.v1.Gap
+
+requirement_id: "REQ-cfg-machine-settings"
+reason: "Design obligation scheduled for Chunk 1 (internal/config & internal/mod) in docs/plans/rederivation.md"
+content_hash: "cd7e720d8d641f50a9b2d3f507d9d6e0319bb7ecda3a27b1f86494a2a20ead94"
+source_hash: "cf50a75e29f4cc264ece2b587c56c380cd160fadd79a6a3f50f2d4238880f2ce"
+lands { covered: "REQ-cfg-machine-settings" }

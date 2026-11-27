@@ -1,0 +1,8 @@
+# proto-file: proto/stipulator/v1/records.proto
+# proto-message: stipulator.v1.Gap
+
+requirement_id: "REQ-fmt-layout-and-comments"
+reason: "Design obligation scheduled for Chunk 3 (internal/schema & internal/format) in docs/plans/rederivation.md"
+content_hash: "5937597744bfe3065b4758558e0d9c1de02bdab0fca691cb3c283c40f27a226e"
+source_hash: "4071486e22991846c265fe22f4db4a86a670327de7cd9ebc4a49bcea4231c70f"
+lands { covered: "REQ-fmt-layout-and-comments" }

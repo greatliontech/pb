@@ -1,0 +1,8 @@
+# proto-file: proto/stipulator/v1/records.proto
+# proto-message: stipulator.v1.Gap
+
+requirement_id: "REQ-mod-archive-format"
+reason: "Design obligation scheduled for Chunk 1 (internal/config & internal/mod) in docs/plans/rederivation.md"
+content_hash: "4319b075ec67992ed4585e4a69c20edeffe47314f64c050872fac08b00d1d5d0"
+source_hash: "423d27e513fd5c46f280bb15161676dc04fd5e8853073fc70983105b205c8d85"
+lands { covered: "REQ-mod-archive-format" }

@@ -1,0 +1,23 @@
+# pb — schema graph, closure compilation, export, and payload conversion
+
+`pb` models ad-hoc `-I` trees, standalone modules, multi-project workspaces, local replacements, and unsaved editor overlays through one unified source graph, compiling only the selected entry `.proto` files and their transitive import closure across Proto2, Proto3, and Protobuf Editions.
+
+## Unified source graph and closure compilation
+
+**REQ-schema-worlds** (behavior): Source resolution MUST operate identically across three entry worlds without requiring synthetic manifests: manifest-free mode (using explicit `-I <dir>` include roots, or the target directory when `-I` is omitted, with zero heuristic upward/downward directory guessing), standalone module mode (`pb.yaml` `<module_dir>/<root>` plus resolved `deps` and `replace`), and workspace mode (`pb.work` `use` module roots plus resolved `deps` and `replace`), optionally layered with an immutable in-memory snapshot overlay for open/created/deleted/renamed editor files.
+
+**REQ-schema-wkt-authority** (invariant): The 14 standard `protoc` `google/protobuf/*.proto` well-known type sources (`any.proto`, `api.proto`, `compiler/plugin.proto`, `cpp_features.proto`, `descriptor.proto`, `duration.proto`, `empty.proto`, `field_mask.proto`, `java_features.proto`, `source_context.proto`, `struct.proto`, `timestamp.proto`, `type.proto`, and `wrappers.proto`) MUST resolve exclusively from `pb`'s embedded toolchain bundle first and cannot be shadowed or rendered ambiguous by any `-I` directory, workspace module, or external dependency, whereas external language feature files outside that set (such as `google/protobuf/go_features.proto` from `github.com/protocolbuffers/protobuf-go/src`) resolve through explicit module `deps` or `-I` roots like any other import.
+
+**REQ-schema-closure-compile** (behavior): Compilation (`build`, `generate`, `lint`, `breaking`, `export`, `convert`, and `lsp`) MUST parse and link only the selected entry `.proto` files and their transitive import closure via `protocompile` across `proto2`, `proto3`, and `editions` with full `SourceCodeInfo` and source-retention options preserved — never failing on unimported broken files outside that closure — while deterministically reporting every unsatisfied import (`importing module`, `importing file`, `import path`) and rejecting any import path provided by two or more non-WKT roots/modules naming all providers.
+
+**REQ-schema-registry-isolation** (invariant): Descriptor linking, custom option resolution, Editions feature resolution, checking, generation, and payload conversion MUST construct isolated per-compilation descriptor/extension registries from the compiled schema and standard descriptor/feature bootstrap types alone, never reading or mutating `protoregistry.GlobalFiles` or `protoregistry.GlobalTypes`.
+
+## `pb build`, `pb export`, `pb convert`, and `pb ls-files`
+
+**REQ-schema-build** (wire): `pb build -o <file>` (or `-` for stdout) MUST serialize a deterministic `google.protobuf.FileDescriptorSet` over the target's compiled closure in topological dependency-before-importer order (omitting transitive imports when `--exclude-imports` is set and stripping `SourceCodeInfo` only when `--exclude-source-info` is set), producing byte-identical output across runs and platforms.
+
+**REQ-schema-export** (behavior): `pb export <dir>` MUST compile the target closure first, reject any output path inside an owned workspace/module directory or colliding under archive path/case-folding rules (`REQ-mod-archive-format`), materialize the `.proto` import closure (or all non-WKT `.proto` files across build-list modules under `--all`, minus repeatable `--exclude <module-path>` for non-workspace, non-replaced dependencies) as regular `0644` files at `<dir>/<import-path>` via an atomic sibling directory rename, never writing symlinks, gitlinks, executables, `pb.yaml`, or `*.rules.yaml`.
+
+**REQ-schema-convert** (behavior): `pb convert --type <fqn> --from <bin|json|textproto> --to <bin|json|textproto>` MUST compile the closure needed to resolve `<fqn>` (or load a `--descriptor-set <file.binpb>`), instantiate a dynamic message using an isolated extension/type resolver populated from that compiled set (`google.protobuf.Any` URLs and custom extensions included), decode stdin (or `--input <file>`), and write the canonical target encoding to stdout (or `--output <file>`), failing closed on unknown fields unless `--allow-unknown` is passed.
+
+**REQ-schema-ls-files** (behavior): `pb ls-files` MUST list, one forward-slash path per line in deterministic lexical order, the owned `.proto` files selected by the active module, workspace `use` modules, or `-I` roots without compiling them.

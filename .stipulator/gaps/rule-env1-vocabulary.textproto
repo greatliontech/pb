@@ -1,0 +1,8 @@
+# proto-file: proto/stipulator/v1/records.proto
+# proto-message: stipulator.v1.Gap
+
+requirement_id: "REQ-rule-env1-vocabulary"
+reason: "Design obligation scheduled for Chunk 4 (internal/check) in docs/plans/rederivation.md"
+content_hash: "477584ddd1270b2c532726ebf46f66b9633b95687b5a0f9a2b28e3f94786dcf6"
+source_hash: "81f0e16ca8f134b44a160c96c89bf4d6797a3e3d52c6176cae6b3f3c500a2240"
+lands { covered: "REQ-rule-env1-vocabulary" }

@@ -1,0 +1,8 @@
+# proto-file: proto/stipulator/v1/records.proto
+# proto-message: stipulator.v1.Gap
+
+requirement_id: "REQ-cfg-lock-schema"
+reason: "Design obligation scheduled for Chunk 1 (internal/config & internal/mod) in docs/plans/rederivation.md"
+content_hash: "e0d9d58636c607fb9602c4abada9c98406263834a6a1123b56914ff920c437bb"
+source_hash: "51d6e1da3566e05ffbaa639cd8b8060ede7d98faadeeb6b642882887384e7d6c"
+lands { covered: "REQ-cfg-lock-schema" }

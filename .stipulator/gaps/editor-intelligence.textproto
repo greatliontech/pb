@@ -1,0 +1,8 @@
+# proto-file: proto/stipulator/v1/records.proto
+# proto-message: stipulator.v1.Gap
+
+requirement_id: "REQ-editor-intelligence"
+reason: "Design obligation scheduled for Chunk 7 (internal/lsp & cmd/pb) in docs/plans/rederivation.md"
+content_hash: "b2a92cd7c4f84ab43b3da713b49c48da026febc0b5acfe06428884c698fe7280"
+source_hash: "a1c5ec64f7ce264398a85903bafda0380f65a48a27ed71781c7fdd303030c605"
+lands { covered: "REQ-editor-intelligence" }

@@ -1,0 +1,8 @@
+# proto-file: proto/stipulator/v1/records.proto
+# proto-message: stipulator.v1.Gap
+
+requirement_id: "REQ-schema-convert"
+reason: "Design obligation scheduled for Chunk 3 (internal/schema & internal/format) in docs/plans/rederivation.md"
+content_hash: "6377a9004a5a4bb5a098c35a6d13658e519e56acd1562a76e08c52318f05b860"
+source_hash: "50602c3cf90497ef396de6d837a30dc1fed8c377e2ac2a3b7b1f68986597f7a9"
+lands { covered: "REQ-schema-convert" }

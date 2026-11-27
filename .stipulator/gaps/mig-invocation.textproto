@@ -1,0 +1,8 @@
+# proto-file: proto/stipulator/v1/records.proto
+# proto-message: stipulator.v1.Gap
+
+requirement_id: "REQ-mig-invocation"
+reason: "Design obligation scheduled for Chunk 6 (internal/migrate) in docs/plans/rederivation.md"
+content_hash: "ea52f4bc21182257b4f8fb858e12558034720a79eb5171fb90fa889c2b9e9e98"
+source_hash: "2e0a2df49ac158800874ab0c1410cd827b632f31d77f01f4113d23ad6fafdff5"
+lands { covered: "REQ-mig-invocation" }

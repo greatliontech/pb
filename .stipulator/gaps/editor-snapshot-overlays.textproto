@@ -1,0 +1,8 @@
+# proto-file: proto/stipulator/v1/records.proto
+# proto-message: stipulator.v1.Gap
+
+requirement_id: "REQ-editor-snapshot-overlays"
+reason: "Design obligation scheduled for Chunk 7 (internal/lsp & cmd/pb) in docs/plans/rederivation.md"
+content_hash: "ac0ab2e1cfce8ad2559347675e3433751e3ef0ffae3ced98de34face061dae40"
+source_hash: "4388c4a868ea968f4d4cca07a25a4697f249eb13e87f8e251691c76db5974801"
+lands { covered: "REQ-editor-snapshot-overlays" }

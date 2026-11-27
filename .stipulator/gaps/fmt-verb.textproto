@@ -1,0 +1,8 @@
+# proto-file: proto/stipulator/v1/records.proto
+# proto-message: stipulator.v1.Gap
+
+requirement_id: "REQ-fmt-verb"
+reason: "Design obligation scheduled for Chunk 3 (internal/schema & internal/format) in docs/plans/rederivation.md"
+content_hash: "481dc07a70fd685cfa1ad32475bcf40d009b293b2001e562039a0aa0d42aacd4"
+source_hash: "8d0e2c8d1b8fd52e16f00fb3eda9e41903b36003cc9553431a0b2fb3b5dc4120"
+lands { covered: "REQ-fmt-verb" }

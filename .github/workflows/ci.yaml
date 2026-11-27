@@ -48,7 +48,7 @@ jobs:
       - run: GOOS=darwin go vet ./...
       - run: GOOS=windows go vet ./...
       # Every platform's command links with no C toolchain
-      # (platforms.md REQ-plat-scope), before anything merges.
+      # (docs/specs/cli.md REQ-cli-platform-pure-go), before anything merges.
       - name: Cross-build every platform
         run: |
           for platform in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64 windows/amd64 windows/arm64; do
@@ -106,7 +106,7 @@ jobs:
         run: systemd-run --user --scope -q -p Delegate=yes env PB_TEST_REQUIRE_OS_ROW=1 go test ./internal/plugin/runner/ -run '^TestRunOnOSRow$' -count=1 -timeout=10m
 
   # The portable half of the suite on the other operating systems
-  # (platforms.md REQ-plat-scope): what a contract states for darwin or
+  # (docs/specs/cli.md REQ-cli-platform-pure-go): what a contract states for darwin or
   # windows is witnessed there. The runner suite's live arms, the race
   # leg and the spec verification are Linux's.
   portable:

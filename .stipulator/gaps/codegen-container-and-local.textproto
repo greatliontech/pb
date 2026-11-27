@@ -1,0 +1,8 @@
+# proto-file: proto/stipulator/v1/records.proto
+# proto-message: stipulator.v1.Gap
+
+requirement_id: "REQ-codegen-container-and-local"
+reason: "Design obligation scheduled for Chunk 5 (internal/gen) in docs/plans/rederivation.md"
+content_hash: "c0c09fdf8dc08dc553c2e7b45c6953c6a37acba258f2dacc108ee0425507869c"
+source_hash: "7cea4a7c13d1b64f8d51858ee43dd04914cfac698fe40e2b23208cf204499b65"
+lands { covered: "REQ-codegen-container-and-local" }

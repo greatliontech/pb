@@ -1,0 +1,8 @@
+# proto-file: proto/stipulator/v1/records.proto
+# proto-message: stipulator.v1.Gap
+
+requirement_id: "REQ-trust-oci-evidence"
+reason: "Design obligation scheduled for Chunk 5 (internal/gen) in docs/plans/rederivation.md"
+content_hash: "b94027463065af685a6da74868dd5f80cbad823c6e6d1e3b482781a73f836908"
+source_hash: "4dc6c54f1a5de3fa37bb922837f75b4d140508a41e9e0ca65c24bd2c44e07189"
+lands { covered: "REQ-trust-oci-evidence" }

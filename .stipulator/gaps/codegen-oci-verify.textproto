@@ -1,0 +1,8 @@
+# proto-file: proto/stipulator/v1/records.proto
+# proto-message: stipulator.v1.Gap
+
+requirement_id: "REQ-codegen-oci-verify"
+reason: "Design obligation scheduled for Chunk 5 (internal/gen) in docs/plans/rederivation.md"
+content_hash: "7203b7a5ca6ecbdb1aecbaa3a165e119b3b914ddd8d01a7d0259e38415474a01"
+source_hash: "7097d128f5796126f4b8eb0fc58873cfc5cf19e9d4d33015c0985853a8444a28"
+lands { covered: "REQ-codegen-oci-verify" }

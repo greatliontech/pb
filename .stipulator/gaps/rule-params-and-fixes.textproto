@@ -1,0 +1,8 @@
+# proto-file: proto/stipulator/v1/records.proto
+# proto-message: stipulator.v1.Gap
+
+requirement_id: "REQ-rule-params-and-fixes"
+reason: "Design obligation scheduled for Chunk 4 (internal/check) in docs/plans/rederivation.md"
+content_hash: "5a0d7f1dcae18dd7650458336135774867071dde4fb9b5bae54edc61fdad3058"
+source_hash: "b5a19078a70e85759659631e3f4f0385e19d101a469369c29133b8234d8a7ef2"
+lands { covered: "REQ-rule-params-and-fixes" }

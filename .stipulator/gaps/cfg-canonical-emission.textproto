@@ -1,0 +1,8 @@
+# proto-file: proto/stipulator/v1/records.proto
+# proto-message: stipulator.v1.Gap
+
+requirement_id: "REQ-cfg-canonical-emission"
+reason: "Design obligation scheduled for Chunk 1 (internal/config & internal/mod) in docs/plans/rederivation.md"
+content_hash: "6a266b7be61bbf1ef8de319b9114cd773910b7cf43f216183d529280384b7452"
+source_hash: "949ad2362d3ee5d33e29cdee46ec41229960090f3e2674a4b6de4fabaa96086a"
+lands { covered: "REQ-cfg-canonical-emission" }

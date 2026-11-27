@@ -1,0 +1,8 @@
+# proto-file: proto/stipulator/v1/records.proto
+# proto-message: stipulator.v1.Gap
+
+requirement_id: "REQ-editor-refactoring-and-actions"
+reason: "Design obligation scheduled for Chunk 7 (internal/lsp & cmd/pb) in docs/plans/rederivation.md"
+content_hash: "43cec35ea420c18c42eff672b7cedb36fb7d7bf6653ab759addee7e134c3c43b"
+source_hash: "69f92d0e635a202653858d12309bdb33bb2f448ebed058d8f024f473aff49f09"
+lands { covered: "REQ-editor-refactoring-and-actions" }

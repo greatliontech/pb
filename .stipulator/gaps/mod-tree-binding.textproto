@@ -1,0 +1,8 @@
+# proto-file: proto/stipulator/v1/records.proto
+# proto-message: stipulator.v1.Gap
+
+requirement_id: "REQ-mod-tree-binding"
+reason: "Design obligation scheduled for Chunk 1 (internal/config & internal/mod) in docs/plans/rederivation.md"
+content_hash: "941cb6aa98694427767b948cd22d0d12e90bd70551aded94386a92529880171f"
+source_hash: "b308ef2a54624a2a4cc1aaf12d925fafd816e09dd8670ab934c0caae3b50b9dc"
+lands { covered: "REQ-mod-tree-binding" }

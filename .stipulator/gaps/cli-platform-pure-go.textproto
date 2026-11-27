@@ -1,0 +1,8 @@
+# proto-file: proto/stipulator/v1/records.proto
+# proto-message: stipulator.v1.Gap
+
+requirement_id: "REQ-cli-platform-pure-go"
+reason: "Design obligation scheduled for Chunk 7 (internal/lsp & cmd/pb) in docs/plans/rederivation.md"
+content_hash: "cf88c1fdbe46d8b754714f4e9339af7da413bafb7caa357396133269534278f2"
+source_hash: "f24d0f3f2bd884c6e1df1bf9fbc129b8333eeb6e5cab7e59f3b6e69ffb6e14a1"
+lands { covered: "REQ-cli-platform-pure-go" }

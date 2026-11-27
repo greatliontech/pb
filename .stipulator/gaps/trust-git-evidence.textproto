@@ -1,0 +1,8 @@
+# proto-file: proto/stipulator/v1/records.proto
+# proto-message: stipulator.v1.Gap
+
+requirement_id: "REQ-trust-git-evidence"
+reason: "Design obligation scheduled for Chunk 2 (internal/fetch & provenance) in docs/plans/rederivation.md"
+content_hash: "3b60fd1aef799cd0fb316a10617ba9288463ade741d7e814426e3e88aa2dc366"
+source_hash: "d91697bce243bd9a3c3a5fa612a5e2c16faecaacad06114260248e35c2b1050b"
+lands { covered: "REQ-trust-git-evidence" }

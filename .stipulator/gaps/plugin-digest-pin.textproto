@@ -1,8 +1,0 @@
-# proto-file: proto/stipulator/v1/records.proto
-# proto-message: stipulator.v1.Gap
-
-requirement_id: "REQ-plugin-digest-pin"
-reason: "Acquire enforces the pin with executed example witnesses (moved-tag and mismatch anchors); the invariant-class property witness is outstanding"
-content_hash: "f1f6b3e730da919c99c859a05f8b5e5e7b552ec9669d846a01d07770b12ce8cb"
-source_hash: "6a99cd76ecd055d6dc0445890a34d0732fb1b6d76f0702e2d7048f6947936e0a"
-lands { manual { condition: "a property witness over arbitrary pin/served digest pairs exists" } }

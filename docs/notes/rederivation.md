@@ -7,9 +7,9 @@ Living working document for deriving `pb` and its upstream/adjacent repositories
 ## 1. Ground Rules & Mandate
 
 1. **Scope perimeter:**
-   - **Owned & reshaped together:** `pb`, `vscode-pb`, `pb-plugins`, `buf-rules`, `gitprov`, `sandbox`, `ocifs`.
-   - **Shared-consumer upstream libraries** (coordinate any changes carefully with other org consumers such as `vig` and `gitprov`): `lsp`, `glob`.
-   - **External foundation (not reshaped here):** `git-go` (nearly complete; replaces all `go-git` and `go-billy` usage).
+   - **Owned & reshaped together:** `pb`, `vscode-pb`, `pb-plugins`, `buf-rules`, `provenance` (renamed from `gitprov`), `sandbox`, `ocifs`.
+   - **Shared-consumer upstream libraries** (coordinate any changes carefully with other org consumers such as `vig` and `provenance`): `lsp`, `glob`.
+   - **External foundation (not reshaped here):** `git-go` (replaces all `go-git` and `go-billy` usage).
    - **Out of scope:** `pbr` (irrelevant; `pb` needs zero-friction one-shot migration from `buf` to `pb` and zero BSR/registry entanglement).
 2. **Full day-1 surface, zero crippleware:**
    - Define the complete, coherent product upfront and execute it cleanly — no half-baked v1 deferrals, no artificial feature cuts, and no pre-v1 compatibility shims.
@@ -29,7 +29,7 @@ Living working document for deriving `pb` and its upstream/adjacent repositories
 | :--- | :--- | :--- |
 | **`pb`** | 41.4k LOC / 53.3k test LOC, 51 packages, 21 specs | Up to 6 sibling project files (`pb.yaml`, `pb.work`, `pb.lint.yaml`, `pb.gen.yaml`, `pb.trust.yaml`, `pb.lock`) causing combinatorial policy/ownership tangles; `go-git`/`go-billy` leaked into local FS abstractions; micro-package fragmentation; legalese specs. |
 | **`vscode-pb`** | Docs/notes only (zero extension code) | Used as an 8k+ line scratchpad trying to patch policy/workspace/generation edge cases incrementally onto `pb`'s fragmented file model. Needs a clean thin-client design over `pb lsp`. |
-| **`gitprov`** | Offline Git & OCI signature/provenance verifier | Pulls in `cosign/v3`, `gitsign` (transitively `go-git/v5`!), `rekor` OpenAPI client, and AWS/GCP/Azure/Vault KMS SDKs (~120 indirect modules) just to verify offline cryptographic bundles. |
+| **`provenance`** | Offline Git & OCI signature/provenance verifier (formerly `gitprov`) | Previously pulled in `cosign/v3`, `gitsign` (transitively `go-git/v5`!), `rekor` OpenAPI client, and AWS/GCP/Azure/Vault KMS SDKs (~120 indirect modules) just to verify offline cryptographic bundles. |
 | **`ocifs`** | OCI image cache, layer semantics, `Export`, FUSE/ProjFS/FSKit mounts | Couples `pb`'s simple OCI image pull + content-addressed rootfs extraction + image build needs to `gmdb`, `go-fuse/v2`, `fskit-go`, `projfs-go`, and `docker/cli` credential helpers. |
 | **`sandbox`** | Pure-Go create-only OS process sandbox (`Strong` / `OS` / `Minimal`) | Cleanest upstream piece (`go-seccomp-bpf` + `x/sys`, Linux/macOS/Windows backends). Needs minor contract alignment (e.g. exported kill/accounting surface) once `pb`'s runner model is finalized. |
 | **`pb-plugins`** | Recipes & CI publisher for multi-platform OCI plugin images | Already builds 6-platform OCI indexes (`{linux,darwin,windows} × {amd64,arm64}`) for Go/Rust/Node/JVM/Python/Dart/Swift/Bazel plugins; needs clean alignment with `pb`'s image/version/provenance contract. |
@@ -44,14 +44,14 @@ Living working document for deriving `pb` and its upstream/adjacent repositories
 2. **Topic 2 — Source Worlds: Manifest-Free Trees, Modules, Workspaces & Replacements** *(Settled — D2)*
 3. **Topic 3 — Module Identity, Git-Origin Mapping (`git-go`), Upstream Synthesis & Stateless Proxy** *(Settled — D3)*
 4. **Topic 4 — Version Selection (MVS), Minimal `deps` Graph & Cryptographic Lockfile** *(Settled — D4)*
-5. **Topic 5 — Supply-Chain Integrity & Provenance (`gitprov` & Trust Model)** *(Settled — D5)*
+5. **Topic 5 — Supply-Chain Integrity & Provenance (`provenance` & Trust Model)** *(Settled — D5)*
 6. **Topic 6 — Compilation, Unified Generation Inputs & Declarative Option Overrides** *(Settled — D6)*
 7. **Topic 7 — Plugin Execution (`sandbox` vs. Container Fallback), `pb plugin` Build/Publish & `pb-plugins`** *(Settled — D7)*
 8. **Topic 8 — Checking Engine: Parameterized CEL Rules, Suppressions, Breaking Baselines & `buf-rules`** *(Settled — D8)*
 9. **Topic 9 — Project File Topology** *(Settled — D9)*
 10. **Topic 10 — Formatting, Payload Utilities, CLI Surface & Zero-Friction `buf -> pb` Migration** *(Settled — D10)*
 11. **Topic 11 — Editor Architecture (`pb lsp` Overlays, Language Features, Rule Authoring & `vscode-pb`)** *(Settled — D11)*
-12. **Topic 12 — Upstream Repo Boundaries (`gitprov`, `ocifs`, `sandbox`, `lsp`, `glob`) & Package Architecture** *(Settled — D12)*
+12. **Topic 12 — Upstream Repo Boundaries (`provenance`, `ocifs`, `sandbox`, `lsp`, `glob`) & Package Architecture** *(Settled — D12)*
 
 ---
 
@@ -59,17 +59,17 @@ Living working document for deriving `pb` and its upstream/adjacent repositories
 
 ### D1 — Host Platform Matrix, Pure-Go Binary Posture & Dependency Diet
 - **Six first-class platforms day-1:** `{linux, darwin, windows} × {amd64, arm64}` across `pb`, `vscode-pb`, `sandbox`, and `pb-plugins` (platform-restricted upstream plugins publish only their genuinely supported platforms in the OCI index and fail closed on unsupported hosts — never silent emulation).
-- **`CGO_ENABLED=0` pure Go everywhere** across `pb` and all owned Go libraries (`git-go`, `gitprov`, `sandbox`, OCI store/export, `lsp`, `glob`).
+- **`CGO_ENABLED=0` pure Go everywhere** across `pb` and all owned Go libraries (`git-go`, `provenance`, `sandbox`, OCI store/export, `lsp`, `glob`).
 - **Strict dependency diet:**
   - Zero `go-git` / `go-billy` (direct or transitive): `git-go` owns all Git operations; stdlib `os` / `os.Root` / `io/fs` + explicit in-memory editor overlay replaces `billy.Filesystem`.
-  - Strip `cosign/v3`, `gitsign`, `rekor` OpenAPI, and all cloud KMS SDKs out of `gitprov` (pure offline verification over `git-go` object bytes and OCI digests).
+  - Strip `cosign/v3`, `gitsign`, `rekor` OpenAPI, and all cloud KMS SDKs out of `provenance` (pure offline verification over `git-go` raw object bytes and OCI digests).
   - Overhaul `ocifs` so projection mounting (`go-fuse/v2`, `fskit-go`, `projfs-go`, `purego`) lives in an isolated `ocifs/mount` sub-module while `ocifs` core (`gmdb` + `google/go-containerregistry`) stays 100% pure-Go and mount-free.
   - Retain high-leverage core dependencies: `bufbuild/protocompile`, `google.golang.org/protobuf`, `cel.dev/cel-go`, `goccy/go-yaml`, `google/go-containerregistry`, `greatliontech/gmdb`, `golang.org/x/*`, and `elastic/go-seccomp-bpf` (Linux `sandbox`).
 
 ### D2 — Source Worlds, Module `root`, Resolution-Only Workspaces & `replace` Ownership
 - **Unified source/import substrate with three first-class entry modes:**
   1. **Manifest-free / Ad-hoc:** Zero `pb` files required across CLI and `pb lsp`/`vscode-pb`. Uses explicit `-I <dir>` include roots (or editor config, defaulting to target root directory with no heuristic recursion) + embedded unshadowable `google/protobuf/*.proto` WKTs.
-  2. **Module (`pb.yaml`):** Sole unit of versioned distribution, `deps`, and schema ownership, discovered by walking upward. Supports an optional **single** clean relative subdirectory `root: <subdir>` (default `.`, never `..`, never multi-root lists), establishing `<module_dir>/<root>` as the sole include root (`1:1` path-to-import bijection) and excluding nested `pb.yaml` subtrees.
+  2. **Module (`pb.yaml`):** Sole unit of versioned distribution, `deps`, and schema ownership, discovered by walking upward. Supports an optional **single** clean relative subdirectory `root: <subdir>` (default `.`, never `..`, never multi-root lists), establishing `<module_dir>/<root>` as the sole include root (`1:1` path-to-import bijection) and rejecting nested `pb.yaml` files strictly below `<module_dir>/<root>`.
   3. **Workspace (`pb.work`):** Strictly local multi-project composition (`{use, replace, trust}`), Go `go.work`-style. `use` admits both module directories (`module:` set) and module-less consumer directories (`module:` omitted, e.g. `sdk/go/pb.yaml` participating in workspace resolution, root `pb dep tidy` / `pb generate` / `pb check`, and the single root `pb.lock` without adding an unnamed MVS node). Owns zero `.proto` files, zero check policy, and zero published metadata.
 - **`replace` (local dir or `module@version` fork):** Active in standalone `pb.yaml`, workspace `use`-member `pb.yaml` files, and `pb.work` (`pb.work` wins on conflict; replacements in fetched or replaced dependencies are ignored). `use` members are owned authoring targets; `replace` targets provide dependency resolution and read-only LSP navigation only.
 
@@ -88,9 +88,9 @@ Living working document for deriving `pb` and its upstream/adjacent repositories
 - **Honest upgrades, downgrades & `tidy`:** Explicit version requests perform both upgrades and downgrades (lowering/pruning owned requirements or reporting the exact external dependency chain blocking a downgrade; `@none` removes unused deps). `tidy` reconciles owned imports, prunes redundant indirect floors, preserves `replace`, and updates `pb.lock`.
 - **Single resolution-root `pb.lock`:** Lives beside `pb.work` (in a workspace) or `pb.yaml` (standalone). Pins the complete resolved module, ruleset, and OCI plugin closure (`version`, `h1:` / `sha256:` digests, provenance state; local dir `replace` and local host binaries excluded). Verified fail-closed on every run; `--locked` rejects any config/lock drift in CI.
 
-### D5 — Supply-Chain Integrity & Provenance (`gitprov` & Trust Model)
+### D5 — Supply-Chain Integrity & Provenance (`provenance` & Trust Model)
 - **Embedded public Sigstore root + 100% offline verification:** `pb` embeds the canonical public Sigstore TUF `trusted_root.json` (overridable via explicit `trusted_root` config for private Sigstore or offline rotation), working out of the box with zero setup.
-- **Full evidence coverage:** Git modules verify both signed annotated tags and signed commits (covering lightweight tags and commit pseudo-versions across SHA-1 & SHA-256 via `git-go` + `gitprov`) using Sigstore keyless (Fulcio + offline Rekor proof), pinned SSH keys, or pinned OpenPGP keys, bound through `signature -> tag/commit -> subtree Git tree hash -> canonical module archive`. OCI plugin images verify Sigstore bundles or cosign simple-signing referrers/tags over the exact manifest/index digest (Sigstore keyless or pinned public keys).
+- **Full evidence coverage:** Git modules verify both signed annotated tags and signed commits (covering lightweight tags and commit pseudo-versions across SHA-1 & SHA-256 via `git-go` + `provenance`) using Sigstore keyless (Fulcio + offline Rekor proof), pinned SSH keys, or pinned OpenPGP keys, bound through `signature -> tag/commit -> subtree Git tree hash -> canonical module archive`. OCI plugin images verify Sigstore bundles or cosign simple-signing referrers/tags over the exact manifest/index digest (Sigstore keyless or pinned public keys).
 - **Existential multi-signature semantics:** Verification succeeds if *at least one* attached signature validates over the exact artifact and matches policy; stale or unrelated co-signatures never poison a valid match.
 - **Posture & no-downgrade lock:** Default `allow-unsigned` with longest-prefix `require-provenance` rules (`{issuer, san}` globs or pinned keys) and automatic origin-CI OIDC derivation on known forges (GitHub Actions, GitLab CI). Verified provenance is recorded in `pb.lock` and held fail-closed against silent downgrade.
 
@@ -138,14 +138,14 @@ Living working document for deriving `pb` and its upstream/adjacent repositories
 
 ### D12 — Upstream Repo Overhaul & 9-Package `pb` Architecture
 - **Overhaul `ocifs` as the single OCI owner (shared by `pb`, `pb-plugins`, and mount consumers):** Isolate FUSE/FSKit/ProjFS mounting into `ocifs/mount` (separate `go.mod` so non-mount consumers carry zero mount dependencies in `go.mod`/`go.sum`) while `ocifs` core (`go-containerregistry` + pure-Go `gmdb`) owns store, GC, whiteout layer unification, cached rootfs `Export` (with integrity verification), `DockerArchive`/`OCILayout` streaming, `ctx`-cancellable credential helpers, referrers/signature-carrier discovery, and deterministic multi-platform OCI image/index build & push.
-- **Slim `gitprov` into a zero-bloat pure-Go module:** Purge `cosign/v3`, `gitsign` (`go-git/v5`), `rekor` OpenAPI, cloud KMS SDKs, and `vulncheck.exceptions`; implement TUF `trusted_root.json`, CMS/DSSE/simple-signing, Fulcio X.509 OIDC + RFC 6962 CT SCT + RFC 3161 TSA signed-time verification, Rekor v1/v2 RFC 6962 Merkle proofs + signed checkpoints, OCI & Git pinned public-key/OpenPGP verification, and existential multi-signature evaluation across both OCI carriers and multi-signature Git commits/tags over `stdlib` + `ProtonMail/go-crypto/openpgp` + `glob`, delegating raw signature splitting and SSHSIG verification (`sshsig.TrustEvaluator`) directly to `git-go/object/signature`.
+- **Slim `provenance` (renamed from `gitprov`, plus `provenance/provtest`) into a zero-bloat pure-Go public module:** Purge `cosign/v3`, `gitsign` (`go-git/v5`), `rekor` OpenAPI, cloud KMS SDKs, and `vulncheck.exceptions`; implement pure-Go RFC 8785 JCS, TUF `trusted_root.json`, CMS/DSSE/simple-signing, Fulcio X.509 OIDC + RFC 6962 CT SCT + RFC 3161 TSA signed-time verification, Rekor v1/v2 RFC 6962 Merkle proofs + signed checkpoints, OCI & Git pinned public-key/SSH/OpenPGP verification, and existential multi-signature evaluation across both OCI carriers and multi-signature Git commits/tags (`provenance.Object{Kind, Format, Raw}`) over `stdlib` + `ProtonMail/go-crypto/openpgp` + `golang.org/x/{crypto,mod}` + `glob`, keeping `provenance` publicly buildable with zero private-repo dependencies while differentially testing against upstream reference libraries in an isolated `internal/difftest` module.
 - **Upstream & adjacent alignment:** Minor `sandbox` polish (exported kill/resource accounting surface); additive-only alignment on shared `lsp` and `glob`; refactor `buf-rules` onto typed rule `params` + `pb test`; wire `pb-plugins` onto the overhauled `ocifs` / `pb plugin` pipeline.
 - **Collapse `pb` from 51 packages to 9 cohesive internal packages + `cmd/pb`:**
   1. `internal/config` — strict YAML parsing, validation & canonical emission (`pb.yaml`, `pb.work`, `pb.lock`, `*.rules.yaml`, user `config.yaml`).
   2. `internal/mod` — module paths, SemVer/pseudo-versions, pure MVS, canonical archives & `h1:` digests, workspace/`replace` composition.
-  3. `internal/fetch` — origin discovery, `git-go` bounded direct fetch, stateless proxy client, module cache & `gitprov` binding.
+  3. `internal/fetch` — origin discovery, `git-go` bounded direct fetch, stateless proxy client, module cache & `provenance` binding.
   4. `internal/schema` — unified source graph (`-I`, modules, workspaces, overlays, embedded WKTs), closure `protocompile` driver, `export` & `convert`.
-  5. `internal/gen` — unified generation pipeline + plugin acquisition/execution/publishing over `ocifs`, `gitprov`, and `sandbox`.
+  5. `internal/gen` — unified generation pipeline + plugin acquisition/execution/publishing over `ocifs`, `provenance`, and `sandbox`.
   6. `internal/check` — CEL rule engine (`celEnv: 1`, typed `params`, dynamic messages/fixes), `git-go` `breaking` baselines & alignment, suppressions, `pb test`.
   7. `internal/format` — zero-config comment-preserving AST formatter.
   8. `internal/migrate` — one-shot `buf` -> `pb` migrator.
@@ -174,13 +174,13 @@ Living working document for deriving `pb` and its upstream/adjacent repositories
 2. **Stage 1B — `ocifs`:** Split projection mounts into `ocifs/mount` (`ocifs/mount/go.mod`); add `ctx`-cancellable credential helpers, cached-export integrity verification, OCI referrers/signature-carrier discovery, and deterministic multi-platform image/index `Build` & `Publish` to `ocifs` core; verify (`stipulator`, `rapid`, `gomutant`) and cut release.
 3. **Stage 1C — `glob` & `lsp`:** Verify capabilities against `pb` / `pb lsp` 3.18 requirements (preserving `vig` and `gitprov` compatibility, and checking optional `CanMatchInSubtree` structural alignment with `git-go/pattern`), apply any additive enhancements + Go 1.27 bump, and tag if changed.
 
-### Phase 2 — `gitprov` Pure-Go Clean-Slate Slimming
-4. **Stage 2 — `gitprov`:** Replace `cosign/v3`, `gitsign`, `rekor` OpenAPI, cloud KMS SDKs, and `vulncheck.exceptions` with pure-Go TUF `trusted_root.json`, CMS/DSSE/simple-signing, Fulcio X.509 OIDC + CT SCT + RFC 3161 TSA timestamp verification, Rekor v1/v2 RFC 6962 Merkle + checkpoint verification, OCI & Git pinned-key/OpenPGP verification, and existential multi-signature evaluation over OCI carriers and Git objects, delegating raw object signature extraction and SSHSIG verification (`sshsig.TrustEvaluator`) to `git-go/object/signature` once `git-go` lands & tags.
+### Phase 2 — `provenance` Pure-Go Clean-Slate Slimming
+4. **Stage 2 — `provenance` (`provtest`):** Rename `gitprov` to `provenance`, replace `cosign/v3`, `gitsign`, `rekor` OpenAPI, cloud KMS SDKs, and `vulncheck.exceptions` with pure-Go RFC 8785 JCS, TUF `trusted_root.json`, CMS/DSSE/simple-signing, Fulcio X.509 OIDC + CT SCT + RFC 3161 TSA timestamp verification, Rekor v1/v2 RFC 6962 Merkle + checkpoint verification, OCI & Git pinned-key/SSH/OpenPGP verification, existential multi-signature evaluation over OCI carriers and Git objects, and isolated `internal/difftest` differential verification against upstream reference libraries, then release `v0.1.1`.
 
 ### Phase 3 — `pb` Clean-Slate Specification & 9-Package Implementation
 5. **Stage 3.0 — Canonical `pb` Specs:** Replace the 21 legacy legalese specs and stale notes/issues with crisp, falsifiable `stipulator` specs (`config`, `modules`, `provenance`, `schema`, `generation`, `checking`, `formatting`, `migrate`, `lsp`, `cli`) and an active implementation plan (`docs/plans/rederivation.md`).
 6. **Stage 3.1 — `internal/config` & `internal/mod`:** Deterministic YAML schemas (`pb.yaml`, `pb.work`, `pb.lock`, `*.rules.yaml`), `root: <subdir>`, pure MVS (upgrades/downgrades/`tidy`, zero `// indirect`), canonical archives & Merkle skeleton binding.
-7. **Stage 3.2 — `internal/fetch`:** Origin discovery, bounded `git-go` direct fetch, stateless proxy client, embedded Sigstore `trusted_root.json`, and `gitprov` signed-tag/commit + existential multi-signature verification.
+7. **Stage 3.2 — `internal/fetch`:** Origin discovery, bounded `git-go` direct fetch, stateless proxy client, embedded Sigstore `trusted_root.json`, and `provenance` signed-tag/commit + existential multi-signature verification.
 8. **Stage 3.3 — `internal/schema` & `internal/format`:** Unified source graph (`-I`, modules, workspaces, overlays, WKTs), closure `protocompile` driver, `build`, `export`, `convert`, `ls-files`, and zero-config comment-preserving `fmt`.
 9. **Stage 3.4 — `internal/check`:** `celEnv: 1` engine (typed rule `params`, dynamic messages/fixes, `protoregistry` isolation, bounded cost), `git-go` `breaking` baselines & alignment, suppressions, and `pb test`.
 10. **Stage 3.5 — `internal/gen`:** Unified generation pipeline (`inputs -> overrides -> plugins`), `sandbox` (`min-tier: OS`) + subprocess `docker`/`podman` fallback + gated `local` + `--plugin-override`, and `pb plugin {build, push}` on `ocifs`.

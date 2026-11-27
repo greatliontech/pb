@@ -1,7 +1,7 @@
 # A release when the commits since the last one warrant it (semrel
 # over conventional commits, the tag spelled v<version>), after CI
 # passed on main: the binaries for every platform pb builds for,
-# cross-compiled with no C toolchain (platforms.md REQ-plat-scope),
+# cross-compiled with no C toolchain (docs/specs/cli.md REQ-cli-platform-pure-go),
 # attached to the release. A release whose assets a failed run left
 # off gets them on the next run: the assets are the step's own
 # question, not the version's.

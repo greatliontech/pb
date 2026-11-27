@@ -1,0 +1,8 @@
+# proto-file: proto/stipulator/v1/records.proto
+# proto-message: stipulator.v1.Gap
+
+requirement_id: "REQ-codegen-sandbox-runner"
+reason: "Design obligation scheduled for Chunk 5 (internal/gen) in docs/plans/rederivation.md"
+content_hash: "ceb009391397d2d2ef05f1a696d86b532206a8b45a98b0f40b731a74ecbf4cca"
+source_hash: "eb16366184e8114e7178aba9b72a212a1f79865d705eea73911c93af489886a3"
+lands { covered: "REQ-codegen-sandbox-runner" }
