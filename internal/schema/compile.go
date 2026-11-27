@@ -467,8 +467,10 @@ func IsolatedRegistryFromDescriptorSet(fds *descriptorpb.FileDescriptorSet) (*pr
 			}
 		}
 		for _, odep := range fdp.GetOptionDependency() {
-			if err := visit(odep); err != nil {
-				return err
+			if _, ok := pool[odep]; ok || IsWellKnownImport(odep) {
+				if err := visit(odep); err != nil {
+					return err
+				}
 			}
 		}
 		delete(active, name)

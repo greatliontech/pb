@@ -162,7 +162,7 @@ func ValidatePaths(paths []string) error {
 		if err := ValidatePathEntry(p); err != nil {
 			return err
 		}
-		folded := simpleCaseFold(p)
+		folded := SimpleCaseFold(p)
 		if prev, clash := byFold[folded]; clash {
 			if prev == p {
 				return fmt.Errorf("%w: duplicate path %q", ErrArchiveCollision, p)
@@ -171,11 +171,15 @@ func ValidatePaths(paths []string) error {
 		}
 		byFold[folded] = p
 		for dir := pathParent(p); dir != ""; dir = pathParent(dir) {
-			dirFolds[simpleCaseFold(dir)] = dirRef{dir: dir, file: p}
+			foldedDir := SimpleCaseFold(dir)
+			if prevDir, clash := dirFolds[foldedDir]; clash && prevDir.dir != dir {
+				return fmt.Errorf("%w: directories %q and %q collide under Unicode case folding", ErrArchiveCollision, prevDir.dir, dir)
+			}
+			dirFolds[foldedDir] = dirRef{dir: dir, file: p}
 		}
 	}
 	for _, p := range paths {
-		if d, clash := dirFolds[simpleCaseFold(p)]; clash {
+		if d, clash := dirFolds[SimpleCaseFold(p)]; clash {
 			if d.dir == p {
 				return fmt.Errorf("%w: %q is both a file and a directory (for %q)", ErrArchiveCollision, p, d.file)
 			}
@@ -193,7 +197,9 @@ func pathParent(p string) string {
 	return p[:i]
 }
 
-func simpleCaseFold(s string) string {
+// SimpleCaseFold applies Unicode simple case folding (`unicode.SimpleFold`) to
+// every rune in `s`, mapping each equivalence class to its minimum rune (`REQ-mod-archive-format`).
+func SimpleCaseFold(s string) string {
 	return strings.Map(func(r rune) rune {
 		best := r
 		for f := unicode.SimpleFold(r); f != r; f = unicode.SimpleFold(f) {

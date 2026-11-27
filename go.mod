@@ -9,7 +9,7 @@ require (
 	github.com/go-git/go-git/v6 v6.0.0-alpha.5
 	github.com/goccy/go-yaml v1.19.2
 	github.com/google/go-containerregistry v0.22.0
-	github.com/greatliontech/git-go v0.0.0-20261121181457-79bb99beb9be
+	github.com/greatliontech/git-go v0.0.0-20261127162755-8ed7c96f2f24
 	github.com/greatliontech/gitprov v0.0.0-20261002085106-62ab00b70019
 	github.com/greatliontech/glob v0.3.0
 	github.com/greatliontech/lsp v0.1.2
@@ -203,7 +203,4 @@ require (
 	sigs.k8s.io/yaml v1.6.0 // indirect
 )
 
-replace (
-	github.com/go-git/go-git/v6 => github.com/thegrumpylion/go-git/v6 v6.0.0-20260924111209-0110de277ecf
-	github.com/greatliontech/git-go => ../git-go
-)
+replace github.com/go-git/go-git/v6 => github.com/thegrumpylion/go-git/v6 v6.0.0-20260924111209-0110de277ecf

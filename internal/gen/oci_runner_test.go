@@ -1,0 +1,1431 @@
+package gen
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"net"
+	"net/http"
+	"os"
+	"path/filepath"
+	"regexp"
+	"runtime"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/google/go-containerregistry/pkg/name"
+	"github.com/google/go-containerregistry/pkg/registry"
+	v1 "github.com/google/go-containerregistry/pkg/v1"
+	"github.com/google/go-containerregistry/pkg/v1/empty"
+	"github.com/google/go-containerregistry/pkg/v1/mutate"
+	"github.com/google/go-containerregistry/pkg/v1/remote"
+	"github.com/google/go-containerregistry/pkg/v1/static"
+	"github.com/google/go-containerregistry/pkg/v1/types"
+	"github.com/greatliontech/ocifs"
+	"github.com/greatliontech/provenance"
+	"github.com/greatliontech/provenance/provtest"
+	"github.com/greatliontech/sandbox"
+	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/pluginpb"
+	"pgregory.net/rapid"
+
+	"github.com/greatliontech/pb/internal/config"
+	"github.com/greatliontech/pb/internal/fetch"
+)
+
+var (
+	manifestPathRe  = regexp.MustCompile(`^/v2/(.+)/manifests/([^/]+)$`)
+	referrersPathRe = regexp.MustCompile(`^/v2/(.+)/referrers/([^/]+)$`)
+)
+
+// referrersTestRegistry wraps `go-containerregistry/pkg/registry` with OCI 1.1
+// `/v2/<repo>/referrers/<digest>` support so `ocifs.DiscoverCarriers` exercises
+// both Sigstore bundle referrers and `.sig` tag fallbacks 100% in-process.
+type referrersTestRegistry struct {
+	inner http.Handler
+	mu    sync.Mutex
+	bySub map[string][]v1.Descriptor
+}
+
+func newReferrersTestRegistry() *referrersTestRegistry {
+	return &referrersTestRegistry{
+		inner: registry.New(registry.Logger(log.New(io.Discard, "", 0))),
+		bySub: make(map[string][]v1.Descriptor),
+	}
+}
+
+func (r *referrersTestRegistry) ServeHTTP(w http.ResponseWriter, req *http.Request) {
+	if m := referrersPathRe.FindStringSubmatch(req.URL.Path); m != nil && req.Method == http.MethodGet {
+		key := m[1] + "@" + m[2]
+		r.mu.Lock()
+		list := slices.Clone(r.bySub[key])
+		r.mu.Unlock()
+		if list == nil {
+			list = []v1.Descriptor{}
+		}
+		body, _ := json.Marshal(v1.IndexManifest{
+			SchemaVersion: 2,
+			MediaType:     types.OCIImageIndex,
+			Manifests:     list,
+		})
+		w.Header().Set("Content-Type", string(types.OCIImageIndex))
+		w.Header().Set("Content-Length", fmt.Sprint(len(body)))
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(body)
+		return
+	}
+
+	m := manifestPathRe.FindStringSubmatch(req.URL.Path)
+	if m == nil || req.Method != http.MethodPut {
+		r.inner.ServeHTTP(w, req)
+		return
+	}
+	raw, err := io.ReadAll(req.Body)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	req.Body = io.NopCloser(bytes.NewReader(raw))
+
+	var probe struct {
+		ArtifactType string                     `json:"artifactType"`
+		Config       struct{ MediaType string } `json:"config"`
+		Subject      *struct{ Digest string }   `json:"subject"`
+		Annotations  map[string]string          `json:"annotations"`
+	}
+	_ = json.Unmarshal(raw, &probe)
+	if probe.Subject == nil || probe.Subject.Digest == "" {
+		r.inner.ServeHTTP(w, req)
+		return
+	}
+
+	sum := sha256.Sum256(raw)
+	artType := probe.ArtifactType
+	if artType == "" {
+		artType = probe.Config.MediaType
+	}
+	desc := v1.Descriptor{
+		MediaType:    types.MediaType(req.Header.Get("Content-Type")),
+		Size:         int64(len(raw)),
+		Digest:       v1.Hash{Algorithm: "sha256", Hex: hex.EncodeToString(sum[:])},
+		ArtifactType: artType,
+		Annotations:  probe.Annotations,
+	}
+	w.Header().Set("OCI-Subject", probe.Subject.Digest)
+	r.inner.ServeHTTP(w, req)
+
+	key := m[1] + "@" + probe.Subject.Digest
+	r.mu.Lock()
+	r.bySub[key] = append(r.bySub[key], desc)
+	r.mu.Unlock()
+}
+
+type rawOCIManifest struct {
+	raw  []byte
+	desc v1.Descriptor
+}
+
+func (m *rawOCIManifest) RawManifest() ([]byte, error)        { return m.raw, nil }
+func (m *rawOCIManifest) MediaType() (types.MediaType, error) { return m.desc.MediaType, nil }
+func (m *rawOCIManifest) Digest() (v1.Hash, error)            { return m.desc.Digest, nil }
+func (m *rawOCIManifest) Size() (int64, error)                { return m.desc.Size, nil }
+
+func attachBundleReferrer(t testing.TB, rt http.RoundTripper, repoStr string, subjectDigest v1.Hash, subjectSize int64, bundleJSON []byte) {
+	t.Helper()
+	repo, err := name.NewRepository(repoStr, name.StrictValidation)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const bundleMT = "application/vnd.dev.sigstore.bundle.v0.3+json"
+	cfgLayer := static.NewLayer([]byte("{}"), types.OCIConfigJSON)
+	cfgDig, _ := cfgLayer.Digest()
+	cfgSz, _ := cfgLayer.Size()
+	bLayer := static.NewLayer(bundleJSON, types.MediaType(bundleMT))
+	bDig, _ := bLayer.Digest()
+	bSz, _ := bLayer.Size()
+
+	for _, lyr := range []v1.Layer{cfgLayer, bLayer} {
+		if err := remote.WriteLayer(repo, lyr, remote.WithTransport(rt)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	anns := map[string]string{
+		"dev.sigstore.bundle.predicateType": "https://sigstore.dev/cosign/sign/v1",
+	}
+	mf := &v1.Manifest{
+		SchemaVersion: 2,
+		MediaType:     types.OCIManifestSchema1,
+		ArtifactType:  bundleMT,
+		Config:        v1.Descriptor{MediaType: types.OCIConfigJSON, Size: cfgSz, Digest: cfgDig},
+		Layers: []v1.Descriptor{{
+			MediaType: types.MediaType(bundleMT),
+			Size:      bSz,
+			Digest:    bDig,
+		}},
+		Subject: &v1.Descriptor{
+			MediaType: types.OCIImageIndex,
+			Size:      subjectSize,
+			Digest:    subjectDigest,
+		},
+		Annotations: anns,
+	}
+	raw, err := json.Marshal(mf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sum := sha256.Sum256(raw)
+	h := v1.Hash{Algorithm: "sha256", Hex: hex.EncodeToString(sum[:])}
+	rm := &rawOCIManifest{
+		raw:  raw,
+		desc: v1.Descriptor{MediaType: types.OCIManifestSchema1, Size: int64(len(raw)), Digest: h},
+	}
+	if err := remote.Put(repo.Digest(h.String()), rm, remote.WithTransport(rt)); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func attachSimpleSigningTag(t testing.TB, rt http.RoundTripper, repoStr string, subjectDigest v1.Hash, envs ...provenance.SimpleSigningEnvelope) {
+	t.Helper()
+	repo, err := name.NewRepository(repoStr, name.StrictValidation)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const (
+		cfgMT   = "application/vnd.dev.cosign.artifact.sig.v1+json"
+		layerMT = "application/vnd.dev.cosign.simplesigning.v1+json"
+	)
+	cfgLayer := static.NewLayer([]byte("{}"), types.MediaType(cfgMT))
+	cfgDig, _ := cfgLayer.Digest()
+	cfgSz, _ := cfgLayer.Size()
+	if err := remote.WriteLayer(repo, cfgLayer, remote.WithTransport(rt)); err != nil {
+		t.Fatal(err)
+	}
+
+	var descs []v1.Descriptor
+	for _, e := range envs {
+		lyr := static.NewLayer(e.Payload, types.MediaType(layerMT))
+		ld, _ := lyr.Digest()
+		lsz, _ := lyr.Size()
+		if err := remote.WriteLayer(repo, lyr, remote.WithTransport(rt)); err != nil {
+			t.Fatal(err)
+		}
+		anns := map[string]string{
+			"dev.cosignproject.cosign/signature": e.Signature,
+		}
+		if e.Certificate != "" {
+			anns["dev.sigstore.cosign/certificate"] = e.Certificate
+		}
+		if e.Chain != "" {
+			anns["dev.sigstore.cosign/chain"] = e.Chain
+		}
+		if e.RekorBundle != "" {
+			anns["dev.sigstore.cosign/bundle"] = e.RekorBundle
+		}
+		if e.RFC3161Timestamp != "" {
+			anns["dev.sigstore.cosign/rfc3161timestamp"] = e.RFC3161Timestamp
+		}
+		descs = append(descs, v1.Descriptor{
+			MediaType:   types.MediaType(layerMT),
+			Size:        lsz,
+			Digest:      ld,
+			Annotations: anns,
+		})
+	}
+
+	mf := &v1.Manifest{
+		SchemaVersion: 2,
+		MediaType:     types.OCIManifestSchema1,
+		Config:        v1.Descriptor{MediaType: types.MediaType(cfgMT), Size: cfgSz, Digest: cfgDig},
+		Layers:        descs,
+	}
+	raw, err := json.Marshal(mf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sum := sha256.Sum256(raw)
+	h := v1.Hash{Algorithm: "sha256", Hex: hex.EncodeToString(sum[:])}
+	rm := &rawOCIManifest{
+		raw:  raw,
+		desc: v1.Descriptor{MediaType: types.OCIManifestSchema1, Size: int64(len(raw)), Digest: h},
+	}
+	sigTag := repo.Tag(subjectDigest.Algorithm + "-" + subjectDigest.Hex + ".sig")
+	if err := remote.Put(sigTag, rm, remote.WithTransport(rt)); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func pushTestPluginImage(t testing.TB, rt http.RoundTripper, ref string, pluginBin string, platforms ...string) *ocifs.Published {
+	t.Helper()
+	binData, err := os.ReadFile(pluginBin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	entryName := "/bin/protoc-gen-pbtest"
+	if runtime.GOOS == "windows" {
+		entryName += ".exe"
+	}
+	platMap := make(map[string]string, len(platforms))
+	for _, p := range platforms {
+		dir := t.TempDir()
+		full := filepath.Join(dir, filepath.FromSlash(strings.TrimPrefix(entryName, "/")))
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, binData, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		platMap[p] = dir
+	}
+	pub, err := PushPlugin(context.Background(), PushPluginOptions{
+		Reference:  ref,
+		Entrypoint: []string{entryName},
+		Platforms:  platMap,
+		Force:      true,
+		Transport:  rt,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return pub
+}
+
+// --- `REQ-trust-oci-evidence`: Sigstore Bundle & Simple-Signing Discovery + Offline Evidence Store ---
+
+func TestOCIPluginProvenanceCarriersAndOfflineEvidenceStore(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	pluginBin := buildStaticTestPluginBinary(t)
+
+	sig := provtest.New(t)
+	pkixKey := provtest.NewPKIXKey(t)
+	wrongPKIX := provtest.NewPKIXKey(t)
+
+	reg := newReferrersTestRegistry()
+	rt := &hostBoundTransport{host: "ghcr.pb.invalid", handler: reg}
+
+	hostPlat := runtime.GOOS + "/" + runtime.GOARCH
+
+	// 1. Keyless OIDC Sigstore Bundle v0.3 referrer + malformed co-referrer (`REQ-trust-oci-evidence`, `REQ-trust-existential`).
+	refKeyless := "ghcr.pb.invalid/greatliontech/plugins/go:v1.0.0"
+	pubKeyless := pushTestPluginImage(t, rt, refKeyless, pluginBin, hostPlat)
+	bundleValid := sig.Bundle(t, pubKeyless.Digest.String(),
+		"https://github.com/greatliontech/pb-plugins/.github/workflows/release.yml@refs/tags/v1.0.0",
+		"https://token.actions.githubusercontent.com",
+		provtest.BundleOptions{},
+	)
+	bundleWrongOrg := sig.Bundle(t, pubKeyless.Digest.String(),
+		"https://github.com/evil-org/pb-plugins/.github/workflows/release.yml@refs/tags/v1.0.0",
+		"https://token.actions.githubusercontent.com",
+		provtest.BundleOptions{},
+	)
+	// Attach malformed JSON carrier, wrong-org valid bundle, and matching valid bundle!
+	attachBundleReferrer(t, rt, "ghcr.pb.invalid/greatliontech/plugins/go", pubKeyless.Digest, 512, []byte("{malformed-json"))
+	attachBundleReferrer(t, rt, "ghcr.pb.invalid/greatliontech/plugins/go", pubKeyless.Digest, 512, bundleWrongOrg.JSON)
+	attachBundleReferrer(t, rt, "ghcr.pb.invalid/greatliontech/plugins/go", pubKeyless.Digest, 512, bundleValid.JSON)
+
+	// 2. Legacy cosign `.sig` tag carrying both an unaccepted PKIX signature and a valid PKIX signature!
+	refPinned := "ghcr.pb.invalid/acme/internal-plugin:v2.1.0"
+	pubPinned := pushTestPluginImage(t, rt, refPinned, pluginBin, hostPlat)
+	envWrongKey := wrongPKIX.Envelope(t, pubPinned.Digest.String(), provtest.PKIXCarrierOptions{})
+	envValidKey := pkixKey.Envelope(t, pubPinned.Digest.String(), provtest.PKIXCarrierOptions{})
+	attachSimpleSigningTag(t, rt, "ghcr.pb.invalid/acme/internal-plugin", pubPinned.Digest, envWrongKey, envValidKey)
+
+	// 3. Unsigned image rejected under `require-provenance`!
+	refUnsigned := "ghcr.pb.invalid/greatliontech/plugins/unsigned:v0.1.0"
+	_ = pushTestPluginImage(t, rt, refUnsigned, pluginBin, hostPlat)
+
+	trustCfg := &config.TrustConfig{
+		Posture: config.PostureRequireProvenance,
+		Plugins: []config.TrustRule{
+			{
+				Prefix:  "ghcr.pb.invalid/greatliontech",
+				Posture: config.PostureRequireProvenance,
+				Issuer:  "https://token.actions.githubusercontent.com",
+				SAN:     "https://github.com/greatliontech/pb-plugins/.github/workflows/*@refs/**",
+			},
+			{
+				Prefix:  "ghcr.pb.invalid/acme/internal-plugin",
+				Posture: config.PostureRequireProvenance,
+				Keys:    []string{pkixKey.Public()},
+			},
+		},
+	}
+
+	cacheDir := t.TempDir()
+	acqOnline, err := NewAcquirer(AcquirerOptions{
+		CacheDir:    cacheDir,
+		PullPolicy:  ocifs.PullIfNotPresent,
+		TrustConfig: trustCfg,
+		TrustedRoot: sig.TrustedRoot(),
+		Transport:   rt,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Unsigned plugin MUST fail closed with `fetch.ErrProvenanceRejected`!
+	if _, err := acqOnline.ResolvePlugin(ctx, refUnsigned, nil, false); !errors.Is(err, fetch.ErrProvenanceRejected) {
+		t.Fatalf("unsigned plugin under require-provenance must fail with ErrProvenanceRejected, got %v", err)
+	}
+
+	// Keyless bundle plugin succeeds existentially and records `image-signature`!
+	resKeyless, err := acqOnline.ResolvePlugin(ctx, refKeyless, nil, false)
+	if err != nil {
+		t.Fatalf("keyless plugin resolution failed: %v", err)
+	}
+	if resKeyless.Pin.Provenance.Type != config.ProvImageSignature ||
+		resKeyless.Pin.Provenance.Identity == nil ||
+		resKeyless.Pin.Provenance.Identity.Issuer != "https://token.actions.githubusercontent.com" {
+		t.Fatalf("unexpected keyless ProvenanceRecord: %+v", resKeyless.Pin.Provenance)
+	}
+	matKeyless, err := acqOnline.MaterializeOCIPlugin(ctx, resKeyless, runtime.GOOS, runtime.GOARCH, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = matKeyless.Release(ctx)
+
+	// Pinned-key `.sig` tag plugin succeeds existentially and records `image-pinned-key`!
+	resPinned, err := acqOnline.ResolvePlugin(ctx, refPinned, nil, false)
+	if err != nil {
+		t.Fatalf("pinned-key plugin resolution failed: %v", err)
+	}
+	if resPinned.Pin.Provenance.Type != config.ProvImagePinnedKey ||
+		resPinned.Pin.Provenance.Key == nil ||
+		resPinned.Pin.Provenance.Key.Fingerprint != pkixKey.Fingerprint() {
+		t.Fatalf("unexpected pinned-key ProvenanceRecord: %+v", resPinned.Pin.Provenance)
+	}
+	matPinned, err := acqOnline.MaterializeOCIPlugin(ctx, resPinned, runtime.GOOS, runtime.GOARCH, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = matPinned.Release(ctx)
+	_ = acqOnline.Close()
+
+	// 4. Cut the network completely (`rt.setOffline(true)` + `PullNever`) and verify BOTH plugins
+	//    re-verify 100% offline from `<cache>/plugins/evidence` (`REQ-trust-oci-evidence`, `REQ-trust-offline-root`)!
+	rt.setOffline(true)
+	acqOffline, err := NewAcquirer(AcquirerOptions{
+		CacheDir:    cacheDir,
+		PullPolicy:  ocifs.PullNever,
+		TrustConfig: trustCfg,
+		TrustedRoot: sig.TrustedRoot(),
+		Transport:   rt,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer acqOffline.Close()
+
+	offKeyless, err := acqOffline.ResolvePlugin(ctx, refKeyless, &resKeyless.Pin, false)
+	if err != nil {
+		t.Fatalf("offline re-verification of keyless plugin failed: %v", err)
+	}
+	if offKeyless.Pin.Digest != resKeyless.Pin.Digest {
+		t.Fatalf("offline digest mismatch: %s != %s", offKeyless.Pin.Digest, resKeyless.Pin.Digest)
+	}
+	offPinned, err := acqOffline.ResolvePlugin(ctx, refPinned, &resPinned.Pin, false)
+	if err != nil {
+		t.Fatalf("offline re-verification of pinned-key plugin failed: %v", err)
+	}
+	if offPinned.Pin.Digest != resPinned.Pin.Digest {
+		t.Fatalf("offline digest mismatch: %s != %s", offPinned.Pin.Digest, resPinned.Pin.Digest)
+	}
+
+	// Changing active trust policy to a non-matching SAN offline MUST reject the cached carrier
+	// both with `existingPin != nil` AND with `existingPin == nil` (exercising EvidenceStore.Load -> VerifyOCIPluginProvenance)!
+	// First materialise `refKeyless` by tag into `ocifs` reference cache while online, or resolve by tag!
+	// Note: `acqOnline.MaterializeOCIPlugin` already pulled `refKeyless` by tag, so `refKeyless` is in `ocifs` refs!
+	acqWrongSAN, err := NewAcquirer(AcquirerOptions{
+		CacheDir:   cacheDir,
+		PullPolicy: ocifs.PullNever,
+		TrustConfig: &config.TrustConfig{
+			Posture: config.PostureRequireProvenance,
+			Plugins: []config.TrustRule{{
+				Prefix:  "ghcr.pb.invalid/greatliontech",
+				Posture: config.PostureRequireProvenance,
+				Issuer:  "https://token.actions.githubusercontent.com",
+				SAN:     "https://github.com/another-org/**",
+			}},
+		},
+		TrustedRoot: sig.TrustedRoot(),
+		Transport:   rt,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer acqWrongSAN.Close()
+	if _, err := acqWrongSAN.ResolvePlugin(ctx, refKeyless, &resKeyless.Pin, false); !errors.Is(err, fetch.ErrTrustPolicy) {
+		t.Fatalf("expected offline locked-pin policy mismatch to fail with ErrTrustPolicy, got %v", err)
+	}
+	if _, err := acqWrongSAN.ResolvePlugin(ctx, refKeyless, nil, false); !errors.Is(err, fetch.ErrProvenanceRejected) {
+		t.Fatalf("expected offline EvidenceStore carrier policy mismatch (existingPin=nil) to fail with ErrProvenanceRejected, got %v", err)
+	}
+
+	// Verify multi-signer merged EvidenceStore no-downgrade selection:
+	// Cache a second OIDC signer (`ci-secondary.yml`) after `release.yml` on `resKeyless.Pin.Digest`
+	// and verify an offline `existingPin` pinned to `ci-secondary.yml` succeeds without `ErrNoDowngrade`
+	// even though `release.yml` appears first in `EvidenceStore`!
+	secondURI := "https://github.com/greatliontech/pb-plugins/.github/workflows/ci-secondary.yml@refs/tags/v1.0.0"
+	bundleSecondary := sig.Bundle(t, pubKeyless.Digest.String(), secondURI,
+		"https://token.actions.githubusercontent.com", provtest.BundleOptions{})
+	if err := acqOffline.Evidence().Save(resKeyless.Pin.Digest, []ocifs.Carrier{{
+		Kind:       ocifs.CarrierSigstoreBundle,
+		BundleJSON: bundleSecondary.JSON,
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	pinSecondary := config.PluginPin{
+		Ref:    refKeyless,
+		Scheme: "oci",
+		Digest: resKeyless.Pin.Digest,
+		Provenance: config.ProvenanceRecord{
+			Type: config.ProvImageSignature,
+			Identity: &config.OIDCIdentity{
+				Issuer: "https://token.actions.githubusercontent.com",
+				SAN:    secondURI,
+			},
+		},
+	}
+	offSecondary, err := acqOffline.ResolvePlugin(ctx, refKeyless, &pinSecondary, false)
+	if err != nil {
+		t.Fatalf("offline multi-signer re-verification for secondary pinned signer failed: %v", err)
+	}
+	if offSecondary.Pin.Provenance.Identity == nil || offSecondary.Pin.Provenance.Identity.SAN != secondURI {
+		t.Fatalf("expected secondary pinned signer SAN %q, got %+v", secondURI, offSecondary.Pin.Provenance)
+	}
+
+	// Verify `EvidenceStore.Load` rejects trailing garbage bytes!
+	evTmp := NewEvidenceStore(t.TempDir())
+	validDigest := "sha256:" + strings.Repeat("c", 64)
+	if err := evTmp.Save(validDigest, []ocifs.Carrier{{Kind: ocifs.CarrierSigstoreBundle, BundleJSON: []byte(`{}`)}}); err != nil {
+		t.Fatal(err)
+	}
+	evFile := filepath.Join(evTmp.root, "sha256", strings.Repeat("c", 64)+".json")
+	fAppend, err := os.OpenFile(evFile, os.O_WRONLY|os.O_APPEND, 0o644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = fAppend.WriteString("TRAILING_GARBAGE")
+	_ = fAppend.Close()
+	if _, _, err := evTmp.Load(validDigest); !errors.Is(err, ErrVerify) {
+		t.Fatalf("expected trailing garbage in EvidenceStore file to fail with ErrVerify, got %v", err)
+	}
+}
+
+// --- `REQ-codegen-oci-verify`: Property Witness (`rapid.Check`), Hold Lease, ExportVerified & `--plugin-override` ---
+
+func TestOCIPluginHoldExportVerifiedLockAndOverride(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	pluginBin := buildStaticTestPluginBinary(t)
+	binBytes, err := os.ReadFile(pluginBin)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	reg := newReferrersTestRegistry()
+	rt := &hostBoundTransport{host: "oci.pb.invalid", handler: reg}
+	hostPlat := runtime.GOOS + "/" + runtime.GOARCH
+	pluginRef := "oci.pb.invalid/plugins/gen:v1.2.3"
+	pub := pushTestPluginImage(t, rt, pluginRef, pluginBin, hostPlat)
+
+	projDir := t.TempDir()
+	cacheDir := t.TempDir()
+	writeTestFiles(t, projDir, map[string]string{
+		"pb.yaml": fmt.Sprintf(`module: github.com/acme/ociverify
+generate:
+  plugins:
+    - ref: %s
+      out: gen
+      opt: out_file=first.json
+`, pluginRef),
+		"acme/v1/item.proto": `edition = "2023";
+package acme.v1;
+message Item { string id = 1; }
+`,
+	})
+
+	// 1A. `--locked` MUST fail closed before running when `pb.lock` does not exist yet!
+	if _, err := Generate(ctx, GenerateOptions{
+		WorkingDir:   projDir,
+		CacheDir:     cacheDir,
+		OCITransport: rt,
+		Locked:       true,
+	}); !errors.Is(err, fetch.ErrLockedDrift) {
+		t.Fatalf("expected --locked without pb.lock to return ErrLockedDrift, got %v", err)
+	}
+
+	// 1B. `--plugin-override <ref>=<executable>` runs without writing `pb.lock`!
+	_, err = Generate(ctx, GenerateOptions{
+		WorkingDir:      projDir,
+		CacheDir:        cacheDir,
+		OCITransport:    rt,
+		PluginOverrides: map[string]string{pluginRef: pluginBin},
+		UpdateLock:      true,
+	})
+	if err != nil {
+		t.Fatalf("Generate with executable --plugin-override failed: %v", err)
+	}
+	if _, lErr := os.Stat(filepath.Join(projDir, "pb.lock")); !errors.Is(lErr, os.ErrNotExist) {
+		t.Fatalf("executable --plugin-override MUST NOT create pb.lock, stat err=%v", lErr)
+	}
+
+	// 1C. `--plugin-override <ref>=<oci-layout-dir>` ALSO runs without writing `pb.lock`!
+	layoutDir := filepath.Join(t.TempDir(), "local-oci-layout")
+	entryName := "/bin/protoc-gen-pbtest"
+	if runtime.GOOS == "windows" {
+		entryName += ".exe"
+	}
+	treeDir := t.TempDir()
+	writeTestFiles(t, treeDir, map[string]string{strings.TrimPrefix(entryName, "/"): string(binBytes)})
+	if _, err := BuildPlugin(ctx, BuildPluginOptions{
+		OutDir:     layoutDir,
+		Entrypoint: []string{entryName},
+		Platforms:  map[string]string{hostPlat: treeDir},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Generate(ctx, GenerateOptions{
+		WorkingDir:      projDir,
+		CacheDir:        cacheDir,
+		OCITransport:    rt,
+		PluginOverrides: map[string]string{pluginRef: layoutDir},
+		UpdateLock:      true,
+	}); err != nil {
+		t.Fatalf("Generate with OCI-layout --plugin-override failed: %v", err)
+	}
+	if _, lErr := os.Stat(filepath.Join(projDir, "pb.lock")); !errors.Is(lErr, os.ErrNotExist) {
+		t.Fatalf("OCI-layout --plugin-override MUST NOT create pb.lock, stat err=%v", lErr)
+	}
+
+	// 1D. Normal OCI `Generate` resolves, pins `pb.lock` before running, executes in `sandbox`,
+	//     and passes `--locked` on subsequent runs even with `plugin_pull: never`!
+	rep, err := Generate(ctx, GenerateOptions{
+		WorkingDir:   projDir,
+		CacheDir:     cacheDir,
+		OCITransport: rt,
+		UpdateLock:   true,
+	})
+	if err != nil {
+		t.Fatalf("normal OCI Generate failed: %v", err)
+	}
+	if len(rep.Pinned) != 1 || rep.Pinned[0].Digest != pub.Digest.String() {
+		t.Fatalf("unexpected pinned plugin: %+v", rep.Pinned)
+	}
+	lockRaw, err := os.ReadFile(filepath.Join(projDir, "pb.lock"))
+	if err != nil {
+		t.Fatalf("expected pb.lock to be written: %v", err)
+	}
+	lf, err := config.ParseLock(lockRaw)
+	if err != nil || len(lf.Plugins) != 1 || lf.Plugins[0].Digest != pub.Digest.String() {
+		t.Fatalf("unexpected pb.lock plugins: %+v, err=%v", lf, err)
+	}
+
+	rt.setOffline(true)
+	if _, err := Generate(ctx, GenerateOptions{
+		WorkingDir:     projDir,
+		CacheDir:       cacheDir,
+		OCITransport:   rt,
+		PluginPullFlag: "never",
+		PluginPullSet:  true,
+		Locked:         true,
+	}); err != nil {
+		t.Fatalf("offline --locked + plugin_pull=never Generate failed: %v", err)
+	}
+
+	// 1E. Verify `ocifs.Hold` protects active layers against concurrent `RemoveAll` + `GC(GCIgnoreGrace())`,
+	//     AND `ExportVerified` heals dirtied cached exports and rejects corrupted CAS blobs with `ocifs.ErrIntegrity`!
+	acq, err := NewAcquirer(AcquirerOptions{
+		CacheDir:   cacheDir,
+		PullPolicy: ocifs.PullNever,
+		Transport:  rt,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer acq.Close()
+
+	res, err := acq.ResolvePlugin(ctx, pluginRef, &lf.Plugins[0], false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	heldImg, err := acq.MaterializeOCIPlugin(ctx, res, runtime.GOOS, runtime.GOARCH, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	concurrentStore, err := ocifs.New(
+		ocifs.WithWorkDir(filepath.Join(cacheDir, "plugins", "oci")),
+		ocifs.WithPullPolicy(ocifs.PullNever),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	kept, err := concurrentStore.RemoveAll(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Contains(kept, heldImg.Image.Digest().String()) {
+		t.Fatalf("ocifs.Hold failed to protect active image %s from RemoveAll (kept=%v)", heldImg.Image.Digest(), kept)
+	}
+	if _, err := concurrentStore.GC(ctx, ocifs.GCIgnoreGrace()); err != nil {
+		t.Fatal(err)
+	}
+	_ = concurrentStore.Close()
+
+	// Inject a rogue file into the cached `Rootfs` export directory -> `ExportVerified` MUST detect & replace it!
+	rogueFile := filepath.Join(heldImg.Rootfs, "TAMPERED_ROGUE_FILE")
+	if err := os.WriteFile(rogueFile, []byte("evil"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	healedRoot, err := heldImg.Image.ExportVerified(ctx)
+	if err != nil {
+		t.Fatalf("ExportVerified failed to heal tampered cached export: %v", err)
+	}
+	if _, sErr := os.Stat(filepath.Join(healedRoot, "TAMPERED_ROGUE_FILE")); !errors.Is(sErr, os.ErrNotExist) {
+		t.Fatalf("ExportVerified served tampered cached export without removing rogue file!")
+	}
+
+	// Now corrupt the underlying content-CAS blob in `<cache>/plugins/oci/blobs/sha256/<hex>` AND dirty the export:
+	// `ExportVerified` MUST fail closed with `ocifs.ErrIntegrity`!
+	binHash := sha256.Sum256(binBytes)
+	binHex := hex.EncodeToString(binHash[:])
+	casBlobPath := filepath.Join(cacheDir, "plugins", "oci", "blobs", "sha256", binHex)
+	_ = os.Chmod(casBlobPath, 0o644)
+	if err := os.WriteFile(casBlobPath, []byte("corrupted-cas-bytes"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.WriteFile(filepath.Join(healedRoot, "FORCE_REVERIFY"), []byte("dirty"), 0o644)
+
+	if _, err := heldImg.Image.ExportVerified(ctx); !errors.Is(err, ocifs.ErrIntegrity) {
+		t.Fatalf("expected corrupted CAS blob to fail closed with ocifs.ErrIntegrity, got %v", err)
+	}
+	_ = heldImg.Release(ctx)
+}
+
+func TestPropertyOCIPluginVerificationAndExportIntegrity(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	// `rapid.Check` property witness over OCI plugin reference validation, `plugin_pull` policy,
+	// strict single-match `<os>/<arch>` platform selection (failing closed on 0 matches, cross-arch CPU
+	// emulation, or >1 variant entries), and no-downgrade digest drift rejection!
+	rapid.Check(t, func(rt *rapid.T) {
+		scenario := rapid.IntRange(0, 4).Draw(rt, "scenario")
+		switch scenario {
+		case 0:
+			// Invalid OCI plugin reference forms (`pb.yaml` forbids short names, missing tags, and `@digest`).
+			badRefs := []string{
+				"protoc-gen-go:v1.0.0",
+				"ubuntu/protoc-gen-go:v1.0.0",
+				"ghcr.io/acme/protoc-gen-go",
+				"ghcr.io/acme/protoc-gen-go@sha256:" + strings.Repeat("a", 64),
+				"ghcr.io/acme/protoc-gen-go:v1.0.0@sha256:" + strings.Repeat("b", 64),
+			}
+			pick := badRefs[rapid.IntRange(0, len(badRefs)-1).Draw(rt, "badRefIdx")]
+			if err := config.ValidateOCIPluginRef(pick); err == nil {
+				rt.Fatalf("ValidateOCIPluginRef(%q) MUST fail closed", pick)
+			}
+
+		case 1:
+			// Zero matching `<os>/<arch>` entries (e.g. `linux/amd64` only on `linux/arm64` — zero silent CPU emulation!).
+			reg := newReferrersTestRegistry()
+			tr := &hostBoundTransport{host: "prop.pb.invalid", handler: reg}
+			imgAMD64 := syntheticEmptyPluginImage(t, v1.Platform{OS: "linux", Architecture: "amd64"})
+			idx := mutate.AppendManifests(mutate.IndexMediaType(empty.Index, types.OCIImageIndex), mutate.IndexAddendum{
+				Add:        imgAMD64,
+				Descriptor: v1.Descriptor{Platform: &v1.Platform{OS: "linux", Architecture: "amd64"}},
+			})
+			tag, _ := name.NewTag("prop.pb.invalid/p/crossarch:v1", name.StrictValidation)
+			if err := remote.WriteIndex(tag, idx, remote.WithTransport(tr)); err != nil {
+				rt.Fatal(err)
+			}
+			acq, err := NewAcquirer(AcquirerOptions{
+				CacheDir:   t.TempDir(),
+				PullPolicy: ocifs.PullIfNotPresent,
+				Transport:  tr,
+				HostOS:     "linux",
+				HostArch:   "arm64",
+			})
+			if err != nil {
+				rt.Fatal(err)
+			}
+			defer acq.Close()
+			res, err := acq.ResolvePlugin(ctx, "prop.pb.invalid/p/crossarch:v1", nil, false)
+			if err != nil {
+				rt.Fatal(err)
+			}
+			if _, err := acq.MaterializeOCIPlugin(ctx, res, "linux", "arm64", false); err == nil {
+				rt.Fatal("cross-architecture MaterializeOCIPlugin MUST fail closed without CPU emulation")
+			}
+
+		case 2:
+			// Multiple variant entries for the same `<os>/<arch>` (`linux/arm64` v8 + v9) MUST fail closed!
+			reg := newReferrersTestRegistry()
+			tr := &hostBoundTransport{host: "prop.pb.invalid", handler: reg}
+			imgV8 := syntheticEmptyPluginImage(t, v1.Platform{OS: "linux", Architecture: "arm64", Variant: "v8"})
+			imgV9 := syntheticEmptyPluginImage(t, v1.Platform{OS: "linux", Architecture: "arm64", Variant: "v9"})
+			idx := mutate.AppendManifests(
+				mutate.IndexMediaType(empty.Index, types.OCIImageIndex),
+				mutate.IndexAddendum{
+					Add:        imgV8,
+					Descriptor: v1.Descriptor{Platform: &v1.Platform{OS: "linux", Architecture: "arm64", Variant: "v8"}},
+				},
+				mutate.IndexAddendum{
+					Add:        imgV9,
+					Descriptor: v1.Descriptor{Platform: &v1.Platform{OS: "linux", Architecture: "arm64", Variant: "v9"}},
+				},
+			)
+			tag, _ := name.NewTag("prop.pb.invalid/p/multivariant:v1", name.StrictValidation)
+			if err := remote.WriteIndex(tag, idx, remote.WithTransport(tr)); err != nil {
+				rt.Fatal(err)
+			}
+			acq, err := NewAcquirer(AcquirerOptions{
+				CacheDir:   t.TempDir(),
+				PullPolicy: ocifs.PullIfNotPresent,
+				Transport:  tr,
+				HostOS:     "linux",
+				HostArch:   "arm64",
+			})
+			if err != nil {
+				rt.Fatal(err)
+			}
+			defer acq.Close()
+			res, err := acq.ResolvePlugin(ctx, "prop.pb.invalid/p/multivariant:v1", nil, false)
+			if err != nil {
+				rt.Fatal(err)
+			}
+			if _, err := acq.MaterializeOCIPlugin(ctx, res, "linux", "arm64", false); err == nil {
+				rt.Fatal("ambiguous multi-variant MaterializeOCIPlugin MUST fail closed")
+			}
+
+		case 3:
+			// `plugin_pull: never` on an uncached plugin MUST fail closed with zero network traffic!
+			tr := &hostBoundTransport{host: "prop.pb.invalid", handler: newReferrersTestRegistry()}
+			tr.setOffline(true)
+			acq, err := NewAcquirer(AcquirerOptions{
+				CacheDir:   t.TempDir(),
+				PullPolicy: ocifs.PullNever,
+				Transport:  tr,
+			})
+			if err != nil {
+				rt.Fatal(err)
+			}
+			defer acq.Close()
+			if _, err := acq.ResolvePlugin(ctx, "prop.pb.invalid/p/uncached:v1", nil, false); err == nil {
+				rt.Fatal("uncached plugin under PullNever MUST fail closed")
+			}
+
+		case 4:
+			// `plugin_pull: always` detects upstream mutable-tag digest drift against `pb.lock` (`ErrNoDowngrade`),
+			// unless `allowPinUpdate == true` (`pb dep update <ref>`)!
+			reg := newReferrersTestRegistry()
+			tr := &hostBoundTransport{host: "prop.pb.invalid", handler: reg}
+			img1 := syntheticEmptyPluginImage(t, v1.Platform{OS: "linux", Architecture: "amd64"})
+			idx1 := mutate.AppendManifests(mutate.IndexMediaType(empty.Index, types.OCIImageIndex), mutate.IndexAddendum{
+				Add:        img1,
+				Descriptor: v1.Descriptor{Platform: &v1.Platform{OS: "linux", Architecture: "amd64"}},
+			})
+			tag, _ := name.NewTag("prop.pb.invalid/p/retag:v1", name.StrictValidation)
+			if err := remote.WriteIndex(tag, idx1, remote.WithTransport(tr)); err != nil {
+				rt.Fatal(err)
+			}
+			acq, err := NewAcquirer(AcquirerOptions{
+				CacheDir:   t.TempDir(),
+				PullPolicy: ocifs.PullAlways,
+				Transport:  tr,
+			})
+			if err != nil {
+				rt.Fatal(err)
+			}
+			defer acq.Close()
+			res1, err := acq.ResolvePlugin(ctx, "prop.pb.invalid/p/retag:v1", nil, false)
+			if err != nil {
+				rt.Fatal(err)
+			}
+
+			// Mutate tag upstream to a different image!
+			img2, _ := mutate.AppendLayers(img1, static.NewLayer(makeSimpleTar(t, "extra", "v2"), types.OCIUncompressedLayer))
+			idx2 := mutate.AppendManifests(mutate.IndexMediaType(empty.Index, types.OCIImageIndex), mutate.IndexAddendum{
+				Add:        img2,
+				Descriptor: v1.Descriptor{Platform: &v1.Platform{OS: "linux", Architecture: "amd64"}},
+			})
+			if err := remote.WriteIndex(tag, idx2, remote.WithTransport(tr)); err != nil {
+				rt.Fatal(err)
+			}
+
+			allowUpdate := rapid.Bool().Draw(rt, "allowPinUpdate")
+			res2, err := acq.ResolvePlugin(ctx, "prop.pb.invalid/p/retag:v1", &res1.Pin, allowUpdate)
+			if !allowUpdate {
+				if !errors.Is(err, fetch.ErrNoDowngrade) {
+					rt.Fatalf("expected ErrNoDowngrade on tag mutation with allowPinUpdate=false, got %v", err)
+				}
+			} else {
+				if err != nil || res2.Pin.Digest == res1.Pin.Digest {
+					rt.Fatalf("expected explicit allowPinUpdate=true to advance pin cleanly, got res=%+v, err=%v", res2, err)
+				}
+			}
+		}
+	})
+}
+
+func syntheticEmptyPluginImage(t testing.TB, plat v1.Platform) v1.Image {
+	t.Helper()
+	lyr := static.NewLayer(makeSimpleTar(t, "bin/p", "stub"), types.OCIUncompressedLayer)
+	img, err := mutate.AppendLayers(empty.Image, lyr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg, _ := img.ConfigFile()
+	cfg = cfg.DeepCopy()
+	cfg.OS = plat.OS
+	cfg.Architecture = plat.Architecture
+	cfg.Variant = plat.Variant
+	cfg.Config.Entrypoint = []string{"/bin/p"}
+	img, err = mutate.ConfigFile(img, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return mutate.MediaType(mutate.ConfigMediaType(img, types.OCIConfigJSON), types.OCIManifestSchema1)
+}
+
+// --- `REQ-codegen-sandbox-runner`: Layered Precedence & Real Native `sandbox` Isolation ---
+
+func TestSandboxRunnerIsolationEnvNetworkAndResourceBounds(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	pluginBin := buildStaticTestPluginBinary(t)
+
+	// 1. Verify `--runner > PBRUNNER > config.yaml runner > auto` precedence (`REQ-codegen-sandbox-runner`).
+	cfgFile := filepath.Join(t.TempDir(), "config.yaml")
+	if err := os.WriteFile(cfgFile, []byte("runner: podman\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	msFileOnly, err := config.LoadMachineSettingsFile(cfgFile, func(string) string { return "" })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if mode, err := ResolveRunnerMode(msFileOnly, "", false); err != nil || mode != RunnerPodman {
+		t.Fatalf("expected config.yaml runner=podman, got %q (%v)", mode, err)
+	}
+	msWithEnv, err := config.LoadMachineSettingsFile(cfgFile, func(k string) string {
+		if k == "PBRUNNER" {
+			return "docker"
+		}
+		return ""
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if mode, err := ResolveRunnerMode(msWithEnv, "", false); err != nil || mode != RunnerDocker {
+		t.Fatalf("expected PBRUNNER=docker to beat config.yaml, got %q (%v)", mode, err)
+	}
+	if mode, err := ResolveRunnerMode(msWithEnv, "native", true); err != nil || mode != RunnerNative {
+		t.Fatalf("expected --runner=native to beat PBRUNNER and config.yaml, got %q (%v)", mode, err)
+	}
+
+	// 2. Stand up a loopback TCP listener on the host so the sandboxed OCI plugin attempts to connect
+	//    to it and proves `Network: false` blocks outbound loopback/network sockets inside `sandbox`!
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+
+	reg := newReferrersTestRegistry()
+	rt := &hostBoundTransport{host: "sandbox.pb.invalid", handler: reg}
+	hostPlat := runtime.GOOS + "/" + runtime.GOARCH
+	pluginRef := "sandbox.pb.invalid/plugins/isolated:v1.0.0"
+	_ = pushTestPluginImage(t, rt, pluginRef, pluginBin, hostPlat)
+
+	projDir := t.TempDir()
+	secretFile := filepath.Join(projDir, "TOP_SECRET_CREDENTIAL")
+	if err := os.WriteFile(secretFile, []byte("super-secret"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	writeTestFiles(t, projDir, map[string]string{
+		"pb.yaml": fmt.Sprintf(`module: github.com/acme/sandboxtest
+generate:
+  plugins:
+    - ref: %s
+      out: gen
+      opt: probe_dial=%s,probe_path=%s,chunked=true
+`, pluginRef, ln.Addr().String(), filepath.ToSlash(secretFile)),
+		"acme/v1/msg.proto": `edition = "2023";
+package acme.v1;
+message Msg { string id = 1; }
+`,
+	})
+
+	// Run with `--runner native` and ambient secret env vars; verify the OCI plugin:
+	// - cannot dial `ln.Addr()` (`DialBlocked == true`)
+	// - cannot stat `secretFile` (`ProbePathMissing == true`)
+	// - sees ZERO host environment variables (`len(EnvKeys) == 0`)!
+	cacheDir := t.TempDir()
+	_, err = Generate(ctx, GenerateOptions{
+		WorkingDir:    projDir,
+		CacheDir:      cacheDir,
+		OCITransport:  rt,
+		RunnerFlag:    "native",
+		RunnerFlagSet: true,
+		Getenv: func(k string) string {
+			switch k {
+			case "AWS_SECRET_ACCESS_KEY":
+				return "AKIA_MUST_NOT_LEAK"
+			case "HOME":
+				return os.Getenv("HOME")
+			default:
+				return os.Getenv(k)
+			}
+		},
+		UpdateLock: true,
+	})
+	if err != nil {
+		t.Fatalf("native sandbox Generate failed: %v", err)
+	}
+
+	rawSummary, err := os.ReadFile(filepath.Join(projDir, "gen", "summary.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var parsed struct {
+		EnvKeys          []string `json:"env_keys"`
+		Hostname         string   `json:"hostname"`
+		DialBlocked      bool     `json:"dial_blocked"`
+		ProbePathMissing bool     `json:"probe_path_missing"`
+	}
+	if err := json.Unmarshal(rawSummary, &parsed); err != nil {
+		t.Fatal(err)
+	}
+	if !parsed.DialBlocked {
+		t.Fatal("OCI plugin inside sandbox was able to establish a TCP connection (Network: false failed!)")
+	}
+	if !parsed.ProbePathMissing {
+		t.Fatal("OCI plugin inside sandbox was able to stat host project secret file!")
+	}
+	if len(parsed.EnvKeys) != 0 {
+		t.Fatalf("OCI plugin leaked ambient host environment variables: %v", parsed.EnvKeys)
+	}
+
+	// 3. Enforce wall-clock timeout (`ErrBoundExceeded`) and `sandbox.KillExitCode` (`137`) recognition!
+	timeoutDir := t.TempDir()
+	writeTestFiles(t, timeoutDir, map[string]string{
+		"pb.yaml": fmt.Sprintf(`module: github.com/acme/timeout
+generate:
+  plugins:
+    - ref: %s
+      out: gen
+      opt: sleep_ms=2500
+`, pluginRef),
+		"acme/v1/t.proto": "edition = \"2023\";\npackage acme.v1;\nmessage T {}\n",
+	})
+	_, err = Generate(ctx, GenerateOptions{
+		WorkingDir:    timeoutDir,
+		CacheDir:      cacheDir,
+		OCITransport:  rt,
+		RunnerFlag:    "native",
+		RunnerFlagSet: true,
+		Limits: PluginLimits{
+			Timeout:     150 * time.Millisecond,
+			MemoryBytes: 2 << 30,
+			CPUSeconds:  30,
+			MaxProcs:    128,
+		},
+	})
+	if !errors.Is(err, ErrBoundExceeded) {
+		t.Fatalf("expected wall-clock timeout to fail with ErrBoundExceeded, got %v", err)
+	}
+
+	// Also verify synthetic `sandbox.KillExitCode` (137) + `MemoryKills` / `trust.min_tier: Strong` refusal on `OS` row!
+	fakeSB := &SandboxRunner{
+		Reach: func(context.Context, sandbox.Spec) (sandbox.Isolation, []string, error) {
+			return sandbox.OS, []string{"userns disabled"}, nil
+		},
+		Create: func(spec sandbox.Spec) (sandbox.Sandbox, error) {
+			return &stubSandbox{
+				spec: spec,
+				tier: sandbox.OS,
+				exit: sandbox.ExitStatus{Code: sandbox.KillExitCode},
+				stats: sandbox.Stats{
+					Accounting:  sandbox.AccountingCgroups,
+					MemoryKills: 1,
+				},
+			}, nil
+		},
+	}
+	acq, err := NewAcquirer(AcquirerOptions{
+		CacheDir:   cacheDir,
+		PullPolicy: ocifs.PullNever,
+		Transport:  rt,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer acq.Close()
+	resolved, err := acq.ResolvePlugin(ctx, pluginRef, nil, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	img, err := acq.MaterializeOCIPlugin(ctx, resolved, runtime.GOOS, runtime.GOARCH, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer img.Release(ctx)
+
+	if _, err := fakeSB.RunOCI(ctx, img, sandbox.OS, DefaultPluginLimits(), nil); !errors.Is(err, ErrBoundExceeded) {
+		t.Fatalf("expected KillExitCode + MemoryKills=1 to return ErrBoundExceeded, got %v", err)
+	}
+	if _, err := fakeSB.RunOCI(ctx, img, sandbox.Strong, DefaultPluginLimits(), nil); !errors.Is(err, sandbox.ErrWeakerThanRequired) {
+		t.Fatalf("expected OS host under min_tier=Strong to fail with ErrWeakerThanRequired, got %v", err)
+	}
+}
+
+type stubSandbox struct {
+	spec     sandbox.Spec
+	tier     sandbox.Isolation
+	startErr error
+	exit     sandbox.ExitStatus
+	stats    sandbox.Stats
+}
+
+func (s *stubSandbox) Start(context.Context) error {
+	if s.startErr != nil {
+		return s.startErr
+	}
+	if s.tier < s.spec.MinTier {
+		return &sandbox.TierError{Reached: s.tier, Required: s.spec.MinTier, Lacking: []string{"userns"}}
+	}
+	return nil
+}
+func (s *stubSandbox) Wait() (sandbox.ExitStatus, error) { return s.exit, nil }
+func (s *stubSandbox) Signal(os.Signal) error            { return nil }
+func (s *stubSandbox) Destroy() error                    { return nil }
+func (s *stubSandbox) Stats() (sandbox.Stats, error)     { return s.stats, nil }
+func (s *stubSandbox) Tier() sandbox.Isolation           { return s.tier }
+
+// --- `REQ-codegen-container-and-local`: Container Subprocess Fallback & Sandboxed `local` Plugins ---
+
+func TestContainerRunnerFallbackAndSandboxedLocalPlugins(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	pluginBin := buildStaticTestPluginBinary(t)
+
+	reg := newReferrersTestRegistry()
+	rt := &hostBoundTransport{host: "container.pb.invalid", handler: reg}
+
+	// Publish a `linux/arm64` + `linux/amd64` ONLY image (`linux/*` only, NO `darwin/*` or `windows/*`!).
+	linuxOnlyRef := "container.pb.invalid/plugins/linux-only:v1.0.0"
+	_ = pushTestPluginImage(t, rt, linuxOnlyRef, pluginBin, "linux/amd64", "linux/arm64")
+
+	// Build a mock zero-SDK container CLI recorder verifying exact security & resource flags!
+	makeMockContainerRunner := func(engine RunnerMode, arch string, containerdStore bool, recordedRuns *[][]string) *ContainerRunner {
+		return &ContainerRunner{
+			Engine: engine,
+			LookPath: func(name string) (string, error) {
+				return "/usr/bin/" + name, nil
+			},
+			Exec: func(ctx context.Context, cli string, args []string, stdin io.Reader, stdout, stderr io.Writer) error {
+				if len(args) == 0 {
+					return errors.New("empty args")
+				}
+				switch args[0] {
+				case "version":
+					_, _ = fmt.Fprintf(stdout, "linux %s\n", arch)
+					return nil
+				case "info":
+					if slices.Contains(args, "{{json .DriverStatus}}") {
+						if containerdStore {
+							_, _ = io.WriteString(stdout, `[["driver-type","io.containerd.snapshotter.v1"]]`)
+						} else {
+							_, _ = io.WriteString(stdout, `[["Backing Filesystem","extfs"]]`)
+						}
+						return nil
+					}
+					_, _ = fmt.Fprintf(stdout, "linux %s\n", arch)
+					return nil
+				case "load":
+					rawArchive, err := io.ReadAll(stdin)
+					if err != nil || len(rawArchive) == 0 {
+						return errors.New("expected non-empty verified image archive on stdin")
+					}
+					_, _ = io.WriteString(stdout, "Loaded image\n")
+					return nil
+				case "run":
+					*recordedRuns = append(*recordedRuns, slices.Clone(args))
+					reqBytes, _ := io.ReadAll(stdin)
+					var req pluginpb.CodeGeneratorRequest
+					if err := proto.Unmarshal(reqBytes, &req); err != nil {
+						return err
+					}
+					resp := &pluginpb.CodeGeneratorResponse{
+						SupportedFeatures: proto.Uint64(uint64(pluginpb.CodeGeneratorResponse_FEATURE_PROTO3_OPTIONAL | pluginpb.CodeGeneratorResponse_FEATURE_SUPPORTS_EDITIONS)),
+						File: []*pluginpb.CodeGeneratorResponse_File{{
+							Name:    proto.String("from_" + string(engine) + ".txt"),
+							Content: proto.String("generated-by-" + string(engine) + "\n"),
+						}},
+					}
+					outBytes, _ := proto.Marshal(resp)
+					_, _ = stdout.Write(outBytes)
+					return nil
+				case "rm":
+					return nil
+				default:
+					return fmt.Errorf("unexpected command %v", args)
+				}
+			},
+		}
+	}
+
+	assertRequiredContainerFlags := func(t *testing.T, runArgs []string) {
+		t.Helper()
+		for _, want := range []string{
+			"--network=none",
+			"--read-only",
+			"--cap-drop=ALL",
+			"--security-opt=no-new-privileges",
+		} {
+			if !slices.Contains(runArgs, want) {
+				t.Fatalf("container run args missing required security flag %q: %v", want, runArgs)
+			}
+		}
+	}
+
+	// 1. Explicit `--runner docker` (classic store) and `--runner podman`!
+	for _, eng := range []RunnerMode{RunnerDocker, RunnerPodman} {
+		projDir := t.TempDir()
+		writeTestFiles(t, projDir, map[string]string{
+			"pb.yaml": fmt.Sprintf(`module: github.com/acme/cont
+generate:
+  plugins:
+    - ref: %s
+      out: gen
+`, linuxOnlyRef),
+			"acme/v1/a.proto": "edition = \"2023\";\npackage acme.v1;\nmessage A {}\n",
+		})
+		var runs [][]string
+		mockEng := makeMockContainerRunner(eng, runtime.GOARCH, eng == RunnerDocker, &runs)
+		opts := GenerateOptions{
+			WorkingDir:    projDir,
+			CacheDir:      t.TempDir(),
+			OCITransport:  rt,
+			RunnerFlag:    string(eng),
+			RunnerFlagSet: true,
+			UpdateLock:    true,
+		}
+		if eng == RunnerDocker {
+			opts.DockerRunner = mockEng
+		} else {
+			opts.PodmanRunner = mockEng
+		}
+		if _, err := Generate(ctx, opts); err != nil {
+			t.Fatalf("explicit --runner %s failed: %v", eng, err)
+		}
+		if len(runs) != 1 {
+			t.Fatalf("expected 1 %s run, got %d", eng, len(runs))
+		}
+		assertRequiredContainerFlags(t, runs[0])
+		if _, err := os.Stat(filepath.Join(projDir, "gen", "from_"+string(eng)+".txt")); err != nil {
+			t.Fatalf("missing output from %s: %v", eng, err)
+		}
+	}
+
+	// 2. `auto` fallback #1: `darwin/arm64` host where image publishes `linux/*` entries ONLY and `docker` is reachable!
+	darwinDir := t.TempDir()
+	writeTestFiles(t, darwinDir, map[string]string{
+		"pb.yaml": fmt.Sprintf(`module: github.com/acme/darwinfallback
+generate:
+  plugins:
+    - ref: %s
+      out: gen
+`, linuxOnlyRef),
+		"acme/v1/d.proto": "edition = \"2023\";\npackage acme.v1;\nmessage D {}\n",
+	})
+	var darwinDockerRuns [][]string
+	if _, err := Generate(ctx, GenerateOptions{
+		WorkingDir:   darwinDir,
+		CacheDir:     t.TempDir(),
+		OCITransport: rt,
+		HostOS:       "darwin",
+		HostArch:     "arm64",
+		DockerRunner: makeMockContainerRunner(RunnerDocker, "arm64", false, &darwinDockerRuns),
+		UpdateLock:   true,
+	}); err != nil {
+		t.Fatalf("darwin/arm64 auto fallback to docker failed: %v", err)
+	}
+	if len(darwinDockerRuns) != 1 {
+		t.Fatalf("expected 1 docker fallback run on darwin/arm64, got %d", len(darwinDockerRuns))
+	}
+	assertRequiredContainerFlags(t, darwinDockerRuns[0])
+
+	// 3. `auto` fallback #2: `linux` host where user namespaces are disabled (`reached == sandbox.OS`)
+	//    and the image requires a `/` rootfs (`sandbox.ErrUndeliverable` -> falls back to `podman` when `docker` is absent)!
+	linuxOSDir := t.TempDir()
+	writeTestFiles(t, linuxOSDir, map[string]string{
+		"pb.yaml": fmt.Sprintf(`module: github.com/acme/linuxosfallback
+generate:
+  plugins:
+    - ref: %s
+      out: gen
+`, linuxOnlyRef),
+		"acme/v1/l.proto": "edition = \"2023\";\npackage acme.v1;\nmessage L {}\n",
+	})
+	var podmanFallbackRuns [][]string
+	osRowDynamicRefusalSB := &SandboxRunner{
+		Reach: func(context.Context, sandbox.Spec) (sandbox.Isolation, []string, error) {
+			return sandbox.OS, []string{"userns disabled"}, nil
+		},
+		Create: func(spec sandbox.Spec) (sandbox.Sandbox, error) {
+			return &stubSandbox{
+				spec:     spec,
+				tier:     sandbox.OS,
+				startErr: fmt.Errorf("%w: dynamically linked entrypoint requires / rootfs", sandbox.ErrUndeliverable),
+			}, nil
+		},
+	}
+	unreachableDocker := &ContainerRunner{
+		Engine: RunnerDocker,
+		LookPath: func(string) (string, error) {
+			return "", errors.New("docker not installed")
+		},
+	}
+	if _, err := Generate(ctx, GenerateOptions{
+		WorkingDir:    linuxOSDir,
+		CacheDir:      t.TempDir(),
+		OCITransport:  rt,
+		HostOS:        "linux",
+		HostArch:      runtime.GOARCH,
+		SandboxRunner: osRowDynamicRefusalSB,
+		DockerRunner:  unreachableDocker,
+		PodmanRunner:  makeMockContainerRunner(RunnerPodman, runtime.GOARCH, false, &podmanFallbackRuns),
+		UpdateLock:    true,
+	}); err != nil {
+		t.Fatalf("linux OS-row auto fallback to podman failed: %v", err)
+	}
+	if len(podmanFallbackRuns) != 1 {
+		t.Fatalf("expected 1 podman fallback run on Linux OS row, got %d", len(podmanFallbackRuns))
+	}
+	assertRequiredContainerFlags(t, podmanFallbackRuns[0])
+
+	// 3b. Direct single-platform (non-index) `linux/<arch>` OCI manifest on simulated `darwin/<arch>`
+	//     under `auto` MUST ALSO fall back to `docker` (`REQ-codegen-container-and-local`)!
+	singleLinuxRef := "container.pb.invalid/plugins/single-manifest-linux:v1.0.0"
+	singleLinuxImg := syntheticEmptyPluginImage(t, v1.Platform{OS: "linux", Architecture: runtime.GOARCH})
+	singleTag, err := name.NewTag(singleLinuxRef, name.StrictValidation)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := remote.Write(singleTag, singleLinuxImg, remote.WithTransport(rt)); err != nil {
+		t.Fatal(err)
+	}
+	singleMacDir := t.TempDir()
+	writeTestFiles(t, singleMacDir, map[string]string{
+		"pb.yaml": fmt.Sprintf("module: github.com/acme/singlemanifest\ngenerate:\n  plugins:\n    - ref: %s\n      out: gen\n", singleLinuxRef),
+		"acme/v1/m.proto": "edition = \"2023\";\npackage acme.v1;\nmessage M {}\n",
+	})
+	var singleManifestRuns [][]string
+	if _, err := Generate(ctx, GenerateOptions{
+		WorkingDir:   singleMacDir,
+		CacheDir:     t.TempDir(),
+		OCITransport: rt,
+		HostOS:       "darwin",
+		HostArch:     runtime.GOARCH,
+		DockerRunner: makeMockContainerRunner(RunnerDocker, runtime.GOARCH, false, &singleManifestRuns),
+		UpdateLock:   true,
+	}); err != nil {
+		t.Fatalf("single-manifest linux/<arch> auto fallback on darwin failed: %v", err)
+	}
+	if len(singleManifestRuns) != 1 {
+		t.Fatalf("expected 1 docker fallback run for single-manifest linux plugin, got %d", len(singleManifestRuns))
+	}
+	assertRequiredContainerFlags(t, singleManifestRuns[0])
+
+	// 4. `local` plugin:
+	//    - Refused with `fetch.ErrTrustPolicy` when `trust.allow_local` is false!
+	//    - Runs inside real `sandbox` when `trust.allow_local: true`, with network denied, ambient host env scrubbed,
+	//      and NEVER writes `pb.lock`!
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+
+	localDeniedDir := t.TempDir()
+	writeTestFiles(t, localDeniedDir, map[string]string{
+		"pb.yaml": fmt.Sprintf(`module: github.com/acme/localdenied
+generate:
+  plugins:
+    - local: %q
+      out: gen
+`, pluginBin),
+		"acme/v1/x.proto": "edition = \"2023\";\npackage acme.v1;\nmessage X {}\n",
+	})
+	if _, err := Generate(ctx, GenerateOptions{
+		WorkingDir: localDeniedDir,
+		CacheDir:   t.TempDir(),
+		UpdateLock: true,
+	}); !errors.Is(err, fetch.ErrTrustPolicy) {
+		t.Fatalf("expected local plugin without trust.allow_local: true to fail with ErrTrustPolicy, got %v", err)
+	}
+
+	localAllowedDir := t.TempDir()
+	writeTestFiles(t, localAllowedDir, map[string]string{
+		"pb.yaml": fmt.Sprintf(`module: github.com/acme/localallowed
+trust:
+  allow_local: true
+generate:
+  plugins:
+    - local:
+        - %q
+      out: gen
+      opt: probe_dial=%s,out_file=local_summary.json
+`, pluginBin, ln.Addr().String()),
+		"acme/v1/x.proto": "edition = \"2023\";\npackage acme.v1;\nmessage X {}\n",
+	})
+	localRep, err := Generate(ctx, GenerateOptions{
+		WorkingDir: localAllowedDir,
+		CacheDir:   t.TempDir(),
+		Getenv: func(k string) string {
+			if k == "SECRET_HOST_TOKEN" {
+				return "MUST_NOT_LEAK"
+			}
+			return os.Getenv(k)
+		},
+		UpdateLock: true,
+	})
+	if err != nil {
+		t.Fatalf("sandboxed local plugin failed: %v", err)
+	}
+	if len(localRep.Pinned) != 0 {
+		t.Fatalf("local plugin MUST NOT record pins: %+v", localRep.Pinned)
+	}
+	if _, lErr := os.Stat(filepath.Join(localAllowedDir, "pb.lock")); !errors.Is(lErr, os.ErrNotExist) {
+		t.Fatalf("local-only project MUST NOT write pb.lock, stat err=%v", lErr)
+	}
+
+	rawLocalSum, err := os.ReadFile(filepath.Join(localAllowedDir, "gen", "local_summary.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var localDoc struct {
+		EnvKeys     []string `json:"env_keys"`
+		DialBlocked bool     `json:"dial_blocked"`
+	}
+	if err := json.Unmarshal(rawLocalSum, &localDoc); err != nil {
+		t.Fatal(err)
+	}
+	if !localDoc.DialBlocked {
+		t.Fatal("local plugin inside sandbox was able to dial outbound network!")
+	}
+	if slices.Contains(localDoc.EnvKeys, "SECRET_HOST_TOKEN") || slices.Contains(localDoc.EnvKeys, "HOME") {
+		t.Fatalf("local plugin leaked scrubbed host env keys: %v", localDoc.EnvKeys)
+	}
+}

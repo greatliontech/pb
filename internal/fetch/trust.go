@@ -482,17 +482,24 @@ func EvaluateModuleTrustRule(tc *config.TrustConfig, modulePath, canonicalRepoUR
 	return out, nil
 }
 
+// OCIRepositoryOf strips any `@<digest>` and `:tag` (preserving `:port` on the
+// registry authority) to return `<registry>/<repo>` (`REQ-trust-policy-eval`).
+func OCIRepositoryOf(ref string) string {
+	withoutDigest, _, _ := strings.Cut(ref, "@")
+	if slash := strings.IndexByte(withoutDigest, '/'); slash >= 0 {
+		if colon := strings.LastIndexByte(withoutDigest, ':'); colon > slash {
+			return withoutDigest[:colon]
+		}
+	}
+	return withoutDigest
+}
+
 // EvaluatePluginTrustRule resolves the longest-prefix `trust.plugins` rule for `pluginRef` (`REQ-trust-policy-eval`).
 func EvaluatePluginTrustRule(tc *config.TrustConfig, pluginRef string) (EffectiveTrustRule, error) {
 	// Strip `@<digest>` before `:tag` so `ghcr.io/org/plugin` matches `ghcr.io/org/plugin:v1.0.0`,
 	// `ghcr.io/org/plugin@sha256:...`, and `ghcr.io/org/plugin:v1.0.0@sha256:...` cleanly.
 	withoutDigest, _, _ := strings.Cut(pluginRef, "@")
-	repoPart := withoutDigest
-	if slash := strings.IndexByte(withoutDigest, '/'); slash >= 0 {
-		if colon := strings.LastIndexByte(withoutDigest, ':'); colon > slash {
-			repoPart = withoutDigest[:colon]
-		}
-	}
+	repoPart := OCIRepositoryOf(pluginRef)
 
 	posture := config.PostureAllowUnsigned
 	var matched *config.TrustRule
@@ -1011,3 +1018,81 @@ func VerifyLockedPluginPin(tc *config.TrustConfig, pin config.PluginPin) error {
 	}
 	return nil
 }
+
+// VerifyOCIPluginProvenance evaluates discovered OCI signature carriers existentially offline
+// over `digest` (`sha256:<hex>`) against `rule` and `tr` (`REQ-trust-offline-root`,
+// `REQ-trust-oci-evidence`, `REQ-trust-existential`).
+func VerifyOCIPluginProvenance(
+	ctx context.Context,
+	pluginRef string,
+	digest string,
+	carriers []provenance.ImageCarrier,
+	rule EffectiveTrustRule,
+	tr *provenance.TrustedRoot,
+) (config.ProvenanceRecord, error) {
+	if err := validateTrustPosture(rule.Posture); err != nil {
+		return config.ProvenanceRecord{}, err
+	}
+	if err := config.ValidateSHA256Digest(digest); err != nil {
+		return config.ProvenanceRecord{}, fmt.Errorf("%w: plugin %s has invalid digest %q: %v", ErrProvenanceRejected, pluginRef, digest, err)
+	}
+	pol, hasVerifier, err := rule.toProvenancePolicy(tr)
+	if err != nil {
+		return config.ProvenanceRecord{}, err
+	}
+	if !hasVerifier {
+		if rule.Posture == config.PostureRequireProvenance {
+			return config.ProvenanceRecord{}, fmt.Errorf("%w: OCI plugin %s requires provenance, but no trusted identity or PKIX key is configured", ErrTrustPolicy, pluginRef)
+		}
+		return config.ProvenanceRecord{Type: config.ProvNone}, nil
+	}
+	if len(carriers) == 0 {
+		if rule.Posture == config.PostureRequireProvenance {
+			return config.ProvenanceRecord{}, fmt.Errorf("%w: OCI plugin %s (%s) has no provenance carriers (required by trust policy)", ErrProvenanceRejected, pluginRef, digest)
+		}
+		return config.ProvenanceRecord{Type: config.ProvNone}, nil
+	}
+	res, err := provenance.VerifyImageCarriers(ctx, digest, carriers, pol)
+	if err != nil {
+		if rule.Posture == config.PostureRequireProvenance {
+			return config.ProvenanceRecord{}, fmt.Errorf("%w: OCI plugin %s (%s): %w", ErrProvenanceRejected, pluginRef, digest, err)
+		}
+		return config.ProvenanceRecord{Type: config.ProvNone}, nil
+	}
+	if res.Identity != nil {
+		return config.ProvenanceRecord{
+			Type: config.ProvImageSignature,
+			Identity: &config.OIDCIdentity{
+				Issuer: res.Identity.Issuer,
+				SAN:    res.Identity.Subject,
+			},
+		}, nil
+	}
+	if res.Key != nil {
+		return config.ProvenanceRecord{
+			Type: config.ProvImagePinnedKey,
+			Key: &config.KeyRecord{
+				Kind:        string(res.Key.Kind),
+				Fingerprint: res.Key.Fingerprint,
+			},
+		}, nil
+	}
+	return config.ProvenanceRecord{}, fmt.Errorf("%w: provenance returned empty result for %s", ErrProvenanceRejected, pluginRef)
+}
+
+// VerifyPluginPinTransition enforces `REQ-trust-no-downgrade` across an existing `pb.lock`
+// OCI plugin pin and a newly resolved candidate pin when `allowUpdate` is false.
+func VerifyPluginPinTransition(prev, next config.PluginPin, allowUpdate bool) error {
+	if allowUpdate {
+		return nil
+	}
+	if prev.Digest != "" && prev.Digest != next.Digest {
+		return fmt.Errorf("%w: plugin %s resolved to %s, does not match pinned digest %s in pb.lock (run `pb dep update %s` to re-pin explicitly)",
+			ErrNoDowngrade, prev.Ref, next.Digest, prev.Digest, prev.Ref)
+	}
+	if err := config.VerifyNoDowngrade(prev.Provenance, next.Provenance, prev.Ref); err != nil {
+		return fmt.Errorf("%w: %v", ErrNoDowngrade, err)
+	}
+	return nil
+}
+

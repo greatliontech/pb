@@ -1,0 +1,372 @@
+# proto-file: proto/stipulator/v1/records.proto
+# proto-message: stipulator.v1.BindingSet
+
+bindings {
+  requirement_id: "REQ-codegen-inputs"
+  content_hash: "ef846156de1466dc4a62aac3bf5b6905eeac62cf3c7545d2c8bcd63d9b173852"
+  source_hash: "138638fbb16d8917fae0b4f8f9050e68d838f114b5e0abd11b97d1d53df1a486"
+  backend: "go"
+  symbol: "github.com/greatliontech/pb/internal/gen.ResolveInputs"
+  role: BINDING_ROLE_IMPLEMENTS
+  shape_hash: "60c28b00316ea20edda663c28caacde853293cd5213403249349d481349509a1"
+}
+
+bindings {
+  requirement_id: "REQ-codegen-inputs"
+  content_hash: "ef846156de1466dc4a62aac3bf5b6905eeac62cf3c7545d2c8bcd63d9b173852"
+  source_hash: "138638fbb16d8917fae0b4f8f9050e68d838f114b5e0abd11b97d1d53df1a486"
+  backend: "go"
+  symbol: "github.com/greatliontech/pb/internal/gen.Generate"
+  role: BINDING_ROLE_IMPLEMENTS
+  shape_hash: "14b51b5e6006363abbe92506ec9a11a62dc5d4a840a1e1f103722f7c7cccf7b6"
+}
+
+bindings {
+  requirement_id: "REQ-codegen-inputs"
+  content_hash: "ef846156de1466dc4a62aac3bf5b6905eeac62cf3c7545d2c8bcd63d9b173852"
+  source_hash: "138638fbb16d8917fae0b4f8f9050e68d838f114b5e0abd11b97d1d53df1a486"
+  backend: "go"
+  symbol: "github.com/greatliontech/pb/internal/gen.TestUnifiedGenerationInputsAndJobs"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "c81dd55e89293cf1f804f904b79c3c0f7c09b8a4027e647858ef020ad9a2d58f"
+}
+
+bindings {
+  requirement_id: "REQ-codegen-inputs"
+  content_hash: "ef846156de1466dc4a62aac3bf5b6905eeac62cf3c7545d2c8bcd63d9b173852"
+  source_hash: "138638fbb16d8917fae0b4f8f9050e68d838f114b5e0abd11b97d1d53df1a486"
+  backend: "go"
+  symbol: "github.com/greatliontech/pb/internal/gen.TestMixedProtoDescriptorInputsPHPReservedAndWorkspaceGuards"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "c5ff8ef0f3d579f0d25f54c6f62da60106a60d2036dbca858c6bfb1ab8775a4e"
+}
+
+bindings {
+  requirement_id: "REQ-codegen-overrides"
+  content_hash: "edd29093c0020478d38278eb2af6f70678b3a90664c0cce0ddc275328ea2da6c"
+  source_hash: "356185f4a82dea26f4c4d271a791f89a23f8a18e06ff37e4a8a2331ae5ba591c"
+  backend: "go"
+  symbol: "github.com/greatliontech/pb/internal/gen.DeriveFileOption"
+  role: BINDING_ROLE_IMPLEMENTS
+  shape_hash: "2df2dc39d8edc2a2aea244b1dacbe511b2c2b6b5d02b7482c774da8a6595ac82"
+}
+
+bindings {
+  requirement_id: "REQ-codegen-overrides"
+  content_hash: "edd29093c0020478d38278eb2af6f70678b3a90664c0cce0ddc275328ea2da6c"
+  source_hash: "356185f4a82dea26f4c4d271a791f89a23f8a18e06ff37e4a8a2331ae5ba591c"
+  backend: "go"
+  symbol: "github.com/greatliontech/pb/internal/gen.ApplyOverrides"
+  role: BINDING_ROLE_IMPLEMENTS
+  shape_hash: "56082bc43e078626cd1aa930091cec1b3d4cc8080adadba415b122ae16cb492e"
+}
+
+bindings {
+  requirement_id: "REQ-codegen-overrides"
+  content_hash: "edd29093c0020478d38278eb2af6f70678b3a90664c0cce0ddc275328ea2da6c"
+  source_hash: "356185f4a82dea26f4c4d271a791f89a23f8a18e06ff37e4a8a2331ae5ba591c"
+  backend: "go"
+  symbol: "github.com/greatliontech/pb/internal/gen.TestDeclarativeAndDerivedFileOptionOverridesAndRequestWire"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "94a092fd4de4e45217c62e6fba3fcef3b4fd5446f6f27202d5a83bc63227e320"
+}
+
+bindings {
+  requirement_id: "REQ-codegen-overrides"
+  content_hash: "edd29093c0020478d38278eb2af6f70678b3a90664c0cce0ddc275328ea2da6c"
+  source_hash: "356185f4a82dea26f4c4d271a791f89a23f8a18e06ff37e4a8a2331ae5ba591c"
+  backend: "go"
+  symbol: "github.com/greatliontech/pb/internal/gen.TestMixedProtoDescriptorInputsPHPReservedAndWorkspaceGuards"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "c5ff8ef0f3d579f0d25f54c6f62da60106a60d2036dbca858c6bfb1ab8775a4e"
+}
+
+bindings {
+  requirement_id: "REQ-codegen-request"
+  content_hash: "d0cbcf3f1c0f4d9703dd7b011d75723ad1567fb06dcafb60cc7b19afd671973f"
+  source_hash: "a0d44e058f8a47174d41087a2770b12f55bca436fd9e4cf67ddb8d495fd6fc3c"
+  backend: "go"
+  symbol: "github.com/greatliontech/pb/internal/gen.BuildCodeGeneratorRequest"
+  role: BINDING_ROLE_IMPLEMENTS
+  shape_hash: "564b4ec8ab9bd1a33825c314991ea7bd07ddacb0916e63a9f17f5045d83ce0a3"
+}
+
+bindings {
+  requirement_id: "REQ-codegen-request"
+  content_hash: "d0cbcf3f1c0f4d9703dd7b011d75723ad1567fb06dcafb60cc7b19afd671973f"
+  source_hash: "a0d44e058f8a47174d41087a2770b12f55bca436fd9e4cf67ddb8d495fd6fc3c"
+  backend: "go"
+  symbol: "github.com/greatliontech/pb/internal/gen.TestDeclarativeAndDerivedFileOptionOverridesAndRequestWire"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "94a092fd4de4e45217c62e6fba3fcef3b4fd5446f6f27202d5a83bc63227e320"
+}
+
+bindings {
+  requirement_id: "REQ-codegen-oci-verify"
+  content_hash: "7203b7a5ca6ecbdb1aecbaa3a165e119b3b914ddd8d01a7d0259e38415474a01"
+  source_hash: "7097d128f5796126f4b8eb0fc58873cfc5cf19e9d4d33015c0985853a8444a28"
+  backend: "go"
+  symbol: "github.com/greatliontech/pb/internal/gen.Acquirer.ResolvePlugin"
+  role: BINDING_ROLE_IMPLEMENTS
+  shape_hash: "4b5520f2ef7e6c4fc5128fdcbacb68842a87b215b7b742d0b83f614a2133694a"
+}
+
+bindings {
+  requirement_id: "REQ-codegen-oci-verify"
+  content_hash: "7203b7a5ca6ecbdb1aecbaa3a165e119b3b914ddd8d01a7d0259e38415474a01"
+  source_hash: "7097d128f5796126f4b8eb0fc58873cfc5cf19e9d4d33015c0985853a8444a28"
+  backend: "go"
+  symbol: "github.com/greatliontech/pb/internal/gen.Acquirer.MaterializeOCIPlugin"
+  role: BINDING_ROLE_IMPLEMENTS
+  shape_hash: "ff870371b28f0e7e562ca33423da764725bb19f73b92d54b3949ae1e8492aec5"
+}
+
+bindings {
+  requirement_id: "REQ-codegen-oci-verify"
+  content_hash: "7203b7a5ca6ecbdb1aecbaa3a165e119b3b914ddd8d01a7d0259e38415474a01"
+  source_hash: "7097d128f5796126f4b8eb0fc58873cfc5cf19e9d4d33015c0985853a8444a28"
+  backend: "go"
+  symbol: "github.com/greatliontech/pb/internal/gen.LoadPluginOverride"
+  role: BINDING_ROLE_IMPLEMENTS
+  shape_hash: "ab5449d443c960bfa4526b715784ed90f2c97633ae3df586b66b13edf75730fc"
+}
+
+bindings {
+  requirement_id: "REQ-codegen-oci-verify"
+  content_hash: "7203b7a5ca6ecbdb1aecbaa3a165e119b3b914ddd8d01a7d0259e38415474a01"
+  source_hash: "7097d128f5796126f4b8eb0fc58873cfc5cf19e9d4d33015c0985853a8444a28"
+  backend: "go"
+  symbol: "github.com/greatliontech/pb/internal/gen.TestPropertyOCIPluginVerificationAndExportIntegrity"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "f27cf467c0da2c0ffd4daf83e45e9fad206862ca0790322d0fbb9763171240ca"
+}
+
+bindings {
+  requirement_id: "REQ-codegen-oci-verify"
+  content_hash: "7203b7a5ca6ecbdb1aecbaa3a165e119b3b914ddd8d01a7d0259e38415474a01"
+  source_hash: "7097d128f5796126f4b8eb0fc58873cfc5cf19e9d4d33015c0985853a8444a28"
+  backend: "go"
+  symbol: "github.com/greatliontech/pb/internal/gen.TestOCIPluginHoldExportVerifiedLockAndOverride"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "bf9e731b8d8b161a30cd50feea3488dbe3cd6caa47686974483a6e422b13893e"
+}
+
+bindings {
+  requirement_id: "REQ-codegen-sandbox-runner"
+  content_hash: "ceb009391397d2d2ef05f1a696d86b532206a8b45a98b0f40b731a74ecbf4cca"
+  source_hash: "eb16366184e8114e7178aba9b72a212a1f79865d705eea73911c93af489886a3"
+  backend: "go"
+  symbol: "github.com/greatliontech/pb/internal/gen.ResolveRunnerMode"
+  role: BINDING_ROLE_IMPLEMENTS
+  shape_hash: "6b3b22d2aff7ea95e21b6961d0e8db21bbf379e8640bf28ad0808cc6fbbdb0ff"
+}
+
+bindings {
+  requirement_id: "REQ-codegen-sandbox-runner"
+  content_hash: "ceb009391397d2d2ef05f1a696d86b532206a8b45a98b0f40b731a74ecbf4cca"
+  source_hash: "eb16366184e8114e7178aba9b72a212a1f79865d705eea73911c93af489886a3"
+  backend: "go"
+  symbol: "github.com/greatliontech/pb/internal/gen.ParseMinTier"
+  role: BINDING_ROLE_IMPLEMENTS
+  shape_hash: "2ee0b1214d05e50670c33c7f89f183de2ff39cda5e1ca1ecf0e4186f315e85f1"
+}
+
+bindings {
+  requirement_id: "REQ-codegen-sandbox-runner"
+  content_hash: "ceb009391397d2d2ef05f1a696d86b532206a8b45a98b0f40b731a74ecbf4cca"
+  source_hash: "eb16366184e8114e7178aba9b72a212a1f79865d705eea73911c93af489886a3"
+  backend: "go"
+  symbol: "github.com/greatliontech/pb/internal/gen.SandboxRunner.RunOCI"
+  role: BINDING_ROLE_IMPLEMENTS
+  shape_hash: "415f7e49cc1fee85b19cd56393cf35fbcaaf6dd0cc5a4a250e128afab69fdd41"
+}
+
+bindings {
+  requirement_id: "REQ-codegen-sandbox-runner"
+  content_hash: "ceb009391397d2d2ef05f1a696d86b532206a8b45a98b0f40b731a74ecbf4cca"
+  source_hash: "eb16366184e8114e7178aba9b72a212a1f79865d705eea73911c93af489886a3"
+  backend: "go"
+  symbol: "github.com/greatliontech/pb/internal/gen.TestSandboxRunnerIsolationEnvNetworkAndResourceBounds"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "4cf900a313bdb49ada946ec276ded26f6494603a80f736be5036cd5a5da0ad31"
+}
+
+bindings {
+  requirement_id: "REQ-codegen-container-and-local"
+  content_hash: "c0c09fdf8dc08dc553c2e7b45c6953c6a37acba258f2dacc108ee0425507869c"
+  source_hash: "7cea4a7c13d1b64f8d51858ee43dd04914cfac698fe40e2b23208cf204499b65"
+  backend: "go"
+  symbol: "github.com/greatliontech/pb/internal/gen.ContainerRunner.Probe"
+  role: BINDING_ROLE_IMPLEMENTS
+  shape_hash: "175006759cd4f6791be07beab2a4b4520513f81cb821f7db7b1379dc99bc78bb"
+}
+
+bindings {
+  requirement_id: "REQ-codegen-container-and-local"
+  content_hash: "c0c09fdf8dc08dc553c2e7b45c6953c6a37acba258f2dacc108ee0425507869c"
+  source_hash: "7cea4a7c13d1b64f8d51858ee43dd04914cfac698fe40e2b23208cf204499b65"
+  backend: "go"
+  symbol: "github.com/greatliontech/pb/internal/gen.ContainerRunner.RunOCI"
+  role: BINDING_ROLE_IMPLEMENTS
+  shape_hash: "b47277e3f03604244b9ae578dc5f1ee894949b80df42771f65013214425203dd"
+}
+
+bindings {
+  requirement_id: "REQ-codegen-container-and-local"
+  content_hash: "c0c09fdf8dc08dc553c2e7b45c6953c6a37acba258f2dacc108ee0425507869c"
+  source_hash: "7cea4a7c13d1b64f8d51858ee43dd04914cfac698fe40e2b23208cf204499b65"
+  backend: "go"
+  symbol: "github.com/greatliontech/pb/internal/gen.SandboxRunner.RunLocal"
+  role: BINDING_ROLE_IMPLEMENTS
+  shape_hash: "8d2bca9efd2e3dd5673039914b11223ea4d2106a7330efef69b3b1b7d0de8ce3"
+}
+
+bindings {
+  requirement_id: "REQ-codegen-container-and-local"
+  content_hash: "c0c09fdf8dc08dc553c2e7b45c6953c6a37acba258f2dacc108ee0425507869c"
+  source_hash: "7cea4a7c13d1b64f8d51858ee43dd04914cfac698fe40e2b23208cf204499b65"
+  backend: "go"
+  symbol: "github.com/greatliontech/pb/internal/gen.TestContainerRunnerFallbackAndSandboxedLocalPlugins"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "9258b62647c0152c84f27a6ddb60274a18aea75980f745629f6ae3176eb73eea"
+}
+
+bindings {
+  requirement_id: "REQ-codegen-atomic-output"
+  content_hash: "a929e73b34c74f5d3c19d5d1c0337cfc0a5e2fb3373e750d32156c6e101576e6"
+  source_hash: "a6d0baed98364ad49494e569fc4cf25afaf8202f8664f1fb3db529c3d41eea22"
+  backend: "go"
+  symbol: "github.com/greatliontech/pb/internal/gen.DecodeAndValidateResponse"
+  role: BINDING_ROLE_IMPLEMENTS
+  shape_hash: "1eef4675dddd410710aa2ec6f24d2ee23a4f38c857d72cc53f045b1fc00d3077"
+}
+
+bindings {
+  requirement_id: "REQ-codegen-atomic-output"
+  content_hash: "a929e73b34c74f5d3c19d5d1c0337cfc0a5e2fb3373e750d32156c6e101576e6"
+  source_hash: "a6d0baed98364ad49494e569fc4cf25afaf8202f8664f1fb3db529c3d41eea22"
+  backend: "go"
+  symbol: "github.com/greatliontech/pb/internal/gen.ApplyInsertionPoint"
+  role: BINDING_ROLE_IMPLEMENTS
+  shape_hash: "0753d794eb878132b91ce1ab43485c15382a66ef7dda7bca6bb1fa69206cb8ba"
+}
+
+bindings {
+  requirement_id: "REQ-codegen-atomic-output"
+  content_hash: "a929e73b34c74f5d3c19d5d1c0337cfc0a5e2fb3373e750d32156c6e101576e6"
+  source_hash: "a6d0baed98364ad49494e569fc4cf25afaf8202f8664f1fb3db529c3d41eea22"
+  backend: "go"
+  symbol: "github.com/greatliontech/pb/internal/gen.NewOutputStaging"
+  role: BINDING_ROLE_IMPLEMENTS
+  shape_hash: "0f581f425738a5a7a9e8f2b62def1ee56c79b8dea9c5d7719331df2f491b3a64"
+}
+
+bindings {
+  requirement_id: "REQ-codegen-atomic-output"
+  content_hash: "a929e73b34c74f5d3c19d5d1c0337cfc0a5e2fb3373e750d32156c6e101576e6"
+  source_hash: "a6d0baed98364ad49494e569fc4cf25afaf8202f8664f1fb3db529c3d41eea22"
+  backend: "go"
+  symbol: "github.com/greatliontech/pb/internal/gen.OutputStaging.RecordPluginResponse"
+  role: BINDING_ROLE_IMPLEMENTS
+  shape_hash: "1c4381fbaa9469e62afe202beed8bf8f70b8d05d323a0af657917e3fbe256dc8"
+}
+
+bindings {
+  requirement_id: "REQ-codegen-atomic-output"
+  content_hash: "a929e73b34c74f5d3c19d5d1c0337cfc0a5e2fb3373e750d32156c6e101576e6"
+  source_hash: "a6d0baed98364ad49494e569fc4cf25afaf8202f8664f1fb3db529c3d41eea22"
+  backend: "go"
+  symbol: "github.com/greatliontech/pb/internal/gen.OutputStaging.Commit"
+  role: BINDING_ROLE_IMPLEMENTS
+  shape_hash: "5856ad983d3ecd6fce02d4b731b1df937c25628b23c30c55a47ff17ccb7ec7f4"
+}
+
+bindings {
+  requirement_id: "REQ-codegen-atomic-output"
+  content_hash: "a929e73b34c74f5d3c19d5d1c0337cfc0a5e2fb3373e750d32156c6e101576e6"
+  source_hash: "a6d0baed98364ad49494e569fc4cf25afaf8202f8664f1fb3db529c3d41eea22"
+  backend: "go"
+  symbol: "github.com/greatliontech/pb/internal/gen.ValidateCrossUnitStaging"
+  role: BINDING_ROLE_IMPLEMENTS
+  shape_hash: "a9f6a9407800b0a8476bacdb1597dc73061dea8b677b8d5fadab80af8e554f90"
+}
+
+bindings {
+  requirement_id: "REQ-codegen-atomic-output"
+  content_hash: "a929e73b34c74f5d3c19d5d1c0337cfc0a5e2fb3373e750d32156c6e101576e6"
+  source_hash: "a6d0baed98364ad49494e569fc4cf25afaf8202f8664f1fb3db529c3d41eea22"
+  backend: "go"
+  symbol: "github.com/greatliontech/pb/internal/gen.ValidateCrossUnitOutputs"
+  role: BINDING_ROLE_IMPLEMENTS
+  shape_hash: "40b2bb100b17b46e2ccddefef95d99b6552069e1a32bf2471b534625040b082d"
+}
+
+bindings {
+  requirement_id: "REQ-codegen-atomic-output"
+  content_hash: "a929e73b34c74f5d3c19d5d1c0337cfc0a5e2fb3373e750d32156c6e101576e6"
+  source_hash: "a6d0baed98364ad49494e569fc4cf25afaf8202f8664f1fb3db529c3d41eea22"
+  backend: "go"
+  symbol: "github.com/greatliontech/pb/internal/gen.CommitAllStagings"
+  role: BINDING_ROLE_IMPLEMENTS
+  shape_hash: "4b681c381ad9a9a1de2c1deea3a7b3bf97d9102050358e25df68a0ad044d1006"
+}
+
+bindings {
+  requirement_id: "REQ-codegen-atomic-output"
+  content_hash: "a929e73b34c74f5d3c19d5d1c0337cfc0a5e2fb3373e750d32156c6e101576e6"
+  source_hash: "a6d0baed98364ad49494e569fc4cf25afaf8202f8664f1fb3db529c3d41eea22"
+  backend: "go"
+  symbol: "github.com/greatliontech/pb/internal/gen.TestPropertyAtomicOutputInsertionPointsCleanAndRootConfinement"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "4a19527cafff022789f3c78176d2486ef4734a2263dbee587f3c9b0a2b2e8a4d"
+}
+
+bindings {
+  requirement_id: "REQ-codegen-atomic-output"
+  content_hash: "a929e73b34c74f5d3c19d5d1c0337cfc0a5e2fb3373e750d32156c6e101576e6"
+  source_hash: "a6d0baed98364ad49494e569fc4cf25afaf8202f8664f1fb3db529c3d41eea22"
+  backend: "go"
+  symbol: "github.com/greatliontech/pb/internal/gen.TestOutputStagingCleanAndSymlinkGuards"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "d63c5a18c36d63e935c555a414bfd48f132d9c242ab37ea58b9ffd89aa097fe3"
+}
+
+bindings {
+  requirement_id: "REQ-codegen-atomic-output"
+  content_hash: "a929e73b34c74f5d3c19d5d1c0337cfc0a5e2fb3373e750d32156c6e101576e6"
+  source_hash: "a6d0baed98364ad49494e569fc4cf25afaf8202f8664f1fb3db529c3d41eea22"
+  backend: "go"
+  symbol: "github.com/greatliontech/pb/internal/gen.TestMixedProtoDescriptorInputsPHPReservedAndWorkspaceGuards"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "c5ff8ef0f3d579f0d25f54c6f62da60106a60d2036dbca858c6bfb1ab8775a4e"
+}
+
+bindings {
+  requirement_id: "REQ-codegen-plugin-publish"
+  content_hash: "7979689551a5b42ba11b599d004dec2513660df865f42f7b6712a1b38994b9bd"
+  source_hash: "f08590d03decbb3b71cb255343f28e6ad070ccee3e9a1c3d4e10dd35fef01429"
+  backend: "go"
+  symbol: "github.com/greatliontech/pb/internal/gen.BuildPlugin"
+  role: BINDING_ROLE_IMPLEMENTS
+  shape_hash: "4b69f0dd0f4b3125e97a0b66bab432abf088f3c1f7ea13d9210bd922e564d8fd"
+}
+
+bindings {
+  requirement_id: "REQ-codegen-plugin-publish"
+  content_hash: "7979689551a5b42ba11b599d004dec2513660df865f42f7b6712a1b38994b9bd"
+  source_hash: "f08590d03decbb3b71cb255343f28e6ad070ccee3e9a1c3d4e10dd35fef01429"
+  backend: "go"
+  symbol: "github.com/greatliontech/pb/internal/gen.PushPlugin"
+  role: BINDING_ROLE_IMPLEMENTS
+  shape_hash: "bec16a3f5cd50fe5aa55d3f5fed5ca12ba2d1f539cc6d3142ed86816139db774"
+}
+
+bindings {
+  requirement_id: "REQ-codegen-plugin-publish"
+  content_hash: "7979689551a5b42ba11b599d004dec2513660df865f42f7b6712a1b38994b9bd"
+  source_hash: "f08590d03decbb3b71cb255343f28e6ad070ccee3e9a1c3d4e10dd35fef01429"
+  backend: "go"
+  symbol: "github.com/greatliontech/pb/internal/gen.TestDaemonlessPluginBuildAndPushReproducibility"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "ca7ed9b8993ce6c669db62f84d624668a6f61d4e5e205e70e07d7c2872b6f028"
+}

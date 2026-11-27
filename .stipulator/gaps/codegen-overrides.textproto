@@ -1,8 +1,0 @@
-# proto-file: proto/stipulator/v1/records.proto
-# proto-message: stipulator.v1.Gap
-
-requirement_id: "REQ-codegen-overrides"
-reason: "Design obligation scheduled for Chunk 5 (internal/gen) in docs/plans/rederivation.md"
-content_hash: "edd29093c0020478d38278eb2af6f70678b3a90664c0cce0ddc275328ea2da6c"
-source_hash: "356185f4a82dea26f4c4d271a791f89a23f8a18e06ff37e4a8a2331ae5ba591c"
-lands { covered: "REQ-codegen-overrides" }

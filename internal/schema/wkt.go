@@ -176,6 +176,14 @@ func (r *embeddedFirstResolver) FindFileByPath(p string) (protocompile.SearchRes
 	return r.fallback.FindFileByPath(p)
 }
 
+// CompileEmbeddedWellKnownFiles compiles and returns a fresh map of all 14
+// standard embedded `google/protobuf/*.proto` `FileDescriptor`s with full
+// `SourceCodeInfo` and `RETENTION_SOURCE` options (`REQ-schema-wkt-authority`,
+// `REQ-schema-registry-isolation`).
+func CompileEmbeddedWellKnownFiles() (map[string]protoreflect.FileDescriptor, error) {
+	return compileEmbeddedWKTs(standardWellKnownPathList)
+}
+
 // compileEmbeddedWKTs compiles the requested embedded WKT closure in isolation without
 // consulting `protoregistry.GlobalFiles` or `protoregistry.GlobalTypes` (`REQ-schema-registry-isolation`).
 func compileEmbeddedWKTs(paths []string) (map[string]protoreflect.FileDescriptor, error) {

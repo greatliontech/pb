@@ -106,6 +106,16 @@ bindings {
   content_hash: "066c8436dac8fda1aa1f97cc595ba8d4ccabc2aef96304fd575d06ec15fc14b2"
   source_hash: "ddc95977df78190401664e13ee79210e7ae5a89c5b22a43ce103c4df11af6173"
   backend: "go"
+  symbol: "github.com/greatliontech/pb/internal/fetch.OCIRepositoryOf"
+  role: BINDING_ROLE_IMPLEMENTS
+  shape_hash: "13c2f555b679ea6819db56afc4b2826d4245e4f353e19fd056e9cfd7dad59c28"
+}
+
+bindings {
+  requirement_id: "REQ-trust-policy-eval"
+  content_hash: "066c8436dac8fda1aa1f97cc595ba8d4ccabc2aef96304fd575d06ec15fc14b2"
+  source_hash: "ddc95977df78190401664e13ee79210e7ae5a89c5b22a43ce103c4df11af6173"
+  backend: "go"
   symbol: "github.com/greatliontech/pb/internal/fetch.EvaluatePluginTrustRule"
   role: BINDING_ROLE_IMPLEMENTS
   shape_hash: "83ad8edf62081fcde9b9293737613bae6066a8ae214648767b4457412232b8a5"
@@ -159,4 +169,54 @@ bindings {
   symbol: "github.com/greatliontech/pb/internal/fetch.TestTrustPolicyEvaluationAndNoDowngradeInvariant"
   role: BINDING_ROLE_TESTS
   shape_hash: "a74107ad618b70f74b947c6326beee6f346d3aa6c8e9e8239d953d728c417b8b"
+}
+
+bindings {
+  requirement_id: "REQ-trust-oci-evidence"
+  content_hash: "b94027463065af685a6da74868dd5f80cbad823c6e6d1e3b482781a73f836908"
+  source_hash: "4dc6c54f1a5de3fa37bb922837f75b4d140508a41e9e0ca65c24bd2c44e07189"
+  backend: "go"
+  symbol: "github.com/greatliontech/pb/internal/fetch.VerifyOCIPluginProvenance"
+  role: BINDING_ROLE_IMPLEMENTS
+  shape_hash: "a822d1cac3780ef651e9481f2e278f1751c26905995785613df2522bb6ff4e09"
+}
+
+bindings {
+  requirement_id: "REQ-trust-oci-evidence"
+  content_hash: "b94027463065af685a6da74868dd5f80cbad823c6e6d1e3b482781a73f836908"
+  source_hash: "4dc6c54f1a5de3fa37bb922837f75b4d140508a41e9e0ca65c24bd2c44e07189"
+  backend: "go"
+  symbol: "github.com/greatliontech/pb/internal/gen.EvidenceStore.Save"
+  role: BINDING_ROLE_IMPLEMENTS
+  shape_hash: "b969158241cdb123e38fcf4916f478ed88842943860b782883214d5c0fffaadb"
+}
+
+bindings {
+  requirement_id: "REQ-trust-oci-evidence"
+  content_hash: "b94027463065af685a6da74868dd5f80cbad823c6e6d1e3b482781a73f836908"
+  source_hash: "4dc6c54f1a5de3fa37bb922837f75b4d140508a41e9e0ca65c24bd2c44e07189"
+  backend: "go"
+  symbol: "github.com/greatliontech/pb/internal/gen.EvidenceStore.Load"
+  role: BINDING_ROLE_IMPLEMENTS
+  shape_hash: "bc1f0422668c5a1b047ab132151524f5ea3206d473aefe9365b6d3239add6654"
+}
+
+bindings {
+  requirement_id: "REQ-trust-oci-evidence"
+  content_hash: "b94027463065af685a6da74868dd5f80cbad823c6e6d1e3b482781a73f836908"
+  source_hash: "4dc6c54f1a5de3fa37bb922837f75b4d140508a41e9e0ca65c24bd2c44e07189"
+  backend: "go"
+  symbol: "github.com/greatliontech/pb/internal/gen.Acquirer.ResolvePlugin"
+  role: BINDING_ROLE_IMPLEMENTS
+  shape_hash: "4b5520f2ef7e6c4fc5128fdcbacb68842a87b215b7b742d0b83f614a2133694a"
+}
+
+bindings {
+  requirement_id: "REQ-trust-oci-evidence"
+  content_hash: "b94027463065af685a6da74868dd5f80cbad823c6e6d1e3b482781a73f836908"
+  source_hash: "4dc6c54f1a5de3fa37bb922837f75b4d140508a41e9e0ca65c24bd2c44e07189"
+  backend: "go"
+  symbol: "github.com/greatliontech/pb/internal/gen.TestOCIPluginProvenanceCarriersAndOfflineEvidenceStore"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "1cfa5dadaa489e5a847f5734c0f75b906ea8bfc04ec92e3d4bd04ede4b2d210a"
 }

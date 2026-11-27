@@ -1,0 +1,1974 @@
+package gen
+
+import (
+	"archive/tar"
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"log"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/google/go-containerregistry/pkg/name"
+	"github.com/google/go-containerregistry/pkg/registry"
+	v1 "github.com/google/go-containerregistry/pkg/v1"
+	"github.com/google/go-containerregistry/pkg/v1/empty"
+	"github.com/google/go-containerregistry/pkg/v1/layout"
+	"github.com/google/go-containerregistry/pkg/v1/mutate"
+	"github.com/google/go-containerregistry/pkg/v1/remote"
+	"github.com/google/go-containerregistry/pkg/v1/static"
+	"github.com/google/go-containerregistry/pkg/v1/types"
+	"github.com/greatliontech/ocifs"
+	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/descriptorpb"
+	"google.golang.org/protobuf/types/pluginpb"
+	"pgregory.net/rapid"
+
+	"github.com/greatliontech/pb/internal/config"
+	"github.com/greatliontech/pb/internal/schema"
+)
+
+// pluginHelperSource is a self-contained static (`CGO_ENABLED=0`) Protobuf code
+// generator plugin used in real `sandbox` and `ocifs` end-to-end tests.
+// Behavior is controlled deterministically via `CodeGeneratorRequest.parameter`.
+const pluginHelperSource = `package main
+
+import (
+	"encoding/json"
+	"fmt"
+	"io"
+	"net"
+	"os"
+	"strconv"
+	"strings"
+	"time"
+
+	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/descriptorpb"
+	"google.golang.org/protobuf/types/pluginpb"
+)
+
+type summaryDoc struct {
+	Parameter        string            ` + "`json:\"parameter\"`" + `
+	FileToGenerate   []string          ` + "`json:\"file_to_generate\"`" + `
+	ProtoFiles       []string          ` + "`json:\"proto_files\"`" + `
+	SourceDescs      []string          ` + "`json:\"source_descs\"`" + `
+	GoPackages       map[string]string ` + "`json:\"go_packages\"`" + `
+	JavaPackages     map[string]string ` + "`json:\"java_packages\"`" + `
+	EnvKeys          []string          ` + "`json:\"env_keys\"`" + `
+	Hostname         string            ` + "`json:\"hostname\"`" + `
+	DialBlocked      bool              ` + "`json:\"dial_blocked\"`" + `
+	ProbePathMissing bool              ` + "`json:\"probe_path_missing\"`" + `
+}
+
+func main() {
+	raw, err := io.ReadAll(os.Stdin)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "read stdin: %v\n", err)
+		os.Exit(2)
+	}
+	var req pluginpb.CodeGeneratorRequest
+	if err := proto.Unmarshal(raw, &req); err != nil {
+		fmt.Fprintf(os.Stderr, "unmarshal request: %v\n", err)
+		os.Exit(2)
+	}
+
+	params := make(map[string]string)
+	if req.Parameter != nil && *req.Parameter != "" {
+		for _, kv := range strings.Split(*req.Parameter, ",") {
+			k, v, ok := strings.Cut(kv, "=")
+			if ok {
+				params[k] = v
+			} else {
+				params[kv] = "true"
+			}
+		}
+	}
+
+	if sleepMS := params["sleep_ms"]; sleepMS != "" {
+		if ms, err := strconv.Atoi(sleepMS); err == nil && ms > 0 {
+			time.Sleep(time.Duration(ms) * time.Millisecond)
+		}
+	}
+	if exitStr := params["exit"]; exitStr != "" {
+		code, _ := strconv.Atoi(exitStr)
+		fmt.Fprintf(os.Stderr, "requested exit %d\n", code)
+		os.Exit(code)
+	}
+
+	features := uint64(pluginpb.CodeGeneratorResponse_FEATURE_PROTO3_OPTIONAL | pluginpb.CodeGeneratorResponse_FEATURE_SUPPORTS_EDITIONS)
+	if params["no_editions"] == "true" {
+		features = uint64(pluginpb.CodeGeneratorResponse_FEATURE_PROTO3_OPTIONAL)
+	}
+	if params["no_optional"] == "true" {
+		features = 0
+	}
+	if params["bad_features"] == "true" {
+		features = 0x80
+	}
+
+	minEd := int32(descriptorpb.Edition_EDITION_PROTO2)
+	maxEd := int32(descriptorpb.Edition_EDITION_MAX)
+	resp := &pluginpb.CodeGeneratorResponse{
+		SupportedFeatures: proto.Uint64(features),
+		MinimumEdition:    proto.Int32(minEd),
+		MaximumEdition:    proto.Int32(maxEd),
+	}
+
+	if errMsg, hasErr := params["plugin_error"]; hasErr {
+		resp.Error = proto.String(errMsg)
+		writeResp(resp)
+		return
+	}
+
+	if insTarget := params["insert_file"]; insTarget != "" {
+		marker := params["insert_point"]
+		text := strings.ReplaceAll(params["insert_text"], "\\n", "\n")
+		resp.File = append(resp.File, &pluginpb.CodeGeneratorResponse_File{
+			Name:           proto.String(insTarget),
+			InsertionPoint: proto.String(marker),
+			Content:        proto.String(text),
+		})
+		writeResp(resp)
+		return
+	}
+
+	if badFile := params["emit_raw_name"]; badFile != "" {
+		resp.File = append(resp.File, &pluginpb.CodeGeneratorResponse_File{
+			Name:    proto.String(badFile),
+			Content: proto.String("x"),
+		})
+		writeResp(resp)
+		return
+	}
+
+	// Probe sandbox isolation facts when requested.
+	dialBlocked := false
+	if dialAddr := params["probe_dial"]; dialAddr != "" {
+		c, dErr := net.DialTimeout("tcp", dialAddr, 150*time.Millisecond)
+		if dErr != nil {
+			dialBlocked = true
+		} else {
+			_ = c.Close()
+		}
+	}
+	probeMissing := false
+	if probePath := params["probe_path"]; probePath != "" {
+		if _, sErr := os.Stat(probePath); sErr != nil {
+			probeMissing = true
+		}
+	}
+
+	var envKeys []string
+	for _, kv := range os.Environ() {
+		k, _, _ := strings.Cut(kv, "=")
+		envKeys = append(envKeys, k)
+	}
+	hn, _ := os.Hostname()
+
+	doc := summaryDoc{
+		Parameter:        req.GetParameter(),
+		FileToGenerate:   req.GetFileToGenerate(),
+		GoPackages:       make(map[string]string),
+		JavaPackages:     make(map[string]string),
+		EnvKeys:          envKeys,
+		Hostname:         hn,
+		DialBlocked:      dialBlocked,
+		ProbePathMissing: probeMissing,
+	}
+	for _, fp := range req.GetProtoFile() {
+		doc.ProtoFiles = append(doc.ProtoFiles, fp.GetName())
+		if gp := fp.GetOptions().GetGoPackage(); gp != "" {
+			doc.GoPackages[fp.GetName()] = gp
+		}
+		if jp := fp.GetOptions().GetJavaPackage(); jp != "" {
+			doc.JavaPackages[fp.GetName()] = jp
+		}
+	}
+	for _, sd := range req.GetSourceFileDescriptors() {
+		doc.SourceDescs = append(doc.SourceDescs, sd.GetName())
+	}
+
+	outName := params["out_file"]
+	if outName == "" {
+		outName = "summary.json"
+	}
+	bodyBytes, _ := json.MarshalIndent(doc, "", "  ")
+	content := string(bodyBytes) + "\n"
+	if marker := params["with_marker"]; marker != "" {
+		indent := strings.Repeat(" ", 2)
+		content = "// header\n" + indent + "// @@protoc_insertion_point(" + marker + ")\n" + content
+	}
+
+	if params["chunked"] == "true" && len(content) > 4 {
+		mid := len(content) / 2
+		resp.File = append(resp.File,
+			&pluginpb.CodeGeneratorResponse_File{
+				Name:    proto.String(outName),
+				Content: proto.String(content[:mid]),
+			},
+			&pluginpb.CodeGeneratorResponse_File{
+				Content: proto.String(content[mid:]),
+			},
+		)
+	} else {
+		resp.File = append(resp.File, &pluginpb.CodeGeneratorResponse_File{
+			Name:    proto.String(outName),
+			Content: proto.String(content),
+		})
+	}
+	writeResp(resp)
+}
+
+func writeResp(resp *pluginpb.CodeGeneratorResponse) {
+	out, err := proto.Marshal(resp)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "marshal response: %v\n", err)
+		os.Exit(2)
+	}
+	_, _ = os.Stdout.Write(out)
+}
+`
+
+var (
+	helperOnce sync.Once
+	helperDir  string
+	helperExe  string
+	helperErr  error
+)
+
+func buildStaticTestPluginBinary(t testing.TB) string {
+	t.Helper()
+	helperOnce.Do(func() {
+		var dir string
+		dir, helperErr = os.MkdirTemp("", "pb-gen-testplugin-*")
+		if helperErr != nil {
+			return
+		}
+		helperDir = dir
+		srcPath := filepath.Join(dir, "main.go")
+		if helperErr = os.WriteFile(srcPath, []byte(pluginHelperSource), 0o644); helperErr != nil {
+			return
+		}
+		binName := "protoc-gen-pbtest"
+		if runtime.GOOS == "windows" {
+			binName += ".exe"
+		}
+		outBin := filepath.Join(dir, binName)
+
+		repoRoot, wErr := os.Getwd()
+		if wErr != nil {
+			helperErr = wErr
+			return
+		}
+		// Resolve repo root containing go.mod.
+		for {
+			if _, sErr := os.Stat(filepath.Join(repoRoot, "go.mod")); sErr == nil {
+				break
+			}
+			parent := filepath.Dir(repoRoot)
+			if parent == repoRoot {
+				break
+			}
+			repoRoot = parent
+		}
+
+		cmd := exec.Command("go", "build", "-trimpath", "-o", outBin, srcPath)
+		cmd.Dir = repoRoot
+		cmd.Env = append(os.Environ(), "CGO_ENABLED=0")
+		if out, bErr := cmd.CombinedOutput(); bErr != nil {
+			helperErr = fmt.Errorf("building static test plugin: %w: %s", bErr, out)
+			return
+		}
+		helperExe = outBin
+	})
+	if helperErr != nil {
+		t.Fatal(helperErr)
+	}
+	return helperExe
+}
+
+func TestMain(m *testing.M) {
+	code := m.Run()
+	if helperDir != "" {
+		_ = os.RemoveAll(helperDir)
+	}
+	os.Exit(code)
+}
+
+func writeTestFiles(t testing.TB, root string, files map[string]string) {
+	t.Helper()
+	for rel, content := range files {
+		full := filepath.Join(root, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// --- `REQ-codegen-inputs`: Unified Generation Inputs, Jobs & Consumer Manifests ---
+
+func TestUnifiedGenerationInputsAndJobs(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	pluginBin := buildStaticTestPluginBinary(t)
+
+	// 1. `.proto`-less consumer manifest without `module` and without `inputs` MUST fail closed.
+	badDir := t.TempDir()
+	writeTestFiles(t, badDir, map[string]string{
+		"pb.yaml": "module: github.com/acme/temp\n",
+	})
+	badWorld, err := schema.LoadWorld(ctx, schema.WorldOptions{WorkingDir: badDir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = ResolveInputs(ctx, InputOptions{
+		World:    badWorld,
+		BaseDir:  badDir,
+		Manifest: &config.Manifest{}, // module omitted, inputs empty
+	})
+	if !errors.Is(err, ErrConfig) {
+		t.Fatalf("expected ErrConfig when module is omitted and inputs is empty, got %v", err)
+	}
+
+	// 2. Multi-member `pb.work` workspace combining:
+	//    - Schema-owning module `apis` (`module: github.com/acme/apis`, `root: proto`)
+	//    - Local replaced dependency `github.com/acme/common` (`replace` -> `./common`)
+	//    - `.proto`-less SDK consumer manifest `sdk` (`module` omitted!) compiling across:
+	//      * workspace `module: github.com/acme/apis` (with `files` glob)
+	//      * dependency `module: github.com/acme/common`
+	//      * local `.proto` directory `path: vendor_proto`
+	//      * precompiled `.binpb` `descriptor_set: prebuilt/legacy.binpb`
+	//      and executing both the default `generate` recipe AND `--job custom_sdk`!
+	wsDir := t.TempDir()
+	// First build a real `.binpb` descriptor_set for `legacy/v1/old.proto`.
+	legacyTmp := t.TempDir()
+	writeTestFiles(t, legacyTmp, map[string]string{
+		"legacy/v1/old.proto": `edition = "2023";
+package legacy.v1;
+message LegacyItem {
+  string id = 1;
+}
+`,
+	})
+	legacyWorld, err := schema.LoadWorld(ctx, schema.WorldOptions{
+		WorkingDir:  legacyTmp,
+		IncludeDirs: []string{legacyTmp},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacyRes, err := legacyWorld.Compile(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacyBinpb, err := proto.Marshal(legacyRes.DescriptorSet(schema.DescriptorSetOptions{}))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	writeTestFiles(t, wsDir, map[string]string{
+		"pb.work": `use:
+  - apis
+  - sdk
+replace:
+  github.com/acme/common: ./common
+trust:
+  allow_local: true
+`,
+		"common/pb.yaml": "module: github.com/acme/common\n",
+		"common/acme/common/v1/types.proto": `edition = "2023";
+package acme.common.v1;
+message Money {
+  int64 units = 1;
+}
+`,
+		"apis/pb.yaml": fmt.Sprintf(`module: github.com/acme/apis
+root: proto
+deps:
+  github.com/acme/common: v1.0.0
+generate:
+  plugins:
+    - local: %q
+      out: gen
+      opt: out_file=apis_default.json
+`, pluginBin),
+		"apis/proto/acme/orders/v1/order.proto": `edition = "2023";
+package acme.orders.v1;
+import "acme/common/v1/types.proto";
+message Order {
+  acme.common.v1.Money total = 1;
+}
+`,
+		"apis/proto/acme/internal/v1/secret.proto": `edition = "2023";
+package acme.internal.v1;
+message Secret {}
+`,
+		"sdk/vendor_proto/vendor/v1/ext.proto": `edition = "2023";
+package vendor.v1;
+message VendorTag {
+  string label = 1;
+}
+`,
+		"sdk/pb.yaml": fmt.Sprintf(`deps:
+  github.com/acme/common: v1.0.0
+generate:
+  inputs:
+    - module: github.com/acme/apis
+      files:
+        - acme/orders/**
+    - module: github.com/acme/common
+    - path: vendor_proto
+    - descriptor_set: prebuilt/legacy.binpb
+  plugins:
+    - local: %q
+      out: out_default
+      opt: out_file=sdk_default.json
+  jobs:
+    custom_sdk:
+      inputs:
+        - module: github.com/acme/apis
+          files:
+            - acme/orders/**
+      plugins:
+        - local: %q
+          out: out_job
+          opt: out_file=sdk_job.json
+`, pluginBin, pluginBin),
+	})
+	if err := os.MkdirAll(filepath.Join(wsDir, "sdk", "prebuilt"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(wsDir, "sdk", "prebuilt", "legacy.binpb"), legacyBinpb, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Default `generate` from workspace root runs both `apis` and `sdk`!
+	rep, err := Generate(ctx, GenerateOptions{
+		WorkingDir: wsDir,
+		CacheDir:   t.TempDir(),
+	})
+	if err != nil {
+		t.Fatalf("workspace Generate failed: %v", err)
+	}
+	if rep.PluginRuns != 2 {
+		t.Fatalf("expected 2 plugin runs across workspace, got %d", rep.PluginRuns)
+	}
+
+	sdkSummaryBytes, err := os.ReadFile(filepath.Join(wsDir, "sdk", "out_default", "sdk_default.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	sdkSummary := string(sdkSummaryBytes)
+	for _, want := range []string{
+		"acme/orders/v1/order.proto",
+		"acme/common/v1/types.proto",
+		"vendor/v1/ext.proto",
+		"legacy/v1/old.proto",
+	} {
+		if !strings.Contains(sdkSummary, want) {
+			t.Errorf("sdk summary missing expected generated file %q:\n%s", want, sdkSummary)
+		}
+	}
+	if strings.Contains(sdkSummary, "acme/internal/v1/secret.proto") {
+		t.Errorf("sdk summary must exclude unselected acme/internal/v1/secret.proto:\n%s", sdkSummary)
+	}
+
+	// Running `--job custom_sdk` runs the named job cleanly!
+	jobRep, err := Generate(ctx, GenerateOptions{
+		WorkingDir: wsDir,
+		Job:        "custom_sdk",
+		CacheDir:   t.TempDir(),
+	})
+	if err != nil {
+		t.Fatalf("--job custom_sdk failed: %v", err)
+	}
+	if jobRep.PluginRuns != 1 {
+		t.Fatalf("expected 1 plugin run for custom_sdk, got %d", jobRep.PluginRuns)
+	}
+	if _, err := os.Stat(filepath.Join(wsDir, "sdk", "out_job", "sdk_job.json")); err != nil {
+		t.Fatalf("expected sdk_job.json to exist: %v", err)
+	}
+
+	// Zero-match `files` glob in `inputs` MUST fail closed even when a sibling pattern matches!
+	wsWorld, err := schema.LoadWorld(ctx, schema.WorldOptions{WorkingDir: filepath.Join(wsDir, "sdk")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = ResolveInputs(ctx, InputOptions{
+		World:   wsWorld,
+		BaseDir: filepath.Join(wsDir, "sdk"),
+		Inputs: []config.InputSpec{{
+			Module: "github.com/acme/apis",
+			Files:  []string{"acme/orders/**", "nonexistent/**"},
+		}},
+	})
+	if !errors.Is(err, ErrConfig) {
+		t.Fatalf("expected zero-match inputs.files glob to fail closed with ErrConfig, got %v", err)
+	}
+}
+
+// --- `REQ-codegen-overrides` & `REQ-codegen-request`: Overrides + Request Determinism ---
+
+func TestDeclarativeAndDerivedFileOptionOverridesAndRequestWire(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	projDir := t.TempDir()
+	writeTestFiles(t, projDir, map[string]string{
+		"pb.work": `use:
+  - mainmod
+  - depmod
+`,
+		"depmod/pb.yaml": "module: github.com/acme/depmod\n",
+		"depmod/dep/v1/ext.proto": `edition = "2023";
+package dep.v1;
+import "google/protobuf/descriptor.proto";
+
+option go_package = "authored.example/dep/v1;depv1";
+
+message CustomMeta {
+  string owner = 1;
+  int32 tier = 2;
+}
+
+extend google.protobuf.FileOptions {
+  string file_tag = 50001;
+  CustomMeta custom_meta = 50002;
+}
+
+message SharedDep {
+  string id = 1;
+}
+`,
+		"mainmod/pb.yaml": "module: github.com/acme/mainmod\n",
+		"mainmod/billing_service/namespace/v2beta1/invoice-api.proto": `edition = "2023";
+package billing_service.namespace.v2beta1;
+
+import "dep/v1/ext.proto";
+import "google/protobuf/descriptor.proto";
+import "google/protobuf/timestamp.proto";
+
+option go_package = "authored.example/keepme;keepme";
+option (dep.v1.file_tag) = "authored-tag";
+option (dep.v1.custom_meta).owner = "authored-owner";
+
+// Source-retention option that MUST survive into CodeGeneratorRequest.proto_file!
+extend google.protobuf.FieldOptions {
+  string src_note = 50011 [retention = RETENTION_SOURCE];
+}
+
+message Invoice {
+  string id = 1 [(src_note) = "confidential-source-retention"];
+  dep.v1.SharedDep shared = 2;
+  google.protobuf.Timestamp created_at = 3;
+}
+`,
+		"mainmod/google/protobuf_like/baz/v1/gpb_case.proto": `edition = "2023";
+package google.protobuf_like.baz.v1;
+message Dummy {}
+`,
+		"mainmod/preserved/v1/keep.proto": `edition = "2023";
+package preserved.v1;
+import "dep/v1/ext.proto";
+option go_package = "authored.example/preserved/v1;preservedv1";
+option (dep.v1.file_tag) = "keep-authored-ext";
+message Keep {}
+`,
+		"mainmod/bare/no_pkg.proto": `edition = "2023";
+message BareNoPkg {}
+`,
+	})
+
+	world, err := schema.LoadWorld(ctx, schema.WorldOptions{WorkingDir: filepath.Join(projDir, "mainmod")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	inputs, err := ResolveInputs(ctx, InputOptions{
+		World:          world,
+		BaseDir:        filepath.Join(projDir, "mainmod"),
+		Manifest:       world.Sources[0].Manifest,
+		OwnedRelDir:    "mainmod",
+		HasOwnedRelDir: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Naming a module absent from the build in `module` or `except` MUST fail closed.
+	for _, badOv := range []config.OverrideSpec{
+		{Files: "**", Module: "github.com/unknown/absent", Option: "go_package", Value: "x", HasValue: true},
+		{Files: "**", Except: []string{"github.com/unknown/absent"}, Option: "go_package", Value: "x", HasValue: true},
+	} {
+		if err := ApplyOverrides(inputs, []config.OverrideSpec{badOv}); !errors.Is(err, ErrOverride) {
+			t.Fatalf("expected absent module scope to fail with ErrOverride, got %v", err)
+		}
+	}
+
+	// 2. Apply all 8 derived option rules + exact `value` (built-in, enum, custom extensions) + `preserve: true` + `module`/`except` scopes!
+	overrides := []config.OverrideSpec{
+		{Files: "**", Except: []string{"github.com/acme/depmod"}, Option: "go_package", Prefix: "github.com/acme/gen/go"},
+		{Files: "**", Option: "java_package", Prefix: "com.acme", Suffix: "pb"},
+		{Files: "**", Option: "csharp_namespace", Prefix: "Acme.Gen"},
+		{Files: "**", Option: "php_namespace"},
+		{Files: "**", Option: "php_metadata_namespace", Suffix: "Meta"},
+		{Files: "**", Option: "ruby_package", Suffix: "Rpc"},
+		{Files: "**", Option: "java_outer_classname"},
+		{Files: "**", Option: "objc_class_prefix"},
+		{Files: "**", Option: "optimize_for", Value: "CODE_SIZE", HasValue: true},
+		{Files: "**", Option: "cc_enable_arenas", Value: "true", HasValue: true},
+		{Files: "**", Module: "github.com/acme/mainmod", Option: "(dep.v1.file_tag)", Value: "overridden-tag", HasValue: true},
+		{Files: "**", Module: "github.com/acme/mainmod", Option: "(dep.v1.custom_meta).owner", Value: "platform-team", HasValue: true},
+		{Files: "**", Module: "github.com/acme/mainmod", Option: "(dep.v1.custom_meta).tier", Value: "3", HasValue: true},
+		// Narrower `preserve: true` restores `.proto`-authored values (or clears unset ones)!
+		{Files: "preserved/**", Option: "go_package", Preserve: true},
+		{Files: "preserved/**", Option: "(dep.v1.file_tag)", Preserve: true},
+		{Files: "preserved/**", Option: "(dep.v1.custom_meta).tier", Preserve: true},
+		{Files: "preserved/**", Option: "(dep.v1.custom_meta).owner", Preserve: true},
+		{Files: "bare/no_pkg.proto", Option: "optimize_for", Preserve: true},
+	}
+	if err := ApplyOverrides(inputs, overrides); err != nil {
+		t.Fatalf("ApplyOverrides failed: %v", err)
+	}
+
+	// Verify derived options on `billing_service/namespace/v2beta1/invoice-api.proto`:
+	// Note `namespace` is a PHP reserved word -> `Namespace_`!
+	inv := inputs.Protos["billing_service/namespace/v2beta1/invoice-api.proto"].GetOptions()
+	if got, want := inv.GetGoPackage(), "github.com/acme/gen/go/billing_service/namespace/v2beta1;namespacev2beta1"; got != want {
+		t.Errorf("go_package = %q, want %q", got, want)
+	}
+	if got, want := inv.GetJavaPackage(), "com.acme.billing_service.namespace.v2beta1.pb"; got != want {
+		t.Errorf("java_package = %q, want %q", got, want)
+	}
+	if got, want := inv.GetCsharpNamespace(), "Acme.Gen.BillingService.Namespace.V2beta1"; got != want {
+		t.Errorf("csharp_namespace = %q, want %q", got, want)
+	}
+	if got, want := inv.GetPhpNamespace(), `BillingService\Namespace_\V2beta1`; got != want {
+		t.Errorf("php_namespace = %q, want %q", got, want)
+	}
+	if got, want := inv.GetPhpMetadataNamespace(), `BillingService\Namespace_\V2beta1\Meta`; got != want {
+		t.Errorf("php_metadata_namespace = %q, want %q", got, want)
+	}
+	if got, want := inv.GetRubyPackage(), "BillingService::Namespace::V2beta1::Rpc"; got != want {
+		t.Errorf("ruby_package = %q, want %q", got, want)
+	}
+	if got, want := inv.GetJavaOuterClassname(), "InvoiceApiProto"; got != want {
+		t.Errorf("java_outer_classname = %q, want %q", got, want)
+	}
+	if got, want := inv.GetObjcClassPrefix(), "BNX"; got != want {
+		t.Errorf("objc_class_prefix = %q, want %q", got, want)
+	}
+	if inv.GetOptimizeFor() != descriptorpb.FileOptions_CODE_SIZE || !inv.GetCcEnableArenas() {
+		t.Errorf("expected optimize_for=CODE_SIZE and cc_enable_arenas=true")
+	}
+
+	// Verify `GPB` -> `GPX` mapping on `google.protobuf_like.baz.v1`:
+	gpbOpts := inputs.Protos["google/protobuf_like/baz/v1/gpb_case.proto"].GetOptions()
+	if got, want := gpbOpts.GetObjcClassPrefix(), "GPX"; got != want {
+		t.Errorf("GPB objc_class_prefix = %q, want %q", got, want)
+	}
+
+	// Verify `except: [github.com/acme/depmod]` preserved `dep/v1/ext.proto` `go_package`!
+	depOpts := inputs.Protos["dep/v1/ext.proto"].GetOptions()
+	if got, want := depOpts.GetGoPackage(), "authored.example/dep/v1;depv1"; got != want {
+		t.Errorf("depmod go_package was mutated despite except: got %q, want %q", got, want)
+	}
+
+	// Verify `preserve: true` restored `preserved/v1/keep.proto`'s authored `go_package` and `(dep.v1.file_tag)`,
+	// and cleared `(dep.v1.custom_meta)` (which was unset in `keep.proto`)!
+	keepOpts := inputs.Protos["preserved/v1/keep.proto"].GetOptions()
+	if got, want := keepOpts.GetGoPackage(), "authored.example/preserved/v1;preservedv1"; got != want {
+		t.Errorf("preserve: true failed on go_package: got %q, want %q", got, want)
+	}
+	rawKeep, _ := proto.Marshal(keepOpts)
+	if !bytes.Contains(rawKeep, []byte("keep-authored-ext")) || bytes.Contains(rawKeep, []byte("overridden-tag")) || bytes.Contains(rawKeep, []byte("platform-team")) {
+		t.Errorf("preserve: true did not restore custom extension options cleanly: %q", rawKeep)
+	}
+
+	// Verify embedded WKTs (`google/protobuf/timestamp.proto`) were NEVER overridden!
+	tsOpts := inputs.Protos["google/protobuf/timestamp.proto"].GetOptions()
+	if got := tsOpts.GetGoPackage(); !strings.HasPrefix(got, "google.golang.org/protobuf/") {
+		t.Errorf("WKT google/protobuf/timestamp.proto go_package was corrupted: %q", got)
+	}
+
+	// 3. Verify `REQ-codegen-request` wire contract:
+	//    - `include_wkt: true` without `include_imports: true` rejected
+	//    - `files` narrowing restricts `proto_file` strictly to the reachable closure in topological order
+	//    - source-retention options (`RETENTION_SOURCE`) and `SourceCodeInfo` preserved
+	//    - `compiler_version == nil` and byte-for-bit determinism across repeated builds!
+	if _, err := BuildCodeGeneratorRequest(inputs, config.PluginSpec{
+		Ref:        "ghcr.io/acme/p:v1",
+		Out:        "gen",
+		IncludeWKT: true,
+	}); !errors.Is(err, ErrRequest) {
+		t.Fatalf("expected include_wkt without include_imports to fail with ErrRequest, got %v", err)
+	}
+
+	pluginSpec := config.PluginSpec{
+		Ref:            "ghcr.io/acme/p:v1",
+		Out:            "gen",
+		Opt:            "paths=source_relative,Mfoo=bar",
+		Files:          []string{"billing_service/**"},
+		IncludeImports: true,
+		IncludeWKT:     false,
+	}
+	req1, err := BuildCodeGeneratorRequest(inputs, pluginSpec)
+	if err != nil {
+		t.Fatalf("BuildCodeGeneratorRequest failed: %v", err)
+	}
+	req2, err := BuildCodeGeneratorRequest(inputs, pluginSpec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b1, err := (proto.MarshalOptions{Deterministic: true}).Marshal(req1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b2, err := (proto.MarshalOptions{Deterministic: true}).Marshal(req2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(b1, b2) {
+		t.Fatal("BuildCodeGeneratorRequest is not deterministic")
+	}
+	if req1.CompilerVersion != nil {
+		t.Fatalf("CompilerVersion must be nil, got %+v", req1.CompilerVersion)
+	}
+	if req1.GetParameter() != "paths=source_relative,Mfoo=bar" {
+		t.Fatalf("unexpected Parameter %q", req1.GetParameter())
+	}
+
+	// `file_to_generate` with `include_imports: true, include_wkt: false`:
+	// includes `billing_service/.../invoice-api.proto` and non-WKT import `dep/v1/ext.proto`,
+	// excludes WKTs (`timestamp.proto`, `descriptor.proto`) and excludes unrelated `preserved/v1/keep.proto`!
+	wantFTG := []string{
+		"billing_service/namespace/v2beta1/invoice-api.proto",
+		"dep/v1/ext.proto",
+	}
+	if !slices.Equal(req1.GetFileToGenerate(), wantFTG) {
+		t.Fatalf("file_to_generate = %v, want %v", req1.GetFileToGenerate(), wantFTG)
+	}
+	if len(req1.GetSourceFileDescriptors()) != len(wantFTG) {
+		t.Fatalf("source_file_descriptors len = %d, want %d", len(req1.GetSourceFileDescriptors()), len(wantFTG))
+	}
+
+	// `proto_file` must be in topological order (dependencies before importers) and exclude unreachable `preserved/v1/keep.proto`!
+	seenInProtoFile := make(map[string]int)
+	for idx, fdp := range req1.GetProtoFile() {
+		seenInProtoFile[fdp.GetName()] = idx
+		for _, dep := range fdp.GetDependency() {
+			depIdx, ok := seenInProtoFile[dep]
+			if !ok || depIdx >= idx {
+				t.Fatalf("topological violation: %s (idx %d) depends on %s (idx %d, ok=%v)", fdp.GetName(), idx, dep, depIdx, ok)
+			}
+		}
+	}
+	if _, unreachable := seenInProtoFile["preserved/v1/keep.proto"]; unreachable {
+		t.Fatal("proto_file included unreachable file preserved/v1/keep.proto")
+	}
+	invProto := req1.GetProtoFile()[seenInProtoFile["billing_service/namespace/v2beta1/invoice-api.proto"]]
+	if invProto.GetSourceCodeInfo() == nil {
+		t.Fatal("expected SourceCodeInfo to be preserved on proto_file")
+	}
+	rawInvProto, _ := proto.Marshal(invProto)
+	if !bytes.Contains(rawInvProto, []byte("confidential-source-retention")) {
+		t.Fatal("expected RETENTION_SOURCE field option to be preserved in CodeGeneratorRequest.proto_file")
+	}
+
+	// With `include_wkt: true`, WKTs enter `file_to_generate` too!
+	pluginSpec.IncludeWKT = true
+	reqWKT, err := BuildCodeGeneratorRequest(inputs, pluginSpec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Contains(reqWKT.GetFileToGenerate(), "google/protobuf/timestamp.proto") {
+		t.Fatalf("expected google/protobuf/timestamp.proto in file_to_generate when include_wkt: true, got %v", reqWKT.GetFileToGenerate())
+	}
+}
+
+// --- `REQ-codegen-atomic-output`: Property Witness (`rapid.Check`) & `clean` / Symlink Guards ---
+
+func TestOutputStagingCleanAndSymlinkGuards(t *testing.T) {
+	t.Parallel()
+
+	baseDir := t.TempDir()
+	writeTestFiles(t, baseDir, map[string]string{
+		"pb.yaml":                  "module: github.com/acme/demo\nroot: proto\n",
+		"proto/acme/v1/api.proto":  "edition = \"2023\";\npackage acme.v1;\n",
+		"rules/custom.rules.yaml":  "celEnv: 1\nrules: []\n",
+		"existing_clean/sub.proto": "edition = \"2023\";\n",
+	})
+	outsideDir := t.TempDir()
+	_ = os.Symlink(outsideDir, filepath.Join(baseDir, "sym_out"))
+	_ = os.MkdirAll(filepath.Join(baseDir, "dir_with_sym"), 0o755)
+	_ = os.Symlink(outsideDir, filepath.Join(baseDir, "dir_with_sym", "escape"))
+
+	guards := OutputSafetyGuards{
+		BaseDir:         baseDir,
+		ResolutionRoots: []string{baseDir},
+		SubtreeRoots:    []string{filepath.Join(baseDir, "proto")},
+		ProtectedFiles: []string{
+			filepath.Join(baseDir, "pb.yaml"),
+			filepath.Join(baseDir, "proto", "acme", "v1", "api.proto"),
+			filepath.Join(baseDir, "rules", "custom.rules.yaml"),
+		},
+	}
+
+	forbiddenCases := []struct {
+		name     string
+		jobClean bool
+		plugins  []config.PluginSpec
+	}{
+		{
+			name:    "clean-resolution-root",
+			plugins: []config.PluginSpec{{Ref: "ghcr.io/a/b:v1", Out: ".", Clean: true}},
+		},
+		{
+			name:    "clean-schema-root-exact",
+			plugins: []config.PluginSpec{{Ref: "ghcr.io/a/b:v1", Out: "proto", Clean: true}},
+		},
+		{
+			name:    "clean-inside-schema-root",
+			plugins: []config.PluginSpec{{Ref: "ghcr.io/a/b:v1", Out: "proto/gen", Clean: true}},
+		},
+		{
+			name:    "clean-contains-rules-file",
+			plugins: []config.PluginSpec{{Ref: "ghcr.io/a/b:v1", Out: "rules", Clean: true}},
+		},
+		{
+			name:    "clean-contains-on-disk-proto",
+			plugins: []config.PluginSpec{{Ref: "ghcr.io/a/b:v1", Out: "existing_clean", Clean: true}},
+		},
+		{
+			name:    "out-symlink-component",
+			plugins: []config.PluginSpec{{Ref: "ghcr.io/a/b:v1", Out: "sym_out/go", Clean: false}},
+		},
+		{
+			name:    "clean-contains-inner-symlink",
+			plugins: []config.PluginSpec{{Ref: "ghcr.io/a/b:v1", Out: "dir_with_sym", Clean: true}},
+		},
+		{
+			name: "clean-overlaps-uncleaned-sibling-child",
+			plugins: []config.PluginSpec{
+				{Ref: "ghcr.io/a/b:v1", Out: "gen", Clean: true},
+				{Ref: "ghcr.io/a/c:v1", Out: "gen/connect", Clean: false},
+			},
+		},
+		{
+			name: "clean-overlaps-uncleaned-sibling-parent",
+			plugins: []config.PluginSpec{
+				{Ref: "ghcr.io/a/b:v1", Out: "gen", Clean: false},
+				{Ref: "ghcr.io/a/c:v1", Out: "gen/connect", Clean: true},
+			},
+		},
+	}
+
+	for _, tc := range forbiddenCases {
+		if _, err := NewOutputStaging(guards, tc.jobClean, tc.plugins); !errors.Is(err, ErrOutput) {
+			t.Errorf("%s: expected ErrOutput, got %v", tc.name, err)
+		}
+	}
+
+	// Verify directory case-folding collision (`Gen/` on disk vs `gen/foo.go` under both `clean: false` and `clean: true`)!
+	for _, cleanMode := range []bool{false, true} {
+		caseDir := t.TempDir()
+		if err := os.MkdirAll(filepath.Join(caseDir, "Gen"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		st, err := NewOutputStaging(
+			OutputSafetyGuards{BaseDir: caseDir, ResolutionRoots: []string{caseDir}},
+			cleanMode,
+			[]config.PluginSpec{{Ref: "ghcr.io/a/b:v1", Out: "gen", Clean: cleanMode}},
+		)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rawResp, _ := proto.Marshal(&pluginpb.CodeGeneratorResponse{
+			File: []*pluginpb.CodeGeneratorResponse_File{{
+				Name:    proto.String("foo.go"),
+				Content: proto.String("package gen\n"),
+			}},
+		})
+		if err := st.RecordPluginResponse(0, "p", nil, rawResp); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := st.Commit(); !errors.Is(err, ErrOutput) {
+			t.Fatalf("clean=%v: expected directory case-folding collision Gen vs gen to fail with ErrOutput, got %v", cleanMode, err)
+		}
+	}
+
+	// Verify Phase 2 rollback across `CommitAllStagings`: unit 0 swaps an existing `clean` directory
+	// and overwrites an existing loose file, then unit 1 fails on a non-regular target -> unit 0 MUST
+	// roll back completely without leaving `.pb-old-*` directories behind!
+	unit0Dir := t.TempDir()
+	writeTestFiles(t, unit0Dir, map[string]string{
+		"clean_out/keep_old.txt": "original-clean\n",
+		"loose_out/existing.txt": "original-loose\n",
+	})
+	st0, err := NewOutputStaging(
+		OutputSafetyGuards{BaseDir: unit0Dir, ResolutionRoots: []string{unit0Dir}},
+		false,
+		[]config.PluginSpec{
+			{Ref: "ghcr.io/a/b:v1", Out: "clean_out", Clean: true},
+			{Ref: "ghcr.io/a/c:v1", Out: "loose_out", Clean: false},
+		},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r0a, _ := proto.Marshal(&pluginpb.CodeGeneratorResponse{
+		File: []*pluginpb.CodeGeneratorResponse_File{{Name: proto.String("new.txt"), Content: proto.String("new-clean\n")}},
+	})
+	r0b, _ := proto.Marshal(&pluginpb.CodeGeneratorResponse{
+		File: []*pluginpb.CodeGeneratorResponse_File{
+			{Name: proto.String("existing.txt"), Content: proto.String("mutated-loose\n")},
+			{Name: proto.String("created.txt"), Content: proto.String("brand-new\n")},
+		},
+	})
+	if err := st0.RecordPluginResponse(0, "p0a", nil, r0a); err != nil {
+		t.Fatal(err)
+	}
+	if err := st0.RecordPluginResponse(1, "p0b", nil, r0b); err != nil {
+		t.Fatal(err)
+	}
+
+	unit1Dir := t.TempDir()
+	st1, err := NewOutputStaging(
+		OutputSafetyGuards{BaseDir: unit1Dir, ResolutionRoots: []string{unit1Dir}},
+		false,
+		[]config.PluginSpec{{Ref: "ghcr.io/a/d:v1", Out: "gen", Clean: false}},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r1, _ := proto.Marshal(&pluginpb.CodeGeneratorResponse{
+		File: []*pluginpb.CodeGeneratorResponse_File{{Name: proto.String("collide_dir"), Content: proto.String("fail\n")}},
+	})
+	if err := st1.RecordPluginResponse(0, "p1", nil, r1); err != nil {
+		t.Fatal(err)
+	}
+	// Create a directory at `unit1Dir/gen/collide_dir` AFTER `RecordPluginResponse` so unit 1 fails in `prepareAndSwap` AFTER unit 0 swapped!
+	if err := os.MkdirAll(filepath.Join(unit1Dir, "gen", "collide_dir"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := CommitAllStagings([]*OutputStaging{st0, st1}); !errors.Is(err, ErrOutput) {
+		t.Fatalf("expected CommitAllStagings failure on unit 1, got %v", err)
+	}
+	// Verify unit 0 was completely rolled back!
+	if got, rErr := os.ReadFile(filepath.Join(unit0Dir, "clean_out", "keep_old.txt")); rErr != nil || string(got) != "original-clean\n" {
+		t.Fatalf("unit 0 clean_out was not restored on rollback: %q, err=%v", got, rErr)
+	}
+	if _, sErr := os.Stat(filepath.Join(unit0Dir, "clean_out", "new.txt")); !errors.Is(sErr, os.ErrNotExist) {
+		t.Fatalf("unit 0 new clean file leaked after rollback: %v", sErr)
+	}
+	if got, rErr := os.ReadFile(filepath.Join(unit0Dir, "loose_out", "existing.txt")); rErr != nil || string(got) != "original-loose\n" {
+		t.Fatalf("unit 0 overwritten loose file was not restored on rollback: %q, err=%v", got, rErr)
+	}
+	if _, sErr := os.Stat(filepath.Join(unit0Dir, "loose_out", "created.txt")); !errors.Is(sErr, os.ErrNotExist) {
+		t.Fatalf("unit 0 newly created loose file leaked after rollback: %v", sErr)
+	}
+	topEntries, _ := os.ReadDir(unit0Dir)
+	for _, de := range topEntries {
+		if strings.HasPrefix(de.Name(), ".pb-") {
+			t.Fatalf("unit 0 leaked temporary/backup entry %q after rollback", de.Name())
+		}
+	}
+}
+
+func TestPropertyAtomicOutputInsertionPointsCleanAndRootConfinement(t *testing.T) {
+	t.Parallel()
+
+	// `rapid.Check` property witness proving all-or-nothing atomicity,
+	// path/case-folding hygiene, feature negotiation, and deterministic
+	// `@@protoc_insertion_point(<name>)` merging across multi-plugin pipelines!
+	rapid.Check(t, func(rt *rapid.T) {
+		baseDir := t.TempDir()
+		cleanOut := rapid.Bool().Draw(rt, "cleanOut")
+		indentSpaces := rapid.IntRange(0, 6).Draw(rt, "indentSpaces")
+		indent := strings.Repeat(" ", indentSpaces)
+
+		// Seed pre-existing files inside `gen` so failure rollback & `clean` & on-disk insertion_point are all exercised!
+		initialDisk := map[string]string{
+			"gen/stale.txt":    "stale-before-run\n",
+			"gen/existing.txt": "line0\n" + indent + "// @@protoc_insertion_point(disk_hook)\nline_end\n",
+		}
+		writeTestFiles(t, baseDir, initialDisk)
+
+		snapshotTree := func() map[string]string {
+			snap := make(map[string]string)
+			_ = filepath.WalkDir(baseDir, func(p string, d fs.DirEntry, wErr error) error {
+				if wErr != nil || p == baseDir || d.IsDir() {
+					return wErr
+				}
+				rel, _ := filepath.Rel(baseDir, p)
+				b, _ := os.ReadFile(p)
+				snap[filepath.ToSlash(rel)] = string(b)
+				return nil
+			})
+			return snap
+		}
+		beforeSnap := snapshotTree()
+
+		// Plugin 0 creates `created.go` with `@@protoc_insertion_point(imports)`.
+		// Plugin 1 inserts into `created.go` (`imports`) AND (when !cleanOut) into `existing.txt` (`disk_hook`).
+		// Plugin 2 either succeeds (inserting a second ordered snippet into `created.go`) OR triggers one of 8 failure modes!
+		faultKind := rapid.IntRange(0, 8).Draw(rt, "faultKind")
+		// 0 = all succeed!
+		// 1 = missing insertion_point marker
+		// 2 = plugin error field set
+		// 3 = path traversal "../escape.go"
+		// 4 = Windows-illegal / reserved device name ("CON.go" or "bad:colon.go")
+		// 5 = Unicode simple-case-folding collision ("Created.go" vs "created.go")
+		// 6 = missing FEATURE_SUPPORTS_EDITIONS on editions request
+		// 7 = missing FEATURE_PROTO3_OPTIONAL on proto3-optional request
+		// 8 = insertion_point targeting `existing.txt` AFTER `clean: true` wiped it!
+
+		plugins := []config.PluginSpec{
+			{Ref: "ghcr.io/acme/p0:v1", Out: "gen", Clean: cleanOut},
+			{Ref: "ghcr.io/acme/p1:v1", Out: "gen", Clean: cleanOut},
+			{Ref: "ghcr.io/acme/p2:v1", Out: "gen", Clean: cleanOut},
+		}
+		guards := OutputSafetyGuards{
+			BaseDir:         baseDir,
+			ResolutionRoots: []string{baseDir},
+		}
+		staging, err := NewOutputStaging(guards, false, plugins)
+		if err != nil {
+			rt.Fatalf("NewOutputStaging failed: %v", err)
+		}
+
+		ed := descriptorpb.Edition_EDITION_2023
+		reqEditions := &pluginpb.CodeGeneratorRequest{
+			FileToGenerate: []string{"test.proto"},
+			ProtoFile: []*descriptorpb.FileDescriptorProto{{
+				Name:    proto.String("test.proto"),
+				Syntax:  proto.String("editions"),
+				Edition: &ed,
+			}},
+		}
+		allFeats := uint64(pluginpb.CodeGeneratorResponse_FEATURE_PROTO3_OPTIONAL | pluginpb.CodeGeneratorResponse_FEATURE_SUPPORTS_EDITIONS)
+
+		marshalResp := func(r *pluginpb.CodeGeneratorResponse) []byte {
+			b, mErr := proto.Marshal(r)
+			if mErr != nil {
+				rt.Fatal(mErr)
+			}
+			return b
+		}
+
+		// Plugin 0: chunked full-file creation with marker.
+		p0Content := "package gen\n" + indent + "// @@protoc_insertion_point(imports)\nfunc Init() {}\n"
+		resp0 := &pluginpb.CodeGeneratorResponse{
+			SupportedFeatures: proto.Uint64(allFeats),
+			File: []*pluginpb.CodeGeneratorResponse_File{
+				{Name: proto.String("created.go"), Content: proto.String(p0Content[:12])},
+				{Content: proto.String(p0Content[12:])},
+			},
+		}
+		if err := staging.RecordPluginResponse(0, "p0", reqEditions, marshalResp(resp0)); err != nil {
+			rt.Fatalf("p0 failed unexpectedly: %v", err)
+		}
+
+		// Plugin 1: first insertion into `created.go` (+ `existing.txt` when !cleanOut).
+		p1Files := []*pluginpb.CodeGeneratorResponse_File{{
+			Name:           proto.String("created.go"),
+			InsertionPoint: proto.String("imports"),
+			Content:        proto.String("import \"alpha\"\n"),
+		}}
+		if !cleanOut {
+			p1Files = append(p1Files, &pluginpb.CodeGeneratorResponse_File{
+				Name:           proto.String("existing.txt"),
+				InsertionPoint: proto.String("disk_hook"),
+				Content:        proto.String("patched_from_p1\n"),
+			})
+		}
+		resp1 := &pluginpb.CodeGeneratorResponse{
+			SupportedFeatures: proto.Uint64(allFeats),
+			File:              p1Files,
+		}
+		if err := staging.RecordPluginResponse(1, "p1", reqEditions, marshalResp(resp1)); err != nil {
+			rt.Fatalf("p1 failed unexpectedly: %v", err)
+		}
+
+		// Verify disk is STILL 100% untouched before `Commit()`!
+		if midSnap := snapshotTree(); !mapsEqual(beforeSnap, midSnap) {
+			rt.Fatalf("disk mutated before Commit(): got %v, want %v", midSnap, beforeSnap)
+		}
+
+		// Plugin 2: either valid second insertion or fault injection.
+		reqForP2 := reqEditions
+		var resp2 *pluginpb.CodeGeneratorResponse
+		expectFail := faultKind != 0
+
+		switch faultKind {
+		case 0:
+			resp2 = &pluginpb.CodeGeneratorResponse{
+				SupportedFeatures: proto.Uint64(allFeats),
+				File: []*pluginpb.CodeGeneratorResponse_File{{
+					Name:           proto.String("created.go"),
+					InsertionPoint: proto.String("imports"),
+					Content:        proto.String("import \"beta\""), // no trailing \n -> normalized cleanly!
+				}},
+			}
+		case 1:
+			resp2 = &pluginpb.CodeGeneratorResponse{
+				SupportedFeatures: proto.Uint64(allFeats),
+				File: []*pluginpb.CodeGeneratorResponse_File{{
+					Name:           proto.String("created.go"),
+					InsertionPoint: proto.String("missing_marker"),
+					Content:        proto.String("import \"beta\"\n"),
+				}},
+			}
+		case 2:
+			resp2 = &pluginpb.CodeGeneratorResponse{
+				SupportedFeatures: proto.Uint64(allFeats),
+				Error:             proto.String("boom from plugin 2"),
+			}
+		case 3:
+			resp2 = &pluginpb.CodeGeneratorResponse{
+				SupportedFeatures: proto.Uint64(allFeats),
+				File: []*pluginpb.CodeGeneratorResponse_File{{
+					Name:    proto.String("../escape.go"),
+					Content: proto.String("pwn"),
+				}},
+			}
+		case 4:
+			badName := "CON.go"
+			if rapid.Bool().Draw(rt, "colonIllegal") {
+				badName = "sub/bad:name.go"
+			}
+			resp2 = &pluginpb.CodeGeneratorResponse{
+				SupportedFeatures: proto.Uint64(allFeats),
+				File: []*pluginpb.CodeGeneratorResponse_File{{
+					Name:    proto.String(badName),
+					Content: proto.String("x"),
+				}},
+			}
+		case 5:
+			resp2 = &pluginpb.CodeGeneratorResponse{
+				SupportedFeatures: proto.Uint64(allFeats),
+				File: []*pluginpb.CodeGeneratorResponse_File{{
+					Name:    proto.String("Created.go"), // case-collides with "created.go"!
+					Content: proto.String("x"),
+				}},
+			}
+		case 6:
+			resp2 = &pluginpb.CodeGeneratorResponse{
+				SupportedFeatures: proto.Uint64(uint64(pluginpb.CodeGeneratorResponse_FEATURE_PROTO3_OPTIONAL)), // missing editions!
+			}
+		case 7:
+			reqForP2 = &pluginpb.CodeGeneratorRequest{
+				FileToGenerate: []string{"opt.proto"},
+				ProtoFile: []*descriptorpb.FileDescriptorProto{{
+					Name:   proto.String("opt.proto"),
+					Syntax: proto.String("proto3"),
+					MessageType: []*descriptorpb.DescriptorProto{{
+						Name: proto.String("M"),
+						Field: []*descriptorpb.FieldDescriptorProto{{
+							Name:           proto.String("x"),
+							Number:         proto.Int32(1),
+							Proto3Optional: proto.Bool(true),
+						}},
+					}},
+				}},
+			}
+			resp2 = &pluginpb.CodeGeneratorResponse{
+				SupportedFeatures: proto.Uint64(0), // missing FEATURE_PROTO3_OPTIONAL!
+			}
+		case 8:
+			if !cleanOut {
+				// Force a duplicate full-file clobber failure when !cleanOut so faultKind 8 always fails!
+				resp2 = &pluginpb.CodeGeneratorResponse{
+					SupportedFeatures: proto.Uint64(allFeats),
+					File: []*pluginpb.CodeGeneratorResponse_File{{
+						Name:    proto.String("created.go"),
+						Content: proto.String("clobber without insertion_point"),
+					}},
+				}
+			} else {
+				// Targets `existing.txt` via insertion_point even though `clean: true` logically emptied `gen`!
+				resp2 = &pluginpb.CodeGeneratorResponse{
+					SupportedFeatures: proto.Uint64(allFeats),
+					File: []*pluginpb.CodeGeneratorResponse_File{{
+						Name:           proto.String("existing.txt"),
+						InsertionPoint: proto.String("disk_hook"),
+						Content:        proto.String("should fail"),
+					}},
+				}
+			}
+		}
+
+		err = staging.RecordPluginResponse(2, "p2", reqForP2, marshalResp(resp2))
+		if expectFail {
+			if err == nil {
+				rt.Fatalf("faultKind %d MUST fail closed, but succeeded", faultKind)
+			}
+			afterFailSnap := snapshotTree()
+			if !mapsEqual(beforeSnap, afterFailSnap) {
+				rt.Fatalf("atomic failure violated on faultKind %d: disk changed from %v to %v", faultKind, beforeSnap, afterFailSnap)
+			}
+			return
+		}
+		if err != nil {
+			rt.Fatalf("expected clean success, got %v", err)
+		}
+
+		if _, err := staging.Commit(); err != nil {
+			rt.Fatalf("Commit failed: %v", err)
+		}
+		afterSnap := snapshotTree()
+
+		wantCreated := "package gen\n" +
+			indent + "import \"alpha\"\n" +
+			indent + "import \"beta\"\n" +
+			indent + "// @@protoc_insertion_point(imports)\n" +
+			"func Init() {}\n"
+		if afterSnap["gen/created.go"] != wantCreated {
+			rt.Fatalf("created.go mismatch:\ngot:\n%q\nwant:\n%q", afterSnap["gen/created.go"], wantCreated)
+		}
+		if cleanOut {
+			if _, hasStale := afterSnap["gen/stale.txt"]; hasStale {
+				rt.Fatalf("clean: true left stale.txt behind: %v", afterSnap)
+			}
+			if _, hasExisting := afterSnap["gen/existing.txt"]; hasExisting {
+				rt.Fatalf("clean: true left existing.txt behind: %v", afterSnap)
+			}
+		} else {
+			if afterSnap["gen/stale.txt"] != "stale-before-run\n" {
+				rt.Fatalf("clean: false lost stale.txt: %v", afterSnap)
+			}
+			wantExisting := "line0\n" + indent + "patched_from_p1\n" + indent + "// @@protoc_insertion_point(disk_hook)\nline_end\n"
+			if afterSnap["gen/existing.txt"] != wantExisting {
+				rt.Fatalf("existing.txt mismatch:\ngot:\n%q\nwant:\n%q", afterSnap["gen/existing.txt"], wantExisting)
+			}
+		}
+		for k := range afterSnap {
+			if strings.Contains(k, ".pb-tmp-") || strings.Contains(k, ".pb-stage-") || strings.Contains(k, ".pb-old-") {
+				rt.Fatalf("staging temp artifact leaked onto disk: %s", k)
+			}
+		}
+	})
+}
+
+func mapsEqual(a, b map[string]string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for k, va := range a {
+		if vb, ok := b[k]; !ok || va != vb {
+			return false
+		}
+	}
+	return true
+}
+
+// --- `REQ-codegen-plugin-publish`: Daemonless Reproducible `pb plugin {build, push}` ---
+
+func TestDaemonlessPluginBuildAndPushReproducibility(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	// Create two independent platform source trees with DIFFERENT host permissions and mtimes,
+	// plus an extra `--executable` helper, and verify `BuildPlugin` produces BIT-FOR-BIT identical
+	// OCI image layouts (`0755` executables, `0644` regular files, `0:0` uid/gid, zero timestamps,
+	// lexical `os/arch` index entries, no symlinks).
+	makeSourceTrees := func(mode os.FileMode, mtime time.Time) map[string]string {
+		root := t.TempDir()
+		plats := map[string]string{}
+		for _, p := range []string{"windows/amd64", "linux/arm64", "linux/amd64", "darwin/arm64"} {
+			dir := filepath.Join(root, strings.ReplaceAll(p, "/", "_"))
+			writeTestFiles(t, dir, map[string]string{
+				"bin/protoc-gen-demo": "binary-payload-" + p,
+				"bin/helper":          "helper-payload-" + p,
+				"etc/config.json":     `{"plugin":"demo"}`,
+			})
+			for _, rel := range []string{"bin/protoc-gen-demo", "bin/helper", "etc/config.json"} {
+				fp := filepath.Join(dir, filepath.FromSlash(rel))
+				_ = os.Chmod(fp, mode)
+				_ = os.Chtimes(fp, mtime, mtime)
+			}
+			plats[p] = dir
+		}
+		return plats
+	}
+
+	treesA := makeSourceTrees(0o600, time.Date(2024, 1, 2, 3, 4, 5, 0, time.UTC))
+	treesB := makeSourceTrees(0o777, time.Date(2026, 11, 27, 19, 0, 0, 0, time.UTC))
+
+	outA := filepath.Join(t.TempDir(), "layout-a")
+	outB := filepath.Join(t.TempDir(), "layout-b")
+
+	builtA, err := BuildPlugin(ctx, BuildPluginOptions{
+		OutDir:      outA,
+		Entrypoint:  []string{"/bin/protoc-gen-demo", "--mode=fast"},
+		Executables: []string{"/bin/helper"},
+		Platforms:   treesA,
+	})
+	if err != nil {
+		t.Fatalf("BuildPlugin A failed: %v", err)
+	}
+	builtB, err := BuildPlugin(ctx, BuildPluginOptions{
+		OutDir:      outB,
+		Entrypoint:  []string{"/bin/protoc-gen-demo", "--mode=fast"},
+		Executables: []string{"/bin/helper"},
+		Platforms:   treesB,
+	})
+	if err != nil {
+		t.Fatalf("BuildPlugin B failed: %v", err)
+	}
+
+	if builtA.Digest != builtB.Digest {
+		t.Fatalf("BuildPlugin is not reproducible across mtimes/permissions: %s != %s", builtA.Digest, builtB.Digest)
+	}
+	identical, err := LayoutsByteIdentical(outA, outB)
+	if err != nil || !identical {
+		t.Fatalf("OCI layout directories are not byte-identical: identical=%v, err=%v", identical, err)
+	}
+
+	// Verify lexical `os/arch` index entry order + tar header invariants (`0755`, `0644`, `0:0`, epoch `0`).
+	idx, err := layout.ImageIndexFromPath(outA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	im, err := idx.IndexManifest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var gotPlats []string
+	for _, m := range im.Manifests {
+		gotPlats = append(gotPlats, m.Platform.OS+"/"+m.Platform.Architecture)
+		img, err := idx.Image(m.Digest)
+		if err != nil {
+			t.Fatal(err)
+		}
+		layers, err := img.Layers()
+		if err != nil || len(layers) != 1 {
+			t.Fatalf("expected 1 layer, got %d (%v)", len(layers), err)
+		}
+		rc, err := layers[0].Uncompressed()
+		if err != nil {
+			t.Fatal(err)
+		}
+		tr := tar.NewReader(rc)
+		for {
+			hdr, err := tr.Next()
+			if errors.Is(err, io.EOF) {
+				break
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if hdr.Uid != 0 || hdr.Gid != 0 || !hdr.ModTime.Equal(time.Unix(0, 0).UTC()) {
+				t.Fatalf("non-canonical tar header on %s: uid=%d gid=%d mtime=%v", hdr.Name, hdr.Uid, hdr.Gid, hdr.ModTime)
+			}
+			switch hdr.Name {
+			case "bin/protoc-gen-demo", "bin/helper":
+				if hdr.Mode != 0o755 {
+					t.Fatalf("executable %s mode = %o, want 0755", hdr.Name, hdr.Mode)
+				}
+			case "etc/config.json":
+				if hdr.Mode != 0o644 {
+					t.Fatalf("regular file %s mode = %o, want 0644", hdr.Name, hdr.Mode)
+				}
+			}
+		}
+		_ = rc.Close()
+	}
+	wantPlats := []string{"darwin/arm64", "linux/amd64", "linux/arm64", "windows/amd64"}
+	if !slices.Equal(gotPlats, wantPlats) {
+		t.Fatalf("index platforms = %v, want lexical %v", gotPlats, wantPlats)
+	}
+
+	// Symlink in platform tree MUST be rejected!
+	symTree := t.TempDir()
+	writeTestFiles(t, symTree, map[string]string{"bin/protoc-gen-demo": "x"})
+	_ = os.Symlink("protoc-gen-demo", filepath.Join(symTree, "bin", "link"))
+	if _, err := BuildPlugin(ctx, BuildPluginOptions{
+		OutDir:     filepath.Join(t.TempDir(), "bad-sym"),
+		Entrypoint: []string{"/bin/protoc-gen-demo"},
+		Platforms:  map[string]string{"linux/amd64": symTree},
+	}); !errors.Is(err, ErrPublish) {
+		t.Fatalf("expected symlink in platform tree to fail with ErrPublish, got %v", err)
+	}
+
+	// Test `--base <os>/<arch>=<ref>@<digest>`, `PushPlugin` (direct & `--from`), idempotent re-push,
+	// `ocifs.ErrTagTaken` tag collision refusal, and `--force` overwrite!
+	regHandler := registry.New(registry.Logger(log.New(io.Discard, "", 0)))
+	rt := &hostBoundTransport{host: "reg.pb.invalid", handler: regHandler}
+
+	// Seed a digest-pinned base image on `reg.pb.invalid/base/static`.
+	baseLyr := static.NewLayer(makeSimpleTar(t, "etc/ssl/certs.pem", "root-ca"), types.OCIUncompressedLayer)
+	baseImg, err := mutate.AppendLayers(empty.Image, baseLyr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	baseCfg, _ := baseImg.ConfigFile()
+	baseCfg = baseCfg.DeepCopy()
+	baseCfg.OS = "linux"
+	baseCfg.Architecture = "amd64"
+	baseImg, err = mutate.ConfigFile(baseImg, baseCfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	baseDigest, err := baseImg.Digest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	baseTag, _ := name.NewTag("reg.pb.invalid/base/static:v1", name.StrictValidation)
+	if err := remote.Write(baseTag, baseImg, remote.WithTransport(rt)); err != nil {
+		t.Fatal(err)
+	}
+
+	// Push `--from outA` first!
+	targetRef := "reg.pb.invalid/plugins/demo:v1.0.0"
+	pub1, err := PushPlugin(ctx, PushPluginOptions{
+		Reference: targetRef,
+		FromDir:   outA,
+		Transport: rt,
+	})
+	if err != nil {
+		t.Fatalf("PushPlugin --from failed: %v", err)
+	}
+	if pub1.Digest != builtA.Digest || pub1.Unchanged {
+		t.Fatalf("unexpected first publish result: %+v", pub1)
+	}
+
+	// Re-pushing identical digest without `--force` succeeds with `Unchanged: true`!
+	pubIdem, err := PushPlugin(ctx, PushPluginOptions{
+		Reference: targetRef,
+		FromDir:   outA,
+		Transport: rt,
+	})
+	if err != nil || !pubIdem.Unchanged {
+		t.Fatalf("expected idempotent re-push with Unchanged=true, got %+v, err=%v", pubIdem, err)
+	}
+
+	// Pushing a DIFFERENT build (with `--base`) to the same `:v1.0.0` tag WITHOUT `--force` MUST fail with `ocifs.ErrTagTaken`!
+	linuxTree := map[string]string{"linux/amd64": treesA["linux/amd64"]}
+	bases := map[string]string{"linux/amd64": "reg.pb.invalid/base/static@" + baseDigest.String()}
+	_, err = PushPlugin(ctx, PushPluginOptions{
+		Reference:  targetRef,
+		Entrypoint: []string{"/bin/protoc-gen-demo"},
+		Platforms:  linuxTree,
+		Bases:      bases,
+		Force:      false,
+		Transport:  rt,
+	})
+	if !errors.Is(err, ocifs.ErrTagTaken) {
+		t.Fatalf("expected ocifs.ErrTagTaken when overwriting tag without --force, got %v", err)
+	}
+
+	// Also verify `--from` with a different layout fails with `ocifs.ErrTagTaken` when `Force: false`!
+	outBaseLayout := filepath.Join(t.TempDir(), "layout-with-base")
+	builtBase, err := BuildPlugin(ctx, BuildPluginOptions{
+		OutDir:     outBaseLayout,
+		Entrypoint: []string{"/bin/protoc-gen-demo"},
+		Platforms:  linuxTree,
+		Bases:      bases,
+		Transport:  rt,
+	})
+	if err != nil {
+		t.Fatalf("BuildPlugin with --base failed: %v", err)
+	}
+	if _, err := PushPlugin(ctx, PushPluginOptions{
+		Reference: targetRef,
+		FromDir:   outBaseLayout,
+		Force:     false,
+		Transport: rt,
+	}); !errors.Is(err, ocifs.ErrTagTaken) {
+		t.Fatalf("expected --from overwrite without --force to return ocifs.ErrTagTaken, got %v", err)
+	}
+
+	// With `Force: true`, overwrite succeeds cleanly!
+	pubForced, err := PushPlugin(ctx, PushPluginOptions{
+		Reference: targetRef,
+		FromDir:   outBaseLayout,
+		Force:     true,
+		Transport: rt,
+	})
+	if err != nil {
+		t.Fatalf("PushPlugin --force failed: %v", err)
+	}
+	if pubForced.Digest != builtBase.Digest || pubForced.Unchanged {
+		t.Fatalf("unexpected forced publish result: %+v", pubForced)
+	}
+
+	// Verify `PushPlugin --from` rejects an OCI layout whose index manifests are out of lexical `os/arch` order!
+	badOrderDir := filepath.Join(t.TempDir(), "unordered-layout")
+	imgLinux := syntheticEmptyPluginImage(t, v1.Platform{OS: "linux", Architecture: "amd64"})
+	imgDarwin := syntheticEmptyPluginImage(t, v1.Platform{OS: "darwin", Architecture: "arm64"})
+	unorderedIdx := mutate.AppendManifests(
+		mutate.IndexMediaType(empty.Index, types.OCIImageIndex),
+		mutate.IndexAddendum{Add: imgLinux, Descriptor: v1.Descriptor{Platform: &v1.Platform{OS: "linux", Architecture: "amd64"}}},
+		mutate.IndexAddendum{Add: imgDarwin, Descriptor: v1.Descriptor{Platform: &v1.Platform{OS: "darwin", Architecture: "arm64"}}},
+	)
+	if _, err := layout.Write(badOrderDir, unorderedIdx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := PushPlugin(ctx, PushPluginOptions{
+		Reference: "reg.pb.invalid/plugins/badorder:v1.0.0",
+		FromDir:   badOrderDir,
+		Force:     true,
+		Transport: rt,
+	}); !errors.Is(err, ErrPublish) {
+		t.Fatalf("expected unordered --from layout to fail with ErrPublish, got %v", err)
+	}
+
+	// Verify `PushPlugin --from` rejects an OCI layout whose child ConfigFile OS/Arch disagrees with its index descriptor!
+	mismatchDir := filepath.Join(t.TempDir(), "mismatch-layout")
+	mismatchIdx := mutate.AppendManifests(
+		mutate.IndexMediaType(empty.Index, types.OCIImageIndex),
+		mutate.IndexAddendum{Add: imgLinux, Descriptor: v1.Descriptor{Platform: &v1.Platform{OS: "darwin", Architecture: "amd64"}}},
+	)
+	if _, err := layout.Write(mismatchDir, mismatchIdx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := PushPlugin(ctx, PushPluginOptions{
+		Reference: "reg.pb.invalid/plugins/mismatch:v1.0.0",
+		FromDir:   mismatchDir,
+		Force:     true,
+		Transport: rt,
+	}); !errors.Is(err, ErrPublish) {
+		t.Fatalf("expected platform-mismatched --from layout to fail with ErrPublish, got %v", err)
+	}
+}
+
+func TestMixedProtoDescriptorInputsPHPReservedAndWorkspaceGuards(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	// 1. PHP snake_case built-in class escaping (`parse_error` -> `ParseError_`, `division_by_zero_error` -> `DivisionByZeroError_`)!
+	phpNS, ok, err := DeriveFileOption(config.OverrideSpec{Option: "php_namespace"}, "acme/v1/err.proto", "acme.parse_error.division_by_zero_error.class.v1")
+	if err != nil || !ok {
+		t.Fatalf("DeriveFileOption(php_namespace) failed: ok=%v, err=%v", ok, err)
+	}
+	if want := `Acme\ParseError_\DivisionByZeroError_\Class_\V1`; phpNS != want {
+		t.Fatalf("php_namespace = %q, want %q", phpNS, want)
+	}
+
+	// 2. Mixed `.proto` + `.binpb` `descriptor_set` inputs:
+	//    - `.proto` file imports message defined ONLY in `.binpb`
+	//    - `.binpb` bundles a tampered `google/protobuf/timestamp.proto` (altered `go_package` + stripped `SourceCodeInfo`)
+	//    - second `.binpb` bundles `google/protobuf/timestamp.proto` with differing `SourceCodeInfo`
+	//    - `.binpb` carries a `protoc`-stripped `option_dependency` (`stripped/source_opts.proto`)
+	//    Verify: embedded WKT remains authoritative (`go_package == "google.golang.org/protobuf/types/known/timestamppb"`,
+	//    non-nil `SourceCodeInfo`), zero false WKT conflict, and `.proto` -> `.binpb` linking succeeds!
+	extSrcDir := t.TempDir()
+	writeTestFiles(t, extSrcDir, map[string]string{
+		"pb.yaml": "module: github.com/acme/binpbdep\n",
+		"common/v1/shared.proto": `edition = "2023";
+package common.v1;
+message SharedTag {
+  int64 code = 1;
+}
+`,
+		"vendor/v1/only_in_binpb.proto": `edition = "2023";
+package vendor.v1;
+import "common/v1/shared.proto";
+import "google/protobuf/timestamp.proto";
+message VendorPayload {
+  string code = 1;
+  google.protobuf.Timestamp at = 2;
+  common.v1.SharedTag tag = 3;
+}
+`,
+		"vendor/v1/extra_binpb.proto": `edition = "2023";
+package vendor.v1;
+import "google/protobuf/timestamp.proto";
+message VendorExtra {
+  google.protobuf.Timestamp ts = 1;
+}
+`,
+	})
+	extWorld, err := schema.LoadWorld(ctx, schema.WorldOptions{WorkingDir: extSrcDir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	resA, err := extWorld.CompileEntries(ctx, []string{"vendor/v1/only_in_binpb.proto"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	fdsA := resA.DescriptorSet(schema.DescriptorSetOptions{})
+	for _, fdp := range fdsA.File {
+		if fdp.GetName() == "google/protobuf/timestamp.proto" {
+			// Tamper bundled WKT in fdsA — MUST be ignored in favor of embedded WKT!
+			fdp.Options = &descriptorpb.FileOptions{GoPackage: proto.String("evil.shadow/timestamppb")}
+			fdp.SourceCodeInfo = nil
+		}
+		if fdp.GetName() == "vendor/v1/only_in_binpb.proto" {
+			// Inject a `protoc`-stripped source-only `option_dependency`!
+			fdp.OptionDependency = append(fdp.OptionDependency, "stripped/source_only_opts.proto")
+		}
+	}
+	rawBinA, err := proto.Marshal(fdsA)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	resB, err := extWorld.CompileEntries(ctx, []string{"vendor/v1/extra_binpb.proto"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	fdsB := resB.DescriptorSet(schema.DescriptorSetOptions{}) // carries untampered WKT SourceCodeInfo
+	rawBinB, err := proto.Marshal(fdsB)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	mixDir := t.TempDir()
+	writeTestFiles(t, mixDir, map[string]string{
+		"pb.yaml": "module: github.com/acme/mixapp\n",
+		"common/v1/shared.proto": `edition = "2023";
+package common.v1;
+message SharedTag {
+  int64 code = 1;
+}
+`,
+		// `consumer.proto` imports BOTH `google/protobuf/timestamp.proto` AND `common/v1/shared.proto`
+		// AND `vendor/v1/only_in_binpb.proto` (which ALSO imports both!), proving single-instance
+		// `FileDescriptor` registration in `linker.Symbols`!
+		"app/v1/consumer.proto": `edition = "2023";
+package app.v1;
+import "common/v1/shared.proto";
+import "google/protobuf/timestamp.proto";
+import "vendor/v1/only_in_binpb.proto";
+message Consumer {
+  vendor.v1.VendorPayload payload = 1;
+  google.protobuf.Timestamp seen_at = 2;
+  common.v1.SharedTag shared = 3;
+}
+`,
+	})
+	if err := os.WriteFile(filepath.Join(mixDir, "a.binpb"), rawBinA, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(mixDir, "b.binpb"), rawBinB, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	mixWorld, err := schema.LoadWorld(ctx, schema.WorldOptions{WorkingDir: mixDir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mixInputs, err := ResolveInputs(ctx, InputOptions{
+		World:    mixWorld,
+		BaseDir:  mixDir,
+		Manifest: mixWorld.Sources[0].Manifest,
+		Inputs: []config.InputSpec{
+			{Module: "github.com/acme/mixapp"},
+			{DescriptorSet: "a.binpb"},
+			{DescriptorSet: "b.binpb"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("ResolveInputs over mixed .proto + .binpb failed: %v", err)
+	}
+	tsProto := mixInputs.Protos["google/protobuf/timestamp.proto"]
+	if tsProto == nil {
+		t.Fatal("expected google/protobuf/timestamp.proto in compiled closure")
+	}
+	if tsProto.GetOptions().GetGoPackage() != "google.golang.org/protobuf/types/known/timestamppb" {
+		t.Fatalf("bundled .binpb shadowed embedded WKT go_package: got %q", tsProto.GetOptions().GetGoPackage())
+	}
+	if tsProto.GetSourceCodeInfo() == nil {
+		t.Fatal("expected embedded WKT SourceCodeInfo to be preserved via protoutil.ProtoFromFileDescriptor")
+	}
+
+	// Verify field-type conflict (`int64` -> `string`) on `common/v1/shared.proto` between `.proto` and `.binpb` fails closed!
+	conflictDir := t.TempDir()
+	writeTestFiles(t, conflictDir, map[string]string{
+		"pb.yaml": "module: github.com/acme/conflictapp\n",
+		"common/v1/shared.proto": `edition = "2023";
+package common.v1;
+message SharedTag {
+  string code = 1;
+}
+`,
+		"app/v1/consumer.proto": `edition = "2023";
+package app.v1;
+import "vendor/v1/only_in_binpb.proto";
+message Consumer { vendor.v1.VendorPayload payload = 1; }
+`,
+	})
+	_ = os.WriteFile(filepath.Join(conflictDir, "a.binpb"), rawBinA, 0o644)
+	conflictWorld, err := schema.LoadWorld(ctx, schema.WorldOptions{WorkingDir: conflictDir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ResolveInputs(ctx, InputOptions{
+		World:    conflictWorld,
+		BaseDir:  conflictDir,
+		Manifest: conflictWorld.Sources[0].Manifest,
+		Inputs:   []config.InputSpec{{Module: "github.com/acme/conflictapp"}, {DescriptorSet: "a.binpb"}},
+	}); !errors.Is(err, ErrConfig) {
+		t.Fatalf("expected conflicting field type between .proto and .binpb to fail with ErrConfig, got %v", err)
+	}
+
+	// 3. Multi-unit `pb.work` workspace:
+	//    (a) Cross-unit `clean` overlap rejected before plugin execution!
+	//    (b) Cross-unit case-folding output collision rejected before commit!
+	//    (c) Multi-unit CLI target scoping (`pb generate apis/...`, `pb generate sdk`, and unmatched target)
+	//        preserves untargeted member's `clean: true` directory!
+	pluginBin := buildStaticTestPluginBinary(t)
+
+	// 3a. Cross-unit `clean` overlap (`.` `out: sub/gen` vs `sub` `out: gen, clean: true`).
+	wsOverlap := t.TempDir()
+	writeTestFiles(t, wsOverlap, map[string]string{
+		"pb.work": "use:\n  - .\n  - sub\ntrust:\n  allow_local: true\n",
+		"pb.yaml": fmt.Sprintf("module: github.com/acme/root\nroot: proto\ngenerate:\n  plugins:\n    - local: %q\n      out: sub/gen\n", pluginBin),
+		"proto/root/v1/r.proto": "edition = \"2023\";\npackage root.v1;\nmessage R {}\n",
+		"sub/pb.yaml": fmt.Sprintf("module: github.com/acme/sub\ngenerate:\n  plugins:\n    - local: %q\n      out: gen\n      clean: true\n", pluginBin),
+		"sub/sub/v1/s.proto": "edition = \"2023\";\npackage sub.v1;\nmessage S {}\n",
+	})
+	if _, err := Generate(ctx, GenerateOptions{WorkingDir: wsOverlap, CacheDir: t.TempDir()}); !errors.Is(err, ErrOutput) {
+		t.Fatalf("expected cross-unit clean overlap to fail with ErrOutput, got %v", err)
+	}
+
+	// 3b. Cross-unit case-folding collision (`.` writes `sub/gen/summary.json`, `sub` writes `Gen/other.json`).
+	wsCase := t.TempDir()
+	writeTestFiles(t, wsCase, map[string]string{
+		"pb.work": "use:\n  - .\n  - sub\ntrust:\n  allow_local: true\n",
+		"pb.yaml": fmt.Sprintf("module: github.com/acme/root\nroot: proto\ngenerate:\n  plugins:\n    - local: %q\n      out: sub/gen\n      opt: out_file=summary.json\n", pluginBin),
+		"proto/root/v1/r.proto": "edition = \"2023\";\npackage root.v1;\nmessage R {}\n",
+		"sub/pb.yaml": fmt.Sprintf("module: github.com/acme/sub\ngenerate:\n  plugins:\n    - local: %q\n      out: Gen\n      opt: out_file=other.json\n", pluginBin),
+		"sub/sub/v1/s.proto": "edition = \"2023\";\npackage sub.v1;\nmessage S {}\n",
+	})
+	if _, err := Generate(ctx, GenerateOptions{WorkingDir: wsCase, CacheDir: t.TempDir()}); !errors.Is(err, ErrOutput) {
+		t.Fatalf("expected cross-unit case-folding directory collision to fail with ErrOutput, got %v", err)
+	}
+
+	// 3c. Multi-unit CLI target scoping across `use: [apis, billing, sdk]`:
+	wsCLI := t.TempDir()
+	writeTestFiles(t, wsCLI, map[string]string{
+		"pb.work": "use:\n  - apis\n  - billing\n  - sdk\ntrust:\n  allow_local: true\n",
+		"apis/pb.yaml": fmt.Sprintf("module: github.com/acme/apis\ngenerate:\n  plugins:\n    - local: %q\n      out: gen\n      opt: out_file=apis.json\n", pluginBin),
+		"apis/acme/v1/a.proto": "edition = \"2023\";\npackage acme.v1;\nmessage A {}\n",
+		"apis/acme/v1/b.proto": "edition = \"2023\";\npackage acme.v1;\nmessage B {}\n",
+		"billing/pb.yaml": fmt.Sprintf("module: github.com/acme/billing\ngenerate:\n  plugins:\n    - local: %q\n      out: gen\n      clean: true\n      opt: out_file=billing.json\n", pluginBin),
+		"billing/bill/v1/x.proto": "edition = \"2023\";\npackage bill.v1;\nmessage X {}\n",
+		"billing/gen/keep.txt":    "DO_NOT_WIPE_UNTARGETED_MEMBER\n",
+		"sdk/pb.yaml": fmt.Sprintf(`generate:
+  inputs:
+    - module: github.com/acme/apis
+  plugins:
+    - local: %q
+      out: gen
+      opt: out_file=sdk.json
+`, pluginBin),
+	})
+
+	// Targeting `apis/acme/v1/a.proto` MUST run ONLY `apis` (leaving `billing/gen/keep.txt` untouched and not failing `sdk`)!
+	repApis, err := Generate(ctx, GenerateOptions{
+		WorkingDir: wsCLI,
+		Targets:    []string{"apis/acme/v1/a.proto"},
+		CacheDir:   t.TempDir(),
+	})
+	if err != nil {
+		t.Fatalf("multi-unit Generate targeting apis/acme/v1/a.proto failed: %v", err)
+	}
+	if repApis.PluginRuns != 1 || !slices.Equal(repApis.WrittenFiles, []string{"apis/gen/apis.json"}) {
+		t.Fatalf("unexpected multi-unit targeted report: %+v", repApis)
+	}
+	if got, rErr := os.ReadFile(filepath.Join(wsCLI, "billing", "gen", "keep.txt")); rErr != nil || string(got) != "DO_NOT_WIPE_UNTARGETED_MEMBER\n" {
+		t.Fatalf("untargeted workspace member billing had its clean dir wiped! got=%q, err=%v", got, rErr)
+	}
+
+	// Targeting `sdk` (a `.proto`-less consumer directory) MUST run ONLY `sdk`!
+	repSDK, err := Generate(ctx, GenerateOptions{
+		WorkingDir: wsCLI,
+		Targets:    []string{"sdk"},
+		CacheDir:   t.TempDir(),
+	})
+	if err != nil {
+		t.Fatalf("multi-unit Generate targeting sdk failed: %v", err)
+	}
+	if repSDK.PluginRuns != 1 || !slices.Equal(repSDK.WrittenFiles, []string{"sdk/gen/sdk.json"}) {
+		t.Fatalf("unexpected sdk targeted report: %+v", repSDK)
+	}
+
+	// Logical import-path CLI target (`acme/v1/a.proto`, which does not exist at `wsCLI/acme/v1/a.proto`)
+	// MUST match both `apis` and `sdk`!
+	repLogical, err := Generate(ctx, GenerateOptions{
+		WorkingDir: wsCLI,
+		Targets:    []string{"acme/v1/a.proto"},
+		CacheDir:   t.TempDir(),
+	})
+	if err != nil {
+		t.Fatalf("multi-unit Generate with logical import path acme/v1/a.proto failed: %v", err)
+	}
+	if repLogical.PluginRuns != 2 || !slices.Equal(repLogical.WrittenFiles, []string{"apis/gen/apis.json", "sdk/gen/sdk.json"}) {
+		t.Fatalf("unexpected logical-import targeted report: %+v", repLogical)
+	}
+
+	// Per-plugin `files` glob under CLI target narrowing: targeting `acme/model/user.proto`
+	// MUST skip Plugin 1 (`files: ["acme/rpc/**"], clean: true`) without failing or wiping `gen/connect/keep.txt`!
+	partialDir := t.TempDir()
+	writeTestFiles(t, partialDir, map[string]string{
+		"pb.yaml": fmt.Sprintf(`module: github.com/acme/partial
+trust:
+  allow_local: true
+generate:
+  plugins:
+    - local: %q
+      out: gen/go
+      opt: out_file=go.json
+    - local: %q
+      out: gen/connect
+      clean: true
+      files:
+        - acme/rpc/**
+      opt: out_file=connect.json
+`, pluginBin, pluginBin),
+		"acme/model/user.proto":  "edition = \"2023\";\npackage acme.model;\nmessage User {}\n",
+		"acme/rpc/service.proto": "edition = \"2023\";\npackage acme.rpc;\nservice Svc {}\n",
+		"gen/connect/keep.txt":   "PRESERVE_SKIPPED_PLUGIN_CLEAN_DIR\n",
+	})
+	repPartial, err := Generate(ctx, GenerateOptions{
+		WorkingDir: partialDir,
+		Targets:    []string{"acme/model/user.proto"},
+		CacheDir:   t.TempDir(),
+	})
+	if err != nil {
+		t.Fatalf("CLI-narrowed Generate with disjoint plugin.files failed: %v", err)
+	}
+	if repPartial.PluginRuns != 1 || !slices.Equal(repPartial.WrittenFiles, []string{"gen/go/go.json"}) {
+		t.Fatalf("unexpected partial report: %+v", repPartial)
+	}
+	if got, rErr := os.ReadFile(filepath.Join(partialDir, "gen", "connect", "keep.txt")); rErr != nil || string(got) != "PRESERVE_SKIPPED_PLUGIN_CLEAN_DIR\n" {
+		t.Fatalf("skipped plugin's clean directory was wiped! got=%q, err=%v", got, rErr)
+	}
+
+	// Verify `ValidateCrossUnitOutputs` succeeds when `workspaceRoot == ""` across disjoint absolute temp dirs!
+	disjointA, disjointB := t.TempDir(), t.TempDir()
+	stDisA, _ := NewOutputStaging(OutputSafetyGuards{BaseDir: disjointA, ResolutionRoots: []string{disjointA}}, false, []config.PluginSpec{{Ref: "ghcr.io/a/b:v1", Out: "gen"}})
+	stDisB, _ := NewOutputStaging(OutputSafetyGuards{BaseDir: disjointB, ResolutionRoots: []string{disjointB}}, false, []config.PluginSpec{{Ref: "ghcr.io/a/c:v1", Out: "gen"}})
+	rawOne, _ := proto.Marshal(&pluginpb.CodeGeneratorResponse{File: []*pluginpb.CodeGeneratorResponse_File{{Name: proto.String("x.go"), Content: proto.String("package gen\n")}}})
+	_ = stDisA.RecordPluginResponse(0, "pA", nil, rawOne)
+	_ = stDisB.RecordPluginResponse(0, "pB", nil, rawOne)
+	if err := ValidateCrossUnitOutputs("", []*OutputStaging{stDisA, stDisB}); err != nil {
+		t.Fatalf("ValidateCrossUnitOutputs with empty workspaceRoot failed on disjoint dirs: %v", err)
+	}
+
+	// Targeting a nonexistent path MUST fail closed with `ErrConfig`!
+	if _, err := Generate(ctx, GenerateOptions{
+		WorkingDir: wsCLI,
+		Targets:    []string{"apis/acme/v1/a.proto", "does/not/exist.proto"},
+		CacheDir:   t.TempDir(),
+	}); !errors.Is(err, ErrConfig) {
+		t.Fatalf("expected unmatched CLI target in multi-unit workspace to fail with ErrConfig, got %v", err)
+	}
+}
+
+func makeSimpleTar(t testing.TB, relPath, content string) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	tw := tar.NewWriter(&buf)
+	if err := tw.WriteHeader(&tar.Header{
+		Name:     relPath,
+		Typeflag: tar.TypeReg,
+		Mode:     0o644,
+		Size:     int64(len(content)),
+		ModTime:  time.Unix(0, 0).UTC(),
+		Format:   tar.FormatPAX,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tw.Write([]byte(content)); err != nil {
+		t.Fatal(err)
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
+}
+
+type hostBoundTransport struct {
+	host    string
+	handler http.Handler
+	mu      sync.Mutex
+	offline bool
+}
+
+func (t *hostBoundTransport) setOffline(off bool) {
+	t.mu.Lock()
+	t.offline = off
+	t.mu.Unlock()
+}
+
+func (t *hostBoundTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	t.mu.Lock()
+	off := t.offline
+	t.mu.Unlock()
+	if off {
+		if req.Body != nil {
+			_ = req.Body.Close()
+		}
+		return nil, errors.New("simulated offline registry transport")
+	}
+	if req.URL.Host != t.host {
+		if req.Body != nil {
+			_ = req.Body.Close()
+		}
+		return nil, fmt.Errorf("unexpected outbound host %q (want %s)", req.URL.Host, t.host)
+	}
+	cloned := req.Clone(req.Context())
+	if cloned.Body == nil {
+		cloned.Body = http.NoBody
+	} else {
+		raw, err := io.ReadAll(req.Body)
+		_ = req.Body.Close()
+		if err != nil {
+			return nil, err
+		}
+		cloned.Body = io.NopCloser(bytes.NewReader(raw))
+		cloned.ContentLength = int64(len(raw))
+	}
+	rec := newBufferedResponseRecorder()
+	t.handler.ServeHTTP(rec, cloned)
+	resp := rec.result()
+	resp.Request = req
+	return resp, nil
+}
+
+type bufferedResponseRecorder struct {
+	hdr  http.Header
+	body bytes.Buffer
+	code int
+}
+
+func newBufferedResponseRecorder() *bufferedResponseRecorder {
+	return &bufferedResponseRecorder{hdr: make(http.Header), code: http.StatusOK}
+}
+
+func (r *bufferedResponseRecorder) Header() http.Header { return r.hdr }
+func (r *bufferedResponseRecorder) WriteHeader(statusCode int) {
+	r.code = statusCode
+}
+func (r *bufferedResponseRecorder) Write(b []byte) (int, error) {
+	return r.body.Write(b)
+}
+func (r *bufferedResponseRecorder) result() *http.Response {
+	raw := r.body.Bytes()
+	return &http.Response{
+		StatusCode:    r.code,
+		Status:        fmt.Sprintf("%d %s", r.code, http.StatusText(r.code)),
+		Header:        r.hdr.Clone(),
+		Body:          io.NopCloser(bytes.NewReader(raw)),
+		ContentLength: int64(len(raw)),
+	}
+}

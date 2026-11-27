@@ -286,6 +286,8 @@ github.com/googleapis/enterprise-certificate-proxy v0.3.18 h1:hvVi34VucdrV1IIsiW
 github.com/googleapis/enterprise-certificate-proxy v0.3.18/go.mod h1:rSEsBUemEBZEexP2y6jPp16LUmUbjmSbcPMQizR0o4k=
 github.com/googleapis/gax-go/v2 v2.23.0 h1:Tchl7qkvE7Ip3y+ztvNufYFvkfqTe7NfLTYGIdJRLuE=
 github.com/googleapis/gax-go/v2 v2.23.0/go.mod h1:rBQKOVJCdb8IFEzg+FCwlt1LP/xMDGuqUXhUG+XMXEg=
+github.com/greatliontech/git-go v0.0.0-20261127162755-8ed7c96f2f24 h1:/c+qsua+CN+nLlhgvWCdWCMafbCJY6p3IZZBB90xT9U=
+github.com/greatliontech/git-go v0.0.0-20261127162755-8ed7c96f2f24/go.mod h1:wzXaTHbOOxVQbMb3dMpB6vEvCC1OR8Ejyir54atVjvQ=
 github.com/greatliontech/gitprov v0.0.0-20261002085106-62ab00b70019 h1:3ugzg3mDVcdc2+7DiiJtoDdbJlFs0JC2IO6NtVmT0l0=
 github.com/greatliontech/gitprov v0.0.0-20261002085106-62ab00b70019/go.mod h1:NPWrGmH5+P3OWZebhQERLFia/iM15ZJB717kOsOhQj4=
 github.com/greatliontech/glob v0.3.0 h1:g0igML8qpf1gom0KVef4Jf1hFmD+O2WAAKexQNLk/kc=

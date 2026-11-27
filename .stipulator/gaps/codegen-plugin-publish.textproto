@@ -1,8 +1,0 @@
-# proto-file: proto/stipulator/v1/records.proto
-# proto-message: stipulator.v1.Gap
-
-requirement_id: "REQ-codegen-plugin-publish"
-reason: "Design obligation scheduled for Chunk 5 (internal/gen) in docs/plans/rederivation.md"
-content_hash: "7979689551a5b42ba11b599d004dec2513660df865f42f7b6712a1b38994b9bd"
-source_hash: "f08590d03decbb3b71cb255343f28e6ad070ccee3e9a1c3d4e10dd35fef01429"
-lands { covered: "REQ-codegen-plugin-publish" }
