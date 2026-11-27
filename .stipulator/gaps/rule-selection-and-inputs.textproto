@@ -1,8 +1,0 @@
-# proto-file: proto/stipulator/v1/records.proto
-# proto-message: stipulator.v1.Gap
-
-requirement_id: "REQ-rule-selection-and-inputs"
-reason: "Design obligation scheduled for Chunk 4 (internal/check) in docs/plans/rederivation.md"
-content_hash: "38917038f92b28199e98a78020afe5c13ed23576b78b0d3cba5b8c3be3b4593d"
-source_hash: "d00191cd7a8b10d60789c128eab96ef4cb25bfb0331ce14f5fa561b032abcb9b"
-lands { covered: "REQ-rule-selection-and-inputs" }

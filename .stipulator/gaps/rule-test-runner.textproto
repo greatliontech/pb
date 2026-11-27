@@ -1,8 +1,0 @@
-# proto-file: proto/stipulator/v1/records.proto
-# proto-message: stipulator.v1.Gap
-
-requirement_id: "REQ-rule-test-runner"
-reason: "Design obligation scheduled for Chunk 4 (internal/check) in docs/plans/rederivation.md"
-content_hash: "ccbf2af6bb008a2ef7bbe8f32b5f312a90d93fd2518478b1cc605100d7aee58a"
-source_hash: "8a422361268f3a71ea1c0ba5f0a1b872cb54c38b695f732b7ba00c97f378489d"
-lands { covered: "REQ-rule-test-runner" }

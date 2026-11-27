@@ -1,91 +1,3773 @@
 package check
 
 import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"flag"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
+
+	"github.com/greatliontech/git-go"
+	"github.com/greatliontech/git-go/gitdir"
+	"github.com/greatliontech/git-go/object"
+	"github.com/greatliontech/git-go/reference"
+	"github.com/greatliontech/git-go/reference/reflog"
+	"google.golang.org/protobuf/encoding/protowire"
+	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/reflect/protodesc"
+	"google.golang.org/protobuf/reflect/protoregistry"
+	"google.golang.org/protobuf/types/descriptorpb"
+	"google.golang.org/protobuf/types/dynamicpb"
+	"google.golang.org/protobuf/types/known/anypb"
+	"google.golang.org/protobuf/types/known/emptypb"
+	"pgregory.net/rapid"
+
+	"github.com/greatliontech/pb/internal/config"
+	"github.com/greatliontech/pb/internal/fetch"
+	"github.com/greatliontech/pb/internal/mod"
+	"github.com/greatliontech/pb/internal/schema"
 )
 
-// The vocabulary parses exactly its spellings, the lists are copies,
-// and environment 1 is the one provided.
-func TestVocabulary(t *testing.T) {
-	for _, target := range Targets() {
-		if got, ok := ParseTarget(string(target)); !ok || got != target {
-			t.Errorf("target %q refused", target)
+func TestMain(m *testing.M) {
+	flag.Parse()
+	if f := flag.Lookup("rapid.seed"); f != nil && f.Value.String() == "0" {
+		_ = flag.Set("rapid.seed", "1")
+	}
+	if flag.Lookup("rapid.nofailfile") != nil {
+		_ = flag.Set("rapid.nofailfile", "true")
+	}
+	os.Exit(m.Run())
+}
+
+func mustLoadDirRuleset(t *testing.T, alias, dir string) *ImportedRuleset {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatalf("ReadDir(%s): %v", dir, err)
+	}
+	files := make(map[string][]byte)
+	for _, e := range entries {
+		if !e.IsDir() && strings.HasSuffix(e.Name(), ".rules.yaml") {
+			raw, rErr := os.ReadFile(filepath.Join(dir, e.Name()))
+			if rErr != nil {
+				t.Fatalf("ReadFile(%s): %v", e.Name(), rErr)
+			}
+			files[e.Name()] = raw
 		}
 	}
-	for _, s := range []string{"", "File", "fields", "oneofs", "lint", "error"} {
-		if _, ok := ParseTarget(s); ok {
-			t.Errorf("target %q accepted", s)
+	rs, err := BuildRulesetFromFiles("dir:"+dir, alias, files, nil)
+	if err != nil {
+		t.Fatalf("BuildRulesetFromFiles(%s): %v", dir, err)
+	}
+	return &ImportedRuleset{Alias: alias, Ruleset: rs}
+}
+
+func formatFindingsLines(findings []Finding) string {
+	if len(findings) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	for _, f := range findings {
+		b.WriteString(f.String())
+		b.WriteByte('\n')
+	}
+	return b.String()
+}
+
+// Witnesses: REQ-rule-ruleset-loading, REQ-rule-env1-vocabulary, REQ-rule-selection-and-inputs, REQ-rule-breaking-alignment
+func TestBufCorpusLintAndBreaking(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("lint_golden_corpus", func(t *testing.T) {
+		lintDir := filepath.Join("testdata", "lint")
+		world, err := schema.LoadWorld(ctx, schema.WorldOptions{
+			WorkingDir:        lintDir,
+			ForceManifestFree: true,
+		})
+		if err != nil {
+			t.Fatalf("LoadWorld(lint): %v", err)
+		}
+		pop, err := ResolveInputPopulation(ctx, world, lintDir, nil, nil, nil)
+		if err != nil {
+			t.Fatalf("ResolveInputPopulation(lint): %v", err)
+		}
+		bufLint := mustLoadDirRuleset(t, "buf", filepath.Join("testdata", "buf", "lint"))
+		selected, err := SelectRules(KindLint, []*ImportedRuleset{bufLint}, SelectionConfig{})
+		if err != nil {
+			t.Fatalf("SelectRules(lint): %v", err)
+		}
+		env, err := NewEnv(pop.Set, nil)
+		if err != nil {
+			t.Fatalf("NewEnv(lint): %v", err)
+		}
+		rep, err := EvaluateLint(env, pop.CheckedPaths, pop.SrcLookup, []*ImportedRuleset{bufLint}, selected, SuppressionConfig{})
+		if err != nil {
+			t.Fatalf("EvaluateLint: %v", err)
+		}
+
+		wantBytes, err := os.ReadFile(filepath.Join("testdata", "lint.txt"))
+		if err != nil {
+			t.Fatalf("ReadFile(lint.txt): %v", err)
+		}
+		got := formatFindingsLines(rep.Findings)
+		want := strings.ReplaceAll(string(wantBytes), "\r\n", "\n")
+		if got != want {
+			t.Fatalf("lint golden mismatch:\n--- got (%d findings) ---\n%s\n--- want ---\n%s", len(rep.Findings), got, want)
+		}
+	})
+
+	t.Run("breaking_golden_corpus", func(t *testing.T) {
+		newDir := filepath.Join("testdata", "breaking", "new")
+		oldDir := filepath.Join("testdata", "breaking", "old")
+
+		newWorld, err := schema.LoadWorld(ctx, schema.WorldOptions{
+			WorkingDir:        newDir,
+			ForceManifestFree: true,
+		})
+		if err != nil {
+			t.Fatalf("LoadWorld(new): %v", err)
+		}
+		newPop, err := ResolveInputPopulation(ctx, newWorld, newDir, nil, nil, nil)
+		if err != nil {
+			t.Fatalf("ResolveInputPopulation(new): %v", err)
+		}
+
+		oldWorld, err := schema.LoadWorld(ctx, schema.WorldOptions{
+			WorkingDir:        oldDir,
+			ForceManifestFree: true,
+		})
+		if err != nil {
+			t.Fatalf("LoadWorld(old): %v", err)
+		}
+		oldPop, err := ResolveInputPopulation(ctx, oldWorld, oldDir, nil, nil, nil)
+		if err != nil {
+			t.Fatalf("ResolveInputPopulation(old): %v", err)
+		}
+
+		bufBrk := mustLoadDirRuleset(t, "buf", filepath.Join("testdata", "buf", "breaking"))
+		selected, err := SelectRules(KindBreaking, []*ImportedRuleset{bufBrk}, SelectionConfig{})
+		if err != nil {
+			t.Fatalf("SelectRules(breaking): %v", err)
+		}
+		env, err := NewEnv(newPop.Set, oldPop.Set)
+		if err != nil {
+			t.Fatalf("NewEnv(breaking): %v", err)
+		}
+		rep, err := EvaluateBreaking(env, oldPop.CheckedPaths, newPop.CheckedPaths, newPop.SrcLookup, oldPop.SrcLookup, []*ImportedRuleset{bufBrk}, selected, SuppressionConfig{})
+		if err != nil {
+			t.Fatalf("EvaluateBreaking: %v", err)
+		}
+
+		wantBytes, err := os.ReadFile(filepath.Join("testdata", "breaking.txt"))
+		if err != nil {
+			t.Fatalf("ReadFile(breaking.txt): %v", err)
+		}
+		got := formatFindingsLines(rep.Findings)
+		want := strings.ReplaceAll(string(wantBytes), "\r\n", "\n")
+		if got != want {
+			t.Fatalf("breaking golden mismatch:\n--- got (%d findings) ---\n%s\n--- want ---\n%s", len(rep.Findings), got, want)
+		}
+	})
+}
+
+// Witnesses: REQ-schema-registry-isolation, REQ-rule-env1-vocabulary
+func TestRegistryIsolationAndPoisonGlobalFiles(t *testing.T) {
+	ctx := context.Background()
+	const sharedPath = "poison/check/v1/shadow.proto"
+
+	// Register a poison FileDescriptor in `protoregistry.GlobalFiles` at the exact same import path
+	// AND a poison message in `protoregistry.GlobalTypes` (`poison.check.v1.GlobalOnlySecret`) once.
+	if _, err := protoregistry.GlobalFiles.FindFileByPath(sharedPath); errors.Is(err, protoregistry.NotFound) {
+		poisonFDP := &descriptorpb.FileDescriptorProto{
+			Name:    proto.String(sharedPath),
+			Package: proto.String("poison.check.v1"),
+			Syntax:  proto.String("proto3"),
+			MessageType: []*descriptorpb.DescriptorProto{
+				{
+					Name: proto.String("ShadowMsg"),
+					Field: []*descriptorpb.FieldDescriptorProto{
+						{
+							Name:   proto.String("poison_only_int"),
+							Number: proto.Int32(1),
+							Label:  descriptorpb.FieldDescriptorProto_LABEL_OPTIONAL.Enum(),
+							Type:   descriptorpb.FieldDescriptorProto_TYPE_INT32.Enum(),
+						},
+					},
+				},
+				{
+					Name: proto.String("GlobalOnlySecret"),
+					Field: []*descriptorpb.FieldDescriptorProto{
+						{
+							Name:   proto.String("leaked"),
+							Number: proto.Int32(1),
+							Label:  descriptorpb.FieldDescriptorProto_LABEL_OPTIONAL.Enum(),
+							Type:   descriptorpb.FieldDescriptorProto_TYPE_STRING.Enum(),
+						},
+					},
+				},
+			},
+		}
+		poisonFD, fErr := protodesc.NewFile(poisonFDP, protoregistry.GlobalFiles)
+		if fErr != nil {
+			t.Fatalf("NewFile(poison): %v", fErr)
+		}
+		if rErr := protoregistry.GlobalFiles.RegisterFile(poisonFD); rErr != nil {
+			t.Fatalf("GlobalFiles.RegisterFile: %v", rErr)
+		}
+		globalSecretMD := poisonFD.Messages().ByName("GlobalOnlySecret")
+		if rErr := protoregistry.GlobalTypes.RegisterMessage(dynamicpb.NewMessageType(globalSecretMD)); rErr != nil {
+			t.Fatalf("GlobalTypes.RegisterMessage: %v", rErr)
 		}
 	}
-	if k, ok := ParseKind("lint"); !ok || k != KindLint {
-		t.Error("lint")
-	}
-	if k, ok := ParseKind("breaking"); !ok || k != KindBreaking {
-		t.Error("breaking")
-	}
-	for _, s := range []string{"Lint", "", "style"} {
-		if _, ok := ParseKind(s); ok {
-			t.Errorf("kind %q accepted", s)
+	// Poison `GlobalTypes` at `FieldOptions` tag 51234 with a conflicting INT64 wire type so any `.binpb`
+	// unmarshal consulting `protoregistry.GlobalTypes` fails or corrupts `(poison.check.v1.tag_label)`.
+	if _, err := protoregistry.GlobalTypes.FindExtensionByNumber("google.protobuf.FieldOptions", 51234); errors.Is(err, protoregistry.NotFound) {
+		extPoisonFDP := &descriptorpb.FileDescriptorProto{
+			Name:       proto.String("poison/check/v1/global_ext_poison.proto"),
+			Package:    proto.String("poison.check.v1"),
+			Syntax:     proto.String("proto2"),
+			Dependency: []string{"google/protobuf/descriptor.proto"},
+			Extension: []*descriptorpb.FieldDescriptorProto{
+				{
+					Name:     proto.String("conflicting_global_ext"),
+					Extendee: proto.String(".google.protobuf.FieldOptions"),
+					Number:   proto.Int32(51234),
+					Label:    descriptorpb.FieldDescriptorProto_LABEL_OPTIONAL.Enum(),
+					Type:     descriptorpb.FieldDescriptorProto_TYPE_INT64.Enum(),
+				},
+			},
+		}
+		isoReg := new(protoregistry.Files)
+		_ = isoReg.RegisterFile(descriptorpb.File_google_protobuf_descriptor_proto)
+		extPoisonFD, fErr := protodesc.NewFile(extPoisonFDP, isoReg)
+		if fErr != nil {
+			t.Fatalf("NewFile(extPoison): %v", fErr)
+		}
+		if rErr := protoregistry.GlobalTypes.RegisterExtension(dynamicpb.NewExtensionType(extPoisonFD.Extensions().Get(0))); rErr != nil {
+			t.Fatalf("GlobalTypes.RegisterExtension: %v", rErr)
 		}
 	}
-	if sv, ok := ParseSeverity("error"); !ok || sv != SeverityError {
-		t.Error("error")
-	}
-	if sv, ok := ParseSeverity("warning"); !ok || sv != SeverityWarning {
-		t.Error("warning")
-	}
-	for _, s := range []string{"info", "", "Error"} {
-		if _, ok := ParseSeverity(s); ok {
-			t.Errorf("severity %q accepted", s)
+	// Poison `GlobalFiles` at `"google/protobuf/cpp_features.proto"` with an empty dummy file to prove
+	// `compileEmbeddedLanguageFeatures` + `celDescriptorPath` never let `cel-go` hijack it from `GlobalFiles`.
+	if _, err := protoregistry.GlobalFiles.FindFileByPath("google/protobuf/cpp_features.proto"); errors.Is(err, protoregistry.NotFound) {
+		cppPoisonFDP := &descriptorpb.FileDescriptorProto{
+			Name:    proto.String("google/protobuf/cpp_features.proto"),
+			Package: proto.String("pb"),
+			Syntax:  proto.String("proto2"),
+		}
+		cppPoisonFD, fErr := protodesc.NewFile(cppPoisonFDP, new(protoregistry.Files))
+		if fErr != nil {
+			t.Fatalf("NewFile(cppPoison): %v", fErr)
+		}
+		if rErr := protoregistry.GlobalFiles.RegisterFile(cppPoisonFD); rErr != nil {
+			t.Fatalf("GlobalFiles.RegisterFile(cppPoison): %v", rErr)
 		}
 	}
-	if !ProvidesEnvironment(1) || ProvidesEnvironment(0) || ProvidesEnvironment(2) {
-		t.Error("environments")
+
+	// User schema at the exact same import path `poison/check/v1/shadow.proto` defines a custom
+	// field option `(poison.check.v1.tag_label) = "user-schema-wins"` and `ShadowMsg` with `user_text`.
+	userProto := `syntax = "proto3";
+package poison.check.v1;
+import "google/protobuf/descriptor.proto";
+import "google/protobuf/any.proto";
+
+extend google.protobuf.FieldOptions {
+  string tag_label = 51234;
+  google.protobuf.Any extra_any = 51235;
+}
+
+message ShadowMsg {
+  string user_text = 1 [(poison.check.v1.tag_label) = "user-schema-wins"];
+}
+`
+	linked, err := compileProtoByteMap(ctx, map[string][]byte{sharedPath: []byte(userProto)}, []string{sharedPath})
+	if err != nil {
+		t.Fatalf("compileProtoByteMap: %v", err)
 	}
-	if e := Environments(); len(e) != 1 || e[0] != 1 {
-		t.Errorf("environments = %v", e)
+	userSet := NewSet(linked)
+
+	// Attach a serialized `Any` referencing `GlobalOnlySecret` (registered ONLY in `GlobalTypes`) onto
+	// `extra_any` (51235) of `ShadowMsg.user_text` to prove `NewEnv` and `.binpb` redecoding never resolve
+	// `Any` payloads or conflicting extensions through `protoregistry.GlobalTypes`.
+	fakeAny, err := anypb.New(&emptypb.Empty{})
+	if err != nil {
+		t.Fatalf("anypb.New: %v", err)
 	}
-	// The lists are the caller's to change, not the vocabulary's.
-	Targets()[0] = "x"
-	Environments()[0] = 9
-	if Targets()[0] != TargetFile || Environments()[0] != 1 {
-		t.Error("a caller rewrote the vocabulary")
+	fakeAny.TypeUrl = "type.googleapis.com/poison.check.v1.GlobalOnlySecret"
+	fakeAny.Value = []byte{0x0a, 0x06, 'l', 'e', 'a', 'k', 'e', 'd'}
+	fakeAnyWire, err := proto.Marshal(fakeAny)
+	if err != nil {
+		t.Fatalf("proto.Marshal(fakeAny): %v", err)
+	}
+	if idx, ok := userSet.byPath[sharedPath]; ok {
+		fOpts := userSet.files[idx].rawProto.MessageType[0].Field[0].Options
+		var extWire []byte
+		extWire = protowire.AppendTag(extWire, 51235, protowire.BytesType)
+		extWire = protowire.AppendBytes(extWire, fakeAnyWire)
+		prevUnknown := fOpts.ProtoReflect().GetUnknown()
+		fOpts.ProtoReflect().SetUnknown(append(slices.Clone(prevUnknown), extWire...))
+	}
+
+	env, err := NewEnv(userSet, nil)
+	if err != nil {
+		t.Fatalf("NewEnv: %v", err)
+	}
+
+	// Rule 1: `file.name` stays the unprefixed `poison/check/v1/shadow.proto`, custom extension
+	// `[poison.check.v1.tag_label]` resolves against the user's schema rather than `GlobalFiles`/`GlobalTypes`,
+	// and `proto.getExt(features(file), pb.cpp)` resolves despite poisoned `GlobalFiles` `cpp_features.proto`!
+	rsYAML := `celEnv: 1
+rules:
+  - id: USER_SCHEMA_WINS
+    kind: lint
+    target: field
+    severity: error
+    cel: |
+      file.name == "poison/check/v1/shadow.proto" &&
+      field.name == "user_text" &&
+      options(field)["(poison.check.v1.tag_label)"] == "user-schema-wins" &&
+      proto.getExt(field.options, poison.check.v1.tag_label) == "user-schema-wins" &&
+      "poison.check.v1.tag_label" in references(file) &&
+      proto.hasExt(features(file), pb.cpp)
+    message: user schema must win over GlobalFiles and GlobalTypes
+  - id: CONSTRUCT_USER_SHADOW_MSG
+    kind: lint
+    target: message
+    severity: error
+    cel: |
+      poison.check.v1.ShadowMsg{user_text: "ok"}.user_text == "ok"
+    message: CEL type provider must bind user ShadowMsg, not GlobalFiles ShadowMsg
+`
+	rs, err := BuildRulesetFromFiles("test:iso", "iso", map[string][]byte{"iso.rules.yaml": []byte(rsYAML)}, nil)
+	if err != nil {
+		t.Fatalf("BuildRulesetFromFiles: %v", err)
+	}
+	imp := []*ImportedRuleset{{Alias: "iso", Ruleset: rs}}
+	sel, err := SelectRules(KindLint, imp, SelectionConfig{})
+	if err != nil {
+		t.Fatalf("SelectRules: %v", err)
+	}
+	rep, err := EvaluateLint(env, []string{sharedPath}, func(string) ([]byte, error) { return []byte(userProto), nil }, imp, sel, SuppressionConfig{})
+	if err != nil {
+		t.Fatalf("EvaluateLint: %v", err)
+	}
+	if len(rep.Findings) != 0 {
+		t.Fatalf("expected 0 findings (user schema isolated from GlobalFiles), got: %v", rep.Findings)
+	}
+
+	// Evaluating `extra_any` (which holds `GlobalOnlySecret`, registered ONLY in `protoregistry.GlobalTypes`)
+	// MUST fail closed rather than unpacking from `protoregistry.GlobalTypes` (`REQ-schema-registry-isolation`)!
+	globalAnyRS, err := BuildRulesetFromFiles("test:iso-any-global", "iso", map[string][]byte{"any.rules.yaml": []byte(`celEnv: 1
+rules:
+  - id: PROBE_GLOBAL_ANY
+    kind: lint
+    target: field
+    severity: error
+    cel: |
+      proto.getExt(field.options, poison.check.v1.extra_any) != null
+    message: must never unpack GlobalOnlySecret from protoregistry.GlobalTypes
+`)}, nil)
+	if err != nil {
+		t.Fatalf("BuildRulesetFromFiles(globalAnyRS): %v", err)
+	}
+	globalAnyImp := []*ImportedRuleset{{Alias: "iso", Ruleset: globalAnyRS}}
+	globalAnySel, _ := SelectRules(KindLint, globalAnyImp, SelectionConfig{})
+	if _, err := EvaluateLint(env, []string{sharedPath}, nil, globalAnyImp, globalAnySel, SuppressionConfig{}); !errors.Is(err, ErrEval) {
+		t.Fatalf("expected ErrEval when unpacking GlobalTypes-only Any payload, got: %v", err)
+	}
+
+	// Conversely, packing the compiled user schema's `ShadowMsg` (absent from `GlobalTypes` / shadowed by
+	// incompatible `GlobalFiles` `ShadowMsg`) into `extra_any` MUST unpack cleanly in CEL and support `==`!
+	userAnyProto := `syntax = "proto3";
+package poison.check.v1;
+import "google/protobuf/descriptor.proto";
+import "google/protobuf/any.proto";
+
+extend google.protobuf.FieldOptions {
+  google.protobuf.Any extra_any = 51235;
+}
+
+message ShadowMsg {
+  string user_text = 1 [(poison.check.v1.extra_any) = {
+    [type.googleapis.com/poison.check.v1.ShadowMsg]: {
+      user_text: "unpacked-from-isolated-schema"
+    }
+  }];
+}
+`
+	userAnyLinked, err := compileProtoByteMap(ctx, map[string][]byte{sharedPath: []byte(userAnyProto)}, []string{sharedPath})
+	if err != nil {
+		t.Fatalf("compileProtoByteMap(userAnyProto): %v", err)
+	}
+	userAnyEnv, err := NewEnv(NewSet(userAnyLinked), nil)
+	if err != nil {
+		t.Fatalf("NewEnv(userAnyEnv): %v", err)
+	}
+	userAnyRS, err := BuildRulesetFromFiles("test:iso-any-user", "iso", map[string][]byte{"any_ok.rules.yaml": []byte(`celEnv: 1
+rules:
+  - id: UNPACK_USER_ANY
+    kind: lint
+    target: field
+    severity: error
+    cel: |
+      field.options == field.options &&
+      proto.getExt(field.options, poison.check.v1.extra_any).user_text == "unpacked-from-isolated-schema" &&
+      proto.getExt(dyn(field.options), poison.check.v1.extra_any).user_text == "unpacked-from-isolated-schema"
+    message: user-schema Any payload must unpack without consulting GlobalTypes
+`)}, nil)
+	if err != nil {
+		t.Fatalf("BuildRulesetFromFiles(userAnyRS): %v", err)
+	}
+	userAnyImp := []*ImportedRuleset{{Alias: "iso", Ruleset: userAnyRS}}
+	userAnySel, _ := SelectRules(KindLint, userAnyImp, SelectionConfig{})
+	userAnyRep, err := EvaluateLint(userAnyEnv, []string{sharedPath}, nil, userAnyImp, userAnySel, SuppressionConfig{})
+	if err != nil {
+		t.Fatalf("EvaluateLint(userAnyEnv): %v", err)
+	}
+	if len(userAnyRep.Findings) != 0 {
+		t.Fatalf("expected 0 findings on userAnyEnv, got: %v", userAnyRep.Findings)
+	}
+
+	// Verify `.binpb` loading (both `descriptor_set` input and `.binpb` `--against` baseline) ignores
+	// poisoned `GlobalTypes` and preserves custom options on `options(field)` and `references(file)`.
+	binpbDir := t.TempDir()
+	fds := &descriptorpb.FileDescriptorSet{}
+	for _, rf := range userSet.files {
+		if !schema.IsWellKnownImport(rf.fd.Path()) {
+			fds.File = append(fds.File, proto.Clone(rf.rawProto).(*descriptorpb.FileDescriptorProto))
+		}
+	}
+	binpbRaw, err := proto.Marshal(fds)
+	if err != nil {
+		t.Fatalf("proto.Marshal(fds): %v", err)
+	}
+	binpbPath := filepath.Join(binpbDir, "schema.binpb")
+	if err := os.WriteFile(binpbPath, binpbRaw, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	emptyWorld, err := schema.LoadWorld(ctx, schema.WorldOptions{WorkingDir: binpbDir})
+	if err != nil {
+		t.Fatalf("LoadWorld(binpbDir): %v", err)
+	}
+	dsPop, err := ResolveInputPopulation(ctx, emptyWorld, binpbDir, nil, []config.InputSpec{{DescriptorSet: "schema.binpb"}}, nil)
+	if err != nil {
+		t.Fatalf("ResolveInputPopulation(descriptor_set): %v", err)
+	}
+	dsEnv, err := NewEnv(dsPop.Set, nil)
+	if err != nil {
+		t.Fatalf("NewEnv(dsPop): %v", err)
+	}
+	dsRep, err := EvaluateLint(dsEnv, dsPop.CheckedPaths, dsPop.SrcLookup, imp, sel, SuppressionConfig{})
+	if err != nil {
+		t.Fatalf("EvaluateLint(dsPop): %v", err)
+	}
+	if len(dsRep.Findings) != 0 {
+		t.Fatalf("expected 0 findings on .binpb descriptor_set with custom options, got: %v", dsRep.Findings)
+	}
+	basePop, err := MaterializeBaseline(ctx, BaselineOptions{
+		Against: "schema.binpb",
+		BaseDir: binpbDir,
+		NewSet:  dsPop.Set,
+	})
+	if err != nil {
+		t.Fatalf("MaterializeBaseline(schema.binpb): %v", err)
+	}
+	brkEnv, err := NewEnv(dsPop.Set, basePop.Set)
+	if err != nil {
+		t.Fatalf("NewEnv(brkEnv): %v", err)
+	}
+	brkYAML := `celEnv: 1
+rules:
+  - id: BINPB_BASE_CUSTOM_OPT
+    kind: breaking
+    target: field
+    severity: error
+    cel: |
+      old == null || (
+        options(old)["(poison.check.v1.tag_label)"] == "user-schema-wins" &&
+        proto.getExt(old.options, poison.check.v1.tag_label) == "user-schema-wins"
+      )
+    message: baseline .binpb must preserve custom options
+`
+	brkRS, err := BuildRulesetFromFiles("test:brk-iso", "iso", map[string][]byte{"brk.rules.yaml": []byte(brkYAML)}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	brkImp := []*ImportedRuleset{{Alias: "iso", Ruleset: brkRS}}
+	brkSel, _ := SelectRules(KindBreaking, brkImp, SelectionConfig{})
+	brkRep, err := EvaluateBreaking(brkEnv, basePop.CheckedPaths, dsPop.CheckedPaths, nil, nil, brkImp, brkSel, SuppressionConfig{})
+	if err != nil {
+		t.Fatalf("EvaluateBreaking(.binpb): %v", err)
+	}
+	if len(brkRep.Findings) != 0 {
+		t.Fatalf("expected 0 breaking findings on .binpb baseline custom options, got: %v", brkRep.Findings)
+	}
+
+	// Also prove `GlobalOnlySecret` is NOT instantiable in CEL (`NewEnv` never read `GlobalTypes` / `GlobalFiles`).
+	badYAML := `celEnv: 1
+rules:
+  - id: TRY_GLOBAL_SECRET
+    kind: lint
+    target: file
+    severity: error
+    cel: 'poison.check.v1.GlobalOnlySecret{leaked: "x"}.leaked == "x"'
+    message: should fail to compile
+`
+	badRS, err := BuildRulesetFromFiles("test:bad", "bad", map[string][]byte{"bad.rules.yaml": []byte(badYAML)}, nil)
+	if err != nil {
+		t.Fatalf("BuildRulesetFromFiles(bad): %v", err)
+	}
+	badSel, _ := SelectRules(KindLint, []*ImportedRuleset{{Alias: "bad", Ruleset: badRS}}, SelectionConfig{})
+	if _, err := env.CompileRule(badSel[0]); !errors.Is(err, ErrCompile) {
+		t.Fatalf("expected ErrCompile referencing GlobalOnlySecret, got %v", err)
 	}
 }
 
-// Findings print as one line each and sort by path, then line and
-// column, then rule id, then message, the location-less last
-// (REQ-check-findings-output); errors fail the run, warnings never
-// (REQ-check-exit-status).
-func TestFindingsOutput(t *testing.T) {
-	fs := []Finding{
-		{Rule: "SET", Severity: SeverityWarning, Message: "s"},
-		{Rule: "B", Severity: SeverityError, Message: "m", Path: "b.proto", Line: 2, Column: 1},
-		{Rule: "PKG", Severity: SeverityWarning, Message: "p", Path: "a.proto"},
-		{Rule: "A", Severity: SeverityError, Message: "z", Path: "a.proto", Line: 3, Column: 5, Base: true},
-		{Rule: "A", Severity: SeverityError, Message: "m", Path: "a.proto", Line: 3, Column: 5},
-		{Rule: "C", Severity: SeverityWarning, Message: "c", Path: "a.proto", Line: 3, Column: 2},
-		{Rule: "ALL", Severity: SeverityError, Message: "a"},
+// Witnesses: REQ-rule-env1-vocabulary
+func TestEnv1VocabularyAndRapidCaseWordsProperties(t *testing.T) {
+	ctx := context.Background()
+
+	// Schema containing map fields (synthesizing map-entry messages) and proto3 `optional` (synthesizing `_opt` oneof)
+	// plus Editions features, comments, services, enums, extensions, and cyclic package imports across files.
+	files := map[string][]byte{
+		"cyc/a/v1/a.proto": []byte(`syntax = "proto3";
+package cyc.a.v1;
+import "cyc/b/v1/b.proto";
+
+// Leading comment on Item.
+message Item {
+  map<string, int32> attrs = 1;
+  optional string nickname = 2;
+  oneof real_choice {
+    string left = 3;
+    int32 right = 4;
+  }
+  cyc.b.v1.Other ref = 5;
+}
+`),
+		"cyc/a/v1/a2.proto": []byte(`syntax = "proto3";
+package cyc.a.v1;
+
+message Leaf {
+  string code = 1;
+}
+`),
+		"cyc/b/v1/b.proto": []byte(`edition = "2023";
+package cyc.b.v1;
+import "cyc/a/v1/a2.proto";
+
+message Other {
+  string id = 1;
+}
+
+message Holder {
+  cyc.a.v1.Leaf back = 1;
+}
+`),
 	}
-	Sort(fs)
-	var got []string
-	for _, f := range fs {
-		got = append(got, f.String())
+
+	linked, err := compileProtoByteMap(ctx, files, []string{"cyc/a/v1/a.proto", "cyc/a/v1/a2.proto", "cyc/b/v1/b.proto"})
+	if err != nil {
+		t.Fatalf("compileProtoByteMap: %v", err)
 	}
-	want := []string{
-		"a.proto: warning PKG: p",
-		"a.proto:3:2: warning C: c",
-		"a.proto:3:5: error A: m",
-		"a.proto:3:5: error A: z [base]",
-		"b.proto:2:1: error B: m",
-		"error ALL: a",
-		"warning SET: s",
+	env, err := NewEnv(NewSet(linked), nil)
+	if err != nil {
+		t.Fatalf("NewEnv: %v", err)
 	}
-	if strings.Join(got, "\n") != strings.Join(want, "\n") {
-		t.Fatalf("got\n%s\nwant\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
+
+	// Verify map-entry messages (`AttrsEntry`) and synthetic oneofs (`_nickname`) are excluded from populations!
+	msgActs, err := env.Population(TargetMessage, []string{"cyc/a/v1/a.proto"})
+	if err != nil {
+		t.Fatalf("Population(message): %v", err)
 	}
-	if !Failing(fs) || Failing([]Finding{{Severity: SeverityWarning}}) || Failing(nil) {
-		t.Error("failing")
+	if len(msgActs) != 1 || string(msgActs[0].New.Name()) != "Item" {
+		t.Fatalf("expected only [Item] in message population (excluding map entry), got %d", len(msgActs))
 	}
+	oneofActs, err := env.Population(TargetOneof, []string{"cyc/a/v1/a.proto"})
+	if err != nil {
+		t.Fatalf("Population(oneof): %v", err)
+	}
+	if len(oneofActs) != 1 || string(oneofActs[0].New.Name()) != "real_choice" {
+		t.Fatalf("expected only [real_choice] in oneof population (excluding proto3-optional synthetic oneof), got %d", len(oneofActs))
+	}
+
+	// Exercise all CEL extension libraries + helper vocabulary in one rule file.
+	vocabYAML := `celEnv: 1
+rules:
+  - id: VOCAB_LIBRARIES
+    kind: lint
+    target: set
+    severity: error
+    cel: |
+      "hello".reverse() == "olleh" &&
+      [3, 1, 2].sort() == [1, 2, 3] &&
+      math.greatest(1, 5, 3) == 5 &&
+      base64.encode(b"pb") == "cGI=" &&
+      cel.bind(x, 7, x * 6) == 42 &&
+      sets.contains([1, 2, 3], [2, 3]) &&
+      [10, 20].all(i, v, v > i) &&
+      optional.of("ok").orValue("") == "ok" &&
+      regex.extract("v123", "[0-9]+").orValue("") == "123" &&
+      words("HTTPServerV2") == ["HTTP", "Server", "V2"] &&
+      case("http_server", "pascal") == "HttpServer" &&
+      case("HTTPServer", "camel") == "httpServer" &&
+      case("HTTPServer", "snake") == "http_server" &&
+      case("httpServer", "upper-snake") == "HTTP_SERVER" &&
+      dir(fileByName("cyc/a/v1/a.proto")) == "cyc/a/v1" &&
+      unique([1, 2, 1]).size() == 2 &&
+      packageCycles(files).size() == 1 &&
+      fileByName("cyc/b/v1/b.proto") != null &&
+      syntax(fileByName("cyc/b/v1/b.proto")) == "editions" &&
+      features(resolve("cyc.b.v1.Other")).field_presence == google.protobuf.FeatureSet.FieldPresence.EXPLICIT &&
+      comments(resolve("cyc.a.v1.Item")).leading.contains("Leading comment") &&
+      parent(resolve("cyc.a.v1.Item.real_choice")) == resolve("cyc.a.v1.Item") &&
+      fullName(resolve("cyc.a.v1.Item")) == "cyc.a.v1.Item" &&
+      imports(fileByName("cyc/a/v1/a.proto")).size() == 1 &&
+      visible(fileByName("cyc/a/v1/a.proto")).exists(f, f.name == "cyc/b/v1/b.proto") &&
+      ("cyc.b.v1.Other" in references(fileByName("cyc/a/v1/a.proto")))
+    message: vocabulary check failed
+`
+	rs, err := BuildRulesetFromFiles("test:vocab", "vocab", map[string][]byte{"v.rules.yaml": []byte(vocabYAML)}, nil)
+	if err != nil {
+		t.Fatalf("BuildRulesetFromFiles(vocab): %v", err)
+	}
+	imp := []*ImportedRuleset{{Alias: "v", Ruleset: rs}}
+	sel, err := SelectRules(KindLint, imp, SelectionConfig{})
+	if err != nil {
+		t.Fatalf("SelectRules(vocab): %v", err)
+	}
+	rep, err := EvaluateLint(env, []string{"cyc/a/v1/a.proto", "cyc/a/v1/a2.proto", "cyc/b/v1/b.proto"}, nil, imp, sel, SuppressionConfig{})
+	if err != nil {
+		t.Fatalf("EvaluateLint(vocab): %v", err)
+	}
+	if len(rep.Findings) != 0 {
+		t.Fatalf("expected VOCAB_LIBRARIES to evaluate true, got findings: %v", rep.Findings)
+	}
+
+	// Reject unsupported `celEnv` and non-boolean rule expressions at compile time.
+	_, err = env.CompileRule(&ResolvedRule{
+		Alias: "x",
+		RuleDefinition: RuleDefinition{
+			CELEnv:   99,
+			ID:       "BAD_ENV",
+			Kind:     KindLint,
+			Target:   TargetFile,
+			Severity: SeverityError,
+			CEL:      "true",
+			Message:  config.RuleMessage{Text: "bad env"},
+		},
+	})
+	if !errors.Is(err, ErrCompile) {
+		t.Fatalf("expected ErrCompile for unsupported celEnv 99, got %v", err)
+	}
+
+	_, err = env.CompileRule(&ResolvedRule{
+		Alias: "x",
+		RuleDefinition: RuleDefinition{
+			CELEnv:   1,
+			ID:       "NON_BOOL",
+			Kind:     KindLint,
+			Target:   TargetFile,
+			Severity: SeverityError,
+			CEL:      `"not a boolean"`,
+			Message:  config.RuleMessage{Text: "non bool"},
+		},
+	})
+	if !errors.Is(err, ErrCompile) {
+		t.Fatalf("expected ErrCompile for non-boolean rule expression, got %v", err)
+	}
+
+	// Property test: `Case(s, style)` is strictly idempotent on all Protobuf identifiers (`[A-Za-z][A-Za-z0-9_]*`)!
+	rapid.Check(t, func(rt *rapid.T) {
+		ident := rapid.StringMatching(`[A-Za-z][A-Za-z0-9_]{0,31}`).Draw(rt, "ident")
+		for _, style := range []string{StylePascal, StyleCamel, StyleSnake, StyleUpperSnake} {
+			once, ok := Case(ident, style)
+			if !ok {
+				rt.Fatalf("Case(%q, %q) returned false", ident, style)
+			}
+			twice, ok2 := Case(once, style)
+			if !ok2 || twice != once {
+				rt.Fatalf("Case idempotence violated for %q (%s): once=%q twice=%q", ident, style, once, twice)
+			}
+		}
+		if _, ok := Case(ident, "kebab-case"); ok {
+			rt.Fatalf("expected unsupported style kebab-case to return false")
+		}
+	})
+}
+
+// Witnesses: REQ-rule-params-and-fixes
+func TestParamsFunctionsCostCeilingAndQuickFix(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. Static `params.<name>` typing, `<alias>:<ID>` > `<alias>:<TAG>` > `default` override precedence,
+	// non-recursive cross-file topological helper functions, imported scope functions, and dynamic `message.cel`.
+	helperFiles := map[string][]byte{
+		"lib.rules.yaml": []byte(`celEnv: 1
+functions:
+  - name: hasSuffixCI
+    params:
+      - name: s
+        type: string
+      - name: suf
+        type: string
+    returns: bool
+    cel: s.endsWith(suf)
+rules: []
+`),
+	}
+	libRS, err := BuildRulesetFromFiles("dir:lib", "lib", helperFiles, nil)
+	if err != nil {
+		t.Fatalf("BuildRulesetFromFiles(lib): %v", err)
+	}
+
+	// Note: `a.rules.yaml` calls `localNorm` which is defined in `z.rules.yaml` (lexically later!)
+	// to prove topological function ordering across ruleset files.
+	mainFiles := map[string][]byte{
+		"a.rules.yaml": []byte(`celEnv: 1
+imports:
+  - path: ./lib
+    alias: strlib
+functions:
+  - name: checkSuffix
+    params:
+      - name: name
+        type: string
+      - name: suf
+        type: string
+    returns: bool
+    cel: strlib.hasSuffixCI(localNorm(name), suf)
+rules:
+  - id: SERVICE_CUSTOM_SUFFIX
+    kind: lint
+    target: service
+    severity: error
+    tags: [NAMING, API_STYLE]
+    params:
+      - name: suffix
+        type: string
+        default: Service
+      - name: allow_empty
+        type: bool
+        default: false
+    cel: (params.allow_empty && service.method.size() == 0) || checkSuffix(service.name, params.suffix)
+    message:
+      cel: '"service " + service.name + " must end with " + params.suffix'
+    fix:
+      replacement_cel: 'service.name + params.suffix'
+  - id: MESSAGE_CUSTOM_SUFFIX
+    kind: lint
+    target: message
+    severity: error
+    tags: [NAMING]
+    params:
+      - name: suffix
+        type: string
+        default: Msg
+    cel: message.name.endsWith(params.suffix)
+    message:
+      cel: '"message " + message.name + " must end with " + params.suffix'
+`),
+		"z.rules.yaml": []byte(`celEnv: 1
+functions:
+  - name: localNorm
+    params:
+      - name: s
+        type: string
+    returns: string
+    cel: s.trim()
+rules: []
+`),
+	}
+	mainRS, err := BuildRulesetFromFiles("dir:main", "custom", mainFiles, func(imp config.RulesetImport, _ string) (*RulesetScope, error) {
+		if imp.Alias == "strlib" {
+			return libRS.Scope, nil
+		}
+		return nil, fmt.Errorf("unexpected import %s", imp.Alias)
+	})
+	if err != nil {
+		t.Fatalf("BuildRulesetFromFiles(main): %v", err)
+	}
+	imported := []*ImportedRuleset{{Alias: "custom", Ruleset: mainRS}}
+
+	// Override tag `custom:NAMING` `suffix = "TagSuffix"` AND exact rule `custom:SERVICE_CUSTOM_SUFFIX` `suffix = "API"`:
+	// exact rule-ID key MUST override tag-level key on SERVICE_CUSTOM_SUFFIX, while MESSAGE_CUSTOM_SUFFIX gets `"TagSuffix"`,
+	// and `allow_empty` falls back to `default: false`!
+	selected, err := SelectRules(KindLint, imported, SelectionConfig{
+		Params: map[string]map[string]config.ParamValue{
+			"custom:NAMING": {
+				"suffix": {Kind: config.ParamString, Str: "TagSuffix"},
+			},
+			"custom:SERVICE_CUSTOM_SUFFIX": {
+				"suffix": {Kind: config.ParamString, Str: "API"},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("SelectRules(params precedence): %v", err)
+	}
+
+	protoDir := t.TempDir()
+	protoPath := filepath.Join(protoDir, "acme", "v1", "svc.proto")
+	if err := os.MkdirAll(filepath.Dir(protoPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	initialProto := `syntax = "proto3";
+package acme.v1;
+
+message OrderTagSuffix {
+  string id = 1;
+}
+
+service Checkout {
+  rpc Place(OrderTagSuffix) returns (OrderTagSuffix);
+}
+`
+	if err := os.WriteFile(protoPath, []byte(initialProto), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	world, err := schema.LoadWorld(ctx, schema.WorldOptions{
+		WorkingDir:        protoDir,
+		ForceManifestFree: true,
+	})
+	if err != nil {
+		t.Fatalf("LoadWorld: %v", err)
+	}
+	pop, err := ResolveInputPopulation(ctx, world, protoDir, nil, nil, nil)
+	if err != nil {
+		t.Fatalf("ResolveInputPopulation: %v", err)
+	}
+	env, err := NewEnv(pop.Set, nil)
+	if err != nil {
+		t.Fatalf("NewEnv: %v", err)
+	}
+	rep, err := EvaluateLint(env, pop.CheckedPaths, pop.SrcLookup, imported, selected, SuppressionConfig{})
+	if err != nil {
+		t.Fatalf("EvaluateLint: %v", err)
+	}
+	if len(rep.Findings) != 1 {
+		t.Fatalf("expected 1 finding (Checkout missing API suffix; OrderTagSuffix satisfies TagSuffix), got: %v", rep.Findings)
+	}
+	if rep.Findings[0].Message != "service Checkout must end with API" {
+		t.Fatalf("unexpected dynamic message: %q", rep.Findings[0].Message)
+	}
+	if rep.Findings[0].Fix == nil || rep.Findings[0].Fix.NewText != "CheckoutAPI" {
+		t.Fatalf("expected quick-fix NewText=CheckoutAPI, got %+v", rep.Findings[0].Fix)
+	}
+
+	// Apply quick-fix atomically to disk and verify `Checkout` became `CheckoutAPI`!
+	patched, err := ComputeFixedFiles(rep.Findings, pop.SrcLookup)
+	if err != nil {
+		t.Fatalf("ComputeFixedFiles: %v", err)
+	}
+	modified, err := ApplyFixesToDisk(patched, pop.HostByImport)
+	if err != nil {
+		t.Fatalf("ApplyFixesToDisk: %v", err)
+	}
+	if len(modified) != 1 {
+		t.Fatalf("expected 1 modified host file, got %v", modified)
+	}
+	afterDisk, err := os.ReadFile(protoPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(afterDisk), "service CheckoutAPI {") {
+		t.Fatalf("expected fixed file to contain `service CheckoutAPI {`, got:\n%s", string(afterDisk))
+	}
+
+	// 2. Reject unknown parameter names and ill-typed parameter values BEFORE evaluation!
+	_, err = SelectRules(KindLint, imported, SelectionConfig{
+		Params: map[string]map[string]config.ParamValue{
+			"custom:SERVICE_CUSTOM_SUFFIX": {
+				"nonexistent_param": {Kind: config.ParamBool, Bool: true},
+			},
+		},
+	})
+	if !errors.Is(err, ErrConfig) {
+		t.Fatalf("expected ErrConfig for unknown param, got %v", err)
+	}
+	_, err = SelectRules(KindLint, imported, SelectionConfig{
+		Params: map[string]map[string]config.ParamValue{
+			"custom:SERVICE_CUSTOM_SUFFIX": {
+				"suffix": {Kind: config.ParamInt, Int: 123},
+			},
+		},
+	})
+	if !errors.Is(err, ErrConfig) {
+		t.Fatalf("expected ErrConfig for ill-typed param value, got %v", err)
+	}
+
+	// 3. Reject static CEL type mismatch on `params.<name>` and undeclared `params.other` at compile time!
+	badParamRuleYAML := `celEnv: 1
+rules:
+  - id: BAD_PARAM_EXPR
+    kind: lint
+    target: file
+    severity: error
+    params:
+      - name: count
+        type: int
+        default: 5
+    cel: params.count == "five"
+    message: type mismatch
+`
+	badParamRS, err := BuildRulesetFromFiles("test:badparam", "bp", map[string][]byte{"bp.rules.yaml": []byte(badParamRuleYAML)}, nil)
+	if err != nil {
+		t.Fatalf("BuildRulesetFromFiles(badparam): %v", err)
+	}
+	bpSel, _ := SelectRules(KindLint, []*ImportedRuleset{{Alias: "bp", Ruleset: badParamRS}}, SelectionConfig{})
+	if _, err := env.CompileRule(bpSel[0]); !errors.Is(err, ErrCompile) {
+		t.Fatalf("expected ErrCompile for static param type mismatch, got %v", err)
+	}
+
+	// 4. Reject recursive helper function cycles (`f -> g -> f`) at compile time!
+	recYAML := `celEnv: 1
+functions:
+  - name: ping
+    params: [{name: n, type: int}]
+    returns: int
+    cel: pong(n - 1)
+  - name: pong
+    params: [{name: n, type: int}]
+    returns: int
+    cel: ping(n - 1)
+rules:
+  - id: CALL_CYCLE
+    kind: lint
+    target: file
+    severity: error
+    cel: ping(3) == 0
+    message: unreachable
+`
+	recRS, err := BuildRulesetFromFiles("test:rec", "rec", map[string][]byte{"rec.rules.yaml": []byte(recYAML)}, nil)
+	if err != nil {
+		t.Fatalf("BuildRulesetFromFiles(rec): %v", err)
+	}
+	recSel, _ := SelectRules(KindLint, []*ImportedRuleset{{Alias: "rec", Ruleset: recRS}}, SelectionConfig{})
+	if _, err := env.CompileRule(recSel[0]); !errors.Is(err, ErrCompile) || !strings.Contains(err.Error(), "recursive function cycle") {
+		t.Fatalf("expected ErrCompile for recursive function cycle, got %v", err)
+	}
+
+	// 5. Enforce strict runtime CEL cost ceiling!
+	costBombYAML := `celEnv: 1
+rules:
+  - id: COST_BOMB
+    kind: lint
+    target: set
+    severity: error
+    cel: |
+      cel.bind(big,
+        [0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29],
+        big.all(a, big.all(b, big.all(c, big.all(d, a + b + c + d >= 0))))
+      )
+    message: cost bomb
+`
+	bombRS, err := BuildRulesetFromFiles("test:bomb", "bomb", map[string][]byte{"b.rules.yaml": []byte(costBombYAML)}, nil)
+	if err != nil {
+		t.Fatalf("BuildRulesetFromFiles(bomb): %v", err)
+	}
+	bombSel, _ := SelectRules(KindLint, []*ImportedRuleset{{Alias: "bomb", Ruleset: bombRS}}, SelectionConfig{})
+	bombCR, err := env.CompileRule(bombSel[0])
+	if err != nil {
+		t.Fatalf("CompileRule(bomb): %v", err)
+	}
+	_, err = bombCR.Eval(EntityActivation{Vars: map[string]any{BindFiles: []*descriptorpb.FileDescriptorProto{}}})
+	if !errors.Is(err, ErrEval) || !strings.Contains(err.Error(), "cost limit") {
+		t.Fatalf("expected ErrEval cost limit exceeded, got %v", err)
+	}
+
+	// 6. Reject overlapping conflicting quick-fix edits with `ErrFixConflict`!
+	_, err = ComputeFixedFiles([]Finding{
+		{
+			Rule: "r:ONE", Path: "acme/v1/svc.proto",
+			Fix: &TextEdit{Path: "acme/v1/svc.proto", StartLine: 1, StartCol: 1, StartByte: 0, EndByte: 6, NewText: "alpha"},
+		},
+		{
+			Rule: "r:TWO", Path: "acme/v1/svc.proto",
+			Fix: &TextEdit{Path: "acme/v1/svc.proto", StartLine: 1, StartCol: 4, StartByte: 3, EndByte: 9, NewText: "beta"},
+		},
+	}, func(string) ([]byte, error) { return []byte(initialProto), nil })
+	if !errors.Is(err, ErrFixConflict) {
+		t.Fatalf("expected ErrFixConflict on overlapping edits, got %v", err)
+	}
+
+	// 7. End-to-end `Lint(ctx, LintOptions{Fix: true})` over a `pb.yaml` project!
+	projDir := t.TempDir()
+	rulesDir := filepath.Join(projDir, "rules")
+	if err := os.MkdirAll(rulesDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(rulesDir, "fix.rules.yaml"), []byte(`celEnv: 1
+rules:
+  - id: ENUM_PASCAL
+    kind: lint
+    target: enum
+    severity: error
+    cel: enum.name == case(enum.name, "pascal")
+    message: enum must be PascalCase
+    fix:
+      replacement_cel: 'case(enum.name, "pascal")'
+  - id: UNFIXABLE_WARN
+    kind: lint
+    target: enum
+    severity: warning
+    cel: enum.value.size() >= 2
+    message: enum should declare at least two values
+`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(projDir, "pb.yaml"), []byte(`module: github.com/acme/fixproj
+lint:
+  rulesets:
+    - path: ./rules
+      alias: local
+`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	targetProto := filepath.Join(projDir, "acme", "v1", "status.proto")
+	if err := os.MkdirAll(filepath.Dir(targetProto), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(targetProto, []byte(`syntax = "proto3";
+package acme.v1;
+
+enum order_status {
+  ORDER_STATUS_UNSPECIFIED = 0;
+}
+`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	fixRep, err := Lint(ctx, LintOptions{WorkingDir: projDir, Fix: true})
+	if err != nil {
+		t.Fatalf("Lint(Fix: true): %v", err)
+	}
+	if !slices.Equal(fixRep.FixedFiles, []string{"acme/v1/status.proto"}) {
+		t.Fatalf("expected FixedFiles=[acme/v1/status.proto], got %v", fixRep.FixedFiles)
+	}
+	// After `--fix`, `ENUM_PASCAL` (error) is resolved; only `UNFIXABLE_WARN` (warning) remains (`Failing == false`).
+	if Failing(fixRep.Findings) || len(fixRep.Findings) != 1 || fixRep.Findings[0].Rule != "local:UNFIXABLE_WARN" {
+		t.Fatalf("expected only warning local:UNFIXABLE_WARN after --fix, got %v", fixRep.Findings)
+	}
+}
+
+// Witnesses: REQ-rule-ruleset-loading
+func TestRulesetLoadingExternalCacheProvenanceAndMVSIndependence(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. Cross-file collision and import cycle rejections.
+	_, err := BuildRulesetFromFiles("dup-id", "dup", map[string][]byte{
+		"a.rules.yaml": []byte("celEnv: 1\nrules:\n  - id: R1\n    kind: lint\n    target: file\n    severity: error\n    cel: \"true\"\n    message: m\n"),
+		"b.rules.yaml": []byte("celEnv: 1\nrules:\n  - id: R1\n    kind: lint\n    target: file\n    severity: error\n    cel: \"true\"\n    message: m\n"),
+	}, nil)
+	if !errors.Is(err, ErrRuleset) || !strings.Contains(err.Error(), "duplicate rule ID") {
+		t.Fatalf("expected duplicate rule ID error, got %v", err)
+	}
+
+	_, err = BuildRulesetFromFiles("dup-tag", "dup", map[string][]byte{
+		"a.rules.yaml": []byte("celEnv: 1\nrules:\n  - id: R1\n    kind: lint\n    target: file\n    severity: error\n    tags: [STYLE]\n    cel: \"true\"\n    message: m\n"),
+		"b.rules.yaml": []byte("celEnv: 1\nrules:\n  - id: STYLE\n    kind: lint\n    target: file\n    severity: error\n    cel: \"true\"\n    message: m\n"),
+	}, nil)
+	if !errors.Is(err, ErrRuleset) || !strings.Contains(err.Error(), "collides with tag") {
+		t.Fatalf("expected rule-ID vs tag collision error, got %v", err)
+	}
+
+	_, err = BuildRulesetFromFiles("dup-fn", "dup", map[string][]byte{
+		"a.rules.yaml": []byte("celEnv: 1\nfunctions:\n  - name: f1\n    returns: bool\n    cel: \"true\"\nrules: []\n"),
+		"b.rules.yaml": []byte("celEnv: 1\nfunctions:\n  - name: f1\n    returns: bool\n    cel: \"true\"\nrules: []\n"),
+	}, nil)
+	if !errors.Is(err, ErrRuleset) || !strings.Contains(err.Error(), "duplicate function") {
+		t.Fatalf("expected duplicate function error, got %v", err)
+	}
+
+	// Cyclic local ruleset import chain (`dirA -> dirB -> dirA`).
+	cycRoot := t.TempDir()
+	dirA := filepath.Join(cycRoot, "a")
+	dirB := filepath.Join(cycRoot, "b")
+	if err := os.MkdirAll(dirA, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(dirB, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dirA, "a.rules.yaml"), []byte("celEnv: 1\nimports:\n  - path: ../b\n    alias: b\nrules: []\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dirB, "b.rules.yaml"), []byte("celEnv: 1\nimports:\n  - path: ../a\n    alias: a\nrules: []\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_, _, err = LoadRulesets(ctx, RulesetLoadOptions{BaseDir: cycRoot}, []config.RulesetImport{{Path: "./a", Alias: "a"}})
+	if !errors.Is(err, ErrRuleset) || !strings.Contains(err.Error(), "cyclic ruleset import chain") {
+		t.Fatalf("expected cyclic ruleset import error, got %v", err)
+	}
+
+	// 2. External `path@version` ruleset served over a stateless HTTPS module proxy with `provenance`
+	// policy evaluation + `pb.lock` `rulesets` pin, WITHOUT entering `.proto` MVS `BuildList`!
+	const extModPath = "example.com/org/style-rules"
+	modYAML := []byte("module: " + extModPath + "\n")
+	ruleYAML := []byte(`celEnv: 1
+rules:
+  - id: REQUIRE_SYNTAX_PROTO3
+    kind: lint
+    target: file
+    severity: error
+    cel: syntax(file) == "proto3"
+    message: file must use proto3 syntax
+`)
+	var zipBuf bytes.Buffer
+	h1Digest, err := mod.WriteZip(&zipBuf, []mod.ArchiveFile{
+		{Path: "pb.yaml", Kind: mod.KindFile, Data: modYAML},
+		{Path: "style.rules.yaml", Kind: mod.KindFile, Data: ruleYAML},
+	}, ".")
+	if err != nil {
+		t.Fatalf("WriteZip: %v", err)
+	}
+	zipBytes := zipBuf.Bytes()
+
+	proxyMux := http.NewServeMux()
+	proxyMux.HandleFunc("/example.com/org/style-rules/@v/v1.0.0.info", func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{"Version":"v1.0.0","Time":"2026-01-01T00:00:00Z"}`))
+	})
+	proxyMux.HandleFunc("/example.com/org/style-rules/@v/v1.0.0.mod", func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write(modYAML)
+	})
+	proxyMux.HandleFunc("/example.com/org/style-rules/@v/v1.0.0.zip", func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write(zipBytes)
+	})
+	proxyMux.HandleFunc("/example.com/org/style-rules/@v/v1.0.0.prov", func(w http.ResponseWriter, _ *http.Request) {
+		http.NotFound(w, nil)
+	})
+	proxySrv := httptest.NewTLSServer(proxyMux)
+	defer proxySrv.Close()
+
+	cache, err := fetch.NewCache(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	projDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(projDir, "pb.yaml"), []byte(`module: github.com/acme/consumer
+lint:
+  rulesets:
+    - path: example.com/org/style-rules
+      version: v1.0.0
+      alias: style
+trust:
+  posture: allow-unsigned
+`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(projDir, "a.proto"), []byte("syntax = \"proto2\";\npackage acme.v1;\nmessage M {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	clientOpts := &fetch.ClientOptions{
+		Cache:        cache,
+		ProxySources: []fetch.ProxySource{{Kind: fetch.ProxyHTTPS, BaseURL: proxySrv.URL}},
+		HTTPClient:   proxySrv.Client(),
+	}
+
+	// Under `--locked` before `pb.lock` exists, `Lint` MUST fail closed (`fetch.ErrLockedDrift`)!
+	_, err = Lint(ctx, LintOptions{
+		WorkingDir:    projDir,
+		Cache:         cache,
+		ClientOptions: clientOpts,
+		Locked:        true,
+	})
+	if !errors.Is(err, fetch.ErrLockedDrift) {
+		t.Fatalf("expected ErrLockedDrift when pb.lock is missing under --locked, got %v", err)
+	}
+
+	// Run `Lint` with `UpdateLock: true`: fetches ruleset into cache, writes `pb.lock` `rulesets` pin,
+	// leaves `.proto` MVS `BuildList` empty, and catches the proto2 violation!
+	world, err := schema.LoadWorld(ctx, schema.WorldOptions{
+		WorkingDir:    projDir,
+		Cache:         cache,
+		ClientOptions: clientOpts,
+	})
+	if err != nil {
+		t.Fatalf("LoadWorld: %v", err)
+	}
+	if len(world.BuildList) != 0 {
+		t.Fatalf("external ruleset MUST NOT enter .proto MVS BuildList, got %v", world.BuildList)
+	}
+
+	rep, err := Lint(ctx, LintOptions{
+		World:         world,
+		Cache:         cache,
+		ClientOptions: clientOpts,
+		UpdateLock:    true,
+	})
+	if err != nil {
+		t.Fatalf("Lint(external ruleset): %v", err)
+	}
+	if len(rep.Findings) != 1 || rep.Findings[0].Rule != "style:REQUIRE_SYNTAX_PROTO3" {
+		t.Fatalf("expected style:REQUIRE_SYNTAX_PROTO3 finding, got %v", rep.Findings)
+	}
+
+	// Verify `pb.lock` now pins `rulesets` with exact `h1Digest` and zero `modules`, AND `--locked` + `OfflineOnly` succeed!
+	lockRaw, err := os.ReadFile(filepath.Join(projDir, "pb.lock"))
+	if err != nil {
+		t.Fatalf("ReadFile(pb.lock): %v", err)
+	}
+	lf, err := config.ParseLock(lockRaw)
+	if err != nil {
+		t.Fatalf("ParseLock: %v", err)
+	}
+	if len(lf.Modules) != 0 || len(lf.Rulesets) != 1 || lf.Rulesets[0].Digest != h1Digest {
+		t.Fatalf("unexpected pb.lock contents: %+v", lf)
+	}
+
+	repLocked, err := Lint(ctx, LintOptions{
+		WorkingDir:  projDir,
+		Cache:       cache,
+		Locked:      true,
+		OfflineOnly: true,
+	})
+	if err != nil || len(repLocked.Findings) != 1 {
+		t.Fatalf("expected offline --locked Lint to succeed from cache, err=%v findings=%v", err, repLocked)
+	}
+
+	// Verify `require-provenance` rejects the unsigned cached ruleset (`fetch.ErrProvenanceRejected`)!
+	if err := os.WriteFile(filepath.Join(projDir, "pb.yaml"), []byte(`module: github.com/acme/consumer
+lint:
+  rulesets:
+    - path: example.com/org/style-rules
+      version: v1.0.0
+      alias: style
+trust:
+  posture: require-provenance
+  modules:
+    - prefix: example.com/org/style-rules
+      issuer: https://token.actions.githubusercontent.com
+      san: https://github.com/org/style-rules/*
+`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_, err = Lint(ctx, LintOptions{
+		WorkingDir:  projDir,
+		Cache:       cache,
+		OfflineOnly: true,
+	})
+	if !errors.Is(err, fetch.ErrTrustPolicy) && !errors.Is(err, fetch.ErrProvenanceRejected) {
+		t.Fatalf("expected ErrTrustPolicy/ErrProvenanceRejected under require-provenance for unsigned ruleset, got %v", err)
+	}
+}
+
+// Witnesses: REQ-rule-selection-and-inputs, REQ-rule-suppressions
+func TestSelectionInputsAndSuppressions(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. Workspace with two modules (`apis` and `consumer`), testing:
+	//    - zero rules when no rulesets are imported,
+	//    - `lint.inputs` selecting workspace module + descriptor_set + glob filtering (and zero-match glob error),
+	//    - `enable` / `exclude` / `severity` overrides,
+	//    - `ignore`, `ignore_only`, `// pb:ignore` (ignoring strings & block comments, failing closed on ambiguous bare ID),
+	//      and `disallow_comment_ignores: true`,
+	//    - `Check` running `lint` alone without baseline and `lint` + `breaking` with `--against`,
+	//      while `Breaking` fails closed without baseline!
+	wsDir := t.TempDir()
+	rulesDir := filepath.Join(wsDir, "rules1")
+	rulesDir2 := filepath.Join(wsDir, "rules2")
+	apisDir := filepath.Join(wsDir, "apis")
+	consDir := filepath.Join(wsDir, "consumer")
+	for _, d := range []string{rulesDir, rulesDir2, filepath.Join(apisDir, "acme", "v1"), consDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if err := os.WriteFile(filepath.Join(rulesDir, "r1.rules.yaml"), []byte(`celEnv: 1
+rules:
+  - id: MSG_PASCAL
+    kind: lint
+    target: message
+    severity: error
+    tags: [STYLE]
+    cel: message.name == case(message.name, "pascal")
+    message: message must be PascalCase
+  - id: FIELD_SNAKE
+    kind: lint
+    target: field
+    severity: error
+    tags: [STYLE]
+    cel: field.name == case(field.name, "snake")
+    message: field must be snake_case
+  - id: NO_FILE_DELETE
+    kind: breaking
+    target: file
+    severity: error
+    cel: new != null
+    message: file was deleted
+`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(rulesDir2, "r2.rules.yaml"), []byte(`celEnv: 1
+rules:
+  - id: MSG_PASCAL
+    kind: lint
+    target: message
+    severity: error
+    cel: message.name == case(message.name, "pascal")
+    message: duplicate ID in second ruleset
+`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.WriteFile(filepath.Join(wsDir, "pb.work"), []byte("use:\n  - apis\n  - consumer\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// `apis` imports NO rulesets -> zero rules -> exit 0!
+	if err := os.WriteFile(filepath.Join(apisDir, "pb.yaml"), []byte("module: github.com/acme/apis\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(consDir, "pb.yaml"), []byte("lint: {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(apisDir, "acme", "v1", "order.proto"), []byte(`syntax = "proto3";
+package acme.v1;
+
+// pb:ignore r1:MSG_PASCAL suppressed via leading comment block
+message bad_kept_suppressed {
+  string BadField = 1; // string literal "// pb:ignore FIELD_SNAKE" inside block /* // pb:ignore FIELD_SNAKE */
+}
+
+message bad_ignored_by_only {
+  string ok_field = 1;
+}
+`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(apisDir, "acme", "v1", "skip.proto"), []byte(`syntax = "proto3";
+package acme.v1;
+message skipped_entirely {}
+`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	zeroRep, err := Lint(ctx, LintOptions{WorkingDir: apisDir})
+	if err != nil || zeroRep.Rules != 0 || len(zeroRep.Findings) != 0 {
+		t.Fatalf("expected 0 rules and 0 findings when no rulesets imported, err=%v rep=%+v", err, zeroRep)
+	}
+
+	// `consumer` selects `apis` via `lint.inputs`, downgrades `FIELD_SNAKE` to `warning`, ignores `acme/v1/skip.proto`,
+	// and suppresses `MSG_PASCAL` on `acme/v1/order.proto`? Let's test `// pb:ignore` first before `ignore_only`!
+	if err := os.WriteFile(filepath.Join(consDir, "pb.yaml"), []byte(`lint:
+  inputs:
+    - module: github.com/acme/apis
+      files:
+        - "acme/v1/*.proto"
+  rulesets:
+    - path: ../rules1
+      alias: r1
+  enable:
+    - r1:STYLE
+  severity:
+    r1:FIELD_SNAKE: warning
+  ignore:
+    - paths:
+        - acme/v1/skip.proto
+breaking:
+  inputs:
+    - module: github.com/acme/apis
+  rulesets:
+    - path: ../rules1
+      alias: r1
+`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// `Check` without `--against` or `breaking.against` runs `lint` alone!
+	chkRep, err := Check(ctx, CheckOptions{WorkingDir: consDir})
+	if err != nil {
+		t.Fatalf("Check(lint-only): %v", err)
+	}
+	// Expected: `bad_kept_suppressed` suppressed by `// pb:ignore r1:MSG_PASCAL`, `skip.proto` suppressed by `ignore`,
+	// `BadField` NOT suppressed by string/block comment (emitted as `warning`), and `bad_ignored_by_only` emitted as `error`!
+	if len(chkRep.Findings) != 2 {
+		t.Fatalf("expected 2 findings (1 warning BadField, 1 error bad_ignored_by_only), got: %v", chkRep.Findings)
+	}
+	if !Failing(chkRep.Findings) {
+		t.Fatalf("expected Failing=true due to bad_ignored_by_only error")
+	}
+
+	// `Breaking` without `--against` or `breaking.against` MUST fail closed (`ErrBaseline`)!
+	if _, err := Breaking(ctx, BreakingOptions{WorkingDir: consDir}); !errors.Is(err, ErrBaseline) {
+		t.Fatalf("expected Breaking without baseline to fail with ErrBaseline, got %v", err)
+	}
+
+	// With `ignore_only: {r1:MSG_PASCAL: [acme/v1/order.proto]}`, only `warning` `BadField` remains -> `Failing == false`!
+	if err := os.WriteFile(filepath.Join(consDir, "pb.yaml"), []byte(`lint:
+  inputs:
+    - module: github.com/acme/apis
+  rulesets:
+    - path: ../rules1
+      alias: r1
+  severity:
+    r1:FIELD_SNAKE: warning
+  ignore:
+    - paths: [acme/v1/skip.proto]
+  ignore_only:
+    r1:MSG_PASCAL:
+      - acme/v1/order.proto
+`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	warnOnlyRep, err := Lint(ctx, LintOptions{WorkingDir: consDir})
+	if err != nil {
+		t.Fatalf("Lint(ignore_only): %v", err)
+	}
+	if len(warnOnlyRep.Findings) != 1 || warnOnlyRep.Findings[0].Severity != SeverityWarning || Failing(warnOnlyRep.Findings) {
+		t.Fatalf("expected 1 warning finding and Failing=false, got %v", warnOnlyRep.Findings)
+	}
+
+	// `disallow_comment_ignores: true` ignores `// pb:ignore` comments!
+	if err := os.WriteFile(filepath.Join(consDir, "pb.yaml"), []byte(`lint:
+  inputs:
+    - module: github.com/acme/apis
+      files: [acme/v1/order.proto]
+  rulesets:
+    - path: ../rules1
+      alias: r1
+  enable: [r1:MSG_PASCAL]
+  disallow_comment_ignores: true
+`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	noCmtRep, err := Lint(ctx, LintOptions{WorkingDir: consDir})
+	if err != nil || len(noCmtRep.Findings) != 2 {
+		t.Fatalf("expected both bad messages reported when disallow_comment_ignores=true, err=%v findings=%v", err, noCmtRep)
+	}
+
+	// Ambiguous bare `// pb:ignore MSG_PASCAL` across two imported rulesets (`r1:MSG_PASCAL` & `r2:MSG_PASCAL`) MUST fail closed!
+	if err := os.WriteFile(filepath.Join(apisDir, "acme", "v1", "ambig.proto"), []byte(`syntax = "proto3";
+package acme.v1;
+// pb:ignore MSG_PASCAL
+message bad_ambig {}
+`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(consDir, "pb.yaml"), []byte(`lint:
+  inputs:
+    - module: github.com/acme/apis
+      files: [acme/v1/ambig.proto]
+  rulesets:
+    - path: ../rules1
+      alias: r1
+    - path: ../rules2
+      alias: r2
+`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Lint(ctx, LintOptions{WorkingDir: consDir}); !errors.Is(err, ErrSuppression) {
+		t.Fatalf("expected ErrSuppression on ambiguous bare pb:ignore, got %v", err)
+	}
+
+	// Zero-match `inputs.files` glob MUST fail closed (`ErrConfig`)!
+	if err := os.WriteFile(filepath.Join(consDir, "pb.yaml"), []byte(`lint:
+  inputs:
+    - module: github.com/acme/apis
+      files: ["nonexistent/**/*.proto"]
+  rulesets:
+    - path: ../rules1
+      alias: r1
+`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Lint(ctx, LintOptions{WorkingDir: consDir}); !errors.Is(err, ErrConfig) {
+		t.Fatalf("expected ErrConfig on zero-match inputs glob, got %v", err)
+	}
+
+	// Property test: `ScanProtoLines` never reports a line comment inside string literals or `/* ... */` block comments!
+	rapid.Check(t, func(rt *rapid.T) {
+		payload := rapid.StringMatching(`[A-Za-z0-9 _:\t]{0,24}`).Draw(rt, "payload")
+		quoted := fmt.Sprintf("syntax = \"proto3\";\nstring x = \"// pb:ignore %s\";\n/*\n// pb:ignore %s\n*/\n", payload, payload)
+		scanned := ScanProtoLines([]byte(quoted))
+		for i, ln := range scanned {
+			if ln.Comment >= 0 {
+				rt.Fatalf("line %d falsely detected // comment in quoted/block-comment input: %+v", i+1, ln)
+			}
+		}
+	})
+}
+
+// commitTreeHelper writes regular files into an on-disk `git-go` repository at `repoDir` and advances `branchRef`.
+func commitTreeHelper(
+	t *testing.T,
+	ctx context.Context,
+	repoDir string,
+	parentIDs []object.ID,
+	branchName string,
+	tagName string,
+	whenUnix int64,
+	files map[string]string,
+) object.ID {
+	t.Helper()
+	repo, err := git.Open(ctx, filepath.Join(repoDir, ".git"), git.DefaultOpenOptions())
+	if err != nil {
+		t.Fatalf("git.Open: %v", err)
+	}
+	defer func() { _ = gitdir.Close(repo) }()
+
+	objs := repo.Objects()
+	fmtAlg := repo.Format()
+
+	type dirNode struct {
+		subdirs map[string]*dirNode
+		blobs   map[string]object.Blob
+	}
+	root := &dirNode{subdirs: make(map[string]*dirNode), blobs: make(map[string]object.Blob)}
+	for relPath, content := range files {
+		blob, bErr := object.NewBlob(ctx, fmtAlg, object.NewStringContent(content))
+		if bErr != nil {
+			t.Fatalf("NewBlob(%s): %v", relPath, bErr)
+		}
+		if pErr := objs.Persist(ctx, blob); pErr != nil {
+			t.Fatalf("Persist(blob): %v", pErr)
+		}
+		parts := strings.Split(relPath, "/")
+		cur := root
+		for _, seg := range parts[:len(parts)-1] {
+			next := cur.subdirs[seg]
+			if next == nil {
+				next = &dirNode{subdirs: make(map[string]*dirNode), blobs: make(map[string]object.Blob)}
+				cur.subdirs[seg] = next
+			}
+			cur = next
+		}
+		cur.blobs[parts[len(parts)-1]] = blob
+	}
+
+	var buildTree func(dn *dirNode) object.Tree
+	buildTree = func(dn *dirNode) object.Tree {
+		var entries []object.Entry
+		for name, b := range dn.blobs {
+			ent, eErr := object.NewEntry(name, object.ModeRegular, b)
+			if eErr != nil {
+				t.Fatalf("NewEntry(%s): %v", name, eErr)
+			}
+			entries = append(entries, ent)
+		}
+		for name, sub := range dn.subdirs {
+			st := buildTree(sub)
+			ent, eErr := object.NewEntry(name, object.ModeDir, st)
+			if eErr != nil {
+				t.Fatalf("NewEntry(dir %s): %v", name, eErr)
+			}
+			entries = append(entries, ent)
+		}
+		tr, tErr := object.NewTree(ctx, fmtAlg, entries)
+		if tErr != nil {
+			t.Fatalf("NewTree: %v", tErr)
+		}
+		if pErr := objs.Persist(ctx, tr); pErr != nil {
+			t.Fatalf("Persist(tree): %v", pErr)
+		}
+		return tr
+	}
+
+	rootTree := buildTree(root)
+	var parents []object.Commit
+	for _, pid := range parentIDs {
+		pObj, oErr := objs.Object(ctx, pid)
+		if oErr != nil {
+			t.Fatalf("Object(parent): %v", oErr)
+		}
+		parents = append(parents, pObj.(object.Commit))
+	}
+
+	ident := object.Identity{
+		Name:  "PB Test",
+		Email: "pb@example.test",
+		When:  object.RecordedTime{Seconds: whenUnix},
+	}
+	commit, err := object.NewCommit(ctx, fmtAlg, object.CommitSpec{
+		Tree:      rootTree,
+		Parents:   parents,
+		Author:    ident,
+		Committer: ident,
+		Message:   object.NewStringContent("commit\n"),
+	})
+	if err != nil {
+		t.Fatalf("NewCommit: %v", err)
+	}
+	if err := objs.Persist(ctx, commit); err != nil {
+		t.Fatalf("Persist(commit): %v", err)
+	}
+
+	refs := repo.RawReferences()
+	refFull := reference.MustNewName("refs/heads/" + branchName)
+	var oldTarget object.ID
+	if len(parentIDs) > 0 {
+		oldTarget = parentIDs[len(parentIDs)-1]
+	}
+	if _, err := refs.Update(ctx, reference.Batch{
+		Updates: []reference.Update{
+			{
+				Name: refFull,
+				Old:  reference.ExpectAny(),
+				New:  reference.SetDirect(commit.ID()),
+			},
+			{
+				Name:    reference.MustNewName("HEAD"),
+				Old:     reference.ExpectAny(),
+				New:     reference.SetSymbolic(refFull),
+				NoDeref: true,
+			},
+		},
+	}); err != nil {
+		t.Fatalf("refs.Update: %v", err)
+	}
+	if app, ok := reference.UnwrapAs[reflog.Appender](refs); ok {
+		if err := app.AppendHistory(ctx, reflog.AppendRequest{
+			Name:      refFull,
+			OldID:     oldTarget,
+			NewID:     commit.ID(),
+			Committer: ident,
+			Message:   "commit",
+		}); err != nil {
+			t.Fatalf("AppendHistory: %v", err)
+		}
+	}
+
+	if tagName != "" {
+		tagObj, tErr := object.NewTag(ctx, fmtAlg, object.TagSpec{
+			Target:  commit,
+			Name:    tagName,
+			Tagger:  &ident,
+			Message: object.NewStringContent("release " + tagName + "\n"),
+		})
+		if tErr != nil {
+			t.Fatalf("NewTag: %v", tErr)
+		}
+		if pErr := objs.Persist(ctx, tagObj); pErr != nil {
+			t.Fatalf("Persist(tag): %v", pErr)
+		}
+		if _, err := refs.Update(ctx, reference.Batch{
+			Updates: []reference.Update{
+				{
+					Name: reference.MustNewName("refs/tags/" + tagName),
+					Old:  reference.ExpectAny(),
+					New:  reference.SetDirect(tagObj.ID()),
+				},
+			},
+		}); err != nil {
+			t.Fatalf("refs.Update(tag): %v", err)
+		}
+	}
+
+	return commit.ID()
+}
+
+// Witnesses: REQ-rule-breaking-alignment
+func TestBreakingBaselinesAllFiveFormsAndSemanticAlignment(t *testing.T) {
+	ctx := context.Background()
+
+	// Verify deterministic 5-way `ClassifyAgainst` disambiguation!
+	cases := []struct {
+		raw  string
+		want BaselineKind
+	}{
+		{"./out/baseline.binpb", BaselineDescriptorSet},
+		{"pinned", BaselineRemoteModule},
+		{"github.com/acme/apis@v1.2.3", BaselineRemoteModule},
+		{"./prev", BaselineLocalDir},
+		{"../prev", BaselineLocalDir},
+		{"/tmp/prev", BaselineLocalDir},
+		{`C:\prev`, BaselineLocalDir},
+		{"https://github.com/acme/apis.git#main", BaselineRemoteGit},
+		{"file:///tmp/repo.git#v1.0.0", BaselineRemoteGit},
+		{"HEAD~1", BaselineLocalGitRev},
+		{"main", BaselineLocalGitRev},
+		{"HEAD@{1}", BaselineLocalGitRev},
+		{"v1.0.0^{commit}", BaselineLocalGitRev},
+	}
+	for _, tc := range cases {
+		got, err := ClassifyAgainst(tc.raw)
+		if err != nil || got != tc.want {
+			t.Fatalf("ClassifyAgainst(%q) = (%v, %v), want %v", tc.raw, got, err, tc.want)
+		}
+	}
+	if _, err := ClassifyAgainst(""); !errors.Is(err, ErrBaseline) {
+		t.Fatalf("expected ErrBaseline for empty against, got %v", err)
+	}
+
+	// Build a local ruleset testing:
+	// - deleted file (`[base]`),
+	// - field rename keeping same tag (`#1` paired semantically by tag number!),
+	// - enum alias disambiguation (`allow_alias = true`: renaming ONE alias at tag 1 must pair with the remaining alias correctly),
+	// - `target: set` evaluated once across `(oldFiles, newFiles)`.
+	rulesDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(rulesDir, "brk.rules.yaml"), []byte(`celEnv: 1
+rules:
+  - id: FILE_NO_DELETE
+    kind: breaking
+    target: file
+    severity: error
+    cel: new != null
+    message: file was deleted
+  - id: FIELD_SAME_NAME
+    kind: breaking
+    target: field
+    severity: error
+    cel: old == null || new == null || old.name == new.name
+    message: field was renamed on same tag
+  - id: ENUM_VALUE_NO_DELETE
+    kind: breaking
+    target: enum-value
+    severity: error
+    cel: new != null
+    message: enum value was deleted
+  - id: SET_SINGLE_INVOCATION
+    kind: breaking
+    target: set
+    severity: warning
+    cel: oldFiles.size() == newFiles.size()
+    message: checked file count changed across set
+`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	oldV1Proto := `syntax = "proto3";
+package acme.v1;
+
+enum Status {
+  option allow_alias = true;
+  STATUS_UNSPECIFIED = 0;
+  STATUS_ACTIVE = 1;
+  STATUS_RUNNING = 1;
+  STATUS_DONE = 2;
+  STATUS_FINISHED = 2;
+}
+
+message Order {
+  string order_id = 1;
+}
+`
+	oldDeletedProto := `syntax = "proto3";
+package acme.v1;
+message LegacyOnly {}
+`
+	newV1Proto := `syntax = "proto3";
+package acme.v1;
+
+enum Status {
+  option allow_alias = true;
+  STATUS_UNSPECIFIED = 0;
+  STATUS_ACTIVE = 1;
+  STATUS_DONE = 2;
+  STATUS_FINISHED = 2;
+}
+
+message Order {
+  string renamed_order_id = 1;
+}
+`
+
+	// Initialize an in-process `git-go` repository with historical `root: proto` in `pb.yaml`!
+	repoDir := filepath.Join(t.TempDir(), "origin.git")
+	if err := os.MkdirAll(repoDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	initRepo, err := git.Init(ctx, repoDir, git.DefaultInitOptions())
+	if err != nil {
+		t.Fatalf("git.Init: %v", err)
+	}
+	_ = gitdir.Close(initRepo)
+
+	c1 := commitTreeHelper(t, ctx, repoDir, nil, "main", "v1.0.0", 1700000000, map[string]string{
+		"pb.yaml":                    "module: example.com/acme/orders\nroot: proto\n",
+		"proto/acme/v1/order.proto":  oldV1Proto,
+		"proto/acme/v1/legacy.proto": oldDeletedProto,
+	})
+	_ = commitTreeHelper(t, ctx, repoDir, []object.ID{c1}, "main", "", 1700000100, map[string]string{
+		"pb.yaml":                   "module: example.com/acme/orders\nroot: proto\n",
+		"proto/acme/v1/order.proto": newV1Proto,
+	})
+
+	// Materialize current working tree in `repoDir` matching commit 2, plus `pb.yaml` importing `rulesDir`.
+	if err := os.MkdirAll(filepath.Join(repoDir, "proto", "acme", "v1"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repoDir, "proto", "acme", "v1", "order.proto"), []byte(newV1Proto), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repoDir, "pb.yaml"), fmt.Appendf(nil, `module: example.com/acme/orders
+root: proto
+breaking:
+  against: HEAD~1
+  rulesets:
+    - path: %s
+      alias: brk
+`, filepath.ToSlash(rulesDir)), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	assertExpectedBreaking := func(label string, rep *Report) {
+		t.Helper()
+		// Expected 4 findings:
+		// 1. acme/v1/legacy.proto:1:1 FILE_NO_DELETE [base]
+		// 2. acme/v1/order.proto:8:3 ENUM_VALUE_NO_DELETE [base] (`STATUS_RUNNING = 1` deleted while `STATUS_ACTIVE = 1` kept!)
+		// 3. acme/v1/order.proto:11:3 FIELD_SAME_NAME (`order_id` -> `renamed_order_id` paired by tag #1!)
+		// 4. unlocated SET_SINGLE_INVOCATION (evaluated once!)
+		if len(rep.Findings) != 4 {
+			t.Fatalf("%s: expected 4 findings, got %d:\n%s", label, len(rep.Findings), formatFindingsLines(rep.Findings))
+		}
+		gotText := formatFindingsLines(rep.Findings)
+		for _, sub := range []string{
+			"acme/v1/legacy.proto:1:1: error brk:FILE_NO_DELETE: file was deleted [base]",
+			"acme/v1/order.proto:8:3: error brk:ENUM_VALUE_NO_DELETE: enum value was deleted [base]",
+			"acme/v1/order.proto:13:3: error brk:FIELD_SAME_NAME: field was renamed on same tag",
+			"warning brk:SET_SINGLE_INVOCATION: checked file count changed across set",
+		} {
+			if !strings.Contains(gotText, sub) {
+				t.Fatalf("%s: missing expected finding %q in:\n%s", label, sub, gotText)
+			}
+		}
+	}
+
+	// Form 5: Local in-process `git-go` revisions (`HEAD~1`, annotated tag `v1.0.0`, short OID, `HEAD@{1}` reflog)!
+	for _, rev := range []string{"HEAD~1", "v1.0.0", c1.String()[:10], "main@{1}"} {
+		rep, bErr := Breaking(ctx, BreakingOptions{WorkingDir: repoDir, Against: rev})
+		if bErr != nil {
+			t.Fatalf("Breaking(local git %q): %v", rev, bErr)
+		}
+		assertExpectedBreaking("local-git:"+rev, rep)
+	}
+
+	// Verify `Check` runs `breaking` automatically when `breaking.against: HEAD~1` is in `pb.yaml`!
+	chkRep, err := Check(ctx, CheckOptions{WorkingDir: repoDir})
+	if err != nil {
+		t.Fatalf("Check(with breaking.against): %v", err)
+	}
+	assertExpectedBreaking("Check(breaking.against)", chkRep)
+
+	// Verify `GIT_CEILING_DIRECTORIES` stops upward discovery from a subdirectory and fails closed (`ErrBaseline`)!
+	subWorkDir := filepath.Join(repoDir, "proto", "acme")
+	_, err = Breaking(ctx, BreakingOptions{
+		WorkingDir: subWorkDir,
+		Against:    "HEAD~1",
+		Getenv: func(k string) string {
+			if k == "GIT_CEILING_DIRECTORIES" {
+				return repoDir
+			}
+			return ""
+		},
+	})
+	if !errors.Is(err, ErrBaseline) {
+		t.Fatalf("expected ErrBaseline when GIT_CEILING_DIRECTORIES blocks repo discovery, got %v", err)
+	}
+
+	// Verify unknown Git revision fails closed (`ErrBaseline`) and NEVER degrades to an empty baseline!
+	if _, err := Breaking(ctx, BreakingOptions{WorkingDir: repoDir, Against: "refs/heads/does-not-exist"}); !errors.Is(err, ErrBaseline) {
+		t.Fatalf("expected ErrBaseline for unknown Git revision, got %v", err)
+	}
+
+	// Form 4: Remote Git ref (`file://<repoDir>#v1.0.0`) via `git-go` selective skeleton + schema-blob fetch!
+	remoteGitURL := "file://" + filepath.ToSlash(repoDir) + "#v1.0.0"
+	repRemoteGit, err := Breaking(ctx, BreakingOptions{WorkingDir: repoDir, Against: remoteGitURL})
+	if err != nil {
+		t.Fatalf("Breaking(remote git %s): %v", remoteGitURL, err)
+	}
+	assertExpectedBreaking("remote-git", repRemoteGit)
+
+	// Form 3: Local directory (`../old_dir`)!
+	oldDir := filepath.Join(t.TempDir(), "old_dir")
+	if err := os.MkdirAll(filepath.Join(oldDir, "proto", "acme", "v1"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(oldDir, "pb.yaml"), []byte("module: example.com/acme/orders\nroot: proto\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(oldDir, "proto", "acme", "v1", "order.proto"), []byte(oldV1Proto), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(oldDir, "proto", "acme", "v1", "legacy.proto"), []byte(oldDeletedProto), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	repLocalDir, err := Breaking(ctx, BreakingOptions{WorkingDir: repoDir, Against: oldDir})
+	if err != nil {
+		t.Fatalf("Breaking(local dir): %v", err)
+	}
+	assertExpectedBreaking("local-dir", repLocalDir)
+
+	// Form 1: `.binpb` descriptor set (`baseline.binpb`)!
+	oldWorld, err := schema.LoadWorld(ctx, schema.WorldOptions{WorkingDir: oldDir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldRes, err := oldWorld.Compile(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	binpbPath := filepath.Join(t.TempDir(), "baseline.binpb")
+	binpbBytes, err := proto.Marshal(oldRes.DescriptorSet(schema.DescriptorSetOptions{}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(binpbPath, binpbBytes, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	repBinpb, err := Breaking(ctx, BreakingOptions{WorkingDir: repoDir, Against: binpbPath})
+	if err != nil {
+		t.Fatalf("Breaking(.binpb): %v", err)
+	}
+	assertExpectedBreaking("descriptor-set", repBinpb)
+
+	// Form 2: Remote module release (`example.com/acme/orders@v1.0.0` AND `pinned` from `pb.lock`)!
+	var modZip bytes.Buffer
+	modDigest, err := mod.WriteZip(&modZip, []mod.ArchiveFile{
+		{Path: "pb.yaml", Kind: mod.KindFile, Data: []byte("module: example.com/acme/orders\nroot: proto\n")},
+		{Path: "proto/acme/v1/order.proto", Kind: mod.KindFile, Data: []byte(oldV1Proto)},
+		{Path: "proto/acme/v1/legacy.proto", Kind: mod.KindFile, Data: []byte(oldDeletedProto)},
+	}, "proto")
+	if err != nil {
+		t.Fatal(err)
+	}
+	modSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/example.com/acme/orders/@v/v1.0.0.info":
+			_, _ = w.Write([]byte(`{"Version":"v1.0.0","Time":"2026-01-01T00:00:00Z"}`))
+		case "/example.com/acme/orders/@v/v1.0.0.mod":
+			_, _ = w.Write([]byte("module: example.com/acme/orders\nroot: proto\n"))
+		case "/example.com/acme/orders/@v/v1.0.0.zip":
+			_, _ = w.Write(modZip.Bytes())
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer modSrv.Close()
+
+	cache, err := fetch.NewCache(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	cOpts := &fetch.ClientOptions{
+		Cache:        cache,
+		ProxySources: []fetch.ProxySource{{Kind: fetch.ProxyHTTPS, BaseURL: modSrv.URL}},
+		HTTPClient:   modSrv.Client(),
+	}
+	// Set `trust: allow-unsigned` on `repoDir/pb.yaml` and write `pb.lock` for `pinned` test!
+	if err := os.WriteFile(filepath.Join(repoDir, "pb.yaml"), fmt.Appendf(nil, `module: example.com/acme/orders
+root: proto
+breaking:
+  rulesets:
+    - path: %s
+      alias: brk
+trust:
+  posture: allow-unsigned
+`, filepath.ToSlash(rulesDir)), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	modSum := sha256.Sum256([]byte("module: example.com/acme/orders\nroot: proto\n"))
+	lockBytes, err := config.FormatLock(&config.LockFile{
+		Version: 1,
+		Modules: []config.ModulePin{{
+			Path:       "example.com/acme/orders",
+			Version:    "v1.0.0",
+			Digest:     modDigest,
+			Modfile:    "sha256:" + hex.EncodeToString(modSum[:]),
+			Provenance: config.ProvenanceRecord{Type: config.ProvNone},
+		}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repoDir, "pb.lock"), lockBytes, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, against := range []string{"example.com/acme/orders@v1.0.0", "pinned"} {
+		repMod, mErr := Breaking(ctx, BreakingOptions{
+			WorkingDir:    repoDir,
+			Against:       against,
+			Cache:         cache,
+			ClientOptions: cOpts,
+		})
+		if mErr != nil {
+			t.Fatalf("Breaking(%s): %v", against, mErr)
+		}
+		assertExpectedBreaking("remote-mod:"+against, repMod)
+	}
+}
+
+// Witnesses: REQ-rule-test-runner
+func TestRuleFixtureRunnerPbTest(t *testing.T) {
+	ctx := context.Background()
+
+	suiteDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(suiteDir, "pb.yaml"), []byte("module: github.com/acme/myrules\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(suiteDir, "naming.rules.yaml"), []byte(`celEnv: 1
+rules:
+  - id: MSG_SUFFIX
+    kind: lint
+    target: message
+    severity: error
+    params:
+      - name: suffix
+        type: string
+        default: Msg
+    cel: message.name.endsWith(params.suffix)
+    message:
+      cel: '"message " + message.name + " must end in " + params.suffix'
+    fix:
+      replacement_cel: 'message.name + params.suffix'
+  - id: NO_MSG_DELETE
+    kind: breaking
+    target: message
+    severity: error
+    cel: new != null
+    message: message was deleted
+`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Paired `naming_test.proto` + `naming_test.proto.golden`!
+	if err := os.WriteFile(filepath.Join(suiteDir, "naming_test.proto"), []byte(`syntax = "proto3";
+package acme.v1;
+
+message GoodMsg {}
+
+message BadOrder { // want error MSG_SUFFIX@1: message BadOrder must end in Msg
+  string id = 1;
+}
+`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(suiteDir, "naming_test.proto.golden"), []byte(`syntax = "proto3";
+package acme.v1;
+
+message GoodMsg {}
+
+message BadOrderMsg { // want error MSG_SUFFIX@1: message BadOrder must end in Msg
+  string id = 1;
+}
+`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. Declarative `naming.test.yaml` exercising both parameterized `lint` + `want_fixed` AND `breaking` `[base]`!
+	if err := os.WriteFile(filepath.Join(suiteDir, "naming.test.yaml"), []byte(`cases:
+  - name: custom_suffix_param_and_fix
+    rules: [MSG_SUFFIX]
+    params:
+      suffix: Record
+    files:
+      acme/v1/user.proto: |
+        syntax = "proto3";
+        package acme.v1;
+        message User {}
+    want:
+      - rule: MSG_SUFFIX
+        severity: error
+        path: acme/v1/user.proto
+        line: 3
+        column: 1
+        message: "message User must end in Record"
+    want_fixed:
+      acme/v1/user.proto: |
+        syntax = "proto3";
+        package acme.v1;
+        message UserRecord {}
+  - name: breaking_deleted_message
+    rules: [NO_MSG_DELETE]
+    old_files:
+      acme/v1/old.proto: |
+        syntax = "proto3";
+        package acme.v1;
+        message Gone {}
+    new_files:
+      acme/v1/old.proto: |
+        syntax = "proto3";
+        package acme.v1;
+    want:
+      - rule: NO_MSG_DELETE
+        severity: error
+        path: acme/v1/old.proto
+        line: 3
+        column: 1
+        message: "message was deleted"
+        base: true
+`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	summary, err := RunTests(ctx, TestOptions{WorkingDir: suiteDir})
+	if err != nil {
+		t.Fatalf("RunTests(passing suite): %v", err)
+	}
+	if summary.Passed != 3 || summary.Failed != 0 {
+		t.Fatalf("expected 3 passed, 0 failed, got %+v", summary)
+	}
+
+	// 3. Failure assertions: unexpected diagnostic, missing diagnostic, mislocated column, wrong golden!
+	for _, neg := range []struct {
+		name  string
+		proto string
+	}{
+		{
+			name: "unexpected_diagnostic",
+			proto: `syntax = "proto3";
+package acme.v1;
+message UnannotatedBad {}
+`,
+		},
+		{
+			name: "missing_expected_diagnostic",
+			proto: `syntax = "proto3";
+package acme.v1;
+message CleanMsg {} // want MSG_SUFFIX
+`,
+		},
+		{
+			name: "mislocated_column",
+			proto: `syntax = "proto3";
+package acme.v1;
+message WrongCol {} // want MSG_SUFFIX@9: message WrongCol must end in Msg
+`,
+		},
+		{
+			name: "wrong_message",
+			proto: `syntax = "proto3";
+package acme.v1;
+message WrongMsg {} // want MSG_SUFFIX@1: wrong text
+`,
+		},
+	} {
+		t.Run(neg.name, func(t *testing.T) {
+			negDir := t.TempDir()
+			if err := os.WriteFile(filepath.Join(negDir, "r.rules.yaml"), []byte(`celEnv: 1
+rules:
+  - id: MSG_SUFFIX
+    kind: lint
+    target: message
+    severity: error
+    cel: message.name.endsWith("Msg")
+    message:
+      cel: '"message " + message.name + " must end in Msg"'
+`), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(negDir, "r_test.proto"), []byte(neg.proto), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			_, err := RunTests(ctx, TestOptions{WorkingDir: negDir})
+			if !errors.Is(err, ErrTestFailure) {
+				t.Fatalf("expected ErrTestFailure for %s, got %v", neg.name, err)
+			}
+		})
+	}
+}
+
+// Witnesses: REQ-rule-params-and-fixes
+func TestUserFunctionCostBombLogicalAbsorptionAndConcurrency(t *testing.T) {
+	ctx := context.Background()
+	protoSrc := `syntax = "proto3";
+package acme.v1;
+message Item { string id = 1; }
+`
+	linked, err := compileProtoByteMap(ctx, map[string][]byte{"acme/v1/item.proto": []byte(protoSrc)}, []string{"acme/v1/item.proto"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	env, err := NewEnv(NewSet(linked), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. A user helper function exceeding `CostLimit` inside `|| true` or `false &&` must NOT be absorbed
+	// as a soft CEL error value — it must immediately cancel the outer evaluation with `ErrEval`!
+	bombYAML := `celEnv: 1
+functions:
+  - name: costBomb
+    params:
+      - name: seed
+        type: int
+    returns: bool
+    cel: |
+      [0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39].all(a,
+        [0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39].all(b,
+          [0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39].all(c,
+            a + b + c + seed >= 0)))
+rules:
+  - id: OR_TRUE_ABSORPTION
+    kind: lint
+    target: message
+    severity: error
+    cel: '[1, 2, 3, 4, 5].all(x, costBomb(x) || true)'
+    message: must abort on cost ceiling
+`
+	bombRS, err := BuildRulesetFromFiles("test:bomb", "bomb", map[string][]byte{"bomb.rules.yaml": []byte(bombYAML)}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bombImp := []*ImportedRuleset{{Alias: "bomb", Ruleset: bombRS}}
+	bombSel, _ := SelectRules(KindLint, bombImp, SelectionConfig{})
+	_, err = EvaluateLint(env, []string{"acme/v1/item.proto"}, nil, bombImp, bombSel, SuppressionConfig{})
+	if !errors.Is(err, ErrEval) || !strings.Contains(err.Error(), "cost limit exceeded") {
+		t.Fatalf("expected ErrEval cost limit exceeded despite `|| true`, got %v", err)
+	}
+
+	// 2. Concurrent `CompileRule` and `CompiledRule.Eval` on a shared `*Env` must be data-race free (`-race`).
+	concYAML := `celEnv: 1
+functions:
+  - name: checkPrefix
+    params:
+      - name: s
+        type: string
+    returns: bool
+    cel: 's.startsWith("Item")'
+rules:
+  - id: CONC_RULE
+    kind: lint
+    target: message
+    severity: error
+    cel: 'checkPrefix(message.name)'
+    message: must start with Item
+`
+	concRS, err := BuildRulesetFromFiles("test:conc", "conc", map[string][]byte{"conc.rules.yaml": []byte(concYAML)}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	concSel, _ := SelectRules(KindLint, []*ImportedRuleset{{Alias: "conc", Ruleset: concRS}}, SelectionConfig{})
+	acts, err := env.Population(TargetMessage, []string{"acme/v1/item.proto"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var wg sync.WaitGroup
+	errCh := make(chan error, 16)
+	for range 16 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			cr, cErr := env.CompileRule(concSel[0])
+			if cErr != nil {
+				errCh <- cErr
+				return
+			}
+			res, eErr := cr.Eval(acts[0])
+			if eErr != nil {
+				errCh <- eErr
+				return
+			}
+			if !res.Passed {
+				errCh <- errors.New("expected Passed == true")
+			}
+		}()
+	}
+	wg.Wait()
+	close(errCh)
+	for cErr := range errCh {
+		t.Fatalf("concurrent CompileRule/Eval error: %v", cErr)
+	}
+}
+
+// Witnesses: REQ-rule-env1-vocabulary, REQ-schema-registry-isolation
+func TestOldOnlyDeletedExtensionsAndPartialEditionDefaults(t *testing.T) {
+	ctx := context.Background()
+
+	oldFiles := map[string][]byte{
+		"acme/v1/legacy_opts.proto": []byte(`syntax = "proto2";
+package acme.v1;
+import "google/protobuf/descriptor.proto";
+
+message LegacyFeature {
+  enum Mode {
+    MODE_UNKNOWN = 0;
+    LEGACY_DEFAULT = 1;
+    STRICT_V1 = 2;
+  }
+  optional Mode mode = 1 [
+    retention = RETENTION_RUNTIME,
+    targets = TARGET_TYPE_MESSAGE,
+    feature_support = { edition_introduced: EDITION_2023 },
+    edition_defaults = { edition: EDITION_2023, value: "LEGACY_DEFAULT" }
+  ];
+}
+
+extend google.protobuf.MessageOptions {
+  optional string legacy_note = 50081;
+}
+
+extend google.protobuf.FeatureSet {
+  optional LegacyFeature legacy_feat = 9995;
+}
+`),
+		"acme/v1/order.proto": []byte(`edition = "2023";
+package acme.v1;
+import "acme/v1/legacy_opts.proto";
+
+message Order {
+  option (acme.v1.legacy_note) = "v1-contract";
+  option features.(acme.v1.legacy_feat).mode = STRICT_V1;
+  string id = 1;
+}
+`),
+	}
+	// In `newFiles`, `acme/v1/legacy_opts.proto` was deleted AND `acme/v1/order.proto` uses `proto3`
+	// while another custom feature in `newFiles` only declares `edition_defaults` starting at `EDITION_2023`.
+	newFiles := map[string][]byte{
+		"acme/v1/new_feat.proto": []byte(`syntax = "proto2";
+package acme.v1;
+import "google/protobuf/descriptor.proto";
+
+message ModernFeature {
+  optional bool enabled = 1 [
+    retention = RETENTION_RUNTIME,
+    targets = TARGET_TYPE_MESSAGE,
+    feature_support = { edition_introduced: EDITION_2023 },
+    edition_defaults = { edition: EDITION_2023, value: "true" }
+  ];
+}
+
+extend google.protobuf.FeatureSet {
+  optional ModernFeature modern = 9996;
+}
+`),
+		"acme/v1/order.proto": []byte(`syntax = "proto3";
+package acme.v1;
+import "acme/v1/new_feat.proto";
+
+message Order {
+  string id = 1;
+}
+`),
+	}
+
+	oldLinked, err := compileProtoByteMap(ctx, oldFiles, []string{"acme/v1/legacy_opts.proto", "acme/v1/order.proto"})
+	if err != nil {
+		t.Fatalf("compile oldFiles: %v", err)
+	}
+	newLinked, err := compileProtoByteMap(ctx, newFiles, []string{"acme/v1/new_feat.proto", "acme/v1/order.proto"})
+	if err != nil {
+		t.Fatalf("compile newFiles: %v", err)
+	}
+
+	env, err := NewEnv(NewSet(newLinked), NewSet(oldLinked))
+	if err != nil {
+		t.Fatalf("NewEnv: %v", err)
+	}
+
+	brkYAML := `celEnv: 1
+rules:
+  - id: OLD_DELETED_EXT_AND_PARTIAL_EDITION_DEFAULT
+    kind: breaking
+    target: message
+    severity: error
+    cel: |
+      old == null || new == null || old.name != "Order" || (
+        proto.getExt(old.options, acme.v1.legacy_note) == "v1-contract" &&
+        options(old)["(acme.v1.legacy_note)"] == "v1-contract" &&
+        proto.getExt(features(old), acme.v1.legacy_feat).mode == acme.v1.LegacyFeature.Mode.STRICT_V1 &&
+        !proto.getExt(features(new), acme.v1.modern).enabled
+      )
+    message: old-only extensions and partial edition_defaults must resolve cleanly
+`
+	rs, err := BuildRulesetFromFiles("test:old-ext", "brk", map[string][]byte{"brk.rules.yaml": []byte(brkYAML)}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	imp := []*ImportedRuleset{{Alias: "brk", Ruleset: rs}}
+	sel, err := SelectRules(KindBreaking, imp, SelectionConfig{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rep, err := EvaluateBreaking(env, []string{"acme/v1/order.proto"}, []string{"acme/v1/order.proto"}, nil, nil, imp, sel, SuppressionConfig{})
+	if err != nil {
+		t.Fatalf("EvaluateBreaking: %v", err)
+	}
+	if len(rep.Findings) != 0 {
+		t.Fatalf("expected 0 findings, got %v", rep.Findings)
+	}
+
+	// Verify:
+	// 1. Custom `FeatureSet` field changing type (`optional bool` -> `optional Enum`) between `old` and `new`
+	//    does NOT panic inside `dynamicpb` when `features(old)` is evaluated.
+	// 2. Reusing an option extension tag number (`50082`) under a renamed FQN (`legacy_tag` in `old` ->
+	//    `modern_tag` in `new`) preserves `old.options`'s `legacy_tag` without leaking into `modern_tag`.
+	// 3. 31-bit MessageSet extension ranges (`536870912 to max`) and extensions (`600000000`) link cleanly.
+	oldRetypeFiles := map[string][]byte{
+		"acme/v1/evol.proto": []byte(`syntax = "proto2";
+package acme.v1;
+import "google/protobuf/descriptor.proto";
+
+message EvolFeature {
+  optional bool mode = 1 [
+    retention = RETENTION_RUNTIME,
+    targets = TARGET_TYPE_MESSAGE,
+    feature_support = { edition_introduced: EDITION_2023 },
+    edition_defaults = { edition: EDITION_2023, value: "true" }
+  ];
+}
+
+extend google.protobuf.FeatureSet {
+  optional EvolFeature evol = 9998;
+}
+
+extend google.protobuf.MessageOptions {
+  optional string legacy_tag = 50082;
+}
+
+message WireContainer {
+  option message_set_wire_format = true;
+  extensions 536870912 to max;
+}
+
+extend WireContainer {
+  optional EvolFeature high_ext = 600000000;
+}
+`),
+		"acme/v1/msg.proto": []byte(`edition = "2023";
+package acme.v1;
+import "acme/v1/evol.proto";
+
+message EvolMsg {
+  option (acme.v1.legacy_tag) = "from-old";
+  option features.(acme.v1.evol).mode = true;
+  string id = 1;
+}
+`),
+	}
+	newRetypeFiles := map[string][]byte{
+		"acme/v1/evol.proto": []byte(`syntax = "proto2";
+package acme.v1;
+import "google/protobuf/descriptor.proto";
+
+message EvolFeature {
+  enum Kind {
+    KIND_UNSPECIFIED = 0;
+    KIND_FAST = 1;
+  }
+  optional Kind mode = 1 [
+    retention = RETENTION_RUNTIME,
+    targets = TARGET_TYPE_MESSAGE,
+    feature_support = { edition_introduced: EDITION_2023 },
+    edition_defaults = { edition: EDITION_2023, value: "KIND_FAST" }
+  ];
+}
+
+extend google.protobuf.FeatureSet {
+  optional EvolFeature evol = 9998;
+}
+
+extend google.protobuf.MessageOptions {
+  optional string modern_tag = 50082;
+}
+`),
+		"acme/v1/msg.proto": []byte(`edition = "2023";
+package acme.v1;
+import "acme/v1/evol.proto";
+
+message EvolMsg {
+  option (acme.v1.modern_tag) = "from-new";
+  string id = 1;
+}
+`),
+	}
+	oldRetypeLinked, err := compileProtoByteMap(ctx, oldRetypeFiles, []string{"acme/v1/evol.proto", "acme/v1/msg.proto"})
+	if err != nil {
+		t.Fatalf("compile oldRetypeFiles: %v", err)
+	}
+	newRetypeLinked, err := compileProtoByteMap(ctx, newRetypeFiles, []string{"acme/v1/evol.proto", "acme/v1/msg.proto"})
+	if err != nil {
+		t.Fatalf("compile newRetypeFiles: %v", err)
+	}
+	retypeEnv, err := NewEnv(NewSet(newRetypeLinked), NewSet(oldRetypeLinked))
+	if err != nil {
+		t.Fatalf("NewEnv(retypeEnv): %v", err)
+	}
+	retypeRuleYAML := `celEnv: 1
+rules:
+  - id: RETYPE_AND_TAG_REUSE_SAFE
+    kind: breaking
+    target: message
+    severity: error
+    cel: |
+      old == null || new == null || old.name != "EvolMsg" || (
+        proto.hasExt(features(old), acme.v1.evol) &&
+        proto.getExt(features(new), acme.v1.evol).mode == acme.v1.EvolFeature.Kind.KIND_FAST &&
+        proto.hasExt(old.options, acme.v1.legacy_tag) &&
+        proto.getExt(old.options, acme.v1.legacy_tag) == "from-old" &&
+        !proto.hasExt(old.options, acme.v1.modern_tag) &&
+        proto.getExt(new.options, acme.v1.modern_tag) == "from-new"
+      )
+    message: retyped custom features and reused option tags must not panic or cross-pollinate
+`
+	retypeRS, err := BuildRulesetFromFiles("test:retype", "brk", map[string][]byte{"r.rules.yaml": []byte(retypeRuleYAML)}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	retypeImp := []*ImportedRuleset{{Alias: "brk", Ruleset: retypeRS}}
+	retypeSel, _ := SelectRules(KindBreaking, retypeImp, SelectionConfig{})
+	retypeRep, err := EvaluateBreaking(retypeEnv, []string{"acme/v1/msg.proto"}, []string{"acme/v1/msg.proto"}, nil, nil, retypeImp, retypeSel, SuppressionConfig{})
+	if err != nil {
+		t.Fatalf("EvaluateBreaking(retypeEnv): %v", err)
+	}
+	if len(retypeRep.Findings) != 0 {
+		t.Fatalf("expected 0 findings on retypeEnv, got %v", retypeRep.Findings)
+	}
+
+	// Verify message-valued custom options whose subfield changes wire type between `old` (`int64` Varint)
+	// and `new` (`string` Bytes) never truncate `FileDescriptorProto` declarations or panic `newIndexedSide`,
+	// and verify multi-file `.binpb` sets with unimported files sharing an extension tag number with
+	// incompatible wire types decode each file's own option cleanly!
+	oldMsgOptProto := map[string][]byte{
+		"acme/v1/opt_wire.proto": []byte(`syntax = "proto3";
+package acme.v1;
+import "google/protobuf/descriptor.proto";
+
+message SharedCompare {
+  string name = 1;
+  double score = 2;
+}
+
+message ApiMeta {
+  string visibility = 1;
+}
+
+message CustomWireOpt {
+  int64 version = 1;
+  int32 zigzag_val = 2;
+  string kept = 3;
+}
+
+extend google.protobuf.MessageOptions {
+  CustomWireOpt wire_opt = 50001;
+  ApiMeta api_meta = 50002;
+  SharedCompare old_only_cmp = 50003;
+}
+
+message TrailingOrder {
+  option (acme.v1.wire_opt) = { version: 2, zigzag_val: 1, kept: "preserved" };
+  option (acme.v1.api_meta).visibility = "PUBLIC";
+  option (acme.v1.old_only_cmp).name = "same";
+  string id = 1;
+}
+`),
+	}
+	newMsgOptProto := map[string][]byte{
+		"acme/v1/opt_wire.proto": []byte(`syntax = "proto3";
+package acme.v1;
+import "google/protobuf/descriptor.proto";
+
+message SharedCompare {
+  string name = 1;
+  double score = 2;
+}
+
+message ApiMeta {
+  string visibility = 1;
+  bool idempotent = 2;
+}
+
+message CustomWireOpt {
+  string version = 1;
+  sint32 zigzag_val = 2;
+  string kept = 3;
+}
+
+extend google.protobuf.MessageOptions {
+  CustomWireOpt wire_opt = 50001;
+  ApiMeta api_meta = 50002;
+}
+
+message TrailingOrder {
+  option (acme.v1.wire_opt) = { version: "v2", zigzag_val: -5, kept: "preserved" };
+  option (acme.v1.api_meta) = { visibility: "PUBLIC", idempotent: true };
+  string id = 1;
+}
+`),
+	}
+	oldMsgOptLinked, err := compileProtoByteMap(ctx, oldMsgOptProto, []string{"acme/v1/opt_wire.proto"})
+	if err != nil {
+		t.Fatalf("compile oldMsgOptProto: %v", err)
+	}
+	newMsgOptLinked, err := compileProtoByteMap(ctx, newMsgOptProto, []string{"acme/v1/opt_wire.proto"})
+	if err != nil {
+		t.Fatalf("compile newMsgOptProto: %v", err)
+	}
+	msgOptEnv, err := NewEnv(NewSet(newMsgOptLinked), NewSet(oldMsgOptLinked))
+	if err != nil {
+		t.Fatalf("NewEnv(msgOptEnv): %v", err)
+	}
+	msgOptRS, err := BuildRulesetFromFiles("test:msgopt", "brk", map[string][]byte{"m.rules.yaml": []byte(`celEnv: 1
+rules:
+  - id: CHECK_TRAILING_MSG_NOT_TRUNCATED
+    kind: breaking
+    target: message
+    severity: error
+    cel: |
+      old == null || new == null || new.name != "TrailingOrder" || (
+        old.name == "TrailingOrder" &&
+        proto.hasExt(old.options, acme.v1.api_meta) &&
+        proto.getExt(old.options, acme.v1.api_meta).visibility == "PUBLIC" &&
+        proto.getExt(new.options, acme.v1.api_meta).idempotent &&
+        proto.hasExt(old.options, acme.v1.wire_opt) &&
+        proto.getExt(old.options, acme.v1.wire_opt).kept == "preserved" &&
+        proto.getExt(old.options, acme.v1.wire_opt).zigzag_val == 0 &&
+        proto.getExt(new.options, acme.v1.wire_opt).version == "v2" &&
+        proto.getExt(old.options, acme.v1.old_only_cmp) == acme.v1.SharedCompare{name: "same"} &&
+        acme.v1.SharedCompare{score: double("NaN")} != acme.v1.SharedCompare{score: double("NaN")}
+      )
+    message: composite option evolution, subfield adaptation, cross-side message equality, and NaN!=NaN must hold
+`)}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	msgOptImp := []*ImportedRuleset{{Alias: "brk", Ruleset: msgOptRS}}
+	msgOptSel, _ := SelectRules(KindBreaking, msgOptImp, SelectionConfig{})
+	msgOptRep, err := EvaluateBreaking(msgOptEnv, []string{"acme/v1/opt_wire.proto"}, []string{"acme/v1/opt_wire.proto"}, nil, nil, msgOptImp, msgOptSel, SuppressionConfig{})
+	if err != nil {
+		t.Fatalf("EvaluateBreaking(msgOptEnv): %v", err)
+	}
+	if len(msgOptRep.Findings) != 0 {
+		t.Fatalf("expected 0 findings on msgOptEnv, got %v", msgOptRep.Findings)
+	}
+
+	unimpALinked, err := compileProtoByteMap(ctx, map[string][]byte{
+		"a/v1/a.proto": []byte(`syntax = "proto3";
+package a.v1;
+import "google/protobuf/descriptor.proto";
+extend google.protobuf.MessageOptions { int64 tag_a = 50099; }
+message FirstA {}
+message SecondA { option (a.v1.tag_a) = 7; }
+`),
+	}, []string{"a/v1/a.proto"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	unimpBLinked, err := compileProtoByteMap(ctx, map[string][]byte{
+		"b/v1/b.proto": []byte(`syntax = "proto3";
+package b.v1;
+import "google/protobuf/descriptor.proto";
+extend google.protobuf.MessageOptions { string tag_b = 50099; }
+message FirstB {}
+message SecondB { option (b.v1.tag_b) = "seven"; }
+`),
+	}, []string{"b/v1/b.proto"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	combinedFDS := &descriptorpb.FileDescriptorSet{}
+	seenDep := make(map[string]bool)
+	for _, s := range []*Set{NewSet(unimpALinked), NewSet(unimpBLinked)} {
+		for _, rf := range s.files {
+			if !seenDep[rf.fd.Path()] {
+				seenDep[rf.fd.Path()] = true
+				combinedFDS.File = append(combinedFDS.File, proto.Clone(rf.rawProto).(*descriptorpb.FileDescriptorProto))
+			}
+		}
+	}
+	combSet, err := NewSetFromDescriptorSet(combinedFDS)
+	if err != nil {
+		t.Fatalf("NewSetFromDescriptorSet(combinedFDS): %v", err)
+	}
+	combEnv, err := NewEnv(combSet, nil)
+	if err != nil {
+		t.Fatalf("NewEnv(combSet): %v", err)
+	}
+	combRS, err := BuildRulesetFromFiles("test:comb", "lnt", map[string][]byte{"c.rules.yaml": []byte(`celEnv: 1
+rules:
+  - id: BOTH_UNIMPORTED_TAG_REUSE_DECODED
+    kind: lint
+    target: message
+    severity: error
+    cel: |
+      (message.name != "SecondA" || proto.getExt(message.options, a.v1.tag_a) == 7) &&
+      (message.name != "SecondB" || proto.getExt(message.options, b.v1.tag_b) == "seven")
+    message: unimported files sharing an extension number must decode both options without truncation
+`)}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	combImp := []*ImportedRuleset{{Alias: "lnt", Ruleset: combRS}}
+	combSel, _ := SelectRules(KindLint, combImp, SelectionConfig{})
+	combRep, err := EvaluateLint(combEnv, []string{"a/v1/a.proto", "b/v1/b.proto"}, nil, combImp, combSel, SuppressionConfig{})
+	if err != nil {
+		t.Fatalf("EvaluateLint(combEnv): %v", err)
+	}
+	if len(combRep.Findings) != 0 {
+		t.Fatalf("expected 0 findings on combEnv, got %v", combRep.Findings)
+	}
+}
+
+// Witnesses: REQ-rule-env1-vocabulary
+func TestNestedEditionOptionReferencesSyntheticOneofResolveAndPackagelessCycles(t *testing.T) {
+	ctx := context.Background()
+
+	files := map[string][]byte{
+		"acme/feat/v1/feat.proto": []byte(`syntax = "proto2";
+package acme.feat.v1;
+import "google/protobuf/descriptor.proto";
+
+message CustomFeat {
+  enum Style {
+    STYLE_UNKNOWN = 0;
+    PLAIN = 1;
+    OPAQUE = 2;
+  }
+  optional Style style = 1 [
+    retention = RETENTION_RUNTIME,
+    targets = TARGET_TYPE_FILE,
+    feature_support = { edition_introduced: EDITION_2023 },
+    edition_defaults = { edition: EDITION_2023, value: "PLAIN" }
+  ];
+}
+
+extend google.protobuf.FeatureSet {
+  optional CustomFeat custom = 9997;
+}
+
+extend google.protobuf.ExtensionRangeOptions {
+  optional string range_owner = 50091;
+}
+`),
+		"acme/v1/editions_use.proto": []byte(`edition = "2023";
+package acme.v1;
+import "acme/feat/v1/feat.proto";
+
+option features.(acme.feat.v1.custom).style = OPAQUE;
+
+message Extensible {
+  extensions 100 to 199 [(acme.feat.v1.range_owner) = "core"];
+}
+`),
+		"acme/v1/opt.proto": []byte(`syntax = "proto3";
+package acme.v1;
+
+message WithOpt {
+  optional string nick = 1;
+  oneof real_choice {
+    string a = 2;
+  }
+}
+`),
+		"nopkg_a.proto": []byte(`syntax = "proto3";
+import "nopkg_b.proto";
+message NoPkgA { NoPkgB b = 1; }
+`),
+		"nopkg_b.proto": []byte(`syntax = "proto3";
+message NoPkgB { string x = 1; }
+`),
+	}
+
+	entries := []string{"acme/feat/v1/feat.proto", "acme/v1/editions_use.proto", "acme/v1/opt.proto", "nopkg_a.proto", "nopkg_b.proto"}
+	linked, err := compileProtoByteMap(ctx, files, entries)
+	if err != nil {
+		t.Fatalf("compileProtoByteMap: %v", err)
+	}
+	env, err := NewEnv(NewSet(linked), nil)
+	if err != nil {
+		t.Fatalf("NewEnv: %v", err)
+	}
+
+	rsYAML := `celEnv: 1
+rules:
+  - id: NESTED_REFS_CHECK
+    kind: lint
+    target: file
+    severity: error
+    cel: |
+      file.name != "acme/v1/editions_use.proto" || (
+        "acme.feat.v1.custom" in references(file) &&
+        "acme.feat.v1.range_owner" in references(file)
+      )
+    message: references(file) must include nested FeatureSet and ExtensionRangeOptions extensions
+  - id: SYNTHETIC_ONEOF_EXCLUDED_IN_RESOLVE
+    kind: lint
+    target: file
+    severity: error
+    cel: |
+      resolve("acme.v1.WithOpt._nick") == null &&
+      resolve("acme.v1.WithOpt.real_choice") != null
+    message: resolve() must exclude synthetic proto3-optional oneofs
+  - id: PACKAGELESS_NO_FALSE_CYCLE
+    kind: lint
+    target: set
+    severity: error
+    cel: 'packageCycles(files).size() == 0'
+    message: packageless files must not form a phantom "" package cycle
+`
+	rs, err := BuildRulesetFromFiles("test:refs", "refs", map[string][]byte{"refs.rules.yaml": []byte(rsYAML)}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	imp := []*ImportedRuleset{{Alias: "refs", Ruleset: rs}}
+	sel, _ := SelectRules(KindLint, imp, SelectionConfig{})
+	rep, err := EvaluateLint(env, entries, nil, imp, sel, SuppressionConfig{})
+	if err != nil {
+		t.Fatalf("EvaluateLint: %v", err)
+	}
+	if len(rep.Findings) != 0 {
+		t.Fatalf("expected 0 findings, got %v", rep.Findings)
+	}
+}
+
+// Witnesses: REQ-rule-ruleset-loading, REQ-mod-proxy-protocol
+func TestLockedRulesetDriftExternalRootAndPinSliceIsolation(t *testing.T) {
+	ctx := context.Background()
+
+	const extModPath = "example.com/org/rooted-rules"
+	modYAML := []byte("module: " + extModPath + "\nroot: rules\n")
+	insideRuleYAML := []byte(`celEnv: 1
+rules:
+  - id: INSIDE_ROOT_RULE
+    kind: lint
+    target: file
+    severity: error
+    cel: "true"
+    message: ok
+`)
+	var zipBuf bytes.Buffer
+	h1Digest, err := mod.WriteZip(&zipBuf, []mod.ArchiveFile{
+		{Path: "pb.yaml", Kind: mod.KindFile, Data: modYAML},
+		{Path: "rules/inside.rules.yaml", Kind: mod.KindFile, Data: insideRuleYAML},
+	}, "rules")
+	if err != nil {
+		t.Fatalf("WriteZip: %v", err)
+	}
+	zipBytes := zipBuf.Bytes()
+	modSum := sha256.Sum256(modYAML)
+	_ = h1Digest
+
+	proxyMux := http.NewServeMux()
+	proxyMux.HandleFunc("/example.com/org/rooted-rules/@v/v1.0.0.info", func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{"Version":"v1.0.0","Time":"2026-01-01T00:00:00Z"}`))
+	})
+	proxyMux.HandleFunc("/example.com/org/rooted-rules/@v/v1.0.0.mod", func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write(modYAML)
+	})
+	proxyMux.HandleFunc("/example.com/org/rooted-rules/@v/v1.0.0.zip", func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write(zipBytes)
+	})
+	srv := httptest.NewTLSServer(proxyMux)
+	defer srv.Close()
+
+	cache, err := fetch.NewCache(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	clientOpts := &fetch.ClientOptions{
+		Cache:        cache,
+		ProxySources: []fetch.ProxySource{{Kind: fetch.ProxyHTTPS, BaseURL: srv.URL}},
+		HTTPClient:   srv.Client(),
+	}
+	client, err := fetch.NewClient(*clientOpts)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	projDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(projDir, "pb.yaml"), []byte(`module: example.com/app/api
+trust:
+  posture: allow-unsigned
+lint:
+  rulesets:
+    - path: example.com/org/rooted-rules
+      version: v1.0.0
+      alias: rooted
+`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(projDir, "item.proto"), []byte("syntax = \"proto3\";\npackage app.v1;\nmessage Item {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Seed a stale unreferenced pin in `pb.lock` before calling `LoadRulesets` to prove `LoadRulesets`
+	// returns ONLY the resolved pins of the requested imports (`example.com/org/rooted-rules@v1.0.0`).
+	staleLock := &config.LockFile{
+		Version: 1,
+		Rulesets: []config.ModulePin{
+			{
+				Path:       "example.com/org/stale-unused",
+				Version:    "v0.9.0",
+				Digest:     "h1:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+				Modfile:    "sha256:" + hex.EncodeToString(modSum[:]),
+				Provenance: config.ProvenanceRecord{Type: config.ProvNone},
+			},
+		},
+	}
+	staleBytes, err := config.FormatLock(staleLock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(projDir, "pb.lock"), staleBytes, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	world, err := schema.LoadWorld(ctx, schema.WorldOptions{WorkingDir: projDir, Cache: cache, Client: client})
+	if err != nil {
+		t.Fatal(err)
+	}
+	loaded, pins, err := LoadRulesets(ctx, RulesetLoadOptions{
+		World:      world,
+		Cache:      cache,
+		Client:     client,
+		UpdateLock: false,
+	}, []config.RulesetImport{{Path: extModPath, Version: "v1.0.0", Alias: "rooted"}})
+	if err != nil {
+		t.Fatalf("LoadRulesets(rooted): %v", err)
+	}
+	if len(loaded) != 1 || len(loaded[0].Ruleset.Rules) != 1 || loaded[0].Ruleset.Rules[0].ID != "INSIDE_ROOT_RULE" || loaded[0].Ruleset.Rules[0].File != "inside.rules.yaml" {
+		t.Fatalf("unexpected loaded rules from rooted archive: %+v", loaded)
+	}
+	if len(pins) != 1 || pins[0].Path != extModPath {
+		t.Fatalf("expected LoadRulesets to return only resolved pin %s, got %+v", extModPath, pins)
+	}
+
+	// Write an exact valid `pb.lock` containing only `pins`, verify `Lint(Locked: true)` succeeds,
+	// then remove `lint.rulesets` from `pb.yaml` while leaving `pins` in `pb.lock` and verify `Lint(Locked: true)`
+	// fails with `fetch.ErrLockedDrift`!
+	exactLockBytes, err := config.FormatLock(&config.LockFile{Version: 1, Rulesets: pins})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(projDir, "pb.lock"), exactLockBytes, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Lint(ctx, LintOptions{
+		WorkingDir:    projDir,
+		Cache:         cache,
+		Client:        client,
+		ClientOptions: clientOpts,
+		Locked:        true,
+	}); err != nil {
+		t.Fatalf("Lint(Locked: true, clean lock): %v", err)
+	}
+
+	if err := os.WriteFile(filepath.Join(projDir, "pb.yaml"), []byte("module: example.com/app/api\ntrust:\n  posture: allow-unsigned\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_, err = Lint(ctx, LintOptions{
+		WorkingDir:    projDir,
+		Cache:         cache,
+		Client:        client,
+		ClientOptions: clientOpts,
+		Locked:        true,
+	})
+	if !errors.Is(err, fetch.ErrLockedDrift) {
+		t.Fatalf("expected fetch.ErrLockedDrift when stale ruleset pin remains in pb.lock, got %v", err)
+	}
+
+	// Verify ruleset-authoring module (zero `lint.rulesets`/`breaking.rulesets` in `pb.yaml`, owned
+	// `*.rules.yaml` importing `example.com/org/rooted-rules@v1.0.0`):
+	// - `RunTests(Locked: true)` and `Lint(Locked: true)` succeed when `pb.lock` pins `rooted-rules@v1.0.0`.
+	// - `Lint(Locked: true)` fails with `fetch.ErrLockedDrift` if `pb.lock` omits `rooted-rules@v1.0.0`.
+	// - `LoadRulesets(UpdateLock: true)` propagates disk write errors when `LockPath` cannot be written.
+	authorDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(authorDir, "pb.yaml"), []byte("module: example.com/org/my-rules\ntrust:\n  posture: allow-unsigned\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(authorDir, "my.rules.yaml"), []byte(`celEnv: 1
+imports:
+  - path: example.com/org/rooted-rules
+    version: v1.0.0
+    alias: rooted
+rules:
+  - id: AUTHOR_RULE
+    kind: lint
+    target: message
+    severity: error
+    cel: 'message.name != "Forbidden"'
+    message: forbidden message name
+`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(authorDir, "my_test.proto"), []byte("syntax = \"proto3\";\npackage acme.v1;\nmessage Allowed {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(authorDir, "pb.lock"), exactLockBytes, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := RunTests(ctx, TestOptions{
+		WorkingDir:    authorDir,
+		Cache:         cache,
+		Client:        client,
+		ClientOptions: clientOpts,
+		Locked:        true,
+	}); err != nil {
+		t.Fatalf("RunTests(Locked: true on ruleset-authoring module): %v", err)
+	}
+	if _, err := Lint(ctx, LintOptions{
+		WorkingDir:    authorDir,
+		Cache:         cache,
+		Client:        client,
+		ClientOptions: clientOpts,
+		Locked:        true,
+	}); err != nil {
+		t.Fatalf("Lint(Locked: true on ruleset-authoring module): %v", err)
+	}
+
+	emptyLockBytes, _ := config.FormatLock(&config.LockFile{Version: 1})
+	if err := os.WriteFile(filepath.Join(authorDir, "pb.lock"), emptyLockBytes, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Lint(ctx, LintOptions{
+		WorkingDir:    authorDir,
+		Cache:         cache,
+		Client:        client,
+		ClientOptions: clientOpts,
+		Locked:        true,
+	}); !errors.Is(err, fetch.ErrLockedDrift) {
+		t.Fatalf("expected fetch.ErrLockedDrift when owned *.rules.yaml import is unpinned in pb.lock, got %v", err)
+	}
+
+	unwritableWorld := *world
+	unwritableWorld.LockPath = filepath.Join(authorDir, "nonexistent-dir", "pb.lock")
+	if _, _, err := LoadRulesets(ctx, RulesetLoadOptions{
+		World:      &unwritableWorld,
+		Cache:      cache,
+		Client:     client,
+		UpdateLock: true,
+	}, []config.RulesetImport{{Path: extModPath, Version: "v1.0.0", Alias: "rooted"}}); err == nil {
+		t.Fatal("expected LoadRulesets(UpdateLock: true) to propagate lockfile write error")
+	}
+}
+
+// Witnesses: REQ-rule-selection-and-inputs, REQ-rule-params-and-fixes, REQ-cfg-work-schema
+func TestWorkspaceDotMemberScopingMultiUnitFixAndOverlayFixGuard(t *testing.T) {
+	ctx := context.Background()
+
+	wsDir := t.TempDir()
+	rulesRoot := filepath.Join(wsDir, "rules-root")
+	rulesSub := filepath.Join(wsDir, "rules-sub")
+	subDir := filepath.Join(wsDir, "sub")
+	for _, d := range []string{rulesRoot, rulesSub, subDir, filepath.Join(wsDir, "rootpkg"), filepath.Join(subDir, "subpkg")} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Root member requires suffix `Root`; `sub` member requires suffix `Sub`, both with `--fix`!
+	if err := os.WriteFile(filepath.Join(rulesRoot, "root.rules.yaml"), []byte(`celEnv: 1
+rules:
+  - id: NEED_ROOT
+    kind: lint
+    target: message
+    severity: error
+    cel: 'message.name.endsWith("Root")'
+    message: must end with Root
+    fix:
+      replacement_cel: 'message.name + "Root"'
+`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(rulesSub, "sub.rules.yaml"), []byte(`celEnv: 1
+rules:
+  - id: NEED_SUB
+    kind: lint
+    target: message
+    severity: error
+    cel: 'message.name.endsWith("Sub")'
+    message: must end with Sub
+    fix:
+      replacement_cel: 'message.name + "Sub"'
+`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.WriteFile(filepath.Join(wsDir, "pb.work"), []byte("use:\n  - .\n  - sub\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(wsDir, "pb.yaml"), []byte(`module: example.com/ws/root
+root: rootpkg
+lint:
+  rulesets:
+    - path: ./rules-root
+      alias: r
+`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(subDir, "pb.yaml"), []byte(`module: example.com/ws/sub
+lint:
+  rulesets:
+    - path: ../rules-sub
+      alias: s
+`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	rootProtoPath := filepath.Join(wsDir, "rootpkg", "item.proto")
+	subProtoPath := filepath.Join(subDir, "subpkg", "item.proto")
+	if err := os.WriteFile(rootProtoPath, []byte("syntax = \"proto3\";\npackage rootpkg.v1;\nmessage Order {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(subProtoPath, []byte("syntax = \"proto3\";\npackage subpkg.v1;\nmessage Payment {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. `Overlay` + `Fix: true` must fail closed with `ErrConfig`.
+	if _, err := Lint(ctx, LintOptions{
+		WorkingDir: wsDir,
+		Fix:        true,
+		Overlay:    schema.NewOverlay(),
+	}); !errors.Is(err, ErrConfig) {
+		t.Fatalf("expected ErrConfig when combining Fix and Overlay, got %v", err)
+	}
+
+	// 2. Without Fix, `use: [".", "./sub"]` must emit exactly 2 findings (1 from `.`, 1 from `./sub`) —
+	// never double-checking `sub/subpkg/item.proto` under `.`'s `NEED_ROOT` rule!
+	preRep, err := Lint(ctx, LintOptions{WorkingDir: wsDir})
+	if err != nil {
+		t.Fatalf("Lint(wsDir): %v", err)
+	}
+	if len(preRep.Findings) != 2 {
+		t.Fatalf("expected exactly 2 findings across `.` and `./sub`, got %d: %v", len(preRep.Findings), preRep.Findings)
+	}
+	dotTargetRep, err := Lint(ctx, LintOptions{WorkingDir: wsDir, Targets: []string{"."}})
+	if err != nil {
+		t.Fatalf("Lint(wsDir, Targets: ['.']): %v", err)
+	}
+	if len(dotTargetRep.Findings) != 2 {
+		t.Fatalf("expected explicit '.' target to cover both '.' and 'sub' (2 findings), got %d: %v", len(dotTargetRep.Findings), dotTargetRep.Findings)
+	}
+
+	// 3. With `Fix: true`, both members apply fixes cleanly without clobbering and post-fix re-evaluation reports 0 findings!
+	fixRep, err := Lint(ctx, LintOptions{WorkingDir: wsDir, Fix: true})
+	if err != nil {
+		t.Fatalf("Lint(wsDir, Fix: true): %v", err)
+	}
+	if len(fixRep.Findings) != 0 || len(fixRep.ModifiedHost) != 2 {
+		t.Fatalf("expected 0 post-fix findings and 2 modified files, got findings=%v modified=%v", fixRep.Findings, fixRep.ModifiedHost)
+	}
+	gotRoot, _ := os.ReadFile(rootProtoPath)
+	gotSub, _ := os.ReadFile(subProtoPath)
+	if !strings.Contains(string(gotRoot), "message OrderRoot {}") || !strings.Contains(string(gotSub), "message PaymentSub {}") {
+		t.Fatalf("unexpected fixed contents:\nroot=%s\nsub=%s", string(gotRoot), string(gotSub))
+	}
+
+	// 4. When root `.` is a module-less consumer `pb.yaml` (`root: .`, so `incDir == modDir == wsDir`)
+	// with `lint.inputs: [{path: ./rootpkg}]` (containing `UnfixedOrder`) and member `"sub"` sets `root: subpkg`,
+	// targeting member directory `"sub"` directly must evaluate ONLY `"sub"` (0 findings, never routing `"sub"` to `.`)!
+	if err := os.WriteFile(filepath.Join(wsDir, "pb.yaml"), []byte(`lint:
+  inputs:
+    - path: rootpkg
+  rulesets:
+    - path: ./rules-root
+      alias: r
+`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(subDir, "pb.yaml"), []byte(`module: example.com/ws/sub
+root: subpkg
+lint:
+  rulesets:
+    - path: ../rules-sub
+      alias: s
+`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(rootProtoPath, []byte("syntax = \"proto3\";\npackage rootpkg.v1;\nmessage UnfixedOrder {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	subOnlyRep, err := Lint(ctx, LintOptions{
+		WorkingDir: wsDir,
+		Targets:    []string{"sub"},
+	})
+	if err != nil {
+		t.Fatalf("Lint(wsDir, Targets: ['sub']): %v", err)
+	}
+	if len(subOnlyRep.Findings) != 0 {
+		t.Fatalf("expected 0 findings when targeting fixed member 'sub' directly, got %v", subOnlyRep.Findings)
+	}
+}
+
+// Witnesses: REQ-rule-breaking-alignment, REQ-mod-replacements, REQ-mod-private-transport
+func TestBaselineTransitiveReplaceRemoteShortSHAUncommittedRootAndTargetNarrowing(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. Form 2 (`<module>@<version>`) honors active `replace` directives on transitive dependencies.
+	localTransDepDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(localTransDepDir, "pb.yaml"), []byte("module: example.com/common/types\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(localTransDepDir, "common.proto"), []byte("syntax = \"proto3\";\npackage common.v1;\nmessage Base { string id = 1; }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	apiModYAML := []byte("module: example.com/service/api\ndeps:\n  example.com/common/types: v1.0.0\n")
+	apiProto := []byte("syntax = \"proto3\";\npackage service.v1;\nimport \"common.proto\";\nmessage Req { common.v1.Base base = 1; }\n")
+	var zipBuf bytes.Buffer
+	if _, err := mod.WriteZip(&zipBuf, []mod.ArchiveFile{
+		{Path: "pb.yaml", Kind: mod.KindFile, Data: apiModYAML},
+		{Path: "service.proto", Kind: mod.KindFile, Data: apiProto},
+	}, "."); err != nil {
+		t.Fatal(err)
+	}
+	zipBytes := zipBuf.Bytes()
+
+	// Proxy serves ONLY `example.com/service/api@v1.0.0` (NOT `example.com/common/types@v1.0.0`, which MUST resolve via local `replace`!).
+	proxyMux := http.NewServeMux()
+	proxyMux.HandleFunc("/example.com/service/api/@v/v1.0.0.info", func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{"Version":"v1.0.0","Time":"2026-01-01T00:00:00Z"}`))
+	})
+	proxyMux.HandleFunc("/example.com/service/api/@v/v1.0.0.mod", func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write(apiModYAML)
+	})
+	proxyMux.HandleFunc("/example.com/service/api/@v/v1.0.0.zip", func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write(zipBytes)
+	})
+	srv := httptest.NewTLSServer(proxyMux)
+	defer srv.Close()
+
+	cache, err := fetch.NewCache(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	clientOpts := &fetch.ClientOptions{
+		Cache:        cache,
+		ProxySources: []fetch.ProxySource{{Kind: fetch.ProxyHTTPS, BaseURL: srv.URL}},
+		HTTPClient:   srv.Client(),
+	}
+	client, err := fetch.NewClient(*clientOpts)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	consumerDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(consumerDir, "pb.yaml"), fmt.Appendf(nil, `module: example.com/service/api
+trust:
+  posture: allow-unsigned
+deps:
+  example.com/common/types: v1.0.0
+replace:
+  example.com/common/types: %s
+`, localTransDepDir), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(consumerDir, "service.proto"), apiProto, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	consWorld, err := schema.LoadWorld(ctx, schema.WorldOptions{
+		WorkingDir:    consumerDir,
+		Cache:         cache,
+		Client:        client,
+		ClientOptions: clientOpts,
+	})
+	if err != nil {
+		t.Fatalf("LoadWorld(consumerDir): %v", err)
+	}
+	modBasePop, err := MaterializeBaseline(ctx, BaselineOptions{
+		Against:       "example.com/service/api@v1.0.0",
+		BaseDir:       consumerDir,
+		World:         consWorld,
+		Cache:         cache,
+		Client:        client,
+		ClientOptions: clientOpts,
+	})
+	if err != nil {
+		t.Fatalf("MaterializeBaseline(module@version with transitive replace): %v", err)
+	}
+	if !slices.Equal(modBasePop.CheckedPaths, []string{"service.proto"}) {
+		t.Fatalf("expected CheckedPaths=[service.proto], got %v", modBasePop.CheckedPaths)
+	}
+
+	// 2. Git repo testing:
+	//    - Form 4 (`.git#<short-non-tip-sha>`) resolving non-tip short commit SHA!
+	//    - Form 5 (`HEAD`) with uncommitted `pb.yaml` (`root: proto`) against pre-manifest commit!
+	//    - Narrowed single-file CLI `Targets` NOT emitting false `FILE_NO_DELETE [base]` on sibling files,
+	//      while directory CLI `Targets` DOES emit `FILE_NO_DELETE [base]` on genuinely deleted files!
+	gitRepoDir := t.TempDir()
+	initRepo, err := git.Init(ctx, gitRepoDir, git.DefaultInitOptions())
+	if err != nil {
+		t.Fatalf("git.Init: %v", err)
+	}
+	_ = gitdir.Close(initRepo)
+
+	// Commit 1 (non-tip): pre-manifest commit with `proto/acme/v1/keep.proto` (`id = 1`) and `proto/acme/v1/other.proto`.
+	c1ID := commitTreeHelper(t, ctx, gitRepoDir, nil, "main", "", 1_700_000_000, map[string]string{
+		"proto/acme/v1/keep.proto":  "syntax = \"proto3\";\npackage acme.v1;\nmessage Keep { string id = 1; }\n",
+		"proto/acme/v1/other.proto": "syntax = \"proto3\";\npackage acme.v1;\nmessage Other { int32 x = 1; }\n",
+	})
+	// Commit 2 (`HEAD` / `refs/heads/main`): adds `proto/acme/v1/gone.proto` (still pre-manifest — no `pb.yaml` in Git yet!).
+	c2ID := commitTreeHelper(t, ctx, gitRepoDir, []object.ID{c1ID}, "main", "", 1_700_000_100, map[string]string{
+		"proto/acme/v1/keep.proto":  "syntax = \"proto3\";\npackage acme.v1;\nmessage Keep { string id = 1; }\n",
+		"proto/acme/v1/other.proto": "syntax = \"proto3\";\npackage acme.v1;\nmessage Other { int32 x = 1; }\n",
+		"proto/acme/v1/gone.proto":  "syntax = \"proto3\";\npackage acme.v1;\nmessage Gone { bool ok = 1; }\n",
+	})
+	_ = c2ID
+
+	// Form 4 short SHA of non-tip `c1ID`:
+	shortC1 := c1ID.String()[:8]
+	fileRepoURL := "file://" + filepath.ToSlash(gitRepoDir) + "/.git#" + shortC1
+	shortPop, err := MaterializeBaseline(ctx, BaselineOptions{
+		Against: fileRepoURL + ",subdir=proto",
+		BaseDir: gitRepoDir,
+	})
+	if err != nil {
+		t.Fatalf("MaterializeBaseline(.git#<short-non-tip-sha>): %v", err)
+	}
+	if !slices.Equal(shortPop.CheckedPaths, []string{"acme/v1/keep.proto", "acme/v1/other.proto"}) {
+		t.Fatalf("unexpected CheckedPaths from short SHA baseline: %v", shortPop.CheckedPaths)
+	}
+
+	// Working tree now adds uncommitted `pb.yaml` (`root: proto` + `buf-rules` `FILE_NO_DELETE`),
+	// keeps `keep.proto` and `other.proto`, and deletes `gone.proto`!
+	bufRulesDir := filepath.Join(mustTestdataDir(t), "buf")
+	if err := os.MkdirAll(filepath.Join(gitRepoDir, "proto", "acme", "v1"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(gitRepoDir, "pb.yaml"), fmt.Appendf(nil, `module: example.com/acme/api
+root: proto
+breaking:
+  against: HEAD
+  rulesets:
+    - path: %s
+      alias: buf
+  enable:
+    - buf:FILE_NO_DELETE
+`, bufRulesDir), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(gitRepoDir, "proto", "acme", "v1", "keep.proto"), []byte("syntax = \"proto3\";\npackage acme.v1;\nmessage Keep { string id = 1; }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(gitRepoDir, "proto", "acme", "v1", "other.proto"), []byte("syntax = \"proto3\";\npackage acme.v1;\nmessage Other { int32 x = 1; }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Single-file target `proto/acme/v1/keep.proto`: neither untouched `other.proto` nor out-of-target `gone.proto`
+	// may trigger a false `FILE_NO_DELETE [base]`!
+	narrowRep, err := Breaking(ctx, BreakingOptions{
+		WorkingDir: gitRepoDir,
+		Targets:    []string{filepath.Join(gitRepoDir, "proto", "acme", "v1", "keep.proto")},
+	})
+	if err != nil {
+		t.Fatalf("Breaking(single-file target): %v", err)
+	}
+	if len(narrowRep.Findings) != 0 {
+		t.Fatalf("expected 0 findings on single-file target keep.proto, got %v", narrowRep.Findings)
+	}
+
+	// Directory target `proto/acme/v1`: genuinely deleted `acme/v1/gone.proto` MUST trigger `FILE_NO_DELETE [base]`,
+	// while surviving `keep.proto` and `other.proto` align 1:1 despite `HEAD` predating `pb.yaml` (`root: proto`)!
+	dirRep, err := Breaking(ctx, BreakingOptions{
+		WorkingDir: gitRepoDir,
+		Targets:    []string{filepath.Join(gitRepoDir, "proto", "acme", "v1")},
+	})
+	if err != nil {
+		t.Fatalf("Breaking(dir target): %v", err)
+	}
+	if len(dirRep.Findings) != 1 || dirRep.Findings[0].Path != "acme/v1/gone.proto" || !dirRep.Findings[0].Base {
+		t.Fatalf("expected 1 [base] FILE_NO_DELETE finding on acme/v1/gone.proto, got %v", dirRep.Findings)
+	}
+
+	// 3. Multi-module `pb.work` (`use: [".", "sub"]`) breaking checks:
+	//    - Moving `moved.proto` out of `.` (`rootpkg`) into `sub` MUST still report `FILE_NO_DELETE [base]` on `.`!
+	//    - Directory CLI `Targets` (`sub/subpkg`) where ALL `.proto` files inside `sub/subpkg` were deleted
+	//      MUST still evaluate `sub` and report `FILE_NO_DELETE [base]`!
+	//    - Historical `use: [".", "sub"]` baseline must NOT leak `sub`'s files into `.`'s baseline!
+	wsGitDir := t.TempDir()
+	wsInitRepo, err := git.Init(ctx, wsGitDir, git.DefaultInitOptions())
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = gitdir.Close(wsInitRepo)
+
+	wsRootManifest := fmt.Sprintf(`module: example.com/ws/root
+root: rootpkg
+breaking:
+  against: HEAD
+  rulesets:
+    - path: %s
+      alias: buf
+  enable:
+    - buf:FILE_NO_DELETE
+`, bufRulesDir)
+	wsSubManifest := fmt.Sprintf(`module: example.com/ws/sub
+root: subpkg
+breaking:
+  against: HEAD
+  rulesets:
+    - path: %s
+      alias: buf
+  enable:
+    - buf:FILE_NO_DELETE
+`, bufRulesDir)
+
+	_ = commitTreeHelper(t, ctx, wsGitDir, nil, "main", "", 1_700_001_000, map[string]string{
+		"pb.work":               "use:\n  - .\n  - sub\n",
+		"pb.yaml":               wsRootManifest,
+		"rootpkg/a/keep.proto":  "syntax = \"proto3\";\npackage a.v1;\nmessage Keep {}\n",
+		"rootpkg/m/moved.proto": "syntax = \"proto3\";\npackage m.v1;\nmessage Moved {}\n",
+		"sub/pb.yaml":           wsSubManifest,
+		"sub/subpkg/b/only.proto": "syntax = \"proto3\";\npackage b.v1;\nmessage Only {}\n",
+	})
+
+	// Materialize working tree: `moved.proto` moved out of `rootpkg` into `sub/subpkg`, AND `b/only.proto`
+	// kept in Round A (`sub/subpkg/m/moved.proto` + `sub/subpkg/b/only.proto`).
+	for _, d := range []string{
+		filepath.Join(wsGitDir, "rootpkg", "a"),
+		filepath.Join(wsGitDir, "sub", "subpkg", "b"),
+		filepath.Join(wsGitDir, "sub", "subpkg", "m"),
+	} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(wsGitDir, "pb.work"), []byte("use:\n  - .\n  - sub\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(wsGitDir, "pb.yaml"), []byte(wsRootManifest), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(wsGitDir, "rootpkg", "a", "keep.proto"), []byte("syntax = \"proto3\";\npackage a.v1;\nmessage Keep {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(wsGitDir, "sub", "pb.yaml"), []byte(wsSubManifest), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(wsGitDir, "sub", "subpkg", "b", "only.proto"), []byte("syntax = \"proto3\";\npackage b.v1;\nmessage Only {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(wsGitDir, "sub", "subpkg", "m", "moved.proto"), []byte("syntax = \"proto3\";\npackage m.v1;\nmessage Moved {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	wsMoveRep, err := Breaking(ctx, BreakingOptions{WorkingDir: wsGitDir})
+	if err != nil {
+		t.Fatalf("Breaking(wsGitDir cross-member move): %v", err)
+	}
+	if len(wsMoveRep.Findings) != 1 || wsMoveRep.Findings[0].Path != "m/moved.proto" || !wsMoveRep.Findings[0].Base {
+		t.Fatalf("expected exactly 1 [base] FILE_NO_DELETE finding on m/moved.proto (and zero leaked b/only.proto), got %v", wsMoveRep.Findings)
+	}
+
+	// Now delete ALL `.proto` files inside `sub/subpkg/b` (leaving the directory `sub/subpkg/b` empty)
+	// and run `Breaking` targeting directory `sub/subpkg/b`!
+	if err := os.Remove(filepath.Join(wsGitDir, "sub", "subpkg", "b", "only.proto")); err != nil {
+		t.Fatal(err)
+	}
+	wsEmptyDirRep, err := Breaking(ctx, BreakingOptions{
+		WorkingDir: wsGitDir,
+		Targets:    []string{filepath.Join(wsGitDir, "sub", "subpkg", "b")},
+	})
+	if err != nil {
+		t.Fatalf("Breaking(empty deleted member dir target): %v", err)
+	}
+	if len(wsEmptyDirRep.Findings) != 1 || wsEmptyDirRep.Findings[0].Path != "b/only.proto" || !wsEmptyDirRep.Findings[0].Base {
+		t.Fatalf("expected [base] FILE_NO_DELETE on b/only.proto for empty dir target, got %v", wsEmptyDirRep.Findings)
+	}
+
+	// Targeting member directory `"sub"` directly (in a `use: [".", "sub"]` workspace where `sub` sets
+	// `root: subpkg`) must route to member `"sub"`, reporting `[base] FILE_NO_DELETE` on `b/only.proto`
+	// rather than binding `"sub"` solely to root `"."` and evaluating 0 files!
+	wsMemberDirRep, err := Breaking(ctx, BreakingOptions{
+		WorkingDir: wsGitDir,
+		Targets:    []string{"sub"},
+	})
+	if err != nil {
+		t.Fatalf("Breaking(member dir target 'sub'): %v", err)
+	}
+	if len(wsMemberDirRep.Findings) != 1 || wsMemberDirRep.Findings[0].Path != "b/only.proto" || !wsMemberDirRep.Findings[0].Base {
+		t.Fatalf("expected [base] FILE_NO_DELETE on b/only.proto for member dir target 'sub', got %v", wsMemberDirRep.Findings)
+	}
+}
+
+// Witnesses: REQ-rule-suppressions
+func TestSuppressionBlockAmbiguityBareTagAndMultiFilePackageIgnore(t *testing.T) {
+	ctx := context.Background()
+
+	rsAlpha, err := BuildRulesetFromFiles("a", "alpha", map[string][]byte{"a.rules.yaml": []byte(`celEnv: 1
+rules:
+  - id: DUP
+    kind: lint
+    target: message
+    severity: error
+    tags: [SHARED_TAG, UNIQUE_ALPHA_TAG]
+    cel: "false"
+    message: alpha dup
+  - id: PKG_RULE
+    kind: lint
+    target: package
+    severity: error
+    cel: "false"
+    message: package issue
+`)}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rsBeta, err := BuildRulesetFromFiles("b", "beta", map[string][]byte{"b.rules.yaml": []byte(`celEnv: 1
+rules:
+  - id: DUP
+    kind: lint
+    target: message
+    severity: error
+    tags: [SHARED_TAG]
+    cel: "true"
+    message: beta dup
+`)}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	imported := []*ImportedRuleset{
+		{Alias: "alpha", Ruleset: rsAlpha},
+		{Alias: "beta", Ruleset: rsBeta},
+	}
+	sel, err := SelectRules(KindLint, imported, SelectionConfig{})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Contiguous comment block with ambiguous `// pb:ignore DUP` ABOVE matching `// pb:ignore alpha:DUP`
+	// must NOT short-circuit — it must fail closed with `ErrSuppression`!
+	srcBlock := `syntax = "proto3";
+package acme.v1;
+
+// pb:ignore DUP
+// pb:ignore alpha:DUP
+message Item {}
+`
+	linked1, err := compileProtoByteMap(ctx, map[string][]byte{"acme/v1/a.proto": []byte(srcBlock)}, []string{"acme/v1/a.proto"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	env1, _ := NewEnv(NewSet(linked1), nil)
+	_, err = EvaluateLint(env1, []string{"acme/v1/a.proto"}, func(string) ([]byte, error) { return []byte(srcBlock), nil }, imported, sel, SuppressionConfig{
+		IgnoreOnly: map[string][]string{"alpha:PKG_RULE": {"acme/v1/a.proto"}},
+	})
+	if !errors.Is(err, ErrSuppression) {
+		t.Fatalf("expected ErrSuppression on sibling ambiguous `pb:ignore DUP`, got %v", err)
+	}
+
+	// 2. Ambiguous bare tag `// pb:ignore SHARED_TAG` fails closed with `ErrSuppression`, while unambiguous
+	// bare tag `// pb:ignore UNIQUE_ALPHA_TAG` suppresses `alpha:DUP`!
+	srcSharedTag := "syntax = \"proto3\";\npackage acme.v1;\n// pb:ignore SHARED_TAG\nmessage Item {}\n"
+	linkedShared, err := compileProtoByteMap(ctx, map[string][]byte{"acme/v1/a.proto": []byte(srcSharedTag)}, []string{"acme/v1/a.proto"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	envShared, _ := NewEnv(NewSet(linkedShared), nil)
+	_, err = EvaluateLint(envShared, []string{"acme/v1/a.proto"}, func(string) ([]byte, error) { return []byte(srcSharedTag), nil }, imported, sel, SuppressionConfig{
+		IgnoreOnly: map[string][]string{"alpha:PKG_RULE": {"acme/v1/a.proto"}},
+	})
+	if !errors.Is(err, ErrSuppression) {
+		t.Fatalf("expected ErrSuppression on ambiguous bare tag SHARED_TAG, got %v", err)
+	}
+
+	srcUniqueTag := "syntax = \"proto3\";\npackage acme.v1;\n// pb:ignore UNIQUE_ALPHA_TAG\nmessage Item {}\n"
+	linkedUnique, err := compileProtoByteMap(ctx, map[string][]byte{"acme/v1/a.proto": []byte(srcUniqueTag)}, []string{"acme/v1/a.proto"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	envUnique, _ := NewEnv(NewSet(linkedUnique), nil)
+	repUnique, err := EvaluateLint(envUnique, []string{"acme/v1/a.proto"}, func(string) ([]byte, error) { return []byte(srcUniqueTag), nil }, imported, sel, SuppressionConfig{
+		IgnoreOnly: map[string][]string{"alpha:PKG_RULE": {"acme/v1/a.proto"}},
+	})
+	if err != nil || len(repUnique.Findings) != 0 {
+		t.Fatalf("expected unambiguous bare tag UNIQUE_ALPHA_TAG to suppress finding, err=%v findings=%v", err, repUnique.Findings)
+	}
+
+	// 3. Multi-file `TargetPackage` (`[acme/v1/a.proto, acme/v1/b.proto]`): ignoring ONLY `acme/v1/a.proto`
+	// must NOT suppress the package rule for `acme/v1/b.proto` (and reports `Path == "acme/v1/b.proto"`),
+	// whereas ignoring `acme/v1/` (both files) suppresses it!
+	multiFiles := map[string][]byte{
+		"acme/v1/a.proto": []byte("syntax = \"proto3\";\npackage acme.v1;\n"),
+		"acme/v1/b.proto": []byte("syntax = \"proto3\";\npackage acme.v1;\n"),
+	}
+	linkedMulti, err := compileProtoByteMap(ctx, multiFiles, []string{"acme/v1/a.proto", "acme/v1/b.proto"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	envMulti, _ := NewEnv(NewSet(linkedMulti), nil)
+	pkgSel, _ := SelectRules(KindLint, imported, SelectionConfig{Enable: []string{"alpha:PKG_RULE"}, HasEnable: true})
+
+	partialRep, err := EvaluateLint(envMulti, []string{"acme/v1/a.proto", "acme/v1/b.proto"}, nil, imported, pkgSel, SuppressionConfig{
+		Ignore: []config.IgnoreEntry{{Paths: []string{"acme/v1/a.proto"}}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(partialRep.Findings) != 1 || partialRep.Findings[0].Path != "acme/v1/b.proto" {
+		t.Fatalf("expected unsuppressed package finding on acme/v1/b.proto, got %v", partialRep.Findings)
+	}
+
+	fullRep, err := EvaluateLint(envMulti, []string{"acme/v1/a.proto", "acme/v1/b.proto"}, nil, imported, pkgSel, SuppressionConfig{
+		Ignore: []config.IgnoreEntry{{Paths: []string{"acme/v1/"}}},
+	})
+	if err != nil || len(fullRep.Findings) != 0 {
+		t.Fatalf("expected 0 findings when all package files are ignored, err=%v findings=%v", err, fullRep.Findings)
+	}
+}
+
+// Witnesses: REQ-rule-test-runner
+func TestPbTestExternalRulesDirMapParamsWantFixedAndEmptyPairedRules(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. Project with `root: proto` and local rules/tests in `./rules` + flat `map(string, string)` `params` override
+	// + paired `<stem>.rules.yaml` with zero `lint` rules!
+	projDir := t.TempDir()
+	for _, sub := range []string{"proto/acme/v1", "rules"} {
+		if err := os.MkdirAll(filepath.Join(projDir, sub), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(projDir, "pb.yaml"), []byte(`module: example.com/acme/api
+root: proto
+lint:
+  rulesets:
+    - path: ./rules
+      alias: local
+`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(projDir, "proto", "acme", "v1", "item.proto"), []byte("syntax = \"proto3\";\npackage acme.v1;\nmessage Item {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.WriteFile(filepath.Join(projDir, "rules", "labels.rules.yaml"), []byte(`celEnv: 1
+rules:
+  - id: CHECK_MAP_PARAM
+    kind: lint
+    target: message
+    severity: error
+    params:
+      - name: labels
+        type: map(string, string)
+        default: {}
+    cel: '!("req" in params.labels) || message.name.endsWith(params.labels["req"])'
+    message: bad suffix
+`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(projDir, "rules", "labels.test.yaml"), []byte(`cases:
+  - name: flat_map_param_override
+    params:
+      labels:
+        req: Prod
+    files:
+      acme/v1/m.proto: |
+        syntax = "proto3";
+        package acme.v1;
+        message OrderProd {}
+        message OrderDev {}
+    want:
+      - rule: CHECK_MAP_PARAM
+        path: acme/v1/m.proto
+        line: 4
+        message: bad suffix
+`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Paired `brkonly.rules.yaml` has ONLY a `breaking` rule (zero `lint` rules), so `brkonly_test.proto`
+	// must run 0 lint rules rather than enabling sibling `CHECK_MAP_PARAM`!
+	if err := os.WriteFile(filepath.Join(projDir, "rules", "brkonly.rules.yaml"), []byte(`celEnv: 1
+rules:
+  - id: NO_MSG_DELETE
+    kind: breaking
+    target: message
+    severity: error
+    cel: 'new != null'
+    message: deleted
+`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(projDir, "rules", "brkonly_test.proto"), []byte("syntax = \"proto3\";\npackage acme.v1;\nmessage AnyName {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	sum1, err := RunTests(ctx, TestOptions{WorkingDir: projDir})
+	if err != nil || sum1.Passed != 2 {
+		t.Fatalf("RunTests(projDir with root: proto + ./rules): sum=%+v err=%v", sum1, err)
+	}
+	sum2, err := RunTests(ctx, TestOptions{WorkingDir: projDir, Targets: []string{"./rules"}})
+	if err != nil || sum2.Passed != 2 {
+		t.Fatalf("RunTests(Targets: [./rules]): sum=%+v err=%v", sum2, err)
+	}
+
+	// 2. `want_fixed` must reject unknown file keys and fail on unexpected `--fix` edits omitted from `want_fixed`.
+	for _, neg := range []struct {
+		name      string
+		suiteYAML string
+	}{
+		{
+			name: "unknown_want_fixed_key",
+			suiteYAML: `cases:
+  - name: unknown_key
+    files:
+      a.proto: |
+        syntax = "proto3";
+        message Bad {}
+    want:
+      - rule: FIX_ME
+        path: a.proto
+        line: 2
+        message: fix
+    want_fixed:
+      typo.proto: |
+        syntax = "proto3";
+        message BadFixed {}
+`,
+		},
+		{
+			name: "extra_modified_file_omitted_from_want_fixed",
+			suiteYAML: `cases:
+  - name: extra_modified
+    files:
+      a.proto: |
+        syntax = "proto3";
+        message BadA {}
+      b.proto: |
+        syntax = "proto3";
+        message BadB {}
+    want:
+      - rule: FIX_ME
+        path: a.proto
+        line: 2
+        message: fix
+      - rule: FIX_ME
+        path: b.proto
+        line: 2
+        message: fix
+    want_fixed:
+      a.proto: |
+        syntax = "proto3";
+        message BadAFixed {}
+`,
+		},
+	} {
+		t.Run(neg.name, func(t *testing.T) {
+			d := t.TempDir()
+			if err := os.WriteFile(filepath.Join(d, "fix.rules.yaml"), []byte(`celEnv: 1
+rules:
+  - id: FIX_ME
+    kind: lint
+    target: message
+    severity: error
+    cel: 'message.name.endsWith("Fixed")'
+    message: fix
+    fix:
+      replacement_cel: 'message.name + "Fixed"'
+`), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(d, "fix.test.yaml"), []byte(neg.suiteYAML), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := RunTests(ctx, TestOptions{WorkingDir: d}); !errors.Is(err, ErrTestFailure) {
+				t.Fatalf("expected ErrTestFailure for %s, got %v", neg.name, err)
+			}
+		})
+	}
+}
+
+func mustTestdataDir(t *testing.T) string {
+	t.Helper()
+	abs, err := filepath.Abs("testdata")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return abs
 }

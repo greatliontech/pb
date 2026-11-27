@@ -1,8 +1,0 @@
-# proto-file: proto/stipulator/v1/records.proto
-# proto-message: stipulator.v1.Gap
-
-requirement_id: "REQ-rule-suppressions"
-reason: "Design obligation scheduled for Chunk 4 (internal/check) in docs/plans/rederivation.md"
-content_hash: "d8632aebeb422c565a4d599cf45701936f057486c17d03476f39a578a54f2580"
-source_hash: "9c5d4aa5f94386803c0439eb5bba7ebc531c7dc2dbc39178dd6800c075f9d679"
-lands { covered: "REQ-rule-suppressions" }

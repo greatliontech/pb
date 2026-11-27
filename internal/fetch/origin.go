@@ -114,6 +114,11 @@ func CompilePathMatchers(raw string) (PathMatcherList, error) {
 	return out, nil
 }
 
+// IsZero reports whether `l` has zero configured patterns.
+func (l PathMatcherList) IsZero() bool {
+	return !l.matchAll && len(l.matchers) == 0
+}
+
 // Match reports whether `modulePath` (or any `/` segment prefix of `modulePath`,
 // starting at the hostname) matches at least one configured pattern.
 func (l PathMatcherList) Match(modulePath string) bool {

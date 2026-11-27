@@ -12,6 +12,7 @@ invocations {
     packages: "./internal/fetch"
     packages: "./internal/schema"
     packages: "./internal/format"
+    packages: "./internal/check"
     race: false
     plain_witness: true
     args: "-test.timeout=5m"

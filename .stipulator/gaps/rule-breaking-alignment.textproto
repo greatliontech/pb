@@ -1,8 +1,0 @@
-# proto-file: proto/stipulator/v1/records.proto
-# proto-message: stipulator.v1.Gap
-
-requirement_id: "REQ-rule-breaking-alignment"
-reason: "Design obligation scheduled for Chunk 4 (internal/check) in docs/plans/rederivation.md"
-content_hash: "388dca782c548261977d0bc7d93ce993837462570ee436798fa4196f04d13f11"
-source_hash: "53c0e9abc00b2ea7e2cf60f17424a9d5d4827f7b21f3b3750302e97042dfe6f8"
-lands { covered: "REQ-rule-breaking-alignment" }

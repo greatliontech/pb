@@ -15,9 +15,9 @@
   - [x] Implement zero-config deterministic idempotent comment-preserving AST formatter (`pb fmt` over Proto2, Proto3, Editions, and canonical YAML files) with Buf golden corpus conformance (`docs/specs/formatting.md`).
   - [x] Bind and verify `stipulator` witnesses for `schema.md` and `formatting.md`, and prune resolved gaps.
 
-- [ ] **Chunk 4 — Parameterized CEL Checking Engine, Baselines & Rule Testing (`internal/check`)**
-  - [ ] Implement bounded-cost `celEnv: 1` engine (typed non-recursive `functions`, ruleset `imports`, typed rule `params` with defaults and tag-level overrides, dynamic `message`, deterministic quick-fix `fix`, isolated `protoregistry`), `lint` & `breaking` selection + `inputs`, `ignore` / `ignore_only` / `// pb:ignore` / `disallow_comment_ignores`, in-process `git-go` historical `breaking` baselines & semantic alignment, and `pb test` fixture runner (`docs/specs/checking.md`).
-  - [ ] Bind and verify `stipulator` witnesses for `checking.md`, and prune resolved gaps.
+- [x] **Chunk 4 — Parameterized CEL Checking Engine, Baselines & Rule Testing (`internal/check`)**
+  - [x] Implement bounded-cost `celEnv: 1` engine (typed non-recursive `functions`, ruleset `imports`, typed rule `params` with defaults and tag-level overrides, dynamic `message`, deterministic quick-fix `fix`, isolated `protoregistry`), `lint` & `breaking` selection + `inputs`, `ignore` / `ignore_only` / `// pb:ignore` / `disallow_comment_ignores`, in-process `git-go` historical `breaking` baselines & semantic alignment, and `pb test` fixture runner (`docs/specs/checking.md`).
+  - [x] Bind and verify `stipulator` witnesses for `checking.md`, and prune resolved gaps.
 
 - [ ] **Chunk 5 — Code Generation Pipeline, Sandbox Runner & Plugin Publisher (`internal/gen`)**
   - [ ] Implement unified generation pipeline (`inputs` across modules/deps/paths/`.binpb`, declarative & derived file-option `overrides` including `preserve: true`, `CodeGeneratorRequest`/`CodeGeneratorResponse`, `insertion_point` merging, `os.Root` confinement + case-collision rejection, destination-parent atomic writes, `clean`, default & `--job` runs) (`docs/specs/generation.md`).

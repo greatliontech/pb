@@ -122,6 +122,46 @@ bindings {
 }
 
 bindings {
+  requirement_id: "REQ-schema-registry-isolation"
+  content_hash: "a15a8c74d4710083a67f4faf96930b57efccc4918a8ca4330455ac73e274682b"
+  source_hash: "844ace947b4223a051246a7072ea7ae9e019fc0f4eb863d4b794cd1d3936ee5a"
+  backend: "go"
+  symbol: "github.com/greatliontech/pb/internal/check.NewSetFromDescriptorSet"
+  role: BINDING_ROLE_IMPLEMENTS
+  shape_hash: "336b22ed6248b215020c1f033b3f6aacaaed1c533b8838c964e1df1b65059b45"
+}
+
+bindings {
+  requirement_id: "REQ-schema-registry-isolation"
+  content_hash: "a15a8c74d4710083a67f4faf96930b57efccc4918a8ca4330455ac73e274682b"
+  source_hash: "844ace947b4223a051246a7072ea7ae9e019fc0f4eb863d4b794cd1d3936ee5a"
+  backend: "go"
+  symbol: "github.com/greatliontech/pb/internal/check.NewEnv"
+  role: BINDING_ROLE_IMPLEMENTS
+  shape_hash: "fc1acd880fa25e0cd8a557757008368a6ecef2006e8057af496ae8353fe883b3"
+}
+
+bindings {
+  requirement_id: "REQ-schema-registry-isolation"
+  content_hash: "a15a8c74d4710083a67f4faf96930b57efccc4918a8ca4330455ac73e274682b"
+  source_hash: "844ace947b4223a051246a7072ea7ae9e019fc0f4eb863d4b794cd1d3936ee5a"
+  backend: "go"
+  symbol: "github.com/greatliontech/pb/internal/check.TestRegistryIsolationAndPoisonGlobalFiles"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "01e17e72e2c16de1fbbdad1f701daa34e28fb8c0548d814be680b24f52450e3a"
+}
+
+bindings {
+  requirement_id: "REQ-schema-registry-isolation"
+  content_hash: "a15a8c74d4710083a67f4faf96930b57efccc4918a8ca4330455ac73e274682b"
+  source_hash: "844ace947b4223a051246a7072ea7ae9e019fc0f4eb863d4b794cd1d3936ee5a"
+  backend: "go"
+  symbol: "github.com/greatliontech/pb/internal/check.TestOldOnlyDeletedExtensionsAndPartialEditionDefaults"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "ebe15dafa7214747a136f533eeafec9d3c0587a105f2ef5d270553d7624e01b0"
+}
+
+bindings {
   requirement_id: "REQ-schema-build"
   content_hash: "2acc2e8518628b92a6fe2dccd3d8f46ba2ebe8f0d9ab078fd54b2a70102ee625"
   source_hash: "a4b071053bd5db874bee5cf5dd401abcd78702b66c7dadc3cefc8d8e3640f780"
