@@ -1,8 +1,0 @@
-# proto-file: proto/stipulator/v1/records.proto
-# proto-message: stipulator.v1.Gap
-
-requirement_id: "REQ-cfg-strict-yaml"
-reason: "Design obligation scheduled for Chunk 1 (internal/config & internal/mod) in docs/plans/rederivation.md"
-content_hash: "49844ae45a68717f458455abb2d0510fadf7baa6c49acfc2fe8cb188f9ae696e"
-source_hash: "e2518eccfc280c4920af3251b14cb8cf9a8f2a9ca65e96a8ebda622a843d1565"
-lands { covered: "REQ-cfg-strict-yaml" }

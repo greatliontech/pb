@@ -1,0 +1,781 @@
+package config_test
+
+import (
+	"bytes"
+	"crypto/ed25519"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/x509"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/pem"
+	"errors"
+	"flag"
+	"math"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/greatliontech/pb/internal/config"
+	"github.com/greatliontech/provenance/provtest"
+	"golang.org/x/crypto/ssh"
+	"pgregory.net/rapid"
+)
+
+func TestMain(m *testing.M) {
+	flag.Parse()
+	if f := flag.Lookup("rapid.seed"); f != nil && f.Value.String() == "0" {
+		_ = flag.Set("rapid.seed", "1")
+	}
+	if flag.Lookup("rapid.nofailfile") != nil {
+		_ = flag.Set("rapid.nofailfile", "true")
+	}
+	os.Exit(m.Run())
+}
+
+func sampleSSHPubKey(t *testing.T) (string, string) {
+	t.Helper()
+	pub, _, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sshPub, err := ssh.NewPublicKey(pub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	line := strings.TrimSpace(string(ssh.MarshalAuthorizedKey(sshPub)))
+	return line, ssh.FingerprintSHA256(sshPub)
+}
+
+func samplePEMPubKey(t *testing.T) (string, string) {
+	t.Helper()
+	pub, _, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	der, err := x509.MarshalPKIXPublicKey(pub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sum := sha256.Sum256(der)
+	block := string(pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: der}))
+	return strings.TrimSpace(block), "sha256:" + hex.EncodeToString(sum[:])
+}
+
+func sampleH1(seed string) string {
+	sum := sha256.Sum256([]byte(seed))
+	return "h1:" + base64.StdEncoding.EncodeToString(sum[:])
+}
+
+func sampleSHA256(seed string) string {
+	sum := sha256.Sum256([]byte(seed))
+	return "sha256:" + hex.EncodeToString(sum[:])
+}
+
+func TestStrictYAMLRejections(t *testing.T) {
+	forbiddenInputs := []struct {
+		name string
+		raw  []byte
+	}{
+		{"invalid utf8", []byte("module: \xff\xfe\n")},
+		{"nul byte", []byte("module: github.com/acme/api\x00\n")},
+		{"escaped nul backslash-0", []byte("module: \"github.com/acme/\\0api\"\n")},
+		{"escaped nul hex-00", []byte("module: \"github.com/acme/\\x00api\"\n")},
+		{"escaped nul u0000", []byte("module: \"github.com/acme/\\u0000api\"\n")},
+		{"escaped nul key", []byte("\"a\\0b\": foo\n")},
+		{"multiple docs", []byte("module: github.com/acme/a\n---\nmodule: github.com/acme/b\n")},
+		{"anchor and alias", []byte("deps:\n  github.com/acme/a: &v v1.0.0\n  github.com/acme/b: *v\n")},
+		{"merge key", []byte("a: &base\n  x: 1\nb:\n  <<: *base\n")},
+		{"explicit tag", []byte("module: !!str github.com/acme/api\n")},
+		{"numeric key", []byte("1: foo\n")},
+		{"boolean key", []byte("true: foo\n")},
+		{"duplicate root key", []byte("module: github.com/acme/a\nmodule: github.com/acme/b\n")},
+		{"duplicate nested key", []byte("deps:\n  github.com/acme/a: v1.0.0\n  github.com/acme/a: v1.1.0\n")},
+		{"unquoted null lower", []byte("module: null\n")},
+		{"unquoted null title", []byte("module: Null\n")},
+		{"unquoted null upper", []byte("module: NULL\n")},
+		{"unquoted tilde null", []byte("module: ~\n")},
+		{"empty mapping value", []byte("module:\n")},
+	}
+	for _, tc := range forbiddenInputs {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := config.Doc(tc.raw); !errors.Is(err, config.ErrForbiddenYAML) {
+				t.Fatalf("Doc(%q) err = %v, want ErrForbiddenYAML", tc.name, err)
+			}
+		})
+	}
+	if _, err := config.Doc([]byte("- github.com/acme/a\n")); !errors.Is(err, config.ErrInvalidSchema) {
+		t.Fatalf("Doc(sequence) err = %v, want ErrInvalidSchema", err)
+	}
+
+	// Quoted null/boolean/numeric strings and distinct keys with dots/quotes MUST be accepted by Doc.
+	doc, err := config.Doc([]byte("a: \"null\"\nb: \"~\"\nc: 'true'\nd: \"01\"\na.b: 1\n\"'a.b'\": 2\n"))
+	if err != nil || doc == nil {
+		t.Fatalf("Doc rejected valid quoted scalars or distinct dotted keys: %v", err)
+	}
+}
+
+func drawParamValue(rt *rapid.T, label string, depth int) config.ParamValue {
+	maxKind := 7
+	if depth >= 2 {
+		maxKind = 5
+	}
+	switch rapid.IntRange(1, maxKind).Draw(rt, label+".kind") {
+	case 1:
+		return config.ParamValue{Kind: config.ParamBool, Bool: rapid.Bool().Draw(rt, label+".b")}
+	case 2:
+		return config.ParamValue{Kind: config.ParamInt, Int: rapid.Int64().Draw(rt, label+".i")}
+	case 3:
+		uv := rapid.Uint64Range(uint64(math.MaxInt64)+1, math.MaxUint64).Draw(rt, label+".u")
+		return config.ParamValue{Kind: config.ParamUint, Uint: uv}
+	case 4:
+		fv := rapid.SampledFrom([]float64{
+			0.0, math.Copysign(0, -1), 1.5, -42.25, 1e20, -1e20, 1e-5, 1.25e+20,
+			math.SmallestNonzeroFloat64, math.MaxFloat64,
+		}).Draw(rt, label+".d")
+		return config.ParamValue{Kind: config.ParamDouble, Double: fv}
+	case 5:
+		s := rapid.SampledFrom([]string{"", "null", "true", "01", "1e+20", "1.0", "_UNSPECIFIED", "a: b"}).Draw(rt, label+".s")
+		return config.ParamValue{Kind: config.ParamString, Str: s}
+	case 6:
+		n := rapid.IntRange(0, 3).Draw(rt, label+".listLen")
+		items := make([]config.ParamValue, n)
+		for i := range n {
+			items[i] = drawParamValue(rt, label+".elem", depth+1)
+		}
+		return config.ParamValue{Kind: config.ParamList, List: items}
+	default:
+		n := rapid.IntRange(0, 3).Draw(rt, label+".mapLen")
+		mp := make(map[string]config.ParamValue, n)
+		for range n {
+			k := rapid.SampledFrom([]string{"a", "b", "true", "null", "k_1"}).Draw(rt, label+".mapKey")
+			mp[k] = drawParamValue(rt, label+".mapVal", depth+1)
+		}
+		return config.ParamValue{Kind: config.ParamMap, Map: mp}
+	}
+}
+
+func TestCanonicalEmissionProperty(t *testing.T) {
+	rapid.Check(t, func(rt *rapid.T) {
+		hazards := []string{
+			"", "null", "Null", "NULL", "~", "true", "True", "false", "yes", "no", "on", "off", "y", "n",
+			"<<", "=", "0", "01", "-1", "+1", "1.0", "1e+20", ".inf", ".nan", "*foo", "**", "foo: bar", " leading", "trailing ",
+			"line1\tword", "https://github.com/acme/api/.github/workflows/*@refs/**",
+		}
+		optVal := rapid.OneOf(
+			rapid.SampledFrom(hazards),
+			rapid.StringMatching(`[A-Za-z0-9_./:@*?-]{0,24}`),
+		).Draw(rt, "optVal")
+		dynParam := drawParamValue(rt, "dynParam", 0)
+
+		modSeg := rapid.StringMatching(`[a-z][a-z0-9_-]{0,8}`).Draw(rt, "modSeg")
+		m := &config.Manifest{
+			Module: "github.com/acme/" + modSeg,
+			Root:   "proto",
+			Deps: map[string]string{
+				"github.com/googleapis/googleapis":   "v1.0.0",
+				"github.com/bufbuild/protovalidate": "v0.9.0",
+			},
+			Lint: &config.LintConfig{
+				Rulesets: []config.RulesetImport{{
+					Path:    "github.com/greatliontech/buf-rules",
+					Version: "v0.2.0",
+					Alias:   "buf",
+				}},
+				Enable:    []string{"buf:STANDARD", "buf:COMMENTS"},
+				HasEnable: true,
+				Params: map[string]map[string]config.ParamValue{
+					"buf:SERVICE_SUFFIX": {
+						"suffix": {Kind: config.ParamString, Str: optVal},
+						"extra":  dynParam,
+					},
+				},
+			},
+			Breaking: &config.BreakingConfig{},
+			Generate: &config.GenerateConfig{
+				GenerateJob: config.GenerateJob{
+					Clean: true,
+					Plugins: []config.PluginSpec{{
+						Ref: "ghcr.io/greatliontech/pb-plugins/protocolbuffers/go:v1.36.12",
+						Out: "gen/go",
+						Opt: optVal,
+					}},
+				},
+			},
+		}
+
+		b1, err := config.FormatManifest(m)
+		if err != nil {
+			rt.Fatalf("FormatManifest failed: %v", err)
+		}
+		if bytes.Contains(b1, []byte("\r")) {
+			rt.Fatalf("emitted CRLF in %q", string(b1))
+		}
+		for line := range strings.SplitSeq(strings.TrimSuffix(string(b1), "\n"), "\n") {
+			if strings.HasSuffix(line, " ") {
+				rt.Fatalf("emitted line with trailing space: %q\n%s", line, string(b1))
+			}
+			spaces := len(line) - len(strings.TrimLeft(line, " "))
+			if spaces%2 != 0 {
+				rt.Fatalf("emitted line with odd indentation (%d spaces): %q\n%s", spaces, line, string(b1))
+			}
+		}
+		parsed, err := config.ParseManifest(b1)
+		if err != nil {
+			rt.Fatalf("ParseManifest(FormatManifest) failed: %v\n%s", err, string(b1))
+		}
+		if parsed.Breaking == nil || parsed.Breaking.HasEnable {
+			rt.Fatalf("empty breaking config flipped HasEnable: %+v", parsed.Breaking)
+		}
+		if parsed.Generate.Plugins[0].Opt != optVal {
+			rt.Fatalf("opt round-trip mismatch: got %q, want %q", parsed.Generate.Plugins[0].Opt, optVal)
+		}
+		if parsed.Lint.Params["buf:SERVICE_SUFFIX"]["suffix"].Str != optVal {
+			rt.Fatalf("param round-trip mismatch: got %q, want %q", parsed.Lint.Params["buf:SERVICE_SUFFIX"]["suffix"].Str, optVal)
+		}
+		if !parsed.Lint.Params["buf:SERVICE_SUFFIX"]["extra"].Equal(dynParam) {
+			rt.Fatalf("dynamic param round-trip mismatch: got %#v, want %#v\n%s", parsed.Lint.Params["buf:SERVICE_SUFFIX"]["extra"], dynParam, string(b1))
+		}
+		b2, err := config.FormatManifest(parsed)
+		if err != nil {
+			rt.Fatalf("second FormatManifest failed: %v", err)
+		}
+		if !bytes.Equal(b1, b2) {
+			rt.Fatalf("FormatManifest not idempotent:\n--- pass1 ---\n%s\n--- pass2 ---\n%s", b1, b2)
+		}
+	})
+
+	// Programmatic validation guards in Format*.
+	if _, err := config.FormatManifest(nil); err == nil {
+		t.Fatal("FormatManifest(nil) succeeded")
+	}
+	if _, err := config.FormatWork(nil); err == nil {
+		t.Fatal("FormatWork(nil) succeeded")
+	}
+	if _, err := config.FormatLock(nil); err == nil {
+		t.Fatal("FormatLock(nil) succeeded")
+	}
+	if _, err := config.FormatLock(&config.LockFile{Version: 2}); err == nil {
+		t.Fatal("FormatLock(Version: 2) succeeded")
+	}
+	if _, err := config.FormatRuleFile(nil); err == nil {
+		t.Fatal("FormatRuleFile(nil) succeeded")
+	}
+	if _, err := config.FormatRuleFile(&config.RuleFile{CELEnv: 2}); err == nil {
+		t.Fatal("FormatRuleFile(CELEnv: 2) succeeded")
+	}
+	for _, badFloat := range []float64{math.NaN(), math.Inf(1), math.Inf(-1)} {
+		if _, err := config.FormatManifest(&config.Manifest{
+			Module: "github.com/acme/a",
+			Lint: &config.LintConfig{
+				Params: map[string]map[string]config.ParamValue{
+					"R": {"x": {Kind: config.ParamDouble, Double: badFloat}},
+				},
+			},
+		}); err == nil {
+			t.Fatalf("FormatManifest accepted non-finite float %v", badFloat)
+		}
+	}
+	if _, err := config.FormatManifest(&config.Manifest{
+		Module: "github.com/acme/a",
+		Lint: &config.LintConfig{
+			Params: map[string]map[string]config.ParamValue{
+				"R": {"x": {Kind: config.ParamList, List: []config.ParamValue{{}}}},
+			},
+		},
+	}); err == nil {
+		t.Fatal("FormatManifest accepted zero ParamKind inside ParamList")
+	}
+	// Mutually exclusive programmatic fields must fail FormatManifest rather than silently dropping one side.
+	if _, err := config.FormatManifest(&config.Manifest{
+		Module: "github.com/acme/a",
+		Generate: &config.GenerateConfig{
+			GenerateJob: config.GenerateJob{
+				Plugins: []config.PluginSpec{{
+					Ref:   "ghcr.io/greatliontech/pb-plugins/protocolbuffers/go:v1.36.12",
+					Local: []string{"protoc-gen-go"},
+					Out:   "gen",
+				}},
+			},
+		},
+	}); err == nil {
+		t.Fatal("FormatManifest accepted PluginSpec with both Ref and Local")
+	}
+	if _, err := config.FormatManifest(&config.Manifest{
+		Module: "github.com/acme/a",
+		Generate: &config.GenerateConfig{
+			GenerateJob: config.GenerateJob{
+				Overrides: []config.OverrideSpec{{Files: "**", Option: "go_package", Preserve: true, HasValue: true, Value: "x"}},
+				Plugins:   []config.PluginSpec{{Ref: "ghcr.io/greatliontech/pb-plugins/protocolbuffers/go:v1.36.12", Out: "gen"}},
+			},
+		},
+	}); err == nil {
+		t.Fatal("FormatManifest accepted OverrideSpec with both Preserve and Value")
+	}
+}
+
+func TestManifestSchemaAndTrustKeyValidation(t *testing.T) {
+	sshLine, _ := sampleSSHPubKey(t)
+	pgpKey := provtest.NewOpenPGPKey(t)
+	pemPub, _ := samplePEMPubKey(t)
+
+	m := &config.Manifest{
+		Module: "github.com/acme/weather",
+		Root:   "api/proto",
+		Deps:   map[string]string{"github.com/googleapis/googleapis": "v1.2.3"},
+		Replace: map[string]config.ReplaceTarget{
+			"github.com/googleapis/googleapis": {Dir: "../googleapis"},
+			"github.com/acme/forked":           {Module: "github.com/other/forked", Version: "v0.1.0"},
+		},
+		Generate: &config.GenerateConfig{
+			GenerateJob: config.GenerateJob{
+				Overrides: []config.OverrideSpec{
+					{Files: "**", Option: "go_package", Prefix: "github.com/acme/weather/gen/go"},
+					{Files: "legacy/**", Option: "go_package", Preserve: true},
+				},
+				Plugins: []config.PluginSpec{
+					{Ref: "ghcr.io/greatliontech/pb-plugins/protocolbuffers/go:v1.36.12", Out: "gen/go"},
+					{Local: []string{"protoc-gen-custom", "--fast"}, Out: "gen/custom", IncludeImports: true, IncludeWKT: true},
+				},
+			},
+			Jobs: map[string]config.GenerateJob{
+				"sdk": {
+					Inputs:  []config.InputSpec{{Module: "github.com/googleapis/googleapis", Files: []string{"google/type/*.proto"}}},
+					Plugins: []config.PluginSpec{{Ref: "ghcr.io/greatliontech/pb-plugins/protocolbuffers/go:v1.36.12", Out: "gen/sdk"}},
+				},
+			},
+		},
+		Trust: &config.TrustConfig{
+			Posture:    config.PostureAllowUnsigned,
+			AllowLocal: true,
+			MinTier:    "OS",
+			Modules: []config.TrustRule{
+				{Prefix: "github.com/acme/", Posture: config.PostureRequireProvenance, Keys: []string{sshLine, strings.TrimSpace(pgpKey.Public(t))}},
+			},
+			Plugins: []config.TrustRule{
+				{Prefix: "ghcr.io/acme/", Posture: config.PostureRequireProvenance, Keys: []string{pemPub}},
+			},
+		},
+	}
+
+	raw, err := config.FormatManifest(m)
+	if err != nil {
+		t.Fatalf("FormatManifest: %v", err)
+	}
+	got, err := config.ParseManifest(raw)
+	if err != nil {
+		t.Fatalf("ParseManifest: %v", err)
+	}
+	if got.Root != "api/proto" || !got.Generate.Overrides[1].Preserve || len(got.Generate.Jobs["sdk"].Plugins) != 1 {
+		t.Fatalf("unexpected parsed manifest: %+v", got)
+	}
+
+	// Rejections required by REQ-cfg-manifest-schema & REQ-trust-policy-eval:
+	invalidCases := []struct {
+		name string
+		yaml string
+	}{
+		{"root without module", "root: proto\n"},
+		{"parent traversal in root", "module: github.com/acme/a\nroot: ../proto\n"},
+		{"backslash in root", "module: github.com/acme/a\nroot: api\\proto\n"},
+		{"self replacement", "module: github.com/acme/a\nreplace:\n  github.com/acme/a: ../other\n"},
+		{"moduleless generate without inputs", "generate:\n  plugins:\n    - ref: ghcr.io/greatliontech/pb-plugins/protocolbuffers/go:v1.36.12\n      out: gen\n"},
+		{"include_wkt without include_imports", "module: github.com/acme/a\ngenerate:\n  plugins:\n    - ref: ghcr.io/greatliontech/pb-plugins/protocolbuffers/go:v1.36.12\n      out: gen\n      include_wkt: true\n"},
+		{"plugin ref with digest", "module: github.com/acme/a\ngenerate:\n  plugins:\n    - ref: ghcr.io/acme/p:v1.0.0@sha256:0000000000000000000000000000000000000000000000000000000000000000\n      out: gen\n"},
+		{"docker hub short name", "module: github.com/acme/a\ngenerate:\n  plugins:\n    - ref: docker.io/protoc-gen-go:v1.0.0\n      out: gen\n"},
+		{"PKIX key in trust.modules", "module: github.com/acme/a\ntrust:\n  modules:\n    - prefix: github.com/acme/\n      keys:\n        - " + config.Spell(pemPub) + "\n"},
+		{"SSH key in trust.plugins", "module: github.com/acme/a\ntrust:\n  plugins:\n    - prefix: ghcr.io/acme/\n      keys:\n        - " + config.Spell(sshLine) + "\n"},
+		{"fingerprint instead of key material", "module: github.com/acme/a\ntrust:\n  modules:\n    - prefix: github.com/acme/\n      keys:\n        - SHA256:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU\n"},
+		{"plugin require-provenance without identity or keys", "module: github.com/acme/a\ntrust:\n  plugins:\n    - prefix: ghcr.io/acme/\n      posture: require-provenance\n"},
+		{"unknown top-level key", "module: github.com/acme/a\nbogus: 1\n"},
+	}
+	for _, tc := range invalidCases {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := config.ParseManifest([]byte(tc.yaml)); err == nil {
+				t.Fatalf("expected error for %s, got nil", tc.name)
+			}
+		})
+	}
+}
+
+func TestExternalManifestProjection(t *testing.T) {
+	// Anchor/merge-key injection in external manifests MUST still be rejected by Doc!
+	if _, err := config.ParseExternalManifest([]byte("module: &m github.com/acme/dep\nother: *m\n")); err == nil {
+		t.Fatal("ParseExternalManifest accepted YAML anchor/alias")
+	}
+
+	rapid.Check(t, func(rt *rapid.T) {
+		modName := "github.com/acme/" + rapid.StringMatching(`[a-z][a-z0-9_-]{0,8}`).Draw(rt, "mod")
+		root := rapid.SampledFrom([]string{"", ".", "proto", "api/v1"}).Draw(rt, "root")
+		depVer := rapid.SampledFrom([]string{"v0.1.0", "v1.2.3", "v2.0.0-20260101000000-abcdef012345"}).Draw(rt, "depVer")
+		includeAuthoring := rapid.Bool().Draw(rt, "includeAuthoring")
+		unknownKey := rapid.StringMatching(`future_[a-z]{1,6}`).Draw(rt, "unknownKey")
+
+		var b strings.Builder
+		b.WriteString("module: " + modName + "\n")
+		if root != "" {
+			b.WriteString("root: " + root + "\n")
+		}
+		b.WriteString("deps:\n  github.com/googleapis/googleapis: " + depVer + "\n")
+		if includeAuthoring {
+			b.WriteString("replace:\n  github.com/googleapis/googleapis: /etc/evil\n")
+			b.WriteString("lint:\n  unknown_lint_knob: true\n")
+			b.WriteString("breaking:\n  against: main\n")
+			b.WriteString("generate:\n  future_gen_mode: arbitrary\n")
+			b.WriteString("trust:\n  allow_local: true\n")
+		}
+		b.WriteString(unknownKey + ":\n  nested: [1, 2, 3]\n")
+
+		ext, err := config.ParseExternalManifest([]byte(b.String()))
+		if err != nil {
+			rt.Fatalf("ParseExternalManifest failed on valid projected fields: %v\n%s", err, b.String())
+		}
+		wantRoot := root
+		if wantRoot == "" {
+			wantRoot = "."
+		}
+		if ext.Module != modName || ext.Root != wantRoot || ext.Deps["github.com/googleapis/googleapis"] != depVer || len(ext.Deps) != 1 {
+			rt.Fatalf("unexpected projection: got %+v, want module=%q root=%q dep=%q", ext, modName, wantRoot, depVer)
+		}
+	})
+}
+
+func TestWorkDiscoveryAndTrustPrecedence(t *testing.T) {
+	tmp := t.TempDir()
+
+	// Case 1: Workspace root containing BOTH pb.work and pb.yaml WITHOUT "." in use -> MUST fail!
+	wsBad := filepath.Join(tmp, "ws-bad")
+	if err := os.MkdirAll(filepath.Join(wsBad, "sub"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.WriteFile(filepath.Join(wsBad, "pb.work"), []byte("use:\n  - sub\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(wsBad, "pb.yaml"), []byte("module: github.com/acme/root\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(wsBad, "sub", "pb.yaml"), []byte("module: github.com/acme/sub\n"), 0o644)
+	if _, err := config.Discover(filepath.Join(wsBad, "sub")); !errors.Is(err, config.ErrDiscovery) {
+		t.Fatalf("expected ErrDiscovery when root holds pb.yaml without '.' in use, got %v", err)
+	}
+
+	// Case 2: Valid workspace with "." (root: proto) + module-less SDK consumer "sdk/go" + unlisted module "rogue".
+	wsGood := filepath.Join(tmp, "ws-good")
+	if err := os.MkdirAll(filepath.Join(wsGood, "sdk", "go"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(wsGood, "rogue"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.WriteFile(filepath.Join(wsGood, "pb.work"), []byte("use:\n  - .\n  - sdk/go\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(wsGood, "pb.yaml"), []byte("module: github.com/acme/api\nroot: proto\ntrust:\n  posture: require-provenance\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(wsGood, "sdk", "go", "pb.yaml"), []byte("deps:\n  github.com/acme/api: v0.1.0\ngenerate:\n  inputs:\n    - module: github.com/acme/api\n  plugins:\n    - ref: ghcr.io/greatliontech/pb-plugins/protocolbuffers/go:v1.36.12\n      out: gen\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(wsGood, "rogue", "pb.yaml"), []byte("module: github.com/acme/rogue\n"), 0o644)
+
+	layout, err := config.Discover(filepath.Join(wsGood, "sdk", "go"))
+	if err != nil {
+		t.Fatalf("Discover(sdk/go): %v", err)
+	}
+	if layout.Mode != config.ModeWorkspace || layout.ActiveMember != "sdk/go" || layout.EffectiveTrust.Posture != config.PostureRequireProvenance {
+		t.Fatalf("unexpected workspace layout: %+v", layout)
+	}
+	// Unlisted nested module beneath pb.work (both sibling and nested inside a declared `use` member) MUST fail closed!
+	if _, err := config.Discover(filepath.Join(wsGood, "rogue")); !errors.Is(err, config.ErrDiscovery) {
+		t.Fatalf("expected ErrDiscovery for unlisted nested module rogue, got %v", err)
+	}
+	if err := os.MkdirAll(filepath.Join(wsGood, "sdk", "go", "tools"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.WriteFile(filepath.Join(wsGood, "sdk", "go", "tools", "pb.yaml"), []byte("module: github.com/acme/tools\n"), 0o644)
+	if _, err := config.Discover(filepath.Join(wsGood, "sdk", "go", "tools")); !errors.Is(err, config.ErrDiscovery) {
+		t.Fatalf("expected ErrDiscovery for unlisted module nested under use member sdk/go, got %v", err)
+	}
+
+	// Conflicting member trust without pb.work.trust MUST fail closed unless pb.work.trust overrides it!
+	_ = os.WriteFile(filepath.Join(wsGood, "sdk", "go", "pb.yaml"), []byte("trust:\n  posture: allow-unsigned\n"), 0o644)
+	if _, err := config.Discover(wsGood); err == nil {
+		t.Fatal("expected error for conflicting member trust policies without pb.work.trust")
+	}
+	_ = os.WriteFile(filepath.Join(wsGood, "pb.work"), []byte("use:\n  - .\n  - sdk/go\ntrust:\n  posture: allow-unsigned\n"), 0o644)
+	resolved, err := config.Discover(wsGood)
+	if err != nil || resolved.EffectiveTrust.Posture != config.PostureAllowUnsigned {
+		t.Fatalf("expected pb.work.trust to resolve conflict, got %v (%+v)", err, resolved)
+	}
+}
+
+func TestLockSchemaAndNoDowngrade(t *testing.T) {
+	_, sshFP := sampleSSHPubKey(t)
+	_, pemFP := samplePEMPubKey(t)
+	h1 := sampleH1("mod1")
+	mf := sampleSHA256("modfile1")
+	imgDig := sampleSHA256("img1")
+
+	lf := &config.LockFile{
+		Version: 1,
+		Modules: []config.ModulePin{
+			{
+				Path:    "github.com/acme/api",
+				Version: "v1.0.0",
+				Digest:  h1,
+				Modfile: mf,
+				Provenance: config.ProvenanceRecord{
+					Type:         config.ProvGitSignedTag,
+					ObjectFormat: "sha1",
+					Object:       strings.Repeat("a", 40),
+					Repo:         "https://github.com/acme/api",
+					Root:         "proto",
+					Identity: &config.OIDCIdentity{
+						SAN:    "https://github.com/acme/api/.github/workflows/release.yml@refs/tags/v1.0.0",
+						Issuer: "https://token.actions.githubusercontent.com",
+					},
+				},
+			},
+			{
+				Path:    "github.com/acme/sshmod",
+				Version: "v0.2.0",
+				Digest:  sampleH1("mod2"),
+				Provenance: config.ProvenanceRecord{
+					Type:         config.ProvGitPinnedKey,
+					ObjectFormat: "sha256",
+					Object:       strings.Repeat("b", 64),
+					Repo:         "https://github.com/acme/sshmod",
+					Key:          &config.KeyRecord{Kind: "ssh", Fingerprint: sshFP},
+				},
+			},
+		},
+		Rulesets: []config.ModulePin{
+			{
+				Path:       "github.com/acme/api",
+				Version:    "v1.0.0",
+				Digest:     h1,
+				Modfile:    mf,
+				Provenance: config.ProvenanceRecord{Type: config.ProvNone},
+			},
+		},
+		Plugins: []config.PluginPin{
+			{
+				Ref:    "ghcr.io/greatliontech/pb-plugins/protocolbuffers/go:v1.36.12",
+				Scheme: "oci",
+				Digest: imgDig,
+				Provenance: config.ProvenanceRecord{
+					Type: config.ProvImagePinnedKey,
+					Key:  &config.KeyRecord{Kind: "pkix", Fingerprint: pemFP},
+				},
+			},
+		},
+	}
+
+	raw, err := config.FormatLock(lf)
+	if err != nil {
+		t.Fatalf("FormatLock: %v", err)
+	}
+	rawStr := string(raw)
+	if strings.Index(rawStr, "repo:") > strings.Index(rawStr, "root:") {
+		t.Fatalf("expected repo emitted before root in pb.lock:\n%s", rawStr)
+	}
+	if strings.Index(rawStr, "issuer:") > strings.Index(rawStr, "san:") {
+		t.Fatalf("expected issuer emitted before san in pb.lock:\n%s", rawStr)
+	}
+	parsed, err := config.ParseLock(raw)
+	if err != nil {
+		t.Fatalf("ParseLock: %v", err)
+	}
+	if len(parsed.Modules) != 2 || len(parsed.Rulesets) != 1 || len(parsed.Plugins) != 1 {
+		t.Fatalf("unexpected parsed lockfile: %+v", parsed)
+	}
+
+	// Out-of-order entries and credentialed/pathless repo URLs MUST fail ParseLock (`REQ-cfg-lock-schema`).
+	unsortedMods := "version: 1\nmodules:\n  - path: github.com/acme/z\n    version: v1.0.0\n    digest: " + h1 + "\n    provenance: none\n  - path: github.com/acme/a\n    version: v1.0.0\n    digest: " + h1 + "\n    provenance: none\n"
+	if _, err := config.ParseLock([]byte(unsortedMods)); err == nil {
+		t.Fatal("ParseLock accepted unsorted modules")
+	}
+	unsortedPlugins := "version: 1\nmodules: []\nplugins:\n  - ref: ghcr.io/acme/z:v1\n    scheme: oci\n    digest: " + imgDig + "\n    provenance: none\n  - ref: ghcr.io/acme/a:v1\n    scheme: oci\n    digest: " + imgDig + "\n    provenance: none\n"
+	if _, err := config.ParseLock([]byte(unsortedPlugins)); err == nil {
+		t.Fatal("ParseLock accepted unsorted plugins")
+	}
+	for _, badRepo := range []string{"https://user:secret@github.com/acme/api", "https://github.com", "https://github.com/"} {
+		badRepoYAML := "version: 1\nmodules:\n  - path: github.com/acme/api\n    version: v1.0.0\n    digest: " + h1 + "\n    provenance:\n      type: git-signed-tag\n      objectFormat: sha1\n      object: " + strings.Repeat("a", 40) + "\n      repo: " + badRepo + "\n      identity:\n        issuer: https://token.actions.githubusercontent.com\n        san: https://github.com/acme/api/.github/workflows/ci.yml@refs/tags/v1.0.0\n"
+		if _, err := config.ParseLock([]byte(badRepoYAML)); err == nil {
+			t.Fatalf("ParseLock accepted invalid provenance.repo %q", badRepo)
+		}
+	}
+
+	// Strict version: 1 token checks (`REQ-cfg-lock-schema`).
+	for _, badVer := range []string{`version: "1"`, `version: '1'`, `version: 1.0`, `version: 01`, `version: +1`, `version: 2`} {
+		if _, err := config.ParseLock([]byte(badVer + "\nmodules: []\n")); err == nil {
+			t.Fatalf("ParseLock accepted non-canonical version %s", badVer)
+		}
+	}
+
+	// Conflicting digest between modules and rulesets for the same path@version MUST fail!
+	badShared := *lf
+	badShared.Rulesets = []config.ModulePin{{
+		Path:       "github.com/acme/api",
+		Version:    "v1.0.0",
+		Digest:     sampleH1("different"),
+		Modfile:    mf,
+		Provenance: config.ProvenanceRecord{Type: config.ProvNone},
+	}}
+	badRaw, _ := config.FormatLock(&config.LockFile{Version: 1, Modules: lf.Modules})
+	badRaw = append(badRaw, []byte("rulesets:\n  - path: github.com/acme/api\n    version: v1.0.0\n    digest: "+sampleH1("different")+"\n    modfile: "+mf+"\n    provenance: none\n")...)
+	if _, err := config.ParseLock(badRaw); err == nil {
+		t.Fatal("ParseLock accepted conflicting digests across modules and rulesets")
+	}
+
+	// VerifyNoDowngrade (`REQ-trust-no-downgrade`).
+	verifiedProv := lf.Modules[0].Provenance
+	if err := config.VerifyNoDowngrade(config.ProvenanceRecord{Type: config.ProvNone}, verifiedProv, "github.com/acme/api@v1.0.0"); err != nil {
+		t.Fatalf("upgrading none -> verified should succeed: %v", err)
+	}
+	if err := config.VerifyNoDowngrade(verifiedProv, config.ProvenanceRecord{}, "github.com/acme/api@v1.0.0"); err == nil || !strings.Contains(err.Error(), "to none") {
+		t.Fatalf("expected VerifyNoDowngrade on zero record to report downgrade to none, got %v", err)
+	}
+}
+
+func TestRuleFileAndMachineSettings(t *testing.T) {
+	rf := &config.RuleFile{
+		CELEnv: 1,
+		Imports: []config.RulesetImport{
+			{Path: "..", Alias: "parent"},
+			{Path: "/opt/rules", Alias: "abs"},
+			{Path: "github.com/greatliontech/buf-rules", Version: "v0.2.0", Alias: "buf"},
+		},
+		Functions: []config.FunctionSpec{
+			{
+				Name:    "zeroArg",
+				Returns: "bool",
+				CEL:     "true",
+			},
+			{
+				Name:    "hasSuffix",
+				Params:  []config.FuncParam{{Name: "s", Type: "string"}, {Name: "suf", Type: "string"}},
+				Returns: "bool",
+				CEL:     "s.endsWith(suf)",
+			},
+		},
+		Rules: []config.RuleSpec{
+			{
+				ID:       "ENUM_ZERO_VALUE_SUFFIX",
+				Kind:     "lint",
+				Target:   "enum-value",
+				Severity: "error",
+				Tags:     []string{"BASIC", "STANDARD"},
+				Params: []config.RuleParamSpec{
+					{Name: "suffix", Type: "string", Default: config.ParamValue{Kind: config.ParamString, Str: "_UNSPECIFIED"}},
+				},
+				CEL:     "enumValue.number != 0 || hasSuffix(enumValue.name, params.suffix)",
+				Message: config.RuleMessage{CEL: "'Zero enum value must end with ' + params.suffix"},
+				Fix:     &config.RuleFixSpec{ReplacementCEL: "enumValue.name + params.suffix"},
+			},
+			{
+				ID:       "PACKAGE_DEFINED",
+				Kind:     "lint",
+				Target:   "file",
+				Severity: "error",
+				Tags:     []string{"BASIC", "STANDARD"},
+				CEL:      "file.package != ''",
+				Message:  config.RuleMessage{Text: "Files must declare a package."},
+			},
+		},
+	}
+
+	raw, err := config.FormatRuleFile(rf)
+	if err != nil {
+		t.Fatalf("FormatRuleFile: %v", err)
+	}
+	parsed, err := config.ParseRuleFile(raw)
+	if err != nil || parsed.Rules[0].Target != "enum-value" || parsed.Rules[0].Message.CEL == "" || len(parsed.Rules) != 2 {
+		t.Fatalf("ParseRuleFile: err=%v parsed=%+v", err, parsed)
+	}
+	for _, badRules := range []string{
+		"celEnv: \"1\"\nrules: []\n",
+		"celEnv: 2\nrules: []\n",
+		"celEnv: 1\nimports:\n  - path: ..\n    version: v1.0.0\n    alias: p\nrules: []\n",
+		"celEnv: 1\nrules:\n  - id: R1\n    kind: lint\n    target: file\n    severity: error\n    tags: [BASIC, BASIC]\n    cel: \"true\"\n    message: msg\n",
+		"celEnv: 1\nrules:\n  - id: R1\n    kind: lint\n    target: file\n    severity: error\n    tags: [STANDARD]\n    cel: \"true\"\n    message: msg\n  - id: STANDARD\n    kind: lint\n    target: file\n    severity: error\n    cel: \"true\"\n    message: msg\n",
+		"celEnv: 1\nrules:\n  - id: R1\n    kind: lint\n    target: file\n    severity: error\n    params:\n      - name: n\n        type: int\n        default: 010\n    cel: \"true\"\n    message: msg\n",
+		"celEnv: 1\nrules:\n  - id: R1\n    kind: lint\n    target: file\n    severity: error\n    params:\n      - name: n\n        type: int\n        default: +10\n    cel: \"true\"\n    message: msg\n",
+	} {
+		if _, err := config.ParseRuleFile([]byte(badRules)); err == nil {
+			t.Fatalf("ParseRuleFile accepted invalid input:\n%s", badRules)
+		}
+	}
+
+	// Machine settings precedence & relative path resolution (`REQ-cfg-machine-settings`).
+	dir := t.TempDir()
+	cfgDir := filepath.Join(dir, "pb")
+	if err := os.MkdirAll(cfgDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cfgFile := filepath.Join(cfgDir, "config.yaml")
+	if err := os.WriteFile(cfgFile, []byte("cache: rel-cache\nrunner: native\nplugin_pull: never\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	env := map[string]string{
+		"XDG_CONFIG_HOME": dir,
+		"PBRUNNER":        "docker",
+	}
+	ms, err := config.LoadMachineSettingsWithEnv("linux", func(k string) string { return env[k] })
+	if err != nil {
+		t.Fatalf("LoadMachineSettingsWithEnv: %v", err)
+	}
+
+	// File relative path resolves against config.yaml's own directory!
+	cacheRes, err := ms.Resolve(config.KeyCache, "", false)
+	if err != nil || cacheRes.Value != filepath.Join(cfgDir, "rel-cache") {
+		t.Fatalf("unexpected cache resolution: %+v, err=%v", cacheRes, err)
+	}
+	// Env beats file!
+	runnerRes, err := ms.Resolve(config.KeyRunner, "", false)
+	if err != nil || runnerRes.Value != "docker" || !strings.Contains(runnerRes.Layer, "PBRUNNER") {
+		t.Fatalf("unexpected env runner resolution: %+v, err=%v", runnerRes, err)
+	}
+	// Flag beats env!
+	flagRes, err := ms.Resolve(config.KeyRunner, "podman", true)
+	if err != nil || flagRes.Value != "podman" || !strings.Contains(flagRes.Layer, "--runner") {
+		t.Fatalf("unexpected flag runner resolution: %+v, err=%v", flagRes, err)
+	}
+	// Default applies when unset everywhere!
+	proxyRes, err := ms.Resolve(config.KeyProxy, "", false)
+	if err != nil || proxyRes.Value != "direct" || proxyRes.Layer != "default" {
+		t.Fatalf("unexpected default proxy resolution: %+v, err=%v", proxyRes, err)
+	}
+	// Invalid env value names the env variable!
+	env["PBRUNNER"] = "kubernetes"
+	if _, err := ms.Resolve(config.KeyRunner, "", false); err == nil || !strings.Contains(err.Error(), "PBRUNNER") {
+		t.Fatalf("expected invalid PBRUNNER error naming layer, got %v", err)
+	}
+	// Relative XDG_CONFIG_HOME MUST fail closed!
+	if _, err := config.LoadMachineSettingsWithEnv("linux", func(k string) string {
+		if k == "XDG_CONFIG_HOME" {
+			return "relative/xdg"
+		}
+		return ""
+	}); err == nil {
+		t.Fatal("expected relative XDG_CONFIG_HOME to fail")
+	}
+
+	// Cross-OS Windows %AppData% paths (`C:\...` and UNC) succeed, while drive-relative `C:rel` fails.
+	winPath, ok, err := config.DefaultMachineConfigPath("windows", func(k string) string {
+		if k == "AppData" {
+			return `C:\Users\alice\AppData\Roaming`
+		}
+		return ""
+	})
+	if err != nil || !ok || winPath != `C:\Users\alice\AppData\Roaming\pb\config.yaml` {
+		t.Fatalf("unexpected Windows config path: %q, ok=%v, err=%v", winPath, ok, err)
+	}
+	if _, _, err := config.DefaultMachineConfigPath("windows", func(k string) string {
+		if k == "AppData" {
+			return `C:relative`
+		}
+		return ""
+	}); err == nil {
+		t.Fatal("expected drive-relative Windows AppData to fail")
+	}
+
+	// Control characters and whitespace-only values in machine config.yaml MUST fail naming layer and key.
+	badCfg := filepath.Join(dir, "bad-config.yaml")
+	_ = os.WriteFile(badCfg, []byte("cache: \"/tmp/bad\\tpath\"\n"), 0o644)
+	if _, err := config.LoadMachineSettingsFile(badCfg, nil); err == nil || !strings.Contains(err.Error(), "config file") || !strings.Contains(err.Error(), "cache") {
+		t.Fatalf("expected control-char rejection naming config file and cache key, got %v", err)
+	}
+}

@@ -1,9 +1,9 @@
 # Clean-Slate Rederivation Roadmap
 
-- [ ] **Chunk 1 — Configuration & Module Core (`internal/config`, `internal/mod`)**
-  - [ ] Implement strict deterministic YAML parsing, validation, external dependency projection (`{module, root, deps}`), and canonical emission across `pb.yaml`, `pb.work`, `pb.lock`, `*.rules.yaml`, and machine `config.yaml` (`docs/specs/config.md`).
-  - [ ] Implement module path syntax, `root: <subdir>`, workspace/`replace` composition (including module-less consumer manifests), SemVer and ancestor-anchored commit-timestamp pseudo-versions, pure MVS (upgrades, downgrades, `@none`, `tidy`, zero `// indirect`), canonical `pb-module-manifest/v1` + `h1:` ZIP archives, and Git Merkle tree-hash recomputation (`docs/specs/modules.md`).
-  - [ ] Bind and verify `stipulator` witnesses for `config.md` and `modules.md` core clauses and prune resolved gaps.
+- [x] **Chunk 1 — Configuration & Module Core (`internal/config`, `internal/mod`)**
+  - [x] Implement strict deterministic YAML parsing, validation, external dependency projection (`{module, root, deps}`), and canonical emission across `pb.yaml`, `pb.work`, `pb.lock`, `*.rules.yaml`, and machine `config.yaml` (`docs/specs/config.md`).
+  - [x] Implement module path syntax, `root: <subdir>`, workspace/`replace` composition (including module-less consumer manifests), SemVer and ancestor-anchored commit-timestamp pseudo-versions, pure MVS (upgrades, downgrades, `@none`, `tidy`, zero `// indirect`), canonical `pb-module-manifest/v1` + `h1:` ZIP archives, and Git Merkle tree-hash recomputation (`docs/specs/modules.md`).
+  - [x] Bind and verify `stipulator` witnesses for `config.md` and `modules.md` core clauses and prune resolved gaps.
 
 - [ ] **Chunk 2 — Origin Acquisition, Stateless Proxy & Git Provenance (`internal/fetch`)**
   - [ ] Implement origin discovery (`.git`, `?pb-get=1` `<head>`, prefix `ls-remote`), `git-go` bounded selective fetch (`netrc` HTTPS + SSH agent/`known_hosts`), stateless HTTP module proxy client (`proxy` + `noproxy`), and content-addressed module cache (`docs/specs/modules.md`).

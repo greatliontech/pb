@@ -1,8 +1,0 @@
-# proto-file: proto/stipulator/v1/records.proto
-# proto-message: stipulator.v1.Gap
-
-requirement_id: "REQ-cfg-work-schema"
-reason: "Design obligation scheduled for Chunk 1 (internal/config & internal/mod) in docs/plans/rederivation.md"
-content_hash: "8eac795860e31c9741fd624d7f7bf0f176544c70cf87172ad3fbd2496498310a"
-source_hash: "98897d7a889cd0ae19deca8c2cb8eaa2003e89beb3d7abffc3eaba444e20901f"
-lands { covered: "REQ-cfg-work-schema" }

@@ -1,8 +1,0 @@
-# proto-file: proto/stipulator/v1/records.proto
-# proto-message: stipulator.v1.Gap
-
-requirement_id: "REQ-mod-path-syntax"
-reason: "Design obligation scheduled for Chunk 1 (internal/config & internal/mod) in docs/plans/rederivation.md"
-content_hash: "ad3d1f7df1b5c7670e02fdba0f42f0bda8f44c915bf7c3d9ce2d7538250ec09b"
-source_hash: "18f4db7fd9969d247cb13d1deabc545ee718d2da5db58f25f64a7a9aa49deb39"
-lands { covered: "REQ-mod-path-syntax" }

@@ -1,8 +1,0 @@
-# proto-file: proto/stipulator/v1/records.proto
-# proto-message: stipulator.v1.Gap
-
-requirement_id: "REQ-mod-pseudo-versions"
-reason: "Design obligation scheduled for Chunk 1 (internal/config & internal/mod) in docs/plans/rederivation.md"
-content_hash: "27fd8b918420a1af8e78ca577b8d2997c0d2500b7257b5b429a9bf125c82af93"
-source_hash: "4ea340d9711ac8ca93855f0c26d591de3464cbd18aa000a8f6e467b9647e6bfd"
-lands { covered: "REQ-mod-pseudo-versions" }

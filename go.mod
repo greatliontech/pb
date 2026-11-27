@@ -1,6 +1,6 @@
 module github.com/greatliontech/pb
 
-go 1.27.1
+go 1.27.2
 
 require (
 	cel.dev/cel-go v0.32.0
@@ -10,10 +10,11 @@ require (
 	github.com/goccy/go-yaml v1.19.2
 	github.com/google/go-containerregistry v0.22.0
 	github.com/greatliontech/gitprov v0.0.0-20261002085106-62ab00b70019
-	github.com/greatliontech/glob v0.2.0
+	github.com/greatliontech/glob v0.3.0
 	github.com/greatliontech/lsp v0.1.2
-	github.com/greatliontech/ocifs v0.13.0
-	github.com/greatliontech/sandbox v0.9.1
+	github.com/greatliontech/ocifs v0.13.1
+	github.com/greatliontech/provenance v0.1.1
+	github.com/greatliontech/sandbox v0.10.0
 	github.com/greatliontech/stipulator/stipulate/structural v0.3.0
 	github.com/spf13/cobra v1.10.2
 	golang.org/x/crypto v0.57.0
@@ -113,10 +114,8 @@ require (
 	github.com/googleapis/enterprise-certificate-proxy v0.3.18 // indirect
 	github.com/googleapis/gax-go/v2 v2.23.0 // indirect
 	github.com/greatliontech/gmdb v0.5.4 // indirect
-	github.com/greatliontech/projfs-go v0.0.0-20260525064235-9bffba15968f // indirect
 	github.com/grpc-ecosystem/go-grpc-middleware/v2 v2.3.3 // indirect
 	github.com/grpc-ecosystem/grpc-gateway/v2 v2.29.0 // indirect
-	github.com/hanwen/go-fuse/v2 v2.5.1 // indirect
 	github.com/hashicorp/errwrap v1.1.0 // indirect
 	github.com/hashicorp/go-cleanhttp v0.5.2 // indirect
 	github.com/hashicorp/go-multierror v1.1.1 // indirect

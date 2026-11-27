@@ -1,0 +1,162 @@
+# proto-file: proto/stipulator/v1/records.proto
+# proto-message: stipulator.v1.BindingSet
+
+bindings {
+  requirement_id: "REQ-mod-path-syntax"
+  content_hash: "ad3d1f7df1b5c7670e02fdba0f42f0bda8f44c915bf7c3d9ce2d7538250ec09b"
+  source_hash: "18f4db7fd9969d247cb13d1deabc545ee718d2da5db58f25f64a7a9aa49deb39"
+  backend: "go"
+  symbol: "github.com/greatliontech/pb/internal/mod.ValidatePath"
+  role: BINDING_ROLE_IMPLEMENTS
+  shape_hash: "1d972086060d86278346b589d4fea3e45d1acea14e7796ff0803871a4c14ddef"
+}
+
+bindings {
+  requirement_id: "REQ-mod-path-syntax"
+  content_hash: "ad3d1f7df1b5c7670e02fdba0f42f0bda8f44c915bf7c3d9ce2d7538250ec09b"
+  source_hash: "18f4db7fd9969d247cb13d1deabc545ee718d2da5db58f25f64a7a9aa49deb39"
+  backend: "go"
+  symbol: "github.com/greatliontech/pb/internal/mod.TestPathSyntaxAndEscapeProperty"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "3700d8a3288272b37aba172a1a4e68cdb799789c08ff1e173927a0bafe1eb254"
+}
+
+bindings {
+  requirement_id: "REQ-mod-include-root"
+  content_hash: "41b760c143a6409ba7a8ca813a923325142daafcf03930c702ec11e54d75ad7c"
+  source_hash: "76a63d1cc76a390430e49615888c42f942ccbe982b65e9389be224d5eb8793bf"
+  backend: "go"
+  symbol: "github.com/greatliontech/pb/internal/mod.ValidateFileSet"
+  role: BINDING_ROLE_IMPLEMENTS
+  shape_hash: "0e3f66ed41e4851fd0a4f000a9462caab754d4ea89a3508f1e223967177266c9"
+}
+
+bindings {
+  requirement_id: "REQ-mod-include-root"
+  content_hash: "41b760c143a6409ba7a8ca813a923325142daafcf03930c702ec11e54d75ad7c"
+  source_hash: "76a63d1cc76a390430e49615888c42f942ccbe982b65e9389be224d5eb8793bf"
+  backend: "go"
+  symbol: "github.com/greatliontech/pb/internal/mod.TestArchiveValidationMaterializationAndTreeBinding"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "fd564a79d7b635903c4361da0de0c589504667bd04bd203edf09d7a0d2dd7f39"
+}
+
+bindings {
+  requirement_id: "REQ-mod-replacements"
+  content_hash: "f1dd43b01eaf7da2d27ddd4118133ade87f0a6eb6d993a7ba7bed52ea3b73b77"
+  source_hash: "144d9ad28824fe7cb29a1b44b70bd542c1eff1d7ffa0dcba31c3d2fac915e29a"
+  backend: "go"
+  symbol: "github.com/greatliontech/pb/internal/mod.ComposeReplacements"
+  role: BINDING_ROLE_IMPLEMENTS
+  shape_hash: "893b45cfecfa759edbae394fb18192ccc798107e703402398b6f2c6b503d84a0"
+}
+
+bindings {
+  requirement_id: "REQ-mod-replacements"
+  content_hash: "f1dd43b01eaf7da2d27ddd4118133ade87f0a6eb6d993a7ba7bed52ea3b73b77"
+  source_hash: "144d9ad28824fe7cb29a1b44b70bd542c1eff1d7ffa0dcba31c3d2fac915e29a"
+  backend: "go"
+  symbol: "github.com/greatliontech/pb/internal/mod.TestReplacementsMVSMinimalDepsAndGet"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "3f221902c8300eaacdf8016881cd91a0eb646c101f9257dc96f66038cb84965e"
+}
+
+bindings {
+  requirement_id: "REQ-mod-pseudo-versions"
+  content_hash: "27fd8b918420a1af8e78ca577b8d2997c0d2500b7257b5b429a9bf125c82af93"
+  source_hash: "4ea340d9711ac8ca93855f0c26d591de3464cbd18aa000a8f6e467b9647e6bfd"
+  backend: "go"
+  symbol: "github.com/greatliontech/pb/internal/mod.PseudoVersion"
+  role: BINDING_ROLE_IMPLEMENTS
+  shape_hash: "18ec738b17cd490a4b6228e5757a7078e7971fa6113a28869cce376aec3652fb"
+}
+
+bindings {
+  requirement_id: "REQ-mod-pseudo-versions"
+  content_hash: "27fd8b918420a1af8e78ca577b8d2997c0d2500b7257b5b429a9bf125c82af93"
+  source_hash: "4ea340d9711ac8ca93855f0c26d591de3464cbd18aa000a8f6e467b9647e6bfd"
+  backend: "go"
+  symbol: "github.com/greatliontech/pb/internal/mod.TestVersionsAndPseudoVersionsProperty"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "064861645ecfc8e126d9f93b9147762a49dc789a75d4c93d8200558683d6c813"
+}
+
+bindings {
+  requirement_id: "REQ-mod-pure-mvs"
+  content_hash: "d878114294b1e452f1d5e7cf1451cd0be97ccc1bf9ef4b296de7d4a4de4a0d86"
+  source_hash: "d7088bc9d17da12b1bfd76cd084ee26e4642268b104ac732378d3219d07469a7"
+  backend: "go"
+  symbol: "github.com/greatliontech/pb/internal/mod.BuildList"
+  role: BINDING_ROLE_IMPLEMENTS
+  shape_hash: "bb6cbfbb1d554d0ddd54271a74d367952f87bbd40f659578cb37aa3d8903530f"
+}
+
+bindings {
+  requirement_id: "REQ-mod-minimal-deps"
+  content_hash: "6c5208952a06852748ff2b35eb753d6d14c04f9e6355ebff908f760b73eeba7f"
+  source_hash: "5f052ea3621f31d3aa848d5bef2da8ec792512b131c8e2231e7d7aaccd45f2e1"
+  backend: "go"
+  symbol: "github.com/greatliontech/pb/internal/mod.MinimalDeps"
+  role: BINDING_ROLE_IMPLEMENTS
+  shape_hash: "873a3993b1952f1cee724404be61e1798bd16144f1814cf68422d91ab9f817c3"
+}
+
+bindings {
+  requirement_id: "REQ-mod-minimal-deps"
+  content_hash: "6c5208952a06852748ff2b35eb753d6d14c04f9e6355ebff908f760b73eeba7f"
+  source_hash: "5f052ea3621f31d3aa848d5bef2da8ec792512b131c8e2231e7d7aaccd45f2e1"
+  backend: "go"
+  symbol: "github.com/greatliontech/pb/internal/mod.TestReplacementsMVSMinimalDepsAndGet"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "3f221902c8300eaacdf8016881cd91a0eb646c101f9257dc96f66038cb84965e"
+}
+
+bindings {
+  requirement_id: "REQ-mod-archive-format"
+  content_hash: "4319b075ec67992ed4585e4a69c20edeffe47314f64c050872fac08b00d1d5d0"
+  source_hash: "423d27e513fd5c46f280bb15161676dc04fd5e8853073fc70983105b205c8d85"
+  backend: "go"
+  symbol: "github.com/greatliontech/pb/internal/mod.WriteZip"
+  role: BINDING_ROLE_IMPLEMENTS
+  shape_hash: "e4e83e8e7951f25d41e3cde912c122e6e1d9731c06ca88bd34ff8f384b7b06f3"
+}
+
+bindings {
+  requirement_id: "REQ-mod-archive-format"
+  content_hash: "4319b075ec67992ed4585e4a69c20edeffe47314f64c050872fac08b00d1d5d0"
+  source_hash: "423d27e513fd5c46f280bb15161676dc04fd5e8853073fc70983105b205c8d85"
+  backend: "go"
+  symbol: "github.com/greatliontech/pb/internal/mod.TestArchiveValidationMaterializationAndTreeBinding"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "fd564a79d7b635903c4361da0de0c589504667bd04bd203edf09d7a0d2dd7f39"
+}
+
+bindings {
+  requirement_id: "REQ-mod-tree-binding"
+  content_hash: "941cb6aa98694427767b948cd22d0d12e90bd70551aded94386a92529880171f"
+  source_hash: "b308ef2a54624a2a4cc1aaf12d925fafd816e09dd8670ab934c0caae3b50b9dc"
+  backend: "go"
+  symbol: "github.com/greatliontech/pb/internal/mod.VerifyTreeBinding"
+  role: BINDING_ROLE_IMPLEMENTS
+  shape_hash: "7ffa6e29ee94ef5dcb89d9b698ff6b3878a60af77974d4fbd2c620b653fd9b74"
+}
+
+bindings {
+  requirement_id: "REQ-mod-pure-mvs"
+  content_hash: "d878114294b1e452f1d5e7cf1451cd0be97ccc1bf9ef4b296de7d4a4de4a0d86"
+  source_hash: "d7088bc9d17da12b1bfd76cd084ee26e4642268b104ac732378d3219d07469a7"
+  backend: "go"
+  symbol: "github.com/greatliontech/pb/internal/mod.TestPureMVSProperty"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "13cd016d0abbe49379fc856bae255c1d6a0b9ff988b723f26e330e8fd3828ac1"
+}
+
+bindings {
+  requirement_id: "REQ-mod-tree-binding"
+  content_hash: "941cb6aa98694427767b948cd22d0d12e90bd70551aded94386a92529880171f"
+  source_hash: "b308ef2a54624a2a4cc1aaf12d925fafd816e09dd8670ab934c0caae3b50b9dc"
+  backend: "go"
+  symbol: "github.com/greatliontech/pb/internal/mod.TestTreeBindingProperty"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "7cf3d5234f18df1daa9aeffdcb8fe86fb72a3e2e0a20e142bf41482f449916b4"
+}

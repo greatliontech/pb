@@ -1,0 +1,182 @@
+# proto-file: proto/stipulator/v1/records.proto
+# proto-message: stipulator.v1.BindingSet
+
+bindings {
+  requirement_id: "REQ-cfg-strict-yaml"
+  content_hash: "49844ae45a68717f458455abb2d0510fadf7baa6c49acfc2fe8cb188f9ae696e"
+  source_hash: "e2518eccfc280c4920af3251b14cb8cf9a8f2a9ca65e96a8ebda622a843d1565"
+  backend: "go"
+  symbol: "github.com/greatliontech/pb/internal/config.Doc"
+  role: BINDING_ROLE_IMPLEMENTS
+  shape_hash: "6061c6f25773ed93fd9fa495a29d8596b56c803ba92cf76f42fb19d1687caa32"
+}
+
+bindings {
+  requirement_id: "REQ-cfg-strict-yaml"
+  content_hash: "49844ae45a68717f458455abb2d0510fadf7baa6c49acfc2fe8cb188f9ae696e"
+  source_hash: "e2518eccfc280c4920af3251b14cb8cf9a8f2a9ca65e96a8ebda622a843d1565"
+  backend: "go"
+  symbol: "github.com/greatliontech/pb/internal/config.TestStrictYAMLRejections"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "75d4fed5b54271cbc7ec7442fa2d8ad638d3efd64f1a68beda32baebe6afcd08"
+}
+
+bindings {
+  requirement_id: "REQ-cfg-canonical-emission"
+  content_hash: "6a266b7be61bbf1ef8de319b9114cd773910b7cf43f216183d529280384b7452"
+  source_hash: "949ad2362d3ee5d33e29cdee46ec41229960090f3e2674a4b6de4fabaa96086a"
+  backend: "go"
+  symbol: "github.com/greatliontech/pb/internal/config.Spell"
+  role: BINDING_ROLE_IMPLEMENTS
+  shape_hash: "706452ccbe6f837b6e84492e5ffc4e1a1e426256d1b8974d3c5b584f04dc0987"
+}
+
+bindings {
+  requirement_id: "REQ-cfg-canonical-emission"
+  content_hash: "6a266b7be61bbf1ef8de319b9114cd773910b7cf43f216183d529280384b7452"
+  source_hash: "949ad2362d3ee5d33e29cdee46ec41229960090f3e2674a4b6de4fabaa96086a"
+  backend: "go"
+  symbol: "github.com/greatliontech/pb/internal/config.TestCanonicalEmissionProperty"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "e49aa485756099b16f27d4869800fb0d8240a10e98e3b326407641b3e73919eb"
+}
+
+bindings {
+  requirement_id: "REQ-cfg-manifest-schema"
+  content_hash: "ae4aace97514b1089de5367ccbc7759ef14dcfff583a6e8c22747bf09f991497"
+  source_hash: "3cfefe40890f9e5746f2f129f0d77fb6ad64c1032bfa0e70c0f6062288191d82"
+  backend: "go"
+  symbol: "github.com/greatliontech/pb/internal/config.ParseManifest"
+  role: BINDING_ROLE_IMPLEMENTS
+  shape_hash: "e21a54a010ad3e848a9a9920bc8b90d9416bdbffeb8fd4accfc7c26a72782195"
+}
+
+bindings {
+  requirement_id: "REQ-cfg-manifest-schema"
+  content_hash: "ae4aace97514b1089de5367ccbc7759ef14dcfff583a6e8c22747bf09f991497"
+  source_hash: "3cfefe40890f9e5746f2f129f0d77fb6ad64c1032bfa0e70c0f6062288191d82"
+  backend: "go"
+  symbol: "github.com/greatliontech/pb/internal/config.TestManifestSchemaAndTrustKeyValidation"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "0e4b0f197230e6aeb4a08a1566c6a915753c7cf9dc48ec3a8d2e25d3d01169a1"
+}
+
+bindings {
+  requirement_id: "REQ-cfg-external-projection"
+  content_hash: "cebf97cf565b030cb180feea78d46815901286b16159e80ff29ee630c1e35a92"
+  source_hash: "29e39241fe72f0e8319810fd3b55113b49f1645cef24900ab438ae5dd1d0e58e"
+  backend: "go"
+  symbol: "github.com/greatliontech/pb/internal/config.ParseExternalManifest"
+  role: BINDING_ROLE_IMPLEMENTS
+  shape_hash: "d65fb6742e3ccb1e9ea207b4bbff51a492817230825e43b315a70cd15cc11b60"
+}
+
+bindings {
+  requirement_id: "REQ-cfg-external-projection"
+  content_hash: "cebf97cf565b030cb180feea78d46815901286b16159e80ff29ee630c1e35a92"
+  source_hash: "29e39241fe72f0e8319810fd3b55113b49f1645cef24900ab438ae5dd1d0e58e"
+  backend: "go"
+  symbol: "github.com/greatliontech/pb/internal/config.TestExternalManifestProjection"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "a9c93725ebe6d347c45d198a130acf12dd7df10817802e3a71132234a79bd7df"
+}
+
+bindings {
+  requirement_id: "REQ-cfg-work-schema"
+  content_hash: "8eac795860e31c9741fd624d7f7bf0f176544c70cf87172ad3fbd2496498310a"
+  source_hash: "98897d7a889cd0ae19deca8c2cb8eaa2003e89beb3d7abffc3eaba444e20901f"
+  backend: "go"
+  symbol: "github.com/greatliontech/pb/internal/config.ParseWork"
+  role: BINDING_ROLE_IMPLEMENTS
+  shape_hash: "a69c0684bf9d1dcef91290b975400859cc063d2fffb5cd939aebd722163695a3"
+}
+
+bindings {
+  requirement_id: "REQ-cfg-work-schema"
+  content_hash: "8eac795860e31c9741fd624d7f7bf0f176544c70cf87172ad3fbd2496498310a"
+  source_hash: "98897d7a889cd0ae19deca8c2cb8eaa2003e89beb3d7abffc3eaba444e20901f"
+  backend: "go"
+  symbol: "github.com/greatliontech/pb/internal/config.TestWorkDiscoveryAndTrustPrecedence"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "6fea44c4ffef389aeb2b18fbff29ea495c924c325a6b948ef9eff0233d5219a8"
+}
+
+bindings {
+  requirement_id: "REQ-cfg-discovery"
+  content_hash: "3b5d83cd14560a7ce9b58f62ce0c872dd2e99f957c03311158921e65f2900c5b"
+  source_hash: "6f9feb81ab9433f6c3ad7833c7a89476fedaca470327f93cff8d6679d82b1236"
+  backend: "go"
+  symbol: "github.com/greatliontech/pb/internal/config.Discover"
+  role: BINDING_ROLE_IMPLEMENTS
+  shape_hash: "11fdacaea97b031eb9bc2504aa3ce4c46407f1f3be0a5e03c9accfb6197e84f5"
+}
+
+bindings {
+  requirement_id: "REQ-cfg-discovery"
+  content_hash: "3b5d83cd14560a7ce9b58f62ce0c872dd2e99f957c03311158921e65f2900c5b"
+  source_hash: "6f9feb81ab9433f6c3ad7833c7a89476fedaca470327f93cff8d6679d82b1236"
+  backend: "go"
+  symbol: "github.com/greatliontech/pb/internal/config.TestWorkDiscoveryAndTrustPrecedence"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "6fea44c4ffef389aeb2b18fbff29ea495c924c325a6b948ef9eff0233d5219a8"
+}
+
+bindings {
+  requirement_id: "REQ-cfg-lock-schema"
+  content_hash: "e0d9d58636c607fb9602c4abada9c98406263834a6a1123b56914ff920c437bb"
+  source_hash: "51d6e1da3566e05ffbaa639cd8b8060ede7d98faadeeb6b642882887384e7d6c"
+  backend: "go"
+  symbol: "github.com/greatliontech/pb/internal/config.ParseLock"
+  role: BINDING_ROLE_IMPLEMENTS
+  shape_hash: "ec3815f81dff90f37b5b404b158590424ea9a90638515244641cbcba8e74d7fe"
+}
+
+bindings {
+  requirement_id: "REQ-cfg-lock-schema"
+  content_hash: "e0d9d58636c607fb9602c4abada9c98406263834a6a1123b56914ff920c437bb"
+  source_hash: "51d6e1da3566e05ffbaa639cd8b8060ede7d98faadeeb6b642882887384e7d6c"
+  backend: "go"
+  symbol: "github.com/greatliontech/pb/internal/config.TestLockSchemaAndNoDowngrade"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "0ed2a0044fa301b8d4fda29fa0a5417e7982097ccf249639fdad2cc4671f496b"
+}
+
+bindings {
+  requirement_id: "REQ-cfg-rules-schema"
+  content_hash: "b983eb00df2bbf509e23fe39a3770a422453e439b70fcf8f14bc1ab822134db6"
+  source_hash: "4484481ffd06b1ea2cf254117f3ee755aafeb102d115e10a3be3d807757cb4dc"
+  backend: "go"
+  symbol: "github.com/greatliontech/pb/internal/config.ParseRuleFile"
+  role: BINDING_ROLE_IMPLEMENTS
+  shape_hash: "8cb0100b4c63c619cee91c5208032db5c2a1f8edb33d58671f2de1fa0842fe35"
+}
+
+bindings {
+  requirement_id: "REQ-cfg-rules-schema"
+  content_hash: "b983eb00df2bbf509e23fe39a3770a422453e439b70fcf8f14bc1ab822134db6"
+  source_hash: "4484481ffd06b1ea2cf254117f3ee755aafeb102d115e10a3be3d807757cb4dc"
+  backend: "go"
+  symbol: "github.com/greatliontech/pb/internal/config.TestRuleFileAndMachineSettings"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "fcef85408d3962ab004161bafd17ad10dd23c174a326f62cdbe6024df7f7b54d"
+}
+
+bindings {
+  requirement_id: "REQ-cfg-machine-settings"
+  content_hash: "cd7e720d8d641f50a9b2d3f507d9d6e0319bb7ecda3a27b1f86494a2a20ead94"
+  source_hash: "cf50a75e29f4cc264ece2b587c56c380cd160fadd79a6a3f50f2d4238880f2ce"
+  backend: "go"
+  symbol: "github.com/greatliontech/pb/internal/config.LoadMachineSettingsWithEnv"
+  role: BINDING_ROLE_IMPLEMENTS
+  shape_hash: "af985fb35c3be00cbc3cecf470d4dd1373369e3d6985fd82ccfcbbd75507deb8"
+}
+
+bindings {
+  requirement_id: "REQ-cfg-machine-settings"
+  content_hash: "cd7e720d8d641f50a9b2d3f507d9d6e0319bb7ecda3a27b1f86494a2a20ead94"
+  source_hash: "cf50a75e29f4cc264ece2b587c56c380cd160fadd79a6a3f50f2d4238880f2ce"
+  backend: "go"
+  symbol: "github.com/greatliontech/pb/internal/config.TestRuleFileAndMachineSettings"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "fcef85408d3962ab004161bafd17ad10dd23c174a326f62cdbe6024df7f7b54d"
+}

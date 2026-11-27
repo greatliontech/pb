@@ -1,8 +1,0 @@
-# proto-file: proto/stipulator/v1/records.proto
-# proto-message: stipulator.v1.Gap
-
-requirement_id: "REQ-cfg-discovery"
-reason: "Design obligation scheduled for Chunk 1 (internal/config & internal/mod) in docs/plans/rederivation.md"
-content_hash: "3b5d83cd14560a7ce9b58f62ce0c872dd2e99f957c03311158921e65f2900c5b"
-source_hash: "6f9feb81ab9433f6c3ad7833c7a89476fedaca470327f93cff8d6679d82b1236"
-lands { covered: "REQ-cfg-discovery" }
