@@ -313,8 +313,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-rule-suppressions"
-  content_hash: "d8632aebeb422c565a4d599cf45701936f057486c17d03476f39a578a54f2580"
-  source_hash: "9c5d4aa5f94386803c0439eb5bba7ebc531c7dc2dbc39178dd6800c075f9d679"
+  content_hash: "1110584bdfdeb1d7ba85a29ffbd79aa62b4897ee3943e0b18d57b4d6ec4101ae"
+  source_hash: "4ffe58efdda8f0f7927f68c4c41d6b5ad5e2bcb1de0aadb43f024697c2c00400"
   backend: "go"
   symbol: "github.com/greatliontech/pb/internal/check.ScanProtoLines"
   role: BINDING_ROLE_IMPLEMENTS
@@ -323,8 +323,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-rule-suppressions"
-  content_hash: "d8632aebeb422c565a4d599cf45701936f057486c17d03476f39a578a54f2580"
-  source_hash: "9c5d4aa5f94386803c0439eb5bba7ebc531c7dc2dbc39178dd6800c075f9d679"
+  content_hash: "1110584bdfdeb1d7ba85a29ffbd79aa62b4897ee3943e0b18d57b4d6ec4101ae"
+  source_hash: "4ffe58efdda8f0f7927f68c4c41d6b5ad5e2bcb1de0aadb43f024697c2c00400"
   backend: "go"
   symbol: "github.com/greatliontech/pb/internal/check.EvaluateLint"
   role: BINDING_ROLE_IMPLEMENTS
@@ -333,8 +333,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-rule-suppressions"
-  content_hash: "d8632aebeb422c565a4d599cf45701936f057486c17d03476f39a578a54f2580"
-  source_hash: "9c5d4aa5f94386803c0439eb5bba7ebc531c7dc2dbc39178dd6800c075f9d679"
+  content_hash: "1110584bdfdeb1d7ba85a29ffbd79aa62b4897ee3943e0b18d57b4d6ec4101ae"
+  source_hash: "4ffe58efdda8f0f7927f68c4c41d6b5ad5e2bcb1de0aadb43f024697c2c00400"
   backend: "go"
   symbol: "github.com/greatliontech/pb/internal/check.EvaluateBreaking"
   role: BINDING_ROLE_IMPLEMENTS
@@ -343,8 +343,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-rule-suppressions"
-  content_hash: "d8632aebeb422c565a4d599cf45701936f057486c17d03476f39a578a54f2580"
-  source_hash: "9c5d4aa5f94386803c0439eb5bba7ebc531c7dc2dbc39178dd6800c075f9d679"
+  content_hash: "1110584bdfdeb1d7ba85a29ffbd79aa62b4897ee3943e0b18d57b4d6ec4101ae"
+  source_hash: "4ffe58efdda8f0f7927f68c4c41d6b5ad5e2bcb1de0aadb43f024697c2c00400"
   backend: "go"
   symbol: "github.com/greatliontech/pb/internal/check.TestSelectionInputsAndSuppressions"
   role: BINDING_ROLE_TESTS
@@ -353,8 +353,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-rule-suppressions"
-  content_hash: "d8632aebeb422c565a4d599cf45701936f057486c17d03476f39a578a54f2580"
-  source_hash: "9c5d4aa5f94386803c0439eb5bba7ebc531c7dc2dbc39178dd6800c075f9d679"
+  content_hash: "1110584bdfdeb1d7ba85a29ffbd79aa62b4897ee3943e0b18d57b4d6ec4101ae"
+  source_hash: "4ffe58efdda8f0f7927f68c4c41d6b5ad5e2bcb1de0aadb43f024697c2c00400"
   backend: "go"
   symbol: "github.com/greatliontech/pb/internal/check.TestSuppressionBlockAmbiguityBareTagAndMultiFilePackageIgnore"
   role: BINDING_ROLE_TESTS

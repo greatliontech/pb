@@ -42,7 +42,7 @@ func buildCmd(env *cliEnv) *cobra.Command {
 	cmd.Flags().StringVarP(&output, "output", "o", "-", "output FileDescriptorSet path ('-' for stdout)")
 	cmd.Flags().BoolVar(&excludeImports, "exclude-imports", false, "omit transitive import descriptors outside target entries")
 	cmd.Flags().BoolVar(&excludeSourceInfo, "exclude-source-info", false, "omit SourceCodeInfo from output descriptors")
-	cmd.Flags().StringArrayVarP(&includeDirs, "proto_path", "I", nil, "manifest-free include root directory (repeatable)")
+	cmd.Flags().StringArrayVarP(&includeDirs, "include", "I", nil, "manifest-free include root directory (repeatable)")
 	cmd.Flags().StringVar(&configPath, "config", "", "explicit pb.yaml configuration file for manifest-free runs")
 	cmd.Flags().BoolVar(&locked, "locked", false, "fail if pb.lock is missing or out of date")
 	return cmd
@@ -81,7 +81,7 @@ func exportCmd(env *cliEnv) *cobra.Command {
 	}
 	cmd.Flags().BoolVar(&all, "all", false, "materialize all non-WKT .proto files across owned and dependency modules")
 	cmd.Flags().StringArrayVar(&excludes, "exclude", nil, "exclude non-replaced external dependency module path (repeatable)")
-	cmd.Flags().StringArrayVarP(&includeDirs, "proto_path", "I", nil, "manifest-free include root directory (repeatable)")
+	cmd.Flags().StringArrayVarP(&includeDirs, "include", "I", nil, "manifest-free include root directory (repeatable)")
 	cmd.Flags().StringVar(&configPath, "config", "", "explicit pb.yaml configuration file for manifest-free runs")
 	cmd.Flags().BoolVar(&locked, "locked", false, "fail if pb.lock is missing or out of date")
 	return cmd
@@ -129,7 +129,7 @@ func convertCmd(env *cliEnv) *cobra.Command {
 	cmd.Flags().StringVarP(&outputPath, "output", "o", "-", "output file path ('-' for stdout)")
 	cmd.Flags().StringVar(&descriptorSet, "descriptor-set", "", "pre-compiled FileDescriptorSet (.binpb) instead of .proto sources")
 	cmd.Flags().BoolVar(&allowUnknown, "allow-unknown", false, "discard unknown fields during decoding")
-	cmd.Flags().StringArrayVarP(&includeDirs, "proto_path", "I", nil, "manifest-free include root directory (repeatable)")
+	cmd.Flags().StringArrayVarP(&includeDirs, "include", "I", nil, "manifest-free include root directory (repeatable)")
 	cmd.Flags().StringVar(&configPath, "config", "", "explicit pb.yaml configuration file for manifest-free runs")
 	cmd.Flags().BoolVar(&locked, "locked", false, "fail if pb.lock is missing or out of date")
 	_ = cmd.MarkFlagRequired("type")
@@ -165,7 +165,7 @@ func lsFilesCmd(env *cliEnv) *cobra.Command {
 			return err
 		},
 	}
-	cmd.Flags().StringArrayVarP(&includeDirs, "proto_path", "I", nil, "manifest-free include root directory (repeatable)")
+	cmd.Flags().StringArrayVarP(&includeDirs, "include", "I", nil, "manifest-free include root directory (repeatable)")
 	cmd.Flags().StringVar(&configPath, "config", "", "explicit pb.yaml configuration file for manifest-free runs")
 	cmd.Flags().BoolVar(&locked, "locked", false, "fail if pb.lock is missing or out of date")
 	return cmd

@@ -4,8 +4,6 @@ Tracked deferrals carrying a concrete `Lands:` trigger. On resolution, load-bear
 
 | slug | summary | Lands |
 |------|---------|-------|
-| [cli-flag-bufisms](cli-flag-bufisms.md) | `--error-format` and `--proto_path` carry legacy Buf/`protoc` flag spellings instead of `--format` and `--include` | `docs/plans/first-principles-and-protoc-go.md` Chunk 1 |
-| [redundant-ignore-only-waiver](redundant-ignore-only-waiver.md) | `pb.yaml` duplicates `ignore: [{paths, rules}]` with Buf's `ignore_only` map across config, formatter, check, and LSP | `docs/plans/first-principles-and-protoc-go.md` Chunk 1 |
 | [codegen-override-buf-managed-heuristics](codegen-override-buf-managed-heuristics.md) | `generate.overrides` hardcodes Buf `managed:` `prefix`/`suffix` heuristics (`;orderv1`, `OrderProto`, `GPB -> GPX`, PHP keyword tables) instead of bounded `celEnv: 1` `cel:` | `docs/plans/first-principles-and-protoc-go.md` Chunk 2 |
 | [wkt-14-file-carveout](wkt-14-file-carveout.md) | `REQ-schema-wkt-authority` embeds `protocompile`'s 14-file WKT subset rather than `protoc`'s 20-file `google/protobuf/*.proto` bundle | `docs/plans/first-principles-and-protoc-go.md` Chunk 3 |
 | [retention-source-stripping](retention-source-stripping.md) | `pb build` and `CodeGeneratorRequest` emit unstripped `RETENTION_SOURCE` options instead of matching `protoc` retention projection | `docs/plans/first-principles-and-protoc-go.md` Chunks 3 and 4 |

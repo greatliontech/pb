@@ -1272,7 +1272,7 @@ func TestSelectionInputsAndSuppressions(t *testing.T) {
 	//    - zero rules when no rulesets are imported,
 	//    - `lint.inputs` selecting workspace module + descriptor_set + glob filtering (and zero-match glob error),
 	//    - `enable` / `exclude` / `severity` overrides,
-	//    - `ignore`, `ignore_only`, `// pb:ignore` (ignoring strings & block comments, failing closed on ambiguous bare ID),
+	//    - `ignore` (`"glob"` and `{paths, rules}`), `// pb:ignore` (ignoring strings & block comments, failing closed on ambiguous bare ID),
 	//      and `disallow_comment_ignores: true`,
 	//    - `Check` running `lint` alone without baseline and `lint` + `breaking` with `--against`,
 	//      while `Breaking` fails closed without baseline!
@@ -1360,8 +1360,8 @@ message skipped_entirely {}
 		t.Fatalf("expected 0 rules and 0 findings when no rulesets imported, err=%v rep=%+v", err, zeroRep)
 	}
 
-	// `consumer` selects `apis` via `lint.inputs`, downgrades `FIELD_SNAKE` to `warning`, ignores `acme/v1/skip.proto`,
-	// and suppresses `MSG_PASCAL` on `acme/v1/order.proto`? Let's test `// pb:ignore` first before `ignore_only`!
+	// `consumer` selects `apis` via `lint.inputs`, downgrades `FIELD_SNAKE` to `warning`, and ignores `acme/v1/skip.proto`;
+	// test `// pb:ignore` first before adding a rule-scoped `{paths, rules}` entry in `ignore`.
 	if err := os.WriteFile(filepath.Join(consDir, "pb.yaml"), []byte(`lint:
   inputs:
     - module: github.com/acme/apis
@@ -1406,7 +1406,7 @@ breaking:
 		t.Fatalf("expected Breaking without baseline to fail with ErrBaseline, got %v", err)
 	}
 
-	// With `ignore_only: {r1:MSG_PASCAL: [acme/v1/order.proto]}`, only `warning` `BadField` remains -> `Failing == false`!
+	// With rule-scoped `ignore: [{paths: [acme/v1/order.proto], rules: [r1:MSG_PASCAL]}]`, only `warning` `BadField` remains -> `Failing == false`!
 	if err := os.WriteFile(filepath.Join(consDir, "pb.yaml"), []byte(`lint:
   inputs:
     - module: github.com/acme/apis
@@ -1417,15 +1417,14 @@ breaking:
     r1:FIELD_SNAKE: warning
   ignore:
     - paths: [acme/v1/skip.proto]
-  ignore_only:
-    r1:MSG_PASCAL:
-      - acme/v1/order.proto
+    - paths: [acme/v1/order.proto]
+      rules: [r1:MSG_PASCAL]
 `), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	warnOnlyRep, err := Lint(ctx, LintOptions{WorkingDir: consDir})
 	if err != nil {
-		t.Fatalf("Lint(ignore_only): %v", err)
+		t.Fatalf("Lint(rule-scoped ignore): %v", err)
 	}
 	if len(warnOnlyRep.Findings) != 1 || warnOnlyRep.Findings[0].Severity != SeverityWarning || Failing(warnOnlyRep.Findings) {
 		t.Fatalf("expected 1 warning finding and Failing=false, got %v", warnOnlyRep.Findings)
@@ -3535,7 +3534,7 @@ message Item {}
 	}
 	env1, _ := NewEnv(NewSet(linked1), nil)
 	_, err = EvaluateLint(env1, []string{"acme/v1/a.proto"}, func(string) ([]byte, error) { return []byte(srcBlock), nil }, imported, sel, SuppressionConfig{
-		IgnoreOnly: map[string][]string{"alpha:PKG_RULE": {"acme/v1/a.proto"}},
+		Ignore: []config.IgnoreEntry{{Paths: []string{"acme/v1/a.proto"}, Rules: []string{"alpha:PKG_RULE"}}},
 	})
 	if !errors.Is(err, ErrSuppression) {
 		t.Fatalf("expected ErrSuppression on sibling ambiguous `pb:ignore DUP`, got %v", err)
@@ -3550,7 +3549,7 @@ message Item {}
 	}
 	envShared, _ := NewEnv(NewSet(linkedShared), nil)
 	_, err = EvaluateLint(envShared, []string{"acme/v1/a.proto"}, func(string) ([]byte, error) { return []byte(srcSharedTag), nil }, imported, sel, SuppressionConfig{
-		IgnoreOnly: map[string][]string{"alpha:PKG_RULE": {"acme/v1/a.proto"}},
+		Ignore: []config.IgnoreEntry{{Paths: []string{"acme/v1/a.proto"}, Rules: []string{"alpha:PKG_RULE"}}},
 	})
 	if !errors.Is(err, ErrSuppression) {
 		t.Fatalf("expected ErrSuppression on ambiguous bare tag SHARED_TAG, got %v", err)
@@ -3563,7 +3562,7 @@ message Item {}
 	}
 	envUnique, _ := NewEnv(NewSet(linkedUnique), nil)
 	repUnique, err := EvaluateLint(envUnique, []string{"acme/v1/a.proto"}, func(string) ([]byte, error) { return []byte(srcUniqueTag), nil }, imported, sel, SuppressionConfig{
-		IgnoreOnly: map[string][]string{"alpha:PKG_RULE": {"acme/v1/a.proto"}},
+		Ignore: []config.IgnoreEntry{{Paths: []string{"acme/v1/a.proto"}, Rules: []string{"alpha:PKG_RULE"}}},
 	})
 	if err != nil || len(repUnique.Findings) != 0 {
 		t.Fatalf("expected unambiguous bare tag UNIQUE_ALPHA_TAG to suppress finding, err=%v findings=%v", err, repUnique.Findings)

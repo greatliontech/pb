@@ -1096,7 +1096,6 @@ func emitCheckBodyYAML(
 	sev map[string]string,
 	params map[string]map[string]config.ParamValue,
 	ignore []config.IgnoreEntry,
-	ignoreOnly map[string][]string,
 	ann *yamlAnn,
 ) {
 	emitInputSpecsYAML(e, sub["inputs"], inputs, ann)
@@ -1201,24 +1200,6 @@ func emitCheckBodyYAML(
 			})
 		}
 	}
-	if kv := sub["ignore_only"]; kv != nil {
-		if len(ignoreOnly) == 0 {
-			e.carry(ann.kv[kv])
-		} else {
-			mp, _ := kv.Value.(*ast.MappingNode)
-			iidx := indexMapping(mp)
-			keys := make([]string, 0, len(ignoreOnly))
-			for k := range ignoreOnly {
-				keys = append(keys, k)
-			}
-			slices.Sort(keys)
-			e.mapping("ignore_only", ann.kv[kv], func() {
-				for _, k := range keys {
-					emitSortedStringList(e, k, iidx[k], ann, false)
-				}
-			})
-		}
-	}
 }
 
 func emitLintYAML(e *yamlEmitter, kv *ast.MappingValueNode, lc *config.LintConfig, ann *yamlAnn) {
@@ -1227,7 +1208,7 @@ func emitLintYAML(e *yamlEmitter, kv *ast.MappingValueNode, lc *config.LintConfi
 	}
 	isEmpty := len(lc.Inputs) == 0 && len(lc.Rulesets) == 0 && !lc.HasEnable &&
 		len(lc.Exclude) == 0 && len(lc.Severity) == 0 && len(lc.Params) == 0 &&
-		len(lc.Ignore) == 0 && len(lc.IgnoreOnly) == 0 && !lc.DisallowCommentIgnores
+		len(lc.Ignore) == 0 && !lc.DisallowCommentIgnores
 	mp, _ := kv.Value.(*ast.MappingNode)
 	sub := indexMapping(mp)
 	if isEmpty {
@@ -1239,7 +1220,7 @@ func emitLintYAML(e *yamlEmitter, kv *ast.MappingValueNode, lc *config.LintConfi
 		return
 	}
 	e.mapping("lint", ann.kv[kv], func() {
-		emitCheckBodyYAML(e, sub, lc.Inputs, lc.Rulesets, lc.HasEnable, lc.Severity, lc.Params, lc.Ignore, lc.IgnoreOnly, ann)
+		emitCheckBodyYAML(e, sub, lc.Inputs, lc.Rulesets, lc.HasEnable, lc.Severity, lc.Params, lc.Ignore, ann)
 		if dkv := sub["disallow_comment_ignores"]; dkv != nil {
 			if lc.DisallowCommentIgnores {
 				e.literal("disallow_comment_ignores", "true", ann.kv[dkv])
@@ -1256,7 +1237,7 @@ func emitBreakingYAML(e *yamlEmitter, kv *ast.MappingValueNode, bc *config.Break
 	}
 	isEmpty := bc.Against == "" && len(bc.Inputs) == 0 && len(bc.Rulesets) == 0 && !bc.HasEnable &&
 		len(bc.Exclude) == 0 && len(bc.Severity) == 0 && len(bc.Params) == 0 &&
-		len(bc.Ignore) == 0 && len(bc.IgnoreOnly) == 0
+		len(bc.Ignore) == 0
 	mp, _ := kv.Value.(*ast.MappingNode)
 	sub := indexMapping(mp)
 	if isEmpty {
@@ -1271,7 +1252,7 @@ func emitBreakingYAML(e *yamlEmitter, kv *ast.MappingValueNode, bc *config.Break
 		if akv := sub["against"]; akv != nil {
 			e.scalar("against", bc.Against, ann.kv[akv])
 		}
-		emitCheckBodyYAML(e, sub, bc.Inputs, bc.Rulesets, bc.HasEnable, bc.Severity, bc.Params, bc.Ignore, bc.IgnoreOnly, ann)
+		emitCheckBodyYAML(e, sub, bc.Inputs, bc.Rulesets, bc.HasEnable, bc.Severity, bc.Params, bc.Ignore, ann)
 	})
 }
 

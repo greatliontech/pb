@@ -1,9 +1,9 @@
 # First-Principles Cleanup and `protoc-go` Migration Roadmap
 
-- [ ] **Chunk 1 — First-Principles CLI Flags and Unified Waiver Schema (`cmd/pb`, `internal/config`, `internal/format`, `internal/check`, `internal/lsp`, `internal/migrate`)**
-  - [ ] Rename `--error-format text|json` to `--format text|json` on `pb lint`, `pb breaking`, and `pb check`, and rename `-I`'s long flag from `--proto_path` to `--include` across `pb` commands (`docs/specs/cli.md`, `cmd/pb`).
-  - [ ] Remove the redundant `ignore_only` map from `pb.yaml` (`lint` and `breaking`) across `internal/config`, `internal/format`, `internal/check`, and `internal/lsp` (`docs/specs/config.md`, `docs/specs/checking.md`), and translate `buf.yaml` `ignore_only` entries in `pb migrate` into canonical sorted `ignore: [{paths, rules}]` entries (`docs/specs/migrate.md`, `internal/migrate`).
-  - [ ] Re-pin `stipulator` witnesses for `cli.md`, `config.md`, `checking.md`, and `migrate.md`, and close [cli-flag-bufisms](../issues/cli-flag-bufisms.md) and [redundant-ignore-only-waiver](../issues/redundant-ignore-only-waiver.md).
+- [x] **Chunk 1 — First-Principles CLI Flags and Unified Waiver Schema (`cmd/pb`, `internal/config`, `internal/format`, `internal/check`, `internal/lsp`, `internal/migrate`)**
+  - [x] Rename `--error-format text|json` to `--format text|json` on `pb lint`, `pb breaking`, and `pb check`, and rename `-I`'s long flag from `--proto_path` to `--include` across `pb` commands (`docs/specs/cli.md`, `cmd/pb`).
+  - [x] Remove the redundant `ignore_only` map from `pb.yaml` (`lint` and `breaking`) across `internal/config`, `internal/format`, `internal/check`, and `internal/lsp` (`docs/specs/config.md`, `docs/specs/checking.md`), and translate `buf.yaml` `ignore_only` entries in `pb migrate` into canonical sorted `ignore: [{paths, rules}]` entries (`docs/specs/migrate.md`, `internal/migrate`).
+  - [x] Re-pin `stipulator` witnesses for `cli.md`, `config.md`, `checking.md`, and `migrate.md`, and close `cli-flag-bufisms` and `redundant-ignore-only-waiver`.
 
 - [ ] **Chunk 2 — Bounded `celEnv: 1` File-Option Overrides (`internal/config`, `internal/format`, `internal/check`, `internal/gen`, `internal/lsp`, `internal/migrate`)**
   - [ ] Replace `prefix`, `suffix`, and hardcoded Buf `managed:` derivation heuristics (`DeriveFileOption`) in `generate.overrides` with bounded-cost `celEnv: 1` `cel: <expr>` evaluation over `target: file` (accepting scalar values or `optional_type(<scalar>)` where `optional.none()` skips setting the option on that file), alongside `value` and `preserve: true` (`docs/specs/config.md`, `docs/specs/generation.md`, `README.md`, `internal/config`, `internal/format`, `internal/check`, `internal/gen`, `internal/lsp`).

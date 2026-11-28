@@ -83,22 +83,20 @@ type LintConfig struct {
 	Severity               map[string]string
 	Params                 map[string]map[string]ParamValue
 	Ignore                 []IgnoreEntry
-	IgnoreOnly             map[string][]string
 	DisallowCommentIgnores bool
 }
 
 // BreakingConfig configures `breaking` inside `pb.yaml`.
 type BreakingConfig struct {
-	Against    string
-	Inputs     []InputSpec
-	Rulesets   []RulesetImport
-	Enable     []string
-	HasEnable  bool
-	Exclude    []string
-	Severity   map[string]string
-	Params     map[string]map[string]ParamValue
-	Ignore     []IgnoreEntry
-	IgnoreOnly map[string][]string
+	Against   string
+	Inputs    []InputSpec
+	Rulesets  []RulesetImport
+	Enable    []string
+	HasEnable bool
+	Exclude   []string
+	Severity  map[string]string
+	Params    map[string]map[string]ParamValue
+	Ignore    []IgnoreEntry
 }
 
 // PluginSpec configures one plugin execution in `generate`.
@@ -657,26 +655,6 @@ func parseIgnoreList(n ast.Node, where string) ([]IgnoreEntry, error) {
 	return out, nil
 }
 
-func parseIgnoreOnlyMap(n ast.Node, where string) (map[string][]string, error) {
-	mp, ok := n.(*ast.MappingNode)
-	if !ok {
-		return nil, fmt.Errorf("%w: %s must be a mapping", ErrInvalidSchema, where)
-	}
-	out := make(map[string][]string, len(mp.Values))
-	for _, kv := range mp.Values {
-		rule := kv.Key.(*ast.StringNode).Value
-		if rule == "" || strings.ContainsAny(rule, " \t\r\n") {
-			return nil, fmt.Errorf("%w: %s: invalid rule selector %q", ErrInvalidSchema, where, rule)
-		}
-		globs, err := parseGlobs(kv.Value, where+"."+rule)
-		if err != nil {
-			return nil, err
-		}
-		out[rule] = globs
-	}
-	return out, nil
-}
-
 func parseLintConfig(n ast.Node) (*LintConfig, error) {
 	lc := &LintConfig{}
 	err := WalkMapping(n, "lint", nil,
@@ -734,14 +712,6 @@ func parseLintConfig(n ast.Node) (*LintConfig, error) {
 				return err
 			}
 			lc.Ignore = ig
-			return nil
-		}},
-		Field{Name: "ignore_only", Read: func(v ast.Node) error {
-			io, err := parseIgnoreOnlyMap(v, "lint.ignore_only")
-			if err != nil {
-				return err
-			}
-			lc.IgnoreOnly = io
 			return nil
 		}},
 		Field{Name: "disallow_comment_ignores", Read: func(v ast.Node) error {
@@ -824,14 +794,6 @@ func parseBreakingConfig(n ast.Node) (*BreakingConfig, error) {
 				return err
 			}
 			bc.Ignore = ig
-			return nil
-		}},
-		Field{Name: "ignore_only", Read: func(v ast.Node) error {
-			io, err := parseIgnoreOnlyMap(v, "breaking.ignore_only")
-			if err != nil {
-				return err
-			}
-			bc.IgnoreOnly = io
 			return nil
 		}},
 	)
@@ -1407,13 +1369,13 @@ func validateParamsMapValues(params map[string]map[string]ParamValue, where stri
 func isEmptyLintConfig(lc *LintConfig) bool {
 	return len(lc.Inputs) == 0 && len(lc.Rulesets) == 0 && !lc.HasEnable &&
 		len(lc.Exclude) == 0 && len(lc.Severity) == 0 && len(lc.Params) == 0 &&
-		len(lc.Ignore) == 0 && len(lc.IgnoreOnly) == 0 && !lc.DisallowCommentIgnores
+		len(lc.Ignore) == 0 && !lc.DisallowCommentIgnores
 }
 
 func isEmptyBreakingConfig(bc *BreakingConfig) bool {
 	return bc.Against == "" && len(bc.Inputs) == 0 && len(bc.Rulesets) == 0 && !bc.HasEnable &&
 		len(bc.Exclude) == 0 && len(bc.Severity) == 0 && len(bc.Params) == 0 &&
-		len(bc.Ignore) == 0 && len(bc.IgnoreOnly) == 0
+		len(bc.Ignore) == 0
 }
 
 func formatManifestRaw(m *Manifest) ([]byte, error) {
@@ -1505,7 +1467,7 @@ func writeRulesetImports(w *Writer, key string, rs []RulesetImport) {
 	})
 }
 
-func writeCheckBody(w *Writer, inputs []InputSpec, rs []RulesetImport, enable []string, hasEnable bool, exclude []string, sev map[string]string, params map[string]map[string]ParamValue, ignore []IgnoreEntry, ignoreOnly map[string][]string) {
+func writeCheckBody(w *Writer, inputs []InputSpec, rs []RulesetImport, enable []string, hasEnable bool, exclude []string, sev map[string]string, params map[string]map[string]ParamValue, ignore []IgnoreEntry) {
 	writeInputSpecs(w, inputs)
 	writeRulesetImports(w, "rulesets", rs)
 	if hasEnable {
@@ -1559,24 +1521,10 @@ func writeCheckBody(w *Writer, inputs []InputSpec, rs []RulesetImport, enable []
 			}
 		})
 	}
-	if len(ignoreOnly) > 0 {
-		keys := make([]string, 0, len(ignoreOnly))
-		for k := range ignoreOnly {
-			keys = append(keys, k)
-		}
-		slices.Sort(keys)
-		w.Mapping("ignore_only", func() {
-			for _, k := range keys {
-				paths := slices.Clone(ignoreOnly[k])
-				slices.Sort(paths)
-				w.StringList(k, paths)
-			}
-		})
-	}
 }
 
 func writeLintConfig(w *Writer, lc *LintConfig) {
-	writeCheckBody(w, lc.Inputs, lc.Rulesets, lc.Enable, lc.HasEnable, lc.Exclude, lc.Severity, lc.Params, lc.Ignore, lc.IgnoreOnly)
+	writeCheckBody(w, lc.Inputs, lc.Rulesets, lc.Enable, lc.HasEnable, lc.Exclude, lc.Severity, lc.Params, lc.Ignore)
 	if lc.DisallowCommentIgnores {
 		w.Literal("disallow_comment_ignores", "true")
 	}
@@ -1586,7 +1534,7 @@ func writeBreakingConfig(w *Writer, bc *BreakingConfig) {
 	if bc.Against != "" {
 		w.Scalar("against", bc.Against)
 	}
-	writeCheckBody(w, bc.Inputs, bc.Rulesets, bc.Enable, bc.HasEnable, bc.Exclude, bc.Severity, bc.Params, bc.Ignore, bc.IgnoreOnly)
+	writeCheckBody(w, bc.Inputs, bc.Rulesets, bc.Enable, bc.HasEnable, bc.Exclude, bc.Severity, bc.Params, bc.Ignore)
 }
 
 func writeGenerateJob(w *Writer, job *GenerateJob) {

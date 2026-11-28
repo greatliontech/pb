@@ -633,14 +633,40 @@ cases:
 	_ = os.WriteFile(cfgFile, fmt.Appendf(nil, "lint:\n  rulesets:\n    - alias: r\n      path: %s\n", filepath.ToSlash(rulesDir)), 0o644)
 
 	mfLint := execCLI(t, mfDir, baseEnv, "", nil, nil,
-		"lint", "-I", mfDir, "-I", incRoot, "--config", cfgFile)
+		"lint", "-I", mfDir, "--include", incRoot, "--config", cfgFile)
 	if mfLint.code == 0 || !strings.Contains(mfLint.stderr, "NO_BAD_MSG") {
-		t.Fatalf("manifest-free pb lint with -I and --config failed: %+v", mfLint)
+		t.Fatalf("manifest-free pb lint with -I / --include and --config failed: %+v", mfLint)
+	}
+
+	// Verify `--format json` on `pb lint`, `pb breaking`, and `pb check`, and rejection of removed `--error-format` and `--proto_path`!
+	mfLintJSON := execCLI(t, mfDir, baseEnv, "", nil, nil,
+		"lint", "--include", mfDir, "--include", incRoot, "--config", cfgFile, "--format", "json")
+	if mfLintJSON.code == 0 || !strings.Contains(mfLintJSON.stdout, `"rule":"r:NO_BAD_MSG"`) || mfLintJSON.stderr != "" {
+		t.Fatalf("pb lint --format json failed: %+v", mfLintJSON)
+	}
+	mfCheckJSON := execCLI(t, mfDir, baseEnv, "", nil, nil,
+		"check", "--include", mfDir, "--include", incRoot, "--config", cfgFile, "--format", "json")
+	if mfCheckJSON.code == 0 || !strings.Contains(mfCheckJSON.stdout, `"rule":"r:NO_BAD_MSG"`) || mfCheckJSON.stderr != "" {
+		t.Fatalf("pb check --format json failed: %+v", mfCheckJSON)
+	}
+	brkJSON := execCLI(t, subA, baseEnv, "", nil, nil,
+		"breaking", "--against", oldDir, "--format", "json")
+	if brkJSON.code == 0 || !strings.Contains(brkJSON.stdout, `"rule":"r:NO_MSG_DELETE"`) || brkJSON.stderr != "" {
+		t.Fatalf("pb breaking --format json failed: %+v", brkJSON)
+	}
+	if badFmt := execCLI(t, mfDir, baseEnv, "", nil, nil, "lint", "--format", "xml"); badFmt.code == 0 || !strings.Contains(badFmt.stderr, "invalid --format") {
+		t.Fatalf("expected invalid --format error, got %+v", badFmt)
+	}
+	if oldErrFmt := execCLI(t, mfDir, baseEnv, "", nil, nil, "lint", "--error-format", "json"); oldErrFmt.code == 0 || !strings.Contains(oldErrFmt.stderr, "unknown flag: --error-format") {
+		t.Fatalf("expected removed --error-format flag to be rejected, got %+v", oldErrFmt)
+	}
+	if oldProtoPath := execCLI(t, mfDir, baseEnv, "", nil, nil, "build", "--proto_path", mfDir); oldProtoPath.code == 0 || !strings.Contains(oldProtoPath.stderr, "unknown flag: --proto_path") {
+		t.Fatalf("expected removed --proto_path flag to be rejected, got %+v", oldProtoPath)
 	}
 
 	// `pb test --config <cfgFile>` in manifest-free mode!
 	mfTest := execCLI(t, mfDir, baseEnv, "", nil, nil,
-		"test", "-I", mfDir, "--config", cfgFile)
+		"test", "--include", mfDir, "--config", cfgFile)
 	if mfTest.code != 0 || !strings.Contains(mfTest.stdout, "1 passed") {
 		t.Fatalf("manifest-free pb test --config failed: %+v", mfTest)
 	}

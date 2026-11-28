@@ -1250,7 +1250,7 @@ breaking:
 	}
 
 	// Subpath `ignore_only` on `DIRECTORY_SAME_PACKAGE` (`TargetSet`) reports unmapped (`ErrUnmapped`),
-	// whereas module-root `.` maps `TargetSet` to `exclude` and `TargetPackage` (`PACKAGE_NO_DELETE`) to `ignore_only: [**]`.
+	// whereas module-root `.` maps `TargetSet` to `exclude` and `TargetPackage` (`PACKAGE_NO_DELETE`) to `ignore: [{paths: [**], rules: [buf:PACKAGE_NO_DELETE]}]`.
 	setRootDir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(setRootDir, "buf.yaml"), []byte(`version: v2
 lint:
@@ -1278,8 +1278,10 @@ breaking:
 	if err != nil || srM.Lint == nil || !slices.Contains(srM.Lint.Exclude, "buf:DIRECTORY_SAME_PACKAGE") {
 		t.Fatalf("expected buf:DIRECTORY_SAME_PACKAGE in lint.exclude, got %v %+v", err, srM)
 	}
-	if srM.Breaking == nil || !slices.Equal(srM.Breaking.IgnoreOnly["buf:PACKAGE_NO_DELETE"], []string{"**"}) {
-		t.Fatalf("expected buf:PACKAGE_NO_DELETE ignore_only [**], got %+v", srM.Breaking)
+	if srM.Breaking == nil || len(srM.Breaking.Ignore) != 1 ||
+		!slices.Equal(srM.Breaking.Ignore[0].Paths, []string{"**"}) ||
+		!slices.Equal(srM.Breaking.Ignore[0].Rules, []string{"buf:PACKAGE_NO_DELETE"}) {
+		t.Fatalf("expected buf:PACKAGE_NO_DELETE in breaking.ignore [**], got %+v", srM.Breaking)
 	}
 
 	setSubDir := t.TempDir()
@@ -2055,10 +2057,18 @@ lint:
 		t.Fatalf("pb.yaml must not be written when enclosing pb.work exists")
 	}
 
-	// 6. Failed `buf-rules` discovery writes valid `pb.yaml`, runs `tidy` cleanly, preserves `buf.yaml` under `--remove-buf`, and returns `ErrUnmapped`!
+	// 6. Failed `buf-rules` discovery writes valid `pb.yaml`, runs `tidy` cleanly, preserves `buf.yaml` under `--remove-buf`,
+	// keeps rule-less `ignore` globs while omitting unresolvable `buf:` rule-scoped `ignore` entries, and returns `ErrUnmapped`!
 	_, emptyProxyOpts := startMockModuleProxy(t)
 	offlineDir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(offlineDir, "buf.yaml"), []byte("version: v2\n"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(offlineDir, "buf.yaml"), []byte(`version: v2
+lint:
+  ignore:
+    - legacy
+  ignore_only:
+    ENUM_FIRST_VALUE_ZERO:
+      - acme/v1
+`), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	offErr := Run(ctx, Options{
@@ -2074,6 +2084,15 @@ lint:
 	}
 	if _, sErr := os.Stat(filepath.Join(offlineDir, "buf.yaml")); sErr != nil {
 		t.Fatalf("buf.yaml must be preserved on unmapped ruleset discovery: %v", sErr)
+	}
+	offMB, err := os.ReadFile(filepath.Join(offlineDir, "pb.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	offM, err := config.ParseManifest(offMB)
+	if err != nil || offM.Lint == nil || len(offM.Lint.Ignore) != 1 ||
+		!slices.Equal(offM.Lint.Ignore[0].Paths, []string{"legacy/**"}) || len(offM.Lint.Ignore[0].Rules) != 0 {
+		t.Fatalf("expected only rule-less legacy/** ignore kept when buf-rules discovery fails, got err=%v lint=%+v", err, offM.Lint)
 	}
 
 	// 7. Unmapped `inputs` (`WellKnownTypes`, unknown BSR modules across `buf.yaml` + `buf.gen.yaml` + `buf.gen.sdk.yaml`,

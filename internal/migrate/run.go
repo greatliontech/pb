@@ -1013,7 +1013,7 @@ func rewriteOwnedProtoComments(rootDir, cfgDir string, src *Source, l *Layout) (
 				facts = append(facts, unmapped(fmt.Sprintf("%s:%d", pf.rootRel, line), "displaced comment position: pb reads the leading // comment block directly above the finding's declaration line"))
 			}
 			for _, line := range res.Unplaced {
-				facts = append(facts, unmapped(fmt.Sprintf("%s:%d", pf.rootRel, line), "names a package or set rule whose finding has no line number; use lint.ignore or lint.ignore_only"))
+				facts = append(facts, unmapped(fmt.Sprintf("%s:%d", pf.rootRel, line), "names a package or set rule whose finding has no line number; use lint.ignore"))
 			}
 			for _, line := range res.Block {
 				facts = append(facts, unmapped(fmt.Sprintf("%s:%d", pf.rootRel, line), "directive inside /* ... */ block comment; pb reads // line comments only"))

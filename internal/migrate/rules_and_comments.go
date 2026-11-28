@@ -240,19 +240,6 @@ func validateBufOptionBools(g kindGovernance) error {
 	return nil
 }
 
-type translatedCheck struct {
-	enable                 []string
-	hasEnable              bool
-	exclude                []string
-	params                 map[string]map[string]config.ParamValue
-	ignore                 []config.IgnoreEntry
-	ignoreOnly             map[string][]string
-	disallowCommentIgnores bool
-	needsRuleset           bool
-	honorsComments         bool
-	facts                  []Fact
-}
-
 func translateUseAndOptions(g kindGovernance, reportFacts bool) (enable []string, exclude []string, params map[string]map[string]config.ParamValue, disallowComments bool, facts []Fact, err error) {
 	if err := validateBufOptionBools(g); err != nil {
 		return nil, nil, nil, false, nil, err
@@ -398,19 +385,19 @@ func translateUseAndOptions(g kindGovernance, reportFacts bool) (enable []string
 	return enable, exclude, params, disallowComments, facts, nil
 }
 
-func translateIgnoresForModule(g kindGovernance, d declaredModule) (ignore []config.IgnoreEntry, ignoreOnly map[string][]string, extraExclude []string, disabled bool, facts []Fact, err error) {
+func translateIgnoresForModule(g kindGovernance, d declaredModule) (ignore []config.IgnoreEntry, extraExclude []string, disabled bool, facts []Fact, err error) {
 	if g.sec == nil {
-		return nil, nil, nil, false, nil, nil
+		return nil, nil, false, nil, nil
 	}
 	for _, spelled := range g.sec.Ignore {
 		key := g.from + ".ignore " + spelled
 		_, at, pErr := placeIgnorePath(g, spelled, key)
 		if pErr != nil {
-			return nil, nil, nil, false, nil, pErr
+			return nil, nil, false, nil, pErr
 		}
 		if at == placedModuleRoot {
 			facts = append(facts, mapped(key, string(g.kind)+".enable: [] ("+string(g.kind)+" disabled for "+d.dir+")"))
-			return nil, nil, nil, true, facts, nil
+			return nil, nil, true, facts, nil
 		}
 	}
 
@@ -418,19 +405,20 @@ func translateIgnoresForModule(g kindGovernance, d declaredModule) (ignore []con
 		key := g.from + ".ignore " + spelled
 		rel, at, pErr := placeIgnorePath(g, spelled, key)
 		if pErr != nil {
-			return nil, nil, nil, false, nil, pErr
+			return nil, nil, false, nil, pErr
 		}
 		if at != placedWithin {
 			continue
 		}
 		pat := bufSubpathGlob(rel)
 		if _, gErr := glob.Compile(pat); gErr != nil {
-			return nil, nil, nil, false, nil, fmt.Errorf("%s: %w", key, gErr)
+			return nil, nil, false, nil, fmt.Errorf("%s: %w", key, gErr)
 		}
 		ignore = append(ignore, config.IgnoreEntry{Paths: []string{pat}})
 		facts = append(facts, mapped(key, string(g.kind)+".ignore: ["+pat+"]"))
 	}
 
+	var byRulePaths map[string][]string
 	for _, id := range sortedKeys(g.sec.IgnoreOnly) {
 		qSel, ok := qualifiedRuleOrTag(g.kind, id)
 		bare := strings.TrimPrefix(qSel, RulesetAlias+":")
@@ -448,7 +436,7 @@ func translateIgnoresForModule(g kindGovernance, d declaredModule) (ignore []con
 			}
 			rel, at, pErr := placeIgnorePath(g, spelled, key)
 			if pErr != nil {
-				return nil, nil, nil, false, nil, pErr
+				return nil, nil, false, nil, pErr
 			}
 			if at == placedElsewhere {
 				continue
@@ -468,13 +456,13 @@ func translateIgnoresForModule(g kindGovernance, d declaredModule) (ignore []con
 						}
 					}
 				}
-				if ignoreOnly == nil {
-					ignoreOnly = make(map[string][]string)
+				if byRulePaths == nil {
+					byRulePaths = make(map[string][]string)
 				}
-				if !slices.Contains(ignoreOnly[qSel], "**") {
-					ignoreOnly[qSel] = append(ignoreOnly[qSel], "**")
+				if !slices.Contains(byRulePaths[qSel], "**") {
+					byRulePaths[qSel] = append(byRulePaths[qSel], "**")
 				}
-				facts = append(facts, mapped(key, string(g.kind)+".ignore_only."+qSel+": [**]"))
+				facts = append(facts, mapped(key, string(g.kind)+".ignore: {paths: [**], rules: ["+qSel+"]}"))
 				continue
 			}
 
@@ -496,18 +484,26 @@ func translateIgnoresForModule(g kindGovernance, d declaredModule) (ignore []con
 			}
 			pat := bufSubpathGlob(rel)
 			if _, gErr := glob.Compile(pat); gErr != nil {
-				return nil, nil, nil, false, nil, fmt.Errorf("%s: %w", key, gErr)
+				return nil, nil, false, nil, fmt.Errorf("%s: %w", key, gErr)
 			}
-			if ignoreOnly == nil {
-				ignoreOnly = make(map[string][]string)
+			if byRulePaths == nil {
+				byRulePaths = make(map[string][]string)
 			}
-			if !slices.Contains(ignoreOnly[qSel], pat) {
-				ignoreOnly[qSel] = append(ignoreOnly[qSel], pat)
+			if !slices.Contains(byRulePaths[qSel], pat) {
+				byRulePaths[qSel] = append(byRulePaths[qSel], pat)
 			}
-			facts = append(facts, mapped(key, string(g.kind)+".ignore_only."+qSel+": ["+pat+"]"))
+			facts = append(facts, mapped(key, string(g.kind)+".ignore: {paths: ["+pat+"], rules: ["+qSel+"]}"))
 		}
 	}
-	return ignore, ignoreOnly, extraExclude, false, facts, nil
+	for _, qSel := range sortedKeys(byRulePaths) {
+		paths := slices.Clone(byRulePaths[qSel])
+		slices.Sort(paths)
+		ignore = append(ignore, config.IgnoreEntry{
+			Paths: paths,
+			Rules: []string{qSel},
+		})
+	}
+	return ignore, extraExclude, false, facts, nil
 }
 
 // resolveRules populates `Lint` and `Breaking` on every declared module's `config.Manifest` in `l`,
@@ -582,7 +578,7 @@ func resolveRules(src *Source, l *Layout) ([]Fact, error) {
 			if tErr != nil {
 				return nil, tErr
 			}
-			ignore, ignoreOnly, extraExclude, disabled, igFacts, iErr := translateIgnoresForModule(g, d)
+			ignore, extraExclude, disabled, igFacts, iErr := translateIgnoresForModule(g, d)
 			if iErr != nil {
 				return nil, iErr
 			}
@@ -621,7 +617,14 @@ func resolveRules(src *Source, l *Layout) ([]Fact, error) {
 				exclude = nil
 			}
 
-			needsRuleset := len(enable) > 0 || len(exclude) > 0 || len(params) > 0 || len(ignoreOnly) > 0
+			hasRuleScopedIgnore := false
+			for _, ig := range ignore {
+				if len(ig.Rules) > 0 {
+					hasRuleScopedIgnore = true
+					break
+				}
+			}
+			needsRuleset := len(enable) > 0 || len(exclude) > 0 || len(params) > 0 || hasRuleScopedIgnore
 			var rulesets []config.RulesetImport
 			if needsRuleset && l.RulesetVersion != "" {
 				rulesets = slices.Clone(rsImport)
@@ -631,7 +634,17 @@ func resolveRules(src *Source, l *Layout) ([]Fact, error) {
 				enable = []string{}
 				exclude = nil
 				params = nil
-				ignoreOnly = nil
+				kept := ignore[:0]
+				for _, ig := range ignore {
+					if len(ig.Rules) == 0 {
+						kept = append(kept, ig)
+					}
+				}
+				if len(kept) == 0 {
+					ignore = nil
+				} else {
+					ignore = kept
+				}
 			}
 
 			if kind == check.KindLint {
@@ -642,18 +655,16 @@ func resolveRules(src *Source, l *Layout) ([]Fact, error) {
 					Exclude:                exclude,
 					Params:                 params,
 					Ignore:                 ignore,
-					IgnoreOnly:             ignoreOnly,
 					DisallowCommentIgnores: disallowComments,
 				}
 			} else {
 				manifest.Breaking = &config.BreakingConfig{
-					Rulesets:   rulesets,
-					Enable:     enable,
-					HasEnable:  true,
-					Exclude:    exclude,
-					Params:     params,
-					Ignore:     ignore,
-					IgnoreOnly: ignoreOnly,
+					Rulesets:  rulesets,
+					Enable:    enable,
+					HasEnable: true,
+					Exclude:   exclude,
+					Params:    params,
+					Ignore:    ignore,
 				}
 			}
 		}

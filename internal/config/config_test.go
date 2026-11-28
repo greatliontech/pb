@@ -388,6 +388,8 @@ func TestManifestSchemaAndTrustKeyValidation(t *testing.T) {
 		{"SSH key in trust.plugins", "module: github.com/acme/a\ntrust:\n  plugins:\n    - prefix: ghcr.io/acme/\n      keys:\n        - " + config.Spell(sshLine) + "\n"},
 		{"fingerprint instead of key material", "module: github.com/acme/a\ntrust:\n  modules:\n    - prefix: github.com/acme/\n      keys:\n        - SHA256:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU\n"},
 		{"plugin require-provenance without identity or keys", "module: github.com/acme/a\ntrust:\n  plugins:\n    - prefix: ghcr.io/acme/\n      posture: require-provenance\n"},
+		{"removed lint.ignore_only key", "module: github.com/acme/a\nlint:\n  ignore_only:\n    buf:ENUM_PASCAL_CASE:\n      - acme/v1/**\n"},
+		{"removed breaking.ignore_only key", "module: github.com/acme/a\nbreaking:\n  ignore_only:\n    buf:FIELD_NO_DELETE:\n      - acme/v1/**\n"},
 		{"unknown top-level key", "module: github.com/acme/a\nbogus: 1\n"},
 	}
 	for _, tc := range invalidCases {

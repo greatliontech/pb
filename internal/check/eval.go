@@ -27,7 +27,6 @@ type SourceLookup func(importPath string) ([]byte, error)
 // SuppressionConfig configures path-based and inline-comment diagnostic suppressions (`REQ-rule-suppressions`).
 type SuppressionConfig struct {
 	Ignore                 []config.IgnoreEntry
-	IgnoreOnly             map[string][]string
 	DisallowCommentIgnores bool
 }
 
@@ -39,8 +38,7 @@ type compiledIgnoreRule struct {
 }
 
 type compiledSuppressor struct {
-	entries    []compiledIgnoreRule
-	ignoreOnly map[string]compiledIgnoreRule // qualID -> path matchers
+	entries []compiledIgnoreRule
 }
 
 func compileSuppressor(
@@ -49,10 +47,8 @@ func compileSuppressor(
 	enabled []*ResolvedRule,
 	cfg SuppressionConfig,
 ) (*compiledSuppressor, error) {
-	cs := &compiledSuppressor{
-		ignoreOnly: make(map[string]compiledIgnoreRule),
-	}
-	if len(cfg.Ignore) == 0 && len(cfg.IgnoreOnly) == 0 {
+	cs := &compiledSuppressor{}
+	if len(cfg.Ignore) == 0 {
 		return cs, nil
 	}
 
@@ -169,24 +165,6 @@ func compileSuppressor(
 		cs.entries = append(cs.entries, cir)
 	}
 
-	for _, sel := range sortedMapKeys(cfg.IgnoreOnly) {
-		where := fmt.Sprintf("%s.ignore_only[%s]", kind, sel)
-		ids, err := resolveQualIDs(sel, where)
-		if err != nil {
-			return nil, err
-		}
-		ms, pfxs, err := compilePatterns(cfg.IgnoreOnly[sel], where)
-		if err != nil {
-			return nil, err
-		}
-		for _, qid := range ids {
-			prev := cs.ignoreOnly[qid]
-			prev.matchers = append(prev.matchers, ms...)
-			prev.prefixes = append(prev.prefixes, pfxs...)
-			cs.ignoreOnly[qid] = prev
-		}
-	}
-
 	return cs, nil
 }
 
@@ -244,9 +222,6 @@ func (cs *compiledSuppressor) suppressed(qualID, importPath string) bool {
 		if (e.allRules || e.qualIDs[qualID]) && matchesPath(e) {
 			return true
 		}
-	}
-	if ioRule, ok := cs.ignoreOnly[qualID]; ok && matchesPath(ioRule) {
-		return true
 	}
 	return false
 }
@@ -315,7 +290,7 @@ func (ps *parsedProtoSource) resolvePos(zeroLine, tabCol int) (line1 int, col1 i
 	return zeroLine + 1, codePoints + 1, i, true
 }
 
-// suppressActivation evaluates configuration `ignore` / `ignore_only` suppressions against `act`.
+// suppressActivation evaluates configuration `ignore` suppressions against `act`.
 // For multi-file `TargetPackage` activations (`len(act.Paths) > 1`), the package finding is suppressed
 // iff every file in `act.Paths` is suppressed; otherwise the first unsuppressed file path is returned.
 func suppressActivation(cs *compiledSuppressor, qualID string, act EntityActivation) (effectivePath string, suppressed bool) {

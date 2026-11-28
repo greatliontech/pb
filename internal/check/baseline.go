@@ -2143,7 +2143,6 @@ func runLintPass(ctx context.Context, world *schema.World, opts LintOptions) (*R
 
 		rep, evalErr := EvaluateLint(env, pop.CheckedPaths, pop.SrcLookup, rulesets, selected, SuppressionConfig{
 			Ignore:                 lintCfg.Ignore,
-			IgnoreOnly:             lintCfg.IgnoreOnly,
 			DisallowCommentIgnores: lintCfg.DisallowCommentIgnores,
 		})
 		if evalErr != nil {
@@ -2353,8 +2352,7 @@ func runBreakingUnit(
 	}
 
 	return EvaluateBreaking(env, oldPop.CheckedPaths, newPop.CheckedPaths, newPop.SrcLookup, oldPop.SrcLookup, rulesets, selected, SuppressionConfig{
-		Ignore:     brkCfg.Ignore,
-		IgnoreOnly: brkCfg.IgnoreOnly,
+		Ignore: brkCfg.Ignore,
 	})
 }
 

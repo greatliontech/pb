@@ -412,7 +412,7 @@ func lspCmd(env *cliEnv) *cobra.Command {
 			return nil
 		},
 	}
-	cmd.Flags().StringArrayVarP(&includeDirs, "proto_path", "I", nil, "manifest-free include root directory (repeatable)")
+	cmd.Flags().StringArrayVarP(&includeDirs, "include", "I", nil, "manifest-free include root directory (repeatable)")
 	cmd.Flags().StringVar(&configPath, "config", "", "explicit pb.yaml configuration file path")
 	return cmd
 }

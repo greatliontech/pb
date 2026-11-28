@@ -371,7 +371,6 @@ func completeManifestYAML(raw []byte, offset int, linePrefix string) []protocol.
 			{"severity", "Per-rule or per-tag severity overrides (`error` | `warning`)"},
 			{"params", "Typed parameter overrides for rules"},
 			{"ignore", "Path/rule suppression entries"},
-			{"ignore_only", "Rule-keyed path suppression globs"},
 			{"disallow_comment_ignores", "Reject inline `// pb:ignore` comments when `true`"},
 			{"inputs", "Explicit checked input population (`module`, `path`, `descriptor_set`)"},
 		})
@@ -384,7 +383,6 @@ func completeManifestYAML(raw []byte, offset int, linePrefix string) []protocol.
 			{"severity", "Per-rule or per-tag severity overrides (`error` | `warning`)"},
 			{"params", "Typed parameter overrides for rules"},
 			{"ignore", "Path/rule suppression entries"},
-			{"ignore_only", "Rule-keyed path suppression globs"},
 			{"inputs", "Explicit checked input population"},
 		})
 	case "generate":

@@ -27,11 +27,11 @@ type jsonFinding struct {
 	Base      bool   `json:"base,omitempty"`
 }
 
-func emitCheckReport(rep *check.Report, errFormat string, stdout, stderr io.Writer) error {
+func emitCheckReport(rep *check.Report, outFormat string, stdout, stderr io.Writer) error {
 	if rep == nil {
 		return nil
 	}
-	switch errFormat {
+	switch outFormat {
 	case "", "text":
 		for _, f := range rep.Findings {
 			_, _ = fmt.Fprintln(stderr, f.String())
@@ -52,7 +52,7 @@ func emitCheckReport(rep *check.Report, errFormat string, stdout, stderr io.Writ
 			})
 		}
 	default:
-		return fmt.Errorf("invalid --error-format %q (expected text or json)", errFormat)
+		return fmt.Errorf("invalid --format %q (expected text or json)", outFormat)
 	}
 	if check.Failing(rep.Findings) {
 		return errSilentExit
@@ -62,15 +62,15 @@ func emitCheckReport(rep *check.Report, errFormat string, stdout, stderr io.Writ
 
 func lintCmd(env *cliEnv) *cobra.Command {
 	var fix, locked bool
-	var errFormat, configPath string
+	var outFormat, configPath string
 	var includeDirs []string
 
 	cmd := &cobra.Command{
 		Use:   "lint [targets...]",
 		Short: "Run parameterized CEL lint rules over .proto schemas",
 		RunE: func(c *cobra.Command, args []string) error {
-			if errFormat != "" && errFormat != "text" && errFormat != "json" {
-				return fmt.Errorf("invalid --error-format %q (expected text or json)", errFormat)
+			if outFormat != "" && outFormat != "text" && outFormat != "json" {
+				return fmt.Errorf("invalid --format %q (expected text or json)", outFormat)
 			}
 			mc, err := env.loadMachineContext()
 			if err != nil {
@@ -107,19 +107,19 @@ func lintCmd(env *cliEnv) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			return emitCheckReport(rep, errFormat, c.OutOrStdout(), c.ErrOrStderr())
+			return emitCheckReport(rep, outFormat, c.OutOrStdout(), c.ErrOrStderr())
 		},
 	}
 	cmd.Flags().BoolVar(&fix, "fix", false, "apply deterministic rule quick-fixes atomically in place")
-	cmd.Flags().StringVar(&errFormat, "error-format", "text", "diagnostic output format: text | json")
-	cmd.Flags().StringArrayVarP(&includeDirs, "proto_path", "I", nil, "manifest-free include root directory (repeatable)")
+	cmd.Flags().StringVar(&outFormat, "format", "text", "diagnostic output format: text | json")
+	cmd.Flags().StringArrayVarP(&includeDirs, "include", "I", nil, "manifest-free include root directory (repeatable)")
 	cmd.Flags().StringVar(&configPath, "config", "", "explicit pb.yaml configuration file")
 	cmd.Flags().BoolVar(&locked, "locked", false, "fail if pb.lock is missing or out of date")
 	return cmd
 }
 
 func breakingCmd(env *cliEnv) *cobra.Command {
-	var against, errFormat, configPath string
+	var against, outFormat, configPath string
 	var includeDirs []string
 	var locked bool
 
@@ -127,8 +127,8 @@ func breakingCmd(env *cliEnv) *cobra.Command {
 		Use:   "breaking [targets...]",
 		Short: "Detect breaking Protobuf schema changes against a baseline",
 		RunE: func(c *cobra.Command, args []string) error {
-			if errFormat != "" && errFormat != "text" && errFormat != "json" {
-				return fmt.Errorf("invalid --error-format %q (expected text or json)", errFormat)
+			if outFormat != "" && outFormat != "text" && outFormat != "json" {
+				return fmt.Errorf("invalid --format %q (expected text or json)", outFormat)
 			}
 			mc, err := env.loadMachineContext()
 			if err != nil {
@@ -166,19 +166,19 @@ func breakingCmd(env *cliEnv) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			return emitCheckReport(rep, errFormat, c.OutOrStdout(), c.ErrOrStderr())
+			return emitCheckReport(rep, outFormat, c.OutOrStdout(), c.ErrOrStderr())
 		},
 	}
 	cmd.Flags().StringVar(&against, "against", "", "baseline reference (git rev, dir, .binpb, <repo>.git#<ref>, or pinned)")
-	cmd.Flags().StringVar(&errFormat, "error-format", "text", "diagnostic output format: text | json")
-	cmd.Flags().StringArrayVarP(&includeDirs, "proto_path", "I", nil, "manifest-free include root directory (repeatable)")
+	cmd.Flags().StringVar(&outFormat, "format", "text", "diagnostic output format: text | json")
+	cmd.Flags().StringArrayVarP(&includeDirs, "include", "I", nil, "manifest-free include root directory (repeatable)")
 	cmd.Flags().StringVar(&configPath, "config", "", "explicit pb.yaml configuration file")
 	cmd.Flags().BoolVar(&locked, "locked", false, "fail if pb.lock is missing or out of date")
 	return cmd
 }
 
 func checkCmd(env *cliEnv) *cobra.Command {
-	var against, errFormat, configPath string
+	var against, outFormat, configPath string
 	var includeDirs []string
 	var locked bool
 
@@ -186,8 +186,8 @@ func checkCmd(env *cliEnv) *cobra.Command {
 		Use:   "check [targets...]",
 		Short: "Run lint rules and (when --against or breaking.against is set) breaking-change checks",
 		RunE: func(c *cobra.Command, args []string) error {
-			if errFormat != "" && errFormat != "text" && errFormat != "json" {
-				return fmt.Errorf("invalid --error-format %q (expected text or json)", errFormat)
+			if outFormat != "" && outFormat != "text" && outFormat != "json" {
+				return fmt.Errorf("invalid --format %q (expected text or json)", outFormat)
 			}
 			mc, err := env.loadMachineContext()
 			if err != nil {
@@ -225,12 +225,12 @@ func checkCmd(env *cliEnv) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			return emitCheckReport(rep, errFormat, c.OutOrStdout(), c.ErrOrStderr())
+			return emitCheckReport(rep, outFormat, c.OutOrStdout(), c.ErrOrStderr())
 		},
 	}
 	cmd.Flags().StringVar(&against, "against", "", "baseline reference for breaking checks")
-	cmd.Flags().StringVar(&errFormat, "error-format", "text", "diagnostic output format: text | json")
-	cmd.Flags().StringArrayVarP(&includeDirs, "proto_path", "I", nil, "manifest-free include root directory (repeatable)")
+	cmd.Flags().StringVar(&outFormat, "format", "text", "diagnostic output format: text | json")
+	cmd.Flags().StringArrayVarP(&includeDirs, "include", "I", nil, "manifest-free include root directory (repeatable)")
 	cmd.Flags().StringVar(&configPath, "config", "", "explicit pb.yaml configuration file")
 	cmd.Flags().BoolVar(&locked, "locked", false, "fail if pb.lock is missing or out of date")
 	return cmd
@@ -278,7 +278,7 @@ func testCmd(env *cliEnv) *cobra.Command {
 		},
 	}
 	cmd.Flags().StringArrayVar(&ruleIDs, "rule", nil, "filter execution to specific rule ID (repeatable)")
-	cmd.Flags().StringArrayVarP(&includeDirs, "proto_path", "I", nil, "manifest-free include root directory (repeatable)")
+	cmd.Flags().StringArrayVarP(&includeDirs, "include", "I", nil, "manifest-free include root directory (repeatable)")
 	cmd.Flags().StringVar(&configPath, "config", "", "explicit pb.yaml configuration file")
 	cmd.Flags().BoolVar(&locked, "locked", false, "fail if pb.lock is missing or out of date")
 	return cmd
@@ -356,7 +356,7 @@ func generateCmd(env *cliEnv) *cobra.Command {
 	cmd.Flags().StringArrayVar(&overrides, "plugin-override", nil, "<ref>=<executable-or-oci-layout> development override (repeatable)")
 	cmd.Flags().StringVar(&runnerFlag, "runner", "", "execution runner: auto | native | docker | podman")
 	cmd.Flags().StringVar(&pullFlag, "plugin-pull", "", "OCI plugin pull policy: if-not-present | always | never")
-	cmd.Flags().StringArrayVarP(&includeDirs, "proto_path", "I", nil, "manifest-free include root directory (repeatable)")
+	cmd.Flags().StringArrayVarP(&includeDirs, "include", "I", nil, "manifest-free include root directory (repeatable)")
 	cmd.Flags().StringVar(&configPath, "config", "", "explicit pb.yaml configuration file")
 	cmd.Flags().BoolVar(&locked, "locked", false, "fail if pb.lock is missing or out of date")
 	return cmd
