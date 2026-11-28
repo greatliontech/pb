@@ -664,6 +664,32 @@ cases:
 		t.Fatalf("expected removed --proto_path flag to be rejected, got %+v", oldProtoPath)
 	}
 
+	// Verify `pb build` strips RETENTION_SOURCE options by default while `pb build --retain-options` preserves them!
+	retDir := filepath.Join(baseTmp, "ret_build")
+	if err := os.MkdirAll(retDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(retDir, "ret.proto"), []byte(`syntax = "proto2";
+package ret.v1;
+import "google/protobuf/descriptor.proto";
+extend google.protobuf.MessageOptions {
+  optional string src_only = 50088 [retention = RETENTION_SOURCE];
+}
+message RetMsg {
+  option (ret.v1.src_only) = "cli_retain_marker";
+}
+`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	bldStripped := execCLI(t, retDir, baseEnv, "", nil, nil, "build", "--include", retDir)
+	if bldStripped.code != 0 || strings.Contains(bldStripped.stdout, "cli_retain_marker") {
+		t.Fatalf("pb build without --retain-options leaked RETENTION_SOURCE marker: code=%d", bldStripped.code)
+	}
+	bldRetained := execCLI(t, retDir, baseEnv, "", nil, nil, "build", "--include", retDir, "--retain-options")
+	if bldRetained.code != 0 || !strings.Contains(bldRetained.stdout, "cli_retain_marker") {
+		t.Fatalf("pb build --retain-options missed RETENTION_SOURCE marker: code=%d err=%q", bldRetained.code, bldRetained.stderr)
+	}
+
 	// `pb test --config <cfgFile>` in manifest-free mode!
 	mfTest := execCLI(t, mfDir, baseEnv, "", nil, nil,
 		"test", "--include", mfDir, "--config", cfgFile)

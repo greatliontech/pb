@@ -14,9 +14,10 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/bufbuild/protocompile/ast"
-	"github.com/bufbuild/protocompile/parser"
-	"github.com/bufbuild/protocompile/reporter"
+	"github.com/greatliontech/protoc-go/compile"
+	"github.com/greatliontech/protoc-go/diag"
+	"github.com/greatliontech/protoc-go/span"
+	"github.com/greatliontech/protoc-go/syntax"
 	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/encoding/prototext"
 	"google.golang.org/protobuf/encoding/protowire"
@@ -24,7 +25,6 @@ import (
 	"google.golang.org/protobuf/reflect/protoreflect"
 	"google.golang.org/protobuf/reflect/protoregistry"
 	"google.golang.org/protobuf/types/descriptorpb"
-	"google.golang.org/protobuf/types/dynamicpb"
 
 	"github.com/greatliontech/pb/internal/config"
 	"github.com/greatliontech/pb/internal/mod"
@@ -96,6 +96,7 @@ type BuildOptions struct {
 	Stdout            io.Writer // required when Output == "-"
 	ExcludeImports    bool
 	ExcludeSourceInfo bool
+	RetainOptions     bool
 }
 
 // Build compiles the target closure and writes a deterministic `google.protobuf.FileDescriptorSet`
@@ -146,6 +147,7 @@ func Build(ctx context.Context, opts BuildOptions) (*descriptorpb.FileDescriptor
 	fds := res.DescriptorSet(DescriptorSetOptions{
 		ExcludeImports:    opts.ExcludeImports,
 		ExcludeSourceInfo: opts.ExcludeSourceInfo,
+		RetainOptions:     opts.RetainOptions,
 	})
 	raw, err := proto.MarshalOptions{Deterministic: true}.Marshal(fds)
 	if err != nil {
@@ -617,7 +619,7 @@ func Convert(ctx context.Context, opts ConvertOptions) error {
 		return fmt.Errorf("%w: convert to stdout requires a non-nil Stdout writer", ErrOutputTarget)
 	}
 
-	var isolatedTypes *dynamicpb.Types
+	var isolatedTypes TypeResolver
 	if opts.DescriptorSet != "" {
 		if len(opts.Targets) > 0 || len(opts.World.IncludeDirs) > 0 {
 			return errors.New("convert: --descriptor-set cannot be combined with -I or .proto target arguments")
@@ -682,7 +684,7 @@ func Convert(ctx context.Context, opts ConvertOptions) error {
 		}
 	}
 
-	msg := dynamicpb.NewMessage(mt.Descriptor())
+	msg := mt.New().Interface()
 	switch fromEnc {
 	case EncodingBin:
 		if err := (proto.UnmarshalOptions{
@@ -853,7 +855,8 @@ func compileConvertClosure(ctx context.Context, w *World, targets []string, fqn 
 }
 
 func closureParseClean(w *World, entry string, providers map[string]int) bool {
-	return w.checkReachableClosureImports(context.Background(), []string{entry}, providers) == nil
+	_, err := w.checkReachableClosureImports(context.Background(), []string{entry}, providers)
+	return err == nil
 }
 
 func fileDeclaresMessage(filename string, raw []byte, fqn string) (bool, error) {
@@ -862,27 +865,20 @@ func fileDeclaresMessage(filename string, raw []byte, fqn string) (bool, error) 
 }
 
 func inspectProtoForConvert(filename string, raw []byte, wantFQN string) (declaresTarget bool, hasMsgOrExtend bool, err error) {
-	var errs []error
-	handler := reporter.NewHandler(reporter.NewReporter(
-		func(e reporter.ErrorWithPos) error { errs = append(errs, e); return nil },
-		func(reporter.ErrorWithPos) {},
-	))
-	f, pErr := parser.Parse(filename, bytes.NewReader(raw), handler)
-	if pErr != nil || len(errs) > 0 {
-		if len(errs) > 0 {
-			pErr = errors.Join(errs...)
-		}
-		return false, false, pErr
-	}
-
-	var pkg string
-	for _, d := range f.Decls {
-		if pn, ok := d.(*ast.PackageNode); ok && pn.Name != nil {
-			pkg = string(pn.Name.AsIdentifier())
-			break
+	tree := syntax.Parse(raw, syntax.Options{File: filename})
+	var errMsgs []string
+	li := tree.LineIndex()
+	for _, d := range tree.Diagnostics() {
+		if d.Severity == diag.SeverityError && !syntax.IsAggregateCode(d.Code) {
+			pos, _ := li.OffsetToPos(d.Span.Start)
+			errMsgs = append(errMsgs, fmt.Sprintf("%s: %s", span.FormatLocation(filename, pos), d.Message))
 		}
 	}
+	if len(errMsgs) > 0 {
+		return false, false, errors.New(strings.Join(errMsgs, "; "))
+	}
 
+	summary := compile.ExtractSummary(tree)
 	joinName := func(prefix, name string) string {
 		if prefix == "" {
 			return name
@@ -890,47 +886,29 @@ func inspectProtoForConvert(filename string, raw []byte, wantFQN string) (declar
 		return prefix + "." + name
 	}
 
-	var walkMsg func(prefix string, decls []ast.MessageElement)
-	walkMsg = func(prefix string, decls []ast.MessageElement) {
-		for _, d := range decls {
-			switch n := d.(type) {
-			case *ast.MessageNode:
-				hasMsgOrExtend = true
-				full := joinName(prefix, n.Name.Val)
-				if full == wantFQN {
-					declaresTarget = true
-				}
-				walkMsg(full, n.Decls)
-			case *ast.GroupNode:
-				hasMsgOrExtend = true
-				full := joinName(prefix, n.Name.Val)
-				if full == wantFQN {
-					declaresTarget = true
-				}
-				walkMsg(full, n.Decls)
-			case *ast.ExtendNode:
-				hasMsgOrExtend = true
-			}
-		}
+	if len(summary.Extensions) > 0 {
+		hasMsgOrExtend = true
 	}
 
-	for _, d := range f.Decls {
-		switch n := d.(type) {
-		case *ast.MessageNode:
+	var walkMsgs func(prefix string, msgs []compile.MessageStub)
+	walkMsgs = func(prefix string, msgs []compile.MessageStub) {
+		for _, m := range msgs {
 			hasMsgOrExtend = true
-			full := joinName(pkg, n.Name.Val)
+			full := joinName(prefix, m.Name)
 			if full == wantFQN {
 				declaresTarget = true
 			}
-			walkMsg(full, n.Decls)
-		case *ast.ExtendNode:
-			hasMsgOrExtend = true
+			if len(m.NestedExtends) > 0 {
+				hasMsgOrExtend = true
+			}
+			walkMsgs(full, m.NestedMessages)
 		}
 	}
+	walkMsgs(summary.Package, summary.Messages)
 	return declaresTarget, hasMsgOrExtend, nil
 }
 
-func inspectAndNormalizeUnknownFields(m protoreflect.Message, resolver *dynamicpb.Types, allowUnknown bool) error {
+func inspectAndNormalizeUnknownFields(m protoreflect.Message, resolver TypeResolver, allowUnknown bool) error {
 	if rawUnknown := m.GetUnknown(); len(rawUnknown) > 0 {
 		if !allowUnknown {
 			num, _, _ := protowire.ConsumeTag(rawUnknown)
@@ -954,7 +932,7 @@ func inspectAndNormalizeUnknownFields(m protoreflect.Message, resolver *dynamicp
 					}
 					return nil
 				}
-				em := dynamicpb.NewMessage(emt.Descriptor())
+				em := emt.New().Interface()
 				if err := (proto.UnmarshalOptions{
 					AllowPartial:   true,
 					DiscardUnknown: false,
@@ -1014,7 +992,7 @@ func inspectAndNormalizeUnknownFields(m protoreflect.Message, resolver *dynamicp
 	return walkErr
 }
 
-func encodeCanonicalPayload(msg proto.Message, to PayloadEncoding, resolver *dynamicpb.Types) ([]byte, error) {
+func encodeCanonicalPayload(msg proto.Message, to PayloadEncoding, resolver TypeResolver) ([]byte, error) {
 	switch to {
 	case EncodingBin:
 		return proto.MarshalOptions{Deterministic: true}.Marshal(msg)

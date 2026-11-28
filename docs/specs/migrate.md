@@ -27,15 +27,13 @@
 | `buf.build/opencensus/opencensus` | `github.com/census-instrumentation/opencensus-proto/src` | |
 | `buf.build/opentelemetry/opentelemetry` | `github.com/open-telemetry/opentelemetry-proto` | |
 | `buf.build/prometheus/client-model` | `github.com/prometheus/client_model` | |
+| `buf.build/protocolbuffers/csharpfeatures` | none: the toolchain's well-known imports | |
+| `buf.build/protocolbuffers/gofeatures` | none: the toolchain's well-known imports | |
 | `buf.build/protocolbuffers/wellknowntypes` | none: the toolchain's well-known imports | |
 
 ## Imports
 
-**REQ-mig-imports** (behavior): Owned `.proto` imports that Buf satisfied implicitly (cross-workspace sibling imports or Buf-bundled non-WKT files) MUST be added to the importing module's `deps` using the bundled imports table below:
-
-| import | module path |
-|---|---|
-| `google/protobuf/go_features.proto` | `github.com/protocolbuffers/protobuf-go/src` |
+**REQ-mig-imports** (behavior): Owned `.proto` imports (including `Edition 2024+` `import option`) that Buf satisfied implicitly across workspace sibling modules MUST be added to the importing module's `deps`, reporting multiply-provided sibling imports as unmapped facts.
 
 ## Generation
 

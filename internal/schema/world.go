@@ -52,7 +52,7 @@ type ModuleSource struct {
 	Root          string // "." or clean relative subdirectory
 	Synthesized   bool
 	Manifest      *config.Manifest
-	ProtoFiles    map[string][]byte // <Root>-relative '/' import path -> source bytes (never contains 14 WKTs)
+	ProtoFiles    map[string][]byte // <Root>-relative '/' import path -> source bytes (never contains 20 WKTs)
 	ProtoHostPath map[string]string // <Root>-relative '/' import path -> host/cache file path
 	RuleFiles     map[string][]byte // <Root>-relative '/' path -> *.rules.yaml bytes
 	RuleHostPath  map[string]string

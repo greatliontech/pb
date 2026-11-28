@@ -1,7 +1,6 @@
 package migrate
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -13,9 +12,9 @@ import (
 	"sort"
 	"strings"
 
-	protoast "github.com/bufbuild/protocompile/ast"
-	protoparser "github.com/bufbuild/protocompile/parser"
-	protoreporter "github.com/bufbuild/protocompile/reporter"
+	"github.com/greatliontech/protoc-go/diag"
+	"github.com/greatliontech/protoc-go/span"
+	"github.com/greatliontech/protoc-go/syntax"
 
 	"github.com/greatliontech/pb/internal/config"
 	"github.com/greatliontech/pb/internal/fetch"
@@ -23,8 +22,12 @@ import (
 	"github.com/greatliontech/pb/internal/schema"
 )
 
-// WellKnownTypes is Buf's BSR module for embedded well-known types (`REQ-mig-deps`).
-const WellKnownTypes = "buf.build/protocolbuffers/wellknowntypes"
+// Embedded toolchain BSR module names (`REQ-mig-deps`).
+const (
+	WellKnownTypes = "buf.build/protocolbuffers/wellknowntypes"
+	GoFeatures     = "buf.build/protocolbuffers/gofeatures"
+	CSharpFeatures = "buf.build/protocolbuffers/csharpfeatures"
+)
 
 // DepEntry describes one BSR-to-Git entry in `Dependencies` (`REQ-mig-deps`).
 type DepEntry struct {
@@ -33,7 +36,7 @@ type DepEntry struct {
 }
 
 // Dependencies maps known BSR module names to their Git origin module paths and
-// transitive synthesized-module BSR dependencies (`REQ-mig-deps`, verified by `TestDependencyTableMatchesSpec`).
+// transitive synthesized-module BSR dependencies (`REQ-mig-deps`, verified by `TestSpecTablesAndRulesetCorpusSync`).
 var Dependencies = map[string]DepEntry{
 	"buf.build/bufbuild/protovalidate":         {Path: "github.com/bufbuild/protovalidate/proto/protovalidate"},
 	"buf.build/cncf/xds":                       {Path: "github.com/cncf/xds", Deps: []string{"buf.build/envoyproxy/protoc-gen-validate", "buf.build/google/cel-spec", "buf.build/googleapis/googleapis"}},
@@ -46,13 +49,14 @@ var Dependencies = map[string]DepEntry{
 	"buf.build/opencensus/opencensus":          {Path: "github.com/census-instrumentation/opencensus-proto/src"},
 	"buf.build/opentelemetry/opentelemetry":    {Path: "github.com/open-telemetry/opentelemetry-proto"},
 	"buf.build/prometheus/client-model":        {Path: "github.com/prometheus/client_model"},
+	CSharpFeatures:                             {},
+	GoFeatures:                                 {},
 	WellKnownTypes:                             {},
 }
 
-// BundledImports maps Buf-bundled non-WKT `.proto` imports to their canonical Git origin modules
-// (`REQ-mig-imports`, verified by `TestBundledImportsMatchSpec`).
-var BundledImports = map[string]string{
-	"google/protobuf/go_features.proto": "github.com/protocolbuffers/protobuf-go/src",
+func isEmbeddedToolchainBSR(bsrName string) bool {
+	te, ok := Dependencies[bsrName]
+	return ok && te.Path == ""
 }
 
 // DepOverride represents a `--dep <bsr>=<path>[@<version>]` override (`REQ-mig-invocation`, `REQ-mig-deps`).
@@ -170,9 +174,6 @@ func unusedReplacements[V any](flag string, repl map[string]V, declared map[stri
 
 func pathKeyedModules(l *Layout) map[string]bool {
 	keys := make(map[string]bool)
-	for _, p := range BundledImports {
-		keys[p] = true
-	}
 	for _, m := range l.Modules {
 		if m.Module != "" {
 			keys[m.Module] = true
@@ -274,8 +275,8 @@ func resolveDeps(ctx context.Context, d Discovery, src *Source, lock *BufLock, g
 				continue
 			}
 			bsrName, _ := bsrSplit(in.Value)
-			if bsrName == WellKnownTypes || l.Names[bsrName] != "" || globalSeen[bsrName] {
-				if bsrName != WellKnownTypes {
+			if isEmbeddedToolchainBSR(bsrName) || l.Names[bsrName] != "" || globalSeen[bsrName] {
+				if !isEmbeddedToolchainBSR(bsrName) {
 					globalSeen[bsrName] = true
 				}
 				continue
@@ -580,35 +581,28 @@ func collectModuleProtoFiles(rootDir, cfgDir string, decl declaredModule) ([]own
 	return protos, nil
 }
 
-// parseProtoImports parses a `.proto` file AST using `protocompile/parser` and extracts all `import` paths.
+// parseProtoImports parses a `.proto` file CST using `protoc-go/syntax` and extracts all `import`
+// (and `Edition 2024+` `import option`) paths.
 func parseProtoImports(filename string, raw []byte) ([]string, error) {
-	var firstErr error
-	handler := protoreporter.NewHandler(protoreporter.NewReporter(func(err protoreporter.ErrorWithPos) error {
-		if firstErr == nil {
-			firstErr = err
+	tree := syntax.Parse(raw, syntax.Options{File: filename})
+	li := tree.LineIndex()
+	for _, d := range tree.Diagnostics() {
+		if d.Severity == diag.SeverityError && !syntax.IsAggregateCode(d.Code) {
+			pos, _ := li.OffsetToPos(d.Span.Start)
+			return nil, fmt.Errorf("%s: %s", span.FormatLocation(filename, pos), d.Message)
 		}
-		return err
-	}, nil))
-	fileNode, err := protoparser.Parse(filename, bytes.NewReader(raw), handler)
-	if err != nil {
-		if firstErr != nil {
-			return nil, firstErr
-		}
-		return nil, err
 	}
 	var imports []string
-	for _, decl := range fileNode.Decls {
-		imp, ok := decl.(*protoast.ImportNode)
-		if !ok || imp.Name == nil {
-			continue
+	for impDecl := range tree.View().Imports() {
+		if impPath, ok := impDecl.UnquotedPath(); ok {
+			imports = append(imports, impPath)
 		}
-		imports = append(imports, imp.Name.AsString())
 	}
 	return imports, nil
 }
 
-// resolveImplicitImports scans owned `.proto` files and adds cross-workspace sibling modules and
-// Buf-bundled non-WKT imports (`BundledImports`) to the importing module's `deps` (`REQ-mig-imports`).
+// resolveImplicitImports scans owned `.proto` files and adds cross-workspace sibling modules
+// to the importing module's `deps` (`REQ-mig-imports`).
 func resolveImplicitImports(ctx context.Context, rootDir, cfgDir string, src *Source, d Discovery, repl Replacements, l *Layout) ([]Fact, error) {
 	decls, err := src.declarations()
 	if err != nil {
@@ -675,25 +669,21 @@ func resolveImplicitImports(ctx context.Context, rootDir, cfgDir string, src *So
 				}
 				provider, why := "", ""
 				key := pf.rootRel + " import " + imp
-				if bp, ok := BundledImports[imp]; ok {
-					provider, why = bp, "Buf-bundled non-WKT import"
-				} else {
-					var providers []string
-					for _, other := range decls {
-						if other.dir != decl.dir && providesByDir[other.dir][imp] {
-							providers = append(providers, l.manifestFor(src.Rooted(other.dir)).Module)
-						}
+				var providers []string
+				for _, other := range decls {
+					if other.dir != decl.dir && providesByDir[other.dir][imp] {
+						providers = append(providers, l.manifestFor(src.Rooted(other.dir)).Module)
 					}
-					if len(providers) > 1 {
-						if !doneProviders["ambig:"+imp] {
-							doneProviders["ambig:"+imp] = true
-							facts = append(facts, unmapped(key, "provided by multiple workspace modules ("+strings.Join(providers, ", ")+")"))
-						}
-						continue
+				}
+				if len(providers) > 1 {
+					if !doneProviders["ambig:"+imp] {
+						doneProviders["ambig:"+imp] = true
+						facts = append(facts, unmapped(key, "provided by multiple workspace modules ("+strings.Join(providers, ", ")+")"))
 					}
-					if len(providers) == 1 {
-						provider, why = providers[0], "workspace sibling import"
-					}
+					continue
+				}
+				if len(providers) == 1 {
+					provider, why = providers[0], "workspace sibling import"
 				}
 				if provider == "" || doneProviders[provider] {
 					continue

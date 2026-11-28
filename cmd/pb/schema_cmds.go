@@ -9,7 +9,7 @@ import (
 
 func buildCmd(env *cliEnv) *cobra.Command {
 	var output string
-	var excludeImports, excludeSourceInfo, locked bool
+	var excludeImports, excludeSourceInfo, retainOptions, locked bool
 	var includeDirs []string
 	var configPath string
 
@@ -35,6 +35,7 @@ func buildCmd(env *cliEnv) *cobra.Command {
 				Stdout:            c.OutOrStdout(),
 				ExcludeImports:    excludeImports,
 				ExcludeSourceInfo: excludeSourceInfo,
+				RetainOptions:     retainOptions,
 			})
 			return err
 		},
@@ -42,6 +43,7 @@ func buildCmd(env *cliEnv) *cobra.Command {
 	cmd.Flags().StringVarP(&output, "output", "o", "-", "output FileDescriptorSet path ('-' for stdout)")
 	cmd.Flags().BoolVar(&excludeImports, "exclude-imports", false, "omit transitive import descriptors outside target entries")
 	cmd.Flags().BoolVar(&excludeSourceInfo, "exclude-source-info", false, "omit SourceCodeInfo from output descriptors")
+	cmd.Flags().BoolVar(&retainOptions, "retain-options", false, "retain RETENTION_SOURCE options in output descriptors")
 	cmd.Flags().StringArrayVarP(&includeDirs, "include", "I", nil, "manifest-free include root directory (repeatable)")
 	cmd.Flags().StringVar(&configPath, "config", "", "explicit pb.yaml configuration file for manifest-free runs")
 	cmd.Flags().BoolVar(&locked, "locked", false, "fail if pb.lock is missing or out of date")

@@ -622,7 +622,7 @@ func translateGenInputs(
 			srcKey := key + ".module " + in.Value
 			modPath, ok := l.resolveBSRModulePath(bsrName)
 			switch {
-			case bsrName == WellKnownTypes:
+			case isEmbeddedToolchainBSR(bsrName):
 				report(unmapped(srcKey, "embedded well-known types cannot be selected as a standalone module input; use include_wkt: true on the plugin"))
 			case !ok:
 				if !l.UnresolvedGenSources[srcKey] {
@@ -960,7 +960,7 @@ func translateManagedOverrides(fileName, targetPrefix string, m *BufManaged, l *
 		if p, ok := l.resolveBSRModulePath(bsrName); ok {
 			return p, true
 		}
-		if bsrName == WellKnownTypes {
+		if isEmbeddedToolchainBSR(bsrName) {
 			report(mapped(key, "nothing: embedded well-known types"))
 			return "", false
 		}
@@ -976,7 +976,7 @@ func translateManagedOverrides(fileName, targetPrefix string, m *BufManaged, l *
 		if p, ok := l.resolveBSRModulePath(bsrName); ok {
 			return p, true
 		}
-		if bsrName == WellKnownTypes || isV1PluginRef(bsrName) {
+		if isEmbeddedToolchainBSR(bsrName) || isV1PluginRef(bsrName) {
 			report(mapped(key, "nothing: module "+bsrName+" is absent from the build"))
 			return "", false
 		}

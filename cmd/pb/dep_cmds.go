@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -11,10 +10,8 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/bufbuild/protocompile/ast"
-	"github.com/bufbuild/protocompile/parser"
-	"github.com/bufbuild/protocompile/reporter"
 	"github.com/greatliontech/ocifs"
+	"github.com/greatliontech/protoc-go/syntax"
 	"github.com/spf13/cobra"
 
 	"github.com/greatliontech/pb/internal/config"
@@ -977,18 +974,11 @@ func listDirProtos(dir string) map[string]bool {
 }
 
 func extractProtoImports(name string, src []byte) []string {
-	h := reporter.NewHandler(reporter.NewReporter(
-		func(reporter.ErrorWithPos) error { return nil },
-		func(reporter.ErrorWithPos) {},
-	))
-	f, _ := parser.Parse(name, bytes.NewReader(src), h)
-	if f == nil {
-		return nil
-	}
+	tree := syntax.Parse(src, syntax.Options{File: name})
 	var out []string
-	for _, d := range f.Decls {
-		if imp, ok := d.(*ast.ImportNode); ok && imp.Name != nil {
-			out = append(out, imp.Name.AsString())
+	for impDecl := range tree.View().Imports() {
+		if impPath, ok := impDecl.UnquotedPath(); ok {
+			out = append(out, impPath)
 		}
 	}
 	return out

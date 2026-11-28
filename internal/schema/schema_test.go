@@ -619,18 +619,28 @@ message OrderBatch { repeated Order orders = 1; }
 func TestWellKnownAuthorityInvariant(t *testing.T) {
 	ctx := context.Background()
 	wktPaths := WellKnownPaths()
-	if len(wktPaths) != 14 {
-		t.Fatalf("WellKnownPaths length = %d, want 14", len(wktPaths))
+	if len(wktPaths) != 20 {
+		t.Fatalf("WellKnownPaths length = %d, want 20", len(wktPaths))
 	}
-	if IsWellKnownImport("google/protobuf/go_features.proto") {
-		t.Fatal("google/protobuf/go_features.proto must NOT be in the embedded 14-WKT set")
+	for _, mustWKT := range []string{
+		"google/protobuf/go_features.proto",
+		"google/protobuf/c_sharp_features.proto",
+		"google/protobuf/cpp_features.proto",
+		"google/protobuf/java_features.proto",
+	} {
+		if !IsWellKnownImport(mustWKT) {
+			t.Fatalf("%s must be in the embedded 20-WKT set", mustWKT)
+		}
+	}
+	if IsWellKnownImport("google/protobuf/custom_non_wkt.proto") {
+		t.Fatal("google/protobuf/custom_non_wkt.proto must NOT be in the embedded 20-WKT set")
 	}
 
 	rapid.Check(t, func(rt *rapid.T) {
 		wktPath := rapid.SampledFrom(wktPaths).Draw(rt, "wktPath")
 		shadowInRoot1 := rapid.Bool().Draw(rt, "shadowRoot1")
 		shadowInRoot2 := rapid.Bool().Draw(rt, "shadowRoot2")
-		provideGoFeatures := rapid.Bool().Draw(rt, "provideGoFeatures")
+		provideCustom := rapid.Bool().Draw(rt, "provideCustom")
 
 		root1 := filepath.Join(t.TempDir(), "r1")
 		root2 := filepath.Join(t.TempDir(), "r2")
@@ -641,46 +651,51 @@ func TestWellKnownAuthorityInvariant(t *testing.T) {
 			rt.Fatal(err)
 		}
 
-		// Attempt to shadow or corrupt `wktPath` in one or BOTH `-I` roots!
+		// Attempt to shadow or corrupt `wktPath` AND `go_features.proto` in one or BOTH `-I` roots!
 		corruptedWKT := []byte("THIS IS NOT VALID PROTOBUF {{{ SHADOW ATTEMPT")
 		if shadowInRoot1 {
-			p := filepath.Join(root1, filepath.FromSlash(wktPath))
-			if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
-				rt.Fatal(err)
-			}
-			if err := os.WriteFile(p, corruptedWKT, 0o644); err != nil {
-				rt.Fatal(err)
+			for _, sp := range []string{wktPath, "google/protobuf/go_features.proto"} {
+				p := filepath.Join(root1, filepath.FromSlash(sp))
+				if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+					rt.Fatal(err)
+				}
+				if err := os.WriteFile(p, corruptedWKT, 0o644); err != nil {
+					rt.Fatal(err)
+				}
 			}
 		}
 		if shadowInRoot2 {
-			p := filepath.Join(root2, filepath.FromSlash(wktPath))
-			if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
-				rt.Fatal(err)
-			}
-			if err := os.WriteFile(p, corruptedWKT, 0o644); err != nil {
-				rt.Fatal(err)
+			for _, sp := range []string{wktPath, "google/protobuf/go_features.proto"} {
+				p := filepath.Join(root2, filepath.FromSlash(sp))
+				if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+					rt.Fatal(err)
+				}
+				if err := os.WriteFile(p, corruptedWKT, 0o644); err != nil {
+					rt.Fatal(err)
+				}
 			}
 		}
 
-		// External language feature file `google/protobuf/go_features.proto` is NOT one of the 14 WKTs,
+		// Non-WKT file under `google/protobuf/` (`google/protobuf/custom_non_wkt.proto`) is NOT in the 20 WKTs,
 		// so it MUST resolve through explicit `-I` roots when provided and fail as unsatisfied when omitted!
-		if provideGoFeatures {
-			gp := filepath.Join(root2, "google", "protobuf", "go_features.proto")
-			if err := os.MkdirAll(filepath.Dir(gp), 0o755); err != nil {
+		if provideCustom {
+			cp := filepath.Join(root2, "google", "protobuf", "custom_non_wkt.proto")
+			if err := os.MkdirAll(filepath.Dir(cp), 0o755); err != nil {
 				rt.Fatal(err)
 			}
-			goFeatSrc := []byte(`syntax = "proto2";
-package pb;
-import "google/protobuf/descriptor.proto";
-message GoFeatures { optional bool legacy_unmarshal_json_enum = 1; }
-extend google.protobuf.FeatureSet { optional GoFeatures go = 1002; }
-`)
-			if err := os.WriteFile(gp, goFeatSrc, 0o644); err != nil {
+			customSrc := []byte("syntax = \"proto3\";\npackage acme.custom;\nmessage Extra { string v = 1; }\n")
+			if err := os.WriteFile(cp, customSrc, 0o644); err != nil {
 				rt.Fatal(err)
 			}
 		}
 
-		entrySrc := "edition = \"2023\";\npackage test.v1;\nimport \"" + wktPath + "\";\nimport \"google/protobuf/go_features.proto\";\nmessage Probe { string x = 1; }\n"
+		var importsBuf strings.Builder
+		importsBuf.WriteString("import \"" + wktPath + "\";\n")
+		if wktPath != "google/protobuf/go_features.proto" {
+			importsBuf.WriteString("import \"google/protobuf/go_features.proto\";\n")
+		}
+		importsBuf.WriteString("import \"google/protobuf/custom_non_wkt.proto\";\n")
+		entrySrc := "edition = \"2023\";\npackage test.v1;\n" + importsBuf.String() + "message Probe { string x = 1; }\n"
 		if err := os.WriteFile(filepath.Join(root1, "probe.proto"), []byte(entrySrc), 0o644); err != nil {
 			rt.Fatal(err)
 		}
@@ -693,25 +708,69 @@ extend google.protobuf.FeatureSet { optional GoFeatures go = 1002; }
 			rt.Fatalf("LoadWorld: %v", err)
 		}
 		res, err := world.Compile(ctx, "probe.proto")
-		if !provideGoFeatures {
+		if !provideCustom {
 			var unsat *UnsatisfiedImportError
-			if !errors.As(err, &unsat) || len(unsat.Imports) != 1 || unsat.Imports[0].Import != "google/protobuf/go_features.proto" {
-				rt.Fatalf("expected missing go_features.proto error, got %v", err)
+			if !errors.As(err, &unsat) || len(unsat.Imports) != 1 || unsat.Imports[0].Import != "google/protobuf/custom_non_wkt.proto" {
+				rt.Fatalf("expected missing custom_non_wkt.proto error, got %v", err)
 			}
 			return
 		}
 		if err != nil {
-			rt.Fatalf("Compile failed despite embedded WKT authority and provided go_features.proto: %v", err)
+			rt.Fatalf("Compile failed despite embedded 20-WKT authority and provided custom_non_wkt.proto: %v", err)
 		}
-		// Prove `wktPath` came from embedded WKT bundle (never in non-WKT Closure(), while `go_features.proto` IS in Closure()!).
+		// Prove `wktPath` and `go_features.proto` came from embedded WKT bundle (never in non-WKT Closure()).
 		closure := res.Closure()
-		if slices.Contains(closure, wktPath) {
-			rt.Fatalf("embedded WKT %q leaked into non-WKT closure %v", wktPath, closure)
+		if slices.Contains(closure, wktPath) || slices.Contains(closure, "google/protobuf/go_features.proto") {
+			rt.Fatalf("embedded WKT leaked into non-WKT closure %v", closure)
 		}
-		if !slices.Contains(closure, "google/protobuf/go_features.proto") {
-			rt.Fatalf("external feature file missing from closure %v", closure)
+		if !slices.Contains(closure, "google/protobuf/custom_non_wkt.proto") {
+			rt.Fatalf("non-WKT file missing from closure %v", closure)
 		}
 	})
+
+	// Also prove `IsolatedRegistryFromDescriptorSet` refuses to let caller-supplied WKT entries
+	// shadow or corrupt embedded 20-file WKTs (`REQ-schema-wkt-authority`).
+	tamperedFDS := &descriptorpb.FileDescriptorSet{
+		File: []*descriptorpb.FileDescriptorProto{
+			{
+				Name:    proto.String("google/protobuf/timestamp.proto"),
+				Package: proto.String("google.protobuf"),
+				Syntax:  proto.String("proto3"),
+				// Deliberately omit `Timestamp` message to prove canonical WKT wins!
+			},
+			{
+				Name:       proto.String("app/v1/use_ts.proto"),
+				Package:    proto.String("app.v1"),
+				Syntax:     proto.String("proto3"),
+				Dependency: []string{"google/protobuf/timestamp.proto"},
+				MessageType: []*descriptorpb.DescriptorProto{
+					{
+						Name: proto.String("UseTS"),
+						Field: []*descriptorpb.FieldDescriptorProto{
+							{
+								Name:     proto.String("ts"),
+								Number:   proto.Int32(1),
+								Label:    descriptorpb.FieldDescriptorProto_LABEL_OPTIONAL.Enum(),
+								Type:     descriptorpb.FieldDescriptorProto_TYPE_MESSAGE.Enum(),
+								TypeName: proto.String(".google.protobuf.Timestamp"),
+							},
+						},
+					},
+				},
+			},
+		},
+	}
+	filesReg, typesReg, err := IsolatedRegistryFromDescriptorSet(tamperedFDS)
+	if err != nil {
+		t.Fatalf("IsolatedRegistryFromDescriptorSet(tampered WKT) failed instead of using canonical embedded WKT: %v", err)
+	}
+	tsFD, err := filesReg.FindFileByPath("google/protobuf/timestamp.proto")
+	if err != nil || tsFD.Messages().ByName("Timestamp") == nil {
+		t.Fatalf("canonical Timestamp message missing from IsolatedRegistryFromDescriptorSet: %v", err)
+	}
+	if _, err := typesReg.FindMessageByName("google.protobuf.Timestamp"); err != nil {
+		t.Fatalf("FindMessageByName(google.protobuf.Timestamp) failed: %v", err)
+	}
 }
 
 func TestClosureCompileProto2Proto3EditionsAndDiagnostics(t *testing.T) {
@@ -754,6 +813,26 @@ message ModernOrder {
   LegacyRecord legacy = 2;
 }
 `,
+			"editions_2024.proto": `edition = "2024";
+package acme.v1;
+
+import "editions_2023.proto";
+import option "opts.proto";
+
+export message ModernOrder2024 {
+  option (acme.v1.internal_doc) = "ed2024_src";
+  ModernOrder order = 1;
+}
+`,
+			"editions_2026.proto": `edition = "2026";
+package acme.v1;
+
+import "editions_2024.proto";
+
+export message ModernOrder2026 {
+  ModernOrder2024 next = 1;
+}
+`,
 			"broken_outside_closure.proto": `syntax = "proto3"; {{{ COMPLETELY INVALID UNIMPORTED FILE`,
 		}
 		for name, body := range files {
@@ -764,16 +843,16 @@ message ModernOrder {
 
 		w, err := LoadWorld(ctx, WorldOptions{
 			WorkingDir: dir,
-			Targets:    []string{"editions_2023.proto"},
+			Targets:    []string{"editions_2026.proto"},
 		})
 		if err != nil {
 			t.Fatal(err)
 		}
-		res, err := w.Compile(ctx, "editions_2023.proto")
+		res, err := w.Compile(ctx, "editions_2026.proto")
 		if err != nil {
-			t.Fatalf("Compile(editions_2023.proto): %v", err)
+			t.Fatalf("Compile(editions_2026.proto): %v", err)
 		}
-		fds := res.DescriptorSet(DescriptorSetOptions{})
+		fds := res.DescriptorSet(DescriptorSetOptions{RetainOptions: true})
 		var modernFDP *descriptorpb.FileDescriptorProto
 		for _, f := range fds.File {
 			if f.GetName() == "editions_2023.proto" {
@@ -787,7 +866,8 @@ message ModernOrder {
 		if modernFDP.GetSourceCodeInfo() == nil || len(modernFDP.GetSourceCodeInfo().GetLocation()) == 0 {
 			t.Fatal("SourceCodeInfo was not preserved")
 		}
-		// Verify source-retention custom option `(acme.v1.internal_doc)` (tag 51001) is retained on ModernOrder's MessageOptions!
+		// Verify source-retention custom option `(acme.v1.internal_doc)` (tag 51001) is retained when RetainOptions is true
+		// and stripped by default when RetainOptions is false!
 		_, typesReg, err := res.IsolatedRegistry()
 		if err != nil {
 			t.Fatal(err)
@@ -795,6 +875,10 @@ message ModernOrder {
 		extType, err := typesReg.FindExtensionByName("acme.v1.internal_doc")
 		if err != nil {
 			t.Fatalf("FindExtensionByName(acme.v1.internal_doc): %v", err)
+		}
+		rtExtType, err := typesReg.FindExtensionByName("acme.v1.runtime_tag")
+		if err != nil {
+			t.Fatalf("FindExtensionByName(acme.v1.runtime_tag): %v", err)
 		}
 		msgOpts := proto.Clone(modernFDP.MessageType[0].GetOptions()).(*descriptorpb.MessageOptions)
 		rawOpts, err := proto.Marshal(msgOpts)
@@ -808,6 +892,32 @@ message ModernOrder {
 		gotDoc := decodedOpts.ProtoReflect().Get(extType.TypeDescriptor()).String()
 		if gotDoc != "retained in source descriptor" {
 			t.Fatalf("RETENTION_SOURCE option = %q, want %q", gotDoc, "retained in source descriptor")
+		}
+
+		defaultFDS := res.DescriptorSet(DescriptorSetOptions{})
+		var defaultModern *descriptorpb.FileDescriptorProto
+		for _, f := range defaultFDS.File {
+			if f.GetName() == "editions_2023.proto" {
+				defaultModern = f
+				break
+			}
+		}
+		if defaultModern == nil {
+			t.Fatal("editions_2023.proto missing from default FileDescriptorSet")
+		}
+		rawDefOpts, err := proto.Marshal(defaultModern.MessageType[0].GetOptions())
+		if err != nil {
+			t.Fatal(err)
+		}
+		decodedDefOpts := &descriptorpb.MessageOptions{}
+		if err := (proto.UnmarshalOptions{Resolver: typesReg}).Unmarshal(rawDefOpts, decodedDefOpts); err != nil {
+			t.Fatal(err)
+		}
+		if decodedDefOpts.ProtoReflect().Has(extType.TypeDescriptor()) {
+			t.Fatalf("default DescriptorSet should strip RETENTION_SOURCE internal_doc")
+		}
+		if gotRT := decodedDefOpts.ProtoReflect().Get(rtExtType.TypeDescriptor()).String(); gotRT != "v1" {
+			t.Fatalf("default DescriptorSet runtime_tag = %q, want \"v1\"", gotRT)
 		}
 	})
 
@@ -867,6 +977,39 @@ message ModernOrder {
 		var ambErr *AmbiguousImportError
 		if !errors.As(err, &ambErr) || len(ambErr.Paths) != 1 || ambErr.Paths[0].Path != "shared/dup.proto" || len(ambErr.Paths[0].Providers) != 2 {
 			t.Fatalf("expected AmbiguousImportError naming both providers, got %v", err)
+		}
+
+		// Unsatisfied imports MUST still be reported deterministically even when the importing file
+		// also has a downstream syntax error, and syntax diagnostics must use 1-based line:col!
+		synUnsatDir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(synUnsatDir, "pb.yaml"), []byte("module: github.com/acme/synunsat\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(synUnsatDir, "bad.proto"), []byte(
+			"syntax = \"proto3\";\nimport \"missing_dep.proto\";\nmessage Broken {\n  string x =\n}\n",
+		), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		synUnsatW, err := LoadWorld(ctx, WorldOptions{WorkingDir: synUnsatDir})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = synUnsatW.Compile(ctx)
+		if !errors.As(err, &unsat) || len(unsat.Imports) != 1 || unsat.Imports[0].Import != "missing_dep.proto" {
+			t.Fatalf("expected UnsatisfiedImportError before downstream syntax error, got %v", err)
+		}
+
+		// Pure syntax error on line 1 must format 1-based `bad_line1.proto:1:` (not 0-based `0:`).
+		synOnlyDir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(synOnlyDir, "bad_line1.proto"), []byte("{{{ invalid"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		synOnlyW, err := LoadWorld(ctx, WorldOptions{WorkingDir: synOnlyDir, IncludeDirs: []string{synOnlyDir}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := synOnlyW.Compile(ctx, "bad_line1.proto"); err == nil || !strings.Contains(err.Error(), "bad_line1.proto:1:") {
+			t.Fatalf("expected 1-based line location bad_line1.proto:1:, got %v", err)
 		}
 	})
 }
@@ -1136,8 +1279,14 @@ message AppEnvelope {
 package acme.app.v1;
 
 import "acme/app/v1/app.proto";
+import "google/protobuf/descriptor.proto";
+
+extend google.protobuf.MessageOptions {
+  optional string build_src_note = 50077 [retention = RETENTION_SOURCE];
+}
 
 message EmbeddedDetail {
+  option (acme.app.v1.build_src_note) = "secret_build_note";
   optional int64 count = 1;
 }
 
@@ -1265,6 +1414,24 @@ extend AppEnvelope {
 		// `app.proto` must precede `ext.proto` because `ext.proto` imports `app.proto`!
 		if !slices.Equal(names, []string{"acme/app/v1/app.proto", "acme/app/v1/ext.proto"}) {
 			t.Fatalf("ExcludeImports files = %v, want [acme/app/v1/app.proto acme/app/v1/ext.proto]", names)
+		}
+		// Default Build must strip RETENTION_SOURCE `build_src_note` ("secret_build_note"),
+		// while `RetainOptions: true` preserves it!
+		if bytes.Contains(strippedBuf.Bytes(), []byte("secret_build_note")) {
+			t.Fatalf("Build without RetainOptions leaked RETENTION_SOURCE option bytes")
+		}
+		var retainedBuf bytes.Buffer
+		if _, err := Build(ctx, BuildOptions{
+			World:          WorldOptions{WorkingDir: appDir, Cache: cache, Locked: true},
+			Output:         "-",
+			Stdout:         &retainedBuf,
+			ExcludeImports: true,
+			RetainOptions:  true,
+		}); err != nil {
+			t.Fatalf("Build(RetainOptions: true): %v", err)
+		}
+		if !bytes.Contains(retainedBuf.Bytes(), []byte("secret_build_note")) {
+			t.Fatalf("Build(RetainOptions: true) did not preserve RETENTION_SOURCE option bytes")
 		}
 	})
 

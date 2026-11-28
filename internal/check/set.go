@@ -1,17 +1,15 @@
 package check
 
 import (
-	"bytes"
-	"context"
 	"fmt"
-	"io"
 	"slices"
 	"sort"
 	"strconv"
 
 	"cel.dev/cel-go/cel"
-	"github.com/bufbuild/protocompile"
 	"github.com/bufbuild/protocompile/linker"
+	"github.com/greatliontech/protoc-go/descriptor"
+	"github.com/greatliontech/protoc-go/wkt"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/reflect/protodesc"
 	"google.golang.org/protobuf/reflect/protoreflect"
@@ -111,10 +109,21 @@ func NewSet(files linker.Files) *Set {
 
 // NewSetFromResult constructs an immutable `Set` from a compiled `*schema.Result`.
 func NewSetFromResult(res *schema.Result) *Set {
-	if res == nil {
+	if res == nil || res.Set == nil {
 		return NewSet(nil)
 	}
-	return NewSet(res.Files)
+	topo := res.Topological()
+	order := make([]string, 0, len(topo))
+	protos := make(map[string]*descriptorpb.FileDescriptorProto, len(topo))
+	for _, fd := range topo {
+		order = append(order, fd.Path())
+		protos[fd.Path()] = res.SourceProto(fd.Path())
+	}
+	s, err := NewSetFromFilesRegistry(order, res.Set.ProtoRegistry(), protos)
+	if err != nil {
+		return NewSet(nil)
+	}
+	return s
 }
 
 // NewSetFromFilesRegistry constructs an immutable `Set` directly from an already-linked
@@ -142,6 +151,9 @@ func NewSetFromFilesRegistry(
 	}
 	var addFD func(fd protoreflect.FileDescriptor)
 	addFD = func(fd protoreflect.FileDescriptor) {
+		if fd == nil || fd.IsPlaceholder() {
+			return
+		}
 		if _, ok := s.byPath[fd.Path()]; ok {
 			return
 		}
@@ -149,13 +161,27 @@ func NewSetFromFilesRegistry(
 		for i := 0; i < imps.Len(); i++ {
 			addFD(imps.Get(i).FileDescriptor)
 		}
+		if hasOpt, ok := fd.(interface {
+			OptionImports() protoreflect.FileImports
+		}); ok {
+			oimps := hasOpt.OptionImports()
+			for i := 0; i < oimps.Len(); i++ {
+				odep := oimps.Get(i).FileDescriptor
+				if odep != nil && odep.IsPlaceholder() {
+					if resolved, err := filesReg.FindFileByPath(odep.Path()); err == nil {
+						odep = resolved
+					}
+				}
+				addFD(odep)
+			}
+		}
 		var fp *descriptorpb.FileDescriptorProto
 		if raw := protos[fd.Path()]; raw != nil {
 			fp = proto.Clone(raw).(*descriptorpb.FileDescriptorProto)
 		} else if res, ok := fd.(linker.Result); ok {
 			fp = proto.Clone(res.FileDescriptorProto()).(*descriptorpb.FileDescriptorProto)
 		} else {
-			fp = protodesc.ToFileDescriptorProto(fd)
+			fp = descriptor.ToFileDescriptorProto(fd)
 		}
 		s.byPath[fd.Path()] = len(s.files)
 		s.files = append(s.files, rawSchemaFile{fd: fd, rawProto: fp})
@@ -199,30 +225,35 @@ func NewSetFromDescriptorSet(fds *descriptorpb.FileDescriptorSet) (*Set, error) 
 	byFileExts := make(map[string]*protoregistry.Types)
 	initialFiles.RangeFiles(func(fd protoreflect.FileDescriptor) bool {
 		fe := new(protoregistry.Types)
-		registerClosureExtensions(fe, fd, make(map[string]bool), nil)
+		registerClosureExtensions(fe, fd, initialFiles, make(map[string]bool), nil)
 		byFileExts[fd.Path()] = fe
 		return true
 	})
 	localResolver := &isolatedFamilyResolver{
 		exts:   fallbackExts,
 		byFile: byFileExts,
-		types:  []*dynamicpb.Types{initialTypes},
+		types:  []protoregistry.MessageTypeResolver{initialTypes},
 	}
 
 	redecodedFDS := &descriptorpb.FileDescriptorSet{
 		File: make([]*descriptorpb.FileDescriptorProto, 0, len(fds.GetFile())),
 	}
 	rawByPath := make(map[string]*descriptorpb.FileDescriptorProto, len(fds.GetFile()))
+	seenOrder := make(map[string]bool, len(fds.GetFile()))
 	order := make([]string, 0, len(fds.GetFile()))
 	for _, fp := range fds.GetFile() {
 		p := fp.GetName()
-		if _, seen := rawByPath[p]; !seen {
-			cp := proto.Clone(fp).(*descriptorpb.FileDescriptorProto)
+		if seenOrder[p] {
+			continue
+		}
+		seenOrder[p] = true
+		order = append(order, p)
+		cp := proto.Clone(fp).(*descriptorpb.FileDescriptorProto)
+		if !schema.IsWellKnownImport(p) {
 			redecodeConcreteOptionsTree(cp.ProtoReflect(), localResolver.forFile(p))
 			rawByPath[p] = cp
-			order = append(order, p)
-			redecodedFDS.File = append(redecodedFDS.File, cp)
 		}
+		redecodedFDS.File = append(redecodedFDS.File, cp)
 	}
 	filesReg, _, err := schema.IsolatedRegistryFromDescriptorSet(redecodedFDS)
 	if err != nil {
@@ -234,6 +265,9 @@ func NewSetFromDescriptorSet(fds *descriptorpb.FileDescriptorSet) (*Set, error) 
 	}
 	var addFD func(fd protoreflect.FileDescriptor)
 	addFD = func(fd protoreflect.FileDescriptor) {
+		if fd == nil || fd.IsPlaceholder() {
+			return
+		}
 		if _, ok := s.byPath[fd.Path()]; ok {
 			return
 		}
@@ -241,9 +275,23 @@ func NewSetFromDescriptorSet(fds *descriptorpb.FileDescriptorSet) (*Set, error) 
 		for i := 0; i < imps.Len(); i++ {
 			addFD(imps.Get(i).FileDescriptor)
 		}
+		if hasOpt, ok := fd.(interface {
+			OptionImports() protoreflect.FileImports
+		}); ok {
+			oimps := hasOpt.OptionImports()
+			for i := 0; i < oimps.Len(); i++ {
+				odep := oimps.Get(i).FileDescriptor
+				if odep != nil && odep.IsPlaceholder() {
+					if resolved, err := filesReg.FindFileByPath(odep.Path()); err == nil {
+						odep = resolved
+					}
+				}
+				addFD(odep)
+			}
+		}
 		fp := rawByPath[fd.Path()]
 		if fp == nil {
-			fp = protodesc.ToFileDescriptorProto(fd)
+			fp = descriptor.ToFileDescriptorProto(fd)
 		} else {
 			fp = proto.Clone(fp).(*descriptorpb.FileDescriptorProto)
 		}
@@ -410,40 +458,34 @@ func celDescriptorPath(origPath, sidePfx string) string {
 	return sidePfx + origPath
 }
 
-// compileEmbeddedLanguageFeatures compiles the embedded `cpp_features.proto` and `java_features.proto`
-// WKTs over `descriptorpb.File_google_protobuf_descriptor_proto` with synthetic paths so `cel-go`
-// never probes `protoregistry.GlobalFiles` (`REQ-schema-registry-isolation`).
+// compileEmbeddedLanguageFeatures builds all non-runtime embedded WKTs (`cpp_features.proto`,
+// `java_features.proto`, `go_features.proto`, `c_sharp_features.proto`, etc.) over
+// `descriptorpb.File_google_protobuf_descriptor_proto` with synthetic paths so `cel-go`
+// never probes `protoregistry.GlobalFiles` (`REQ-schema-wkt-authority`, `REQ-schema-registry-isolation`).
 func compileEmbeddedLanguageFeatures() (map[string]protoreflect.FileDescriptor, []protoreflect.FileDescriptor, error) {
-	featurePaths := []string{
-		"google/protobuf/cpp_features.proto",
-		"google/protobuf/java_features.proto",
-	}
-	resolver := protocompile.ResolverFunc(func(path string) (protocompile.SearchResult, error) {
-		if raw, ok := schema.WellKnownBytes(path); ok {
-			return protocompile.SearchResult{Source: io.NopCloser(bytes.NewReader(raw))}, nil
-		}
-		return protocompile.SearchResult{}, protoregistry.NotFound
-	})
-	compiled, err := (&protocompile.Compiler{Resolver: resolver}).Compile(context.Background(), featurePaths...)
-	if err != nil {
-		return nil, nil, fmt.Errorf("compiling embedded language feature WKTs: %w", err)
-	}
 	reg := new(protoregistry.Files)
 	if err := reg.RegisterFile(descriptorpb.File_google_protobuf_descriptor_proto); err != nil {
 		return nil, nil, err
 	}
-	byOrig := make(map[string]protoreflect.FileDescriptor, len(compiled))
-	out := make([]protoreflect.FileDescriptor, 0, len(compiled))
-	for _, f := range compiled {
+	wktFiles := wkt.DescriptorSet().Files()
+	byOrig := make(map[string]protoreflect.FileDescriptor, len(wktFiles))
+	out := make([]protoreflect.FileDescriptor, 0, len(wktFiles))
+	for _, f := range wktFiles {
 		origPath := f.Path()
-		fdp := protodesc.ToFileDescriptorProto(f)
+		if _, isRuntime := builtInRuntimeWKT(origPath); isRuntime {
+			continue
+		}
+		fdp := descriptor.ToFileDescriptorProto(f)
 		fdp.Name = proto.String(celDescriptorPath(origPath, syntheticWKTPfx))
 		for i, dep := range fdp.Dependency {
 			fdp.Dependency[i] = celDescriptorPath(dep, syntheticWKTPfx)
 		}
-		rebuilt, err := protodesc.NewFile(fdp, reg)
+		for i, odep := range fdp.OptionDependency {
+			fdp.OptionDependency[i] = celDescriptorPath(odep, syntheticWKTPfx)
+		}
+		rebuilt, err := descriptor.BuildFile(fdp, reg, descriptor.DefaultBuildOptions(), nil)
 		if err != nil {
-			return nil, nil, err
+			return nil, nil, fmt.Errorf("building embedded WKT %s: %w", origPath, err)
 		}
 		if err := reg.RegisterFile(rebuilt); err != nil {
 			return nil, nil, err
@@ -459,7 +501,7 @@ func compileEmbeddedLanguageFeatures() (map[string]protoreflect.FileDescriptor, 
 type isolatedFamilyResolver struct {
 	exts       *protoregistry.Types
 	byFile     map[string]*protoregistry.Types
-	types      []*dynamicpb.Types
+	types      []protoregistry.MessageTypeResolver
 	adaptToNew map[protoreflect.FieldDescriptor]protoreflect.ExtensionType
 }
 
@@ -536,17 +578,32 @@ func registerExtensionsInto(
 func registerClosureExtensions(
 	dst *protoregistry.Types,
 	fd protoreflect.FileDescriptor,
+	reg *protoregistry.Files,
 	seen map[string]bool,
 	choose func(protoreflect.ExtensionDescriptor) protoreflect.ExtensionType,
 ) {
-	if fd == nil || seen[fd.Path()] {
+	if fd == nil || fd.IsPlaceholder() || seen[fd.Path()] {
 		return
 	}
 	seen[fd.Path()] = true
 	registerExtensionsInto(dst, fd, choose)
 	imps := fd.Imports()
 	for i := 0; i < imps.Len(); i++ {
-		registerClosureExtensions(dst, imps.Get(i).FileDescriptor, seen, choose)
+		registerClosureExtensions(dst, imps.Get(i).FileDescriptor, reg, seen, choose)
+	}
+	if hasOpt, ok := fd.(interface {
+		OptionImports() protoreflect.FileImports
+	}); ok {
+		oimps := hasOpt.OptionImports()
+		for i := 0; i < oimps.Len(); i++ {
+			odep := oimps.Get(i).FileDescriptor
+			if odep != nil && odep.IsPlaceholder() && reg != nil {
+				if resolved, err := reg.FindFileByPath(odep.Path()); err == nil {
+					odep = resolved
+				}
+			}
+			registerClosureExtensions(dst, odep, reg, seen, choose)
+		}
 	}
 }
 
@@ -614,6 +671,9 @@ func buildIsolatedCELFamily(
 			fdpCopy.Name = proto.String(synName)
 			for i, dep := range fdpCopy.Dependency {
 				fdpCopy.Dependency[i] = celDescriptorPath(dep, sidePfx)
+			}
+			for i, odep := range fdpCopy.OptionDependency {
+				fdpCopy.OptionDependency[i] = celDescriptorPath(odep, sidePfx)
 			}
 			sanitizeForProtodesc(fdpCopy)
 			newFD, err := protodesc.NewFile(fdpCopy, reg)
@@ -700,14 +760,14 @@ func buildIsolatedCELFamily(
 	if newReg != nil {
 		newTypes = dynamicpb.NewTypes(newReg)
 	}
-	var newTypeList []*dynamicpb.Types
+	var newTypeList []protoregistry.MessageTypeResolver
 	if newTypes != nil {
 		newTypeList = append(newTypeList, newTypes)
 	}
 	newByFile := make(map[string]*protoregistry.Types, len(newByOrig))
 	for origPath, fd := range newByOrig {
 		fe := new(protoregistry.Types)
-		registerClosureExtensions(fe, fd, make(map[string]bool), nil)
+		registerClosureExtensions(fe, fd, newReg, make(map[string]bool), nil)
 		for _, sfd := range stdList {
 			registerExtensionsInto(fe, sfd, nil)
 		}
@@ -795,13 +855,13 @@ func buildIsolatedCELFamily(
 		oldByFile := make(map[string]*protoregistry.Types, len(oldByOrig))
 		for origPath, fd := range oldByOrig {
 			fe := new(protoregistry.Types)
-			registerClosureExtensions(fe, fd, make(map[string]bool), chooseOldExt)
+			registerClosureExtensions(fe, fd, oldReg, make(map[string]bool), chooseOldExt)
 			for _, sfd := range stdList {
 				registerExtensionsInto(fe, sfd, nil)
 			}
 			oldByFile[origPath] = fe
 		}
-		var oldTypeList []*dynamicpb.Types
+		var oldTypeList []protoregistry.MessageTypeResolver
 		if oldReg != nil {
 			oldTypeList = append(oldTypeList, dynamicpb.NewTypes(oldReg))
 		}

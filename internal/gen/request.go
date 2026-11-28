@@ -73,7 +73,7 @@ type CompiledInputs struct {
 	CLITargeted bool
 	// FilesReg and TypesReg are isolated registries built solely from Order.
 	FilesReg *protoregistry.Files
-	TypesReg *dynamicpb.Types
+	TypesReg schema.TypeResolver
 	// FileModule maps an import path in Order to its owning module path ("" for
 	// local path/descriptor_set inputs and embedded WKTs).
 	FileModule map[string]string
@@ -271,7 +271,11 @@ func resolveDefaultModuleInputs(
 	for _, fd := range topo {
 		p := fd.Path()
 		order = append(order, p)
-		fdp, nErr := normalizeFileDescriptorProto(protoutil.ProtoFromFileDescriptor(fd), typesReg)
+		rawSrc := res.SourceProto(p)
+		if rawSrc == nil {
+			rawSrc = protoutil.ProtoFromFileDescriptor(fd)
+		}
+		fdp, nErr := normalizeFileDescriptorProto(rawSrc, typesReg)
 		if nErr != nil {
 			return nil, nErr
 		}
@@ -1074,7 +1078,7 @@ func topologicalProtoOrder(roots []string, pool map[string]*descriptorpb.FileDes
 // with the isolated per-compilation `*dynamicpb.Types` resolver so custom file
 // options authored in `.proto` or `.binpb` are represented as typed extensions
 // without consulting `protoregistry.GlobalTypes` or duplicating `UnknownFields`.
-func normalizeFileDescriptorProto(src *descriptorpb.FileDescriptorProto, typesReg *dynamicpb.Types) (*descriptorpb.FileDescriptorProto, error) {
+func normalizeFileDescriptorProto(src *descriptorpb.FileDescriptorProto, typesReg schema.TypeResolver) (*descriptorpb.FileDescriptorProto, error) {
 	cloned := proto.Clone(src).(*descriptorpb.FileDescriptorProto)
 	if cloned.Options == nil || typesReg == nil {
 		return cloned, nil

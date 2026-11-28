@@ -1,7 +1,6 @@
 package schema
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -9,16 +8,16 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/bufbuild/protocompile"
-	"github.com/bufbuild/protocompile/ast"
-	"github.com/bufbuild/protocompile/linker"
-	"github.com/bufbuild/protocompile/parser"
-	"github.com/bufbuild/protocompile/reporter"
-	"google.golang.org/protobuf/reflect/protodesc"
+	"github.com/greatliontech/protoc-go/compile"
+	"github.com/greatliontech/protoc-go/descriptor"
+	"github.com/greatliontech/protoc-go/diag"
+	"github.com/greatliontech/protoc-go/source"
+	"github.com/greatliontech/protoc-go/span"
+	"github.com/greatliontech/protoc-go/syntax"
+	"github.com/greatliontech/protoc-go/wkt"
 	"google.golang.org/protobuf/reflect/protoreflect"
 	"google.golang.org/protobuf/reflect/protoregistry"
 	"google.golang.org/protobuf/types/descriptorpb"
-	"google.golang.org/protobuf/types/dynamicpb"
 )
 
 // Sentinel errors for schema compilation and registry resolution.
@@ -26,6 +25,12 @@ var (
 	ErrAmbiguousImport   = errors.New("ambiguous protobuf import path")
 	ErrUnsatisfiedImport = errors.New("unsatisfied protobuf import")
 )
+
+// TypeResolver combines isolated message and extension type resolution (`REQ-schema-registry-isolation`).
+type TypeResolver interface {
+	protoregistry.MessageTypeResolver
+	protoregistry.ExtensionTypeResolver
+}
 
 // AmbiguousImport records one non-WKT `.proto` import path provided by two or more roots/modules.
 type AmbiguousImport struct {
@@ -83,13 +88,15 @@ func (e *UnsatisfiedImportError) Unwrap() error { return ErrUnsatisfiedImport }
 type DescriptorSetOptions struct {
 	ExcludeImports    bool
 	ExcludeSourceInfo bool
+	RetainOptions     bool
 }
 
 // Result holds the linked descriptors and isolated registry constructors of a compiled closure.
 type Result struct {
 	World      *World
 	EntryFiles []string
-	Files      linker.Files
+	Compiled   *compile.Result
+	Set        *descriptor.Set
 	providers  map[string]int
 }
 
@@ -136,8 +143,11 @@ func (w *World) Compile(ctx context.Context, targets ...string) (*Result, error)
 }
 
 // CompileEntries compiles the explicit `.proto` import-path entries and their transitive closure
-// via `protocompile` with full `SourceCodeInfo` and source-retention options preserved (`REQ-schema-closure-compile`).
+// via `protoc-go` with full `SourceCodeInfo` and source-retention options preserved (`REQ-schema-closure-compile`).
 func (w *World) CompileEntries(ctx context.Context, entries []string) (*Result, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	providers, err := w.Providers()
 	if err != nil {
 		return nil, err
@@ -165,42 +175,48 @@ func (w *World) CompileEntries(ctx context.Context, entries []string) (*Result, 
 		dedupEntries = append(dedupEntries, e)
 	}
 
-	if err := w.checkReachableClosureImports(ctx, dedupEntries, providers); err != nil {
-		return nil, err
-	}
-
-	sourceBytes := make(map[string][]byte, len(providers))
-	for p, idx := range providers {
-		sourceBytes[p] = w.Sources[idx].ProtoFiles[p]
-	}
-	resolver, err := newEmbeddedFirstResolver(byteMapResolver(sourceBytes))
+	parsedTrees, err := w.checkReachableClosureImports(ctx, dedupEntries, providers)
 	if err != nil {
 		return nil, err
 	}
-	compiler := protocompile.Compiler{
-		Resolver:       resolver,
-		SourceInfoMode: protocompile.SourceInfoStandard,
+
+	sourceBytes := make(map[string][]byte, len(parsedTrees))
+	for p := range parsedTrees {
+		if idx, ok := providers[p]; ok {
+			sourceBytes[p] = w.Sources[idx].ProtoFiles[p]
+		}
 	}
-	linked, err := compiler.Compile(ctx, dedupEntries...)
+	compRes, err := compile.Compile(dedupEntries, compile.Options{
+		Resolver:               byteMapResolver(sourceBytes),
+		IncludeStandardImports: true,
+		IncludeImports:         true,
+		IncludeSourceInfo:      true,
+		RetainSourceOptions:    true,
+		Trees:                  parsedTrees,
+	})
 	if err != nil {
 		return nil, err
 	}
 	return &Result{
 		World:      w,
 		EntryFiles: dedupEntries,
-		Files:      linked,
+		Compiled:   compRes,
+		Set:        compRes.Set(),
 		providers:  providers,
 	}, nil
 }
 
 type byteMapResolver map[string][]byte
 
-func (m byteMapResolver) FindFileByPath(p string) (protocompile.SearchResult, error) {
-	raw, ok := m[p]
-	if !ok {
-		return protocompile.SearchResult{}, protoregistry.NotFound
+func (m byteMapResolver) Open(path string) ([]byte, error) {
+	if err := source.ValidatePath(path); err != nil {
+		return nil, err
 	}
-	return protocompile.SearchResult{Source: bytes.NewReader(raw)}, nil
+	raw, ok := m[path]
+	if !ok {
+		return nil, fmt.Errorf("%w: %s", source.ErrNotFound, path)
+	}
+	return slices.Clone(raw), nil
 }
 
 type parseFailure struct {
@@ -212,15 +228,16 @@ type parseFailure struct {
 // checkReachableClosureImports parses ONLY the reachable `.proto` import closure starting from `entries`
 // (never opening unimported `.proto` files outside that closure) and deterministically reports every
 // unsatisfied import (`REQ-schema-closure-compile`).
-func (w *World) checkReachableClosureImports(ctx context.Context, entries []string, providers map[string]int) error {
+func (w *World) checkReachableClosureImports(ctx context.Context, entries []string, providers map[string]int) (map[string]*syntax.Tree, error) {
 	queue := slices.Clone(entries)
 	visited := make(map[string]bool, len(entries))
+	trees := make(map[string]*syntax.Tree, len(entries))
 	var missing []UnsatisfiedImport
 	var parseErrs []parseFailure
 
 	for head := 0; head < len(queue); head++ {
 		if err := ctx.Err(); err != nil {
-			return err
+			return nil, err
 		}
 		p := queue[head]
 		if visited[p] || IsWellKnownImport(p) {
@@ -232,10 +249,11 @@ func (w *World) checkReachableClosureImports(ctx context.Context, entries []stri
 			continue
 		}
 		modSrc := w.Sources[srcIdx]
-		imports, err := parseDeclaredImports(p, modSrc.ProtoFiles[p])
-		if err != nil {
-			parseErrs = append(parseErrs, parseFailure{label: modSrc.Label, file: p, err: err})
-			continue
+		tree, imports, pErr := parseTreeAndImports(p, modSrc.ProtoFiles[p])
+		if pErr != nil {
+			parseErrs = append(parseErrs, parseFailure{label: modSrc.Label, file: p, err: pErr})
+		} else {
+			trees[p] = tree
 		}
 		for _, imp := range imports {
 			if IsWellKnownImport(imp) {
@@ -265,48 +283,50 @@ func (w *World) checkReachableClosureImports(ctx context.Context, entries []stri
 			}
 			return strings.Compare(a.Import, b.Import)
 		})
-		return &UnsatisfiedImportError{Imports: slices.Compact(missing)}
+		return nil, &UnsatisfiedImportError{Imports: slices.Compact(missing)}
 	}
 	if len(parseErrs) > 0 {
 		pf := parseErrs[0]
-		return fmt.Errorf("%s: %w", pf.label, pf.err)
+		return nil, fmt.Errorf("%s: %w", pf.label, pf.err)
 	}
-	return nil
+	return trees, nil
 }
 
-func parseDeclaredImports(filename string, src []byte) ([]string, error) {
-	var errs []error
-	handler := reporter.NewHandler(reporter.NewReporter(
-		func(err reporter.ErrorWithPos) error { errs = append(errs, err); return nil },
-		func(reporter.ErrorWithPos) {},
-	))
-	f, err := parser.Parse(filename, bytes.NewReader(src), handler)
-	if err != nil || len(errs) > 0 {
-		if len(errs) > 0 {
-			err = errors.Join(errs...)
-		}
-		return nil, fmt.Errorf("parsing %s: %w", filename, err)
-	}
+func parseTreeAndImports(filename string, src []byte) (*syntax.Tree, []string, error) {
+	tree := syntax.Parse(src, syntax.Options{File: filename})
 	var out []string
-	for _, decl := range f.Decls {
-		if imp, ok := decl.(*ast.ImportNode); ok && imp.Name != nil {
-			out = append(out, imp.Name.AsString())
+	for impDecl := range tree.View().Imports() {
+		if impPath, ok := impDecl.UnquotedPath(); ok {
+			out = append(out, impPath)
 		}
 	}
-	return out, nil
+	var outerErrDiags []diag.Diagnostic
+	for _, d := range tree.Diagnostics() {
+		if d.Severity == diag.SeverityError && !syntax.IsAggregateCode(d.Code) {
+			outerErrDiags = append(outerErrDiags, d)
+		}
+	}
+	if len(outerErrDiags) > 0 {
+		compErr := compile.NewError(outerErrDiags, map[string]*span.LineIndex{
+			filename: tree.LineIndex(),
+		})
+		return nil, out, fmt.Errorf("parsing %s: %w", filename, compErr)
+	}
+	return tree, out, nil
 }
 
-// Topological returns all reachable `FileDescriptor`s in topological dependency-before-importer order,
-// visiting roots in `EntryFiles` order and each file's imports in declaration order.
+// Topological returns all reachable `FileDescriptor`s (including `option_dependency` imports)
+// in topological dependency-before-importer order, visiting roots in `EntryFiles` order and
+// each file's imports in declaration order.
 func (r *Result) Topological() []protoreflect.FileDescriptor {
-	if r == nil || len(r.Files) == 0 {
+	if r == nil || r.Set == nil {
 		return nil
 	}
 	var order []protoreflect.FileDescriptor
 	seen := make(map[string]bool)
 	var visit func(protoreflect.FileDescriptor)
 	visit = func(fd protoreflect.FileDescriptor) {
-		if seen[fd.Path()] {
+		if fd == nil || fd.IsPlaceholder() || seen[fd.Path()] {
 			return
 		}
 		seen[fd.Path()] = true
@@ -314,10 +334,26 @@ func (r *Result) Topological() []protoreflect.FileDescriptor {
 		for i := 0; i < imps.Len(); i++ {
 			visit(imps.Get(i).FileDescriptor)
 		}
+		if hasOpt, ok := fd.(interface {
+			OptionImports() protoreflect.FileImports
+		}); ok {
+			oimps := hasOpt.OptionImports()
+			for i := 0; i < oimps.Len(); i++ {
+				odep := oimps.Get(i).FileDescriptor
+				if odep != nil && odep.IsPlaceholder() {
+					if resolved, err := r.Set.FindFileByPath(odep.Path()); err == nil {
+						odep = resolved
+					}
+				}
+				visit(odep)
+			}
+		}
 		order = append(order, fd)
 	}
-	for _, root := range r.Files {
-		visit(root)
+	for _, entryPath := range r.EntryFiles {
+		if fd, err := r.Set.FindFileByPath(entryPath); err == nil {
+			visit(fd)
+		}
 	}
 	return order
 }
@@ -334,7 +370,28 @@ func (r *Result) Closure() []string {
 	return paths
 }
 
-// DescriptorSet constructs a fresh `FileDescriptorSet` in topological dependency-before-importer order (`REQ-schema-build`).
+// SourceProto returns a defensive copy of the compiled source-retention `FileDescriptorProto`
+// for `importPath`, or `nil` when absent.
+func (r *Result) SourceProto(importPath string) *descriptorpb.FileDescriptorProto {
+	if r == nil {
+		return nil
+	}
+	if r.Compiled != nil {
+		if cf, ok := r.Compiled.FileByPath(importPath); ok && cf != nil {
+			return cf.SourceProto()
+		}
+	}
+	if r.Set != nil {
+		if fd, err := r.Set.FindFileByPath(importPath); err == nil && fd != nil {
+			return descriptor.ToFileDescriptorProto(fd)
+		}
+	}
+	return nil
+}
+
+// DescriptorSet constructs a fresh `FileDescriptorSet` in topological dependency-before-importer order,
+// stripping `RETENTION_SOURCE` options and pruned `SourceCodeInfo` paths unless `opts.RetainOptions`
+// is true (`REQ-schema-build`).
 func (r *Result) DescriptorSet(opts DescriptorSetOptions) *descriptorpb.FileDescriptorSet {
 	set := &descriptorpb.FileDescriptorSet{}
 	if r == nil {
@@ -348,7 +405,26 @@ func (r *Result) DescriptorSet(opts DescriptorSetOptions) *descriptorpb.FileDesc
 		if opts.ExcludeImports && !entrySet[fd.Path()] {
 			continue
 		}
-		fdp := protodesc.ToFileDescriptorProto(fd)
+		var fdp *descriptorpb.FileDescriptorProto
+		if r.Compiled != nil {
+			if cf, ok := r.Compiled.FileByPath(fd.Path()); ok && cf != nil {
+				if opts.RetainOptions {
+					fdp = cf.SourceProto()
+				} else {
+					fdp = cf.RuntimeProto()
+				}
+			}
+		}
+		if fdp == nil {
+			fdp = descriptor.ToFileDescriptorProto(fd)
+			if !opts.RetainOptions {
+				var extRes protoregistry.ExtensionTypeResolver
+				if r.Set != nil {
+					extRes = r.Set.Types()
+				}
+				fdp = descriptor.StripSourceRetention(fdp, extRes)
+			}
+		}
 		if opts.ExcludeSourceInfo {
 			fdp.SourceCodeInfo = nil
 		}
@@ -357,139 +433,63 @@ func (r *Result) DescriptorSet(opts DescriptorSetOptions) *descriptorpb.FileDesc
 	return set
 }
 
-// IsolatedRegistry builds isolated per-compilation `*protoregistry.Files` and `*dynamicpb.Types`
+// IsolatedRegistry builds isolated per-compilation `*protoregistry.Files` and `*descriptor.Types`
 // registries from `r` alone, never reading or mutating `protoregistry.GlobalFiles` or `protoregistry.GlobalTypes` (`REQ-schema-registry-isolation`).
-func (r *Result) IsolatedRegistry() (*protoregistry.Files, *dynamicpb.Types, error) {
-	filesReg := new(protoregistry.Files)
-	if r != nil {
-		for _, fd := range r.Topological() {
-			if err := filesReg.RegisterFile(fd); err != nil {
-				return nil, nil, fmt.Errorf("registering %s in isolated registry: %w", fd.Path(), err)
-			}
+func (r *Result) IsolatedRegistry() (*protoregistry.Files, *descriptor.Types, error) {
+	if r == nil || r.Set == nil {
+		emptySet, err := descriptor.NewSet()
+		if err != nil {
+			return nil, nil, err
 		}
+		return emptySet.ProtoRegistry(), emptySet.Types(), nil
 	}
-	return filesReg, dynamicpb.NewTypes(filesReg), nil
+	return r.Set.ProtoRegistry(), r.Set.Types(), nil
 }
 
-// IsolatedRegistryFromDescriptorSet builds isolated `*protoregistry.Files` and `*dynamicpb.Types`
-// from an explicit `FileDescriptorSet` (satisfying any omitted 14-WKT dependencies exclusively
-// from `pb`'s embedded WKT bundle and never consulting `protoregistry.GlobalFiles` or `protoregistry.GlobalTypes`) (`REQ-schema-registry-isolation`).
-func IsolatedRegistryFromDescriptorSet(fds *descriptorpb.FileDescriptorSet) (*protoregistry.Files, *dynamicpb.Types, error) {
+// IsolatedRegistryFromDescriptorSet builds isolated `*protoregistry.Files` and `*descriptor.Types`
+// from an explicit `FileDescriptorSet` (satisfying all 20 standard WKT files exclusively
+// from `pb`'s embedded WKT bundle so caller entries can never shadow them, and never consulting
+// `protoregistry.GlobalFiles` or `protoregistry.GlobalTypes`) (`REQ-schema-wkt-authority`, `REQ-schema-registry-isolation`).
+func IsolatedRegistryFromDescriptorSet(fds *descriptorpb.FileDescriptorSet) (*protoregistry.Files, *descriptor.Types, error) {
 	if fds == nil {
 		return nil, nil, errors.New("descriptor set is nil")
 	}
-	pool := make(map[string]*descriptorpb.FileDescriptorProto, len(fds.File))
-	roots := make([]string, 0, len(fds.File))
+	seen := make(map[string]bool, len(fds.File))
+	nonWKT := make([]*descriptorpb.FileDescriptorProto, 0, len(fds.File))
+	var explicitWKTs []string
 	for _, f := range fds.File {
 		name := f.GetName()
 		if name == "" {
 			return nil, nil, errors.New("descriptor set contains file with empty name")
 		}
-		if _, dup := pool[name]; dup {
+		if seen[name] {
 			return nil, nil, fmt.Errorf("descriptor set contains duplicate file %q", name)
 		}
-		pool[name] = f
-		roots = append(roots, name)
-	}
-
-	var missingWKTs []string
-	seenMissing := make(map[string]bool)
-	for _, f := range fds.File {
-		for _, dep := range f.GetDependency() {
-			if _, inPool := pool[dep]; !inPool && IsWellKnownImport(dep) && !seenMissing[dep] {
-				seenMissing[dep] = true
-				missingWKTs = append(missingWKTs, dep)
-			}
+		seen[name] = true
+		if IsWellKnownImport(name) {
+			explicitWKTs = append(explicitWKTs, name)
+			continue
 		}
-		for _, odep := range f.GetOptionDependency() {
-			if _, inPool := pool[odep]; !inPool && IsWellKnownImport(odep) && !seenMissing[odep] {
-				seenMissing[odep] = true
-				missingWKTs = append(missingWKTs, odep)
-			}
-		}
+		nonWKT = append(nonWKT, f)
 	}
-
-	wktDescs, err := compileEmbeddedWKTs(missingWKTs)
+	bopts := descriptor.DefaultBuildOptions()
+	bopts.Fallback = wkt.FallbackResolver()
+	built, err := descriptor.BuildFileDescriptorSet(&descriptorpb.FileDescriptorSet{File: nonWKT}, bopts)
 	if err != nil {
 		return nil, nil, err
 	}
-
-	filesReg := new(protoregistry.Files)
-	registered := make(map[string]bool, len(pool))
-	active := make(map[string]bool, len(pool))
-
-	var registerWKT func(string) error
-	registerWKT = func(p string) error {
-		if registered[p] {
-			return nil
-		}
-		fd, ok := wktDescs[p]
-		if !ok {
-			return fmt.Errorf("missing embedded WKT %q", p)
-		}
-		imps := fd.Imports()
-		for i := 0; i < imps.Len(); i++ {
-			if err := registerWKT(imps.Get(i).Path()); err != nil {
-				return err
+	if len(explicitWKTs) > 0 {
+		combined := slices.Clone(built.Files())
+		for _, wp := range explicitWKTs {
+			if wf, ok := wkt.Lookup(wp); ok {
+				combined = append(combined, wf)
 			}
 		}
-		if err := filesReg.RegisterFile(fd); err != nil {
-			return err
+		merged, mErr := descriptor.NewSet(combined...)
+		if mErr != nil {
+			return nil, nil, mErr
 		}
-		registered[p] = true
-		return nil
+		built = merged
 	}
-
-	var visit func(string) error
-	visit = func(name string) error {
-		if registered[name] {
-			return nil
-		}
-		if active[name] {
-			return fmt.Errorf("descriptor import cycle at %q", name)
-		}
-		fdp, inPool := pool[name]
-		if !inPool {
-			if IsWellKnownImport(name) {
-				return registerWKT(name)
-			}
-			return fmt.Errorf("missing dependency %q in descriptor set", name)
-		}
-		for _, widx := range fdp.GetWeakDependency() {
-			if widx < 0 || int(widx) >= len(fdp.GetDependency()) {
-				return fmt.Errorf("descriptor %q: invalid weak_dependency index %d", name, widx)
-			}
-		}
-		active[name] = true
-		for _, dep := range fdp.GetDependency() {
-			if err := visit(dep); err != nil {
-				return err
-			}
-		}
-		for _, odep := range fdp.GetOptionDependency() {
-			if _, ok := pool[odep]; ok || IsWellKnownImport(odep) {
-				if err := visit(odep); err != nil {
-					return err
-				}
-			}
-		}
-		delete(active, name)
-
-		fd, nErr := protodesc.FileOptions{}.New(fdp, filesReg)
-		if nErr != nil {
-			return fmt.Errorf("linking descriptor %q: %w", name, nErr)
-		}
-		if rErr := filesReg.RegisterFile(fd); rErr != nil {
-			return fmt.Errorf("registering descriptor %q: %w", name, rErr)
-		}
-		registered[name] = true
-		return nil
-	}
-
-	for _, r := range roots {
-		if err := visit(r); err != nil {
-			return nil, nil, err
-		}
-	}
-	return filesReg, dynamicpb.NewTypes(filesReg), nil
+	return built.ProtoRegistry(), built.Types(), nil
 }

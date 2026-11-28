@@ -3913,3 +3913,126 @@ func TestRunTestsNoDuplicateForNestedLocalRulesetDir(t *testing.T) {
 		t.Fatalf("expected exactly 1 test case execution, got %+v", summary)
 	}
 }
+
+func TestEmbeddedGoFeaturesBreakingAndDescriptorSetWKTAuthority(t *testing.T) {
+	ctx := context.Background()
+	oldDir := t.TempDir()
+	newDir := t.TempDir()
+
+	oldProto := `edition = "2023";
+package acme.feat.v1;
+import "google/protobuf/go_features.proto";
+option features.(pb.go).api_level = API_OPEN;
+message Item { string id = 1; }
+`
+	newProto := `edition = "2023";
+package acme.feat.v1;
+import "google/protobuf/go_features.proto";
+option features.(pb.go).api_level = API_OPAQUE;
+message Item { string id = 1; }
+`
+	if err := os.WriteFile(filepath.Join(oldDir, "item.proto"), []byte(oldProto), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(newDir, "item.proto"), []byte(newProto), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	oldW, err := schema.LoadWorld(ctx, schema.WorldOptions{WorkingDir: oldDir, IncludeDirs: []string{oldDir}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	newW, err := schema.LoadWorld(ctx, schema.WorldOptions{WorkingDir: newDir, IncludeDirs: []string{newDir}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldRes, err := oldW.Compile(ctx, "item.proto")
+	if err != nil {
+		t.Fatal(err)
+	}
+	newRes, err := newW.Compile(ctx, "item.proto")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	env, err := NewEnv(NewSetFromResult(newRes), NewSetFromResult(oldRes))
+	if err != nil {
+		t.Fatalf("NewEnv(new, old with go_features.proto): %v", err)
+	}
+	rs, err := BuildRulesetFromFiles("test:gofeat", "gf", map[string][]byte{"gf.rules.yaml": []byte(`celEnv: 1
+rules:
+  - id: NO_GO_API_LEVEL_CHANGE
+    kind: breaking
+    target: file
+    severity: error
+    cel: proto.getExt(features(new), pb.go).api_level == proto.getExt(features(old), pb.go).api_level
+    message: pb.go api_level changed between old and new
+`)}, nil)
+	if err != nil {
+		t.Fatalf("BuildRulesetFromFiles(pb.go breaking): %v", err)
+	}
+	imp := []*ImportedRuleset{{Alias: "gf", Ruleset: rs}}
+	sel, _ := SelectRules(KindBreaking, imp, SelectionConfig{})
+	rep, err := EvaluateBreaking(env, []string{"item.proto"}, []string{"item.proto"}, nil, nil, imp, sel, SuppressionConfig{})
+	if err != nil {
+		t.Fatalf("EvaluateBreaking(pb.go): %v", err)
+	}
+	if len(rep.Findings) != 1 || rep.Findings[0].Rule != "gf:NO_GO_API_LEVEL_CHANGE" {
+		t.Fatalf("expected 1 gf:NO_GO_API_LEVEL_CHANGE finding, got %+v", rep.Findings)
+	}
+
+	// Verify Edition 2024 `import option` custom options are hydrated into per-file CEL resolvers!
+	ed24Dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(ed24Dir, "opt.proto"), []byte(`syntax = "proto2";
+package acme.opt.v1;
+import "google/protobuf/descriptor.proto";
+extend google.protobuf.MessageOptions {
+  optional string audit_tag = 50044 [retention = RETENTION_SOURCE];
+}
+`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(ed24Dir, "order.proto"), []byte(`edition = "2024";
+package acme.order.v1;
+import option "opt.proto";
+export message Order {
+  option (acme.opt.v1.audit_tag) = "forbidden_tag";
+  string id = 1;
+}
+`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	ed24W, err := schema.LoadWorld(ctx, schema.WorldOptions{WorkingDir: ed24Dir, IncludeDirs: []string{ed24Dir}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ed24Res, err := ed24W.Compile(ctx, "order.proto")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ed24Env, err := NewEnv(NewSetFromResult(ed24Res), nil)
+	if err != nil {
+		t.Fatalf("NewEnv(Edition 2024 import option): %v", err)
+	}
+	ed24RS, err := BuildRulesetFromFiles("test:ed24", "ed", map[string][]byte{"ed.rules.yaml": []byte(`celEnv: 1
+rules:
+  - id: NO_FORBIDDEN_AUDIT_TAG
+    kind: lint
+    target: message
+    severity: error
+    cel: '!proto.hasExt(message.options, acme.opt.v1.audit_tag) || proto.getExt(message.options, acme.opt.v1.audit_tag) != "forbidden_tag"'
+    message: forbidden audit_tag on message
+`)}, nil)
+	if err != nil {
+		t.Fatalf("BuildRulesetFromFiles(ed24): %v", err)
+	}
+	ed24Imp := []*ImportedRuleset{{Alias: "ed", Ruleset: ed24RS}}
+	ed24Sel, _ := SelectRules(KindLint, ed24Imp, SelectionConfig{})
+	ed24Rep, err := EvaluateLint(ed24Env, []string{"order.proto"}, nil, ed24Imp, ed24Sel, SuppressionConfig{})
+	if err != nil {
+		t.Fatalf("EvaluateLint(ed24): %v", err)
+	}
+	if len(ed24Rep.Findings) != 1 || ed24Rep.Findings[0].Rule != "ed:NO_FORBIDDEN_AUDIT_TAG" {
+		t.Fatalf("expected 1 ed:NO_FORBIDDEN_AUDIT_TAG finding via import option, got %+v", ed24Rep.Findings)
+	}
+}

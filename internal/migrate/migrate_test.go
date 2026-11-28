@@ -309,8 +309,8 @@ func TestSpecTablesAndRulesetCorpusSync(t *testing.T) {
 		}
 		wantDeps[bsrName] = entry
 	}
-	if len(wantDeps) != 12 {
-		t.Fatalf("expected 12 BSR dependency rows in docs/specs/migrate.md, got %d", len(wantDeps))
+	if len(wantDeps) != 14 {
+		t.Fatalf("expected 14 BSR dependency rows in docs/specs/migrate.md, got %d", len(wantDeps))
 	}
 	if len(Dependencies) != len(wantDeps) {
 		t.Fatalf("Dependencies length %d != spec %d", len(Dependencies), len(wantDeps))
@@ -322,23 +322,11 @@ func TestSpecTablesAndRulesetCorpusSync(t *testing.T) {
 		}
 	}
 
-	// 2. Verify bundled imports table (`REQ-mig-imports`).
-	wantBundled := make(map[string]string)
+	// 2. Verify no legacy bundled non-WKT `.proto` table remains (`REQ-mig-imports`).
 	bundledRE := regexp.MustCompile("^\\| `([^`]+\\.proto)` \\| `([^`]+)` \\|$")
 	for _, line := range strings.Split(specText, "\n") {
 		if m := bundledRE.FindStringSubmatch(strings.TrimSpace(line)); m != nil {
-			wantBundled[m[1]] = m[2]
-		}
-	}
-	if len(wantBundled) != 1 || wantBundled["google/protobuf/go_features.proto"] != "github.com/protocolbuffers/protobuf-go/src" {
-		t.Fatalf("unexpected bundled imports in spec: %v", wantBundled)
-	}
-	if len(BundledImports) != len(wantBundled) {
-		t.Fatalf("BundledImports mismatch: %v vs %v", BundledImports, wantBundled)
-	}
-	for k, v := range wantBundled {
-		if BundledImports[k] != v {
-			t.Fatalf("BundledImports[%s] = %q, want %q", k, BundledImports[k], v)
+			t.Fatalf("unexpected non-WKT bundled import row in spec: %v", m[0])
 		}
 	}
 
@@ -739,7 +727,7 @@ func TestSingleModuleTopologiesOriginAndRemoveBuf(t *testing.T) {
 func TestMultiModuleWorkspaceDepsImportsAndLiveTidy(t *testing.T) {
 	ctx := context.Background()
 
-	// Serve `buf-rules`, `googleapis`, `protobuf-go/src` (`go_features.proto`), `envoy` + synthesized transitive deps,
+	// Serve `buf-rules`, `googleapis`, `envoy` + synthesized transitive deps,
 	// private overridden dep `github.com/acme/private-proto`, and workspace sibling `github.com/acme/mono/apis/common`!
 	_, clientOpts := startMockModuleProxy(
 		t,
@@ -749,13 +737,6 @@ func TestMultiModuleWorkspaceDepsImportsAndLiveTidy(t *testing.T) {
 			version: "v0.0.0-20260101000000-111111111111",
 			files: map[string]string{
 				"google/type/money.proto": "syntax = \"proto3\";\npackage google.type;\nmessage Money { string currency_code = 1; }\n",
-			},
-		},
-		mockProxyModule{
-			modPath: "github.com/protocolbuffers/protobuf-go/src",
-			version: "v1.36.0",
-			files: map[string]string{
-				"google/protobuf/go_features.proto": "syntax = \"proto2\";\npackage pb;\nimport \"google/protobuf/descriptor.proto\";\nmessage GoFeatures { optional bool legacy_marshal_json_enum = 1; }\nextend google.protobuf.FeatureSet { optional GoFeatures go = 1002; }\n",
 			},
 		},
 		mockProxyModule{
@@ -811,8 +792,9 @@ func TestMultiModuleWorkspaceDepsImportsAndLiveTidy(t *testing.T) {
 			modPath: "github.com/acme/mono/apis/common",
 			version: "v0.3.0",
 			files: map[string]string{
-				"pb.yaml":                 "module: github.com/acme/mono/apis/common\n",
-				"acme/common/v1/id.proto": "syntax = \"proto3\";\npackage acme.common.v1;\nmessage Id { string value = 1; }\n",
+				"pb.yaml":                  "module: github.com/acme/mono/apis/common\n",
+				"acme/common/v1/id.proto":  "syntax = \"proto3\";\npackage acme.common.v1;\nmessage Id { string value = 1; }\n",
+				"acme/common/v1/opt.proto": "syntax = \"proto2\";\npackage acme.common.v1;\nimport \"google/protobuf/descriptor.proto\";\nextend google.protobuf.MessageOptions { optional string note = 50001 [retention = RETENTION_SOURCE]; }\n",
 			},
 		},
 	)
@@ -837,11 +819,22 @@ message Id {
   google.protobuf.Timestamp created_at = 2;
 }
 `,
+		"apis/common/acme/common/v1/opt.proto": `syntax = "proto2";
+package acme.common.v1;
+
+import "google/protobuf/descriptor.proto";
+
+extend google.protobuf.MessageOptions {
+  optional string note = 50001 [retention = RETENTION_SOURCE];
+}
+`,
 		"apis/orders/buf.yaml": `version: v1
 name: buf.build/acme/orders
 deps:
   - buf.build/envoyproxy/envoy
   - buf.build/acme/private
+  - buf.build/protocolbuffers/gofeatures
+  - buf.build/protocolbuffers/csharpfeatures
 `,
 		"apis/orders/buf.lock": `version: v1
 deps:
@@ -851,16 +844,19 @@ deps:
     commit: deadbeef1234
     digest: b5:001122
 `,
-		"apis/orders/acme/orders/v1/order.proto": `edition = "2023";
+		"apis/orders/acme/orders/v1/order.proto": `edition = "2024";
 package acme.orders.v1;
 
 import "acme/common/v1/id.proto";
 import "acme/priv/v1/auth.proto";
 import "envoy/v3/cluster.proto";
+import "google/protobuf/c_sharp_features.proto";
 import "google/protobuf/go_features.proto";
 import "google/type/money.proto";
+import option "acme/common/v1/opt.proto";
 
-message Order {
+export message Order {
+  option (acme.common.v1.note) = "sibling_option_import";
   acme.common.v1.Id id = 1;
   acme.priv.v1.Token token = 2;
   envoy.v3.Cluster cluster = 3;
@@ -928,7 +924,6 @@ message Order {
 		"github.com/cncf/xds",
 		"github.com/envoyproxy/envoy/api",
 		"github.com/googleapis/googleapis",
-		"github.com/protocolbuffers/protobuf-go/src",
 	} {
 		if _, ok := ordersM.Deps[mustHave]; !ok {
 			t.Fatalf("expected %s in apis/orders/pb.yaml deps, got %v", mustHave, ordersM.Deps)
@@ -937,6 +932,7 @@ message Order {
 	for _, mustPrune := range []string{
 		"github.com/prometheus/client_model",
 		"github.com/open-telemetry/opentelemetry-proto",
+		"github.com/protocolbuffers/protobuf-go/src",
 	} {
 		if _, present := ordersM.Deps[mustPrune]; present {
 			t.Fatalf("expected unused synthesized dep %s to be pruned by tidy, got %v", mustPrune, ordersM.Deps)

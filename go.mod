@@ -11,6 +11,7 @@ require (
 	github.com/greatliontech/glob v0.3.0
 	github.com/greatliontech/lsp v0.2.0
 	github.com/greatliontech/ocifs v0.13.1
+	github.com/greatliontech/protoc-go v0.1.0
 	github.com/greatliontech/provenance v0.1.1
 	github.com/greatliontech/sandbox v0.10.0
 	github.com/greatliontech/stipulator/stipulate/structural v0.3.1
@@ -52,3 +53,5 @@ require (
 	google.golang.org/genproto/googleapis/api v0.0.0-20260727163830-6c54dddc4772 // indirect
 	google.golang.org/genproto/googleapis/rpc v0.0.0-20260720155508-bb71a54f79dc // indirect
 )
+
+replace github.com/greatliontech/protoc-go => ../protoc-go

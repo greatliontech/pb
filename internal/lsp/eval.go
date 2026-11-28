@@ -21,6 +21,7 @@ import (
 	"github.com/bufbuild/protocompile/reporter"
 	"github.com/greatliontech/lsp/protocol"
 	"github.com/greatliontech/lsp/uri"
+	"github.com/greatliontech/protoc-go/compile"
 	"google.golang.org/protobuf/reflect/protoregistry"
 
 	"github.com/greatliontech/pb/internal/check"
@@ -1255,7 +1256,8 @@ func (s *Server) runLiveLint(
 		})
 		if err != nil {
 			var ewp reporter.ErrorWithPos
-			if errors.As(err, &ewp) || errors.Is(err, schema.ErrUnsatisfiedImport) || errors.Is(err, schema.ErrAmbiguousImport) {
+			var compErr *compile.Error
+			if errors.As(err, &ewp) || errors.As(err, &compErr) || errors.Is(err, schema.ErrUnsatisfiedImport) || errors.Is(err, schema.ErrAmbiguousImport) {
 				return
 			}
 			if unitManifestPath != "" {
