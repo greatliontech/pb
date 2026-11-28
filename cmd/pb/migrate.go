@@ -7,6 +7,10 @@ import (
 )
 
 func migrateCmd() *cobra.Command {
+	return migrateCmdWithEnv(defaultCLIEnv())
+}
+
+func migrateCmdWithEnv(env *cliEnv) *cobra.Command {
 	var modulePath, configDir string
 	var deps, plugins []string
 	var noRewriteComments, removeBuf bool
@@ -16,6 +20,14 @@ func migrateCmd() *cobra.Command {
 		Short: "Convert Buf v1, v1beta1, and v2 configuration into pb.yaml and pb.lock",
 		Args:  cobra.NoArgs,
 		RunE: func(c *cobra.Command, _ []string) error {
+			wd, err := env.effectiveWorkDir()
+			if err != nil {
+				return err
+			}
+			mc, err := env.loadMachineContext()
+			if err != nil {
+				return err
+			}
 			var repl migrate.Replacements
 			for _, v := range deps {
 				if err := repl.Replace("dep", v); err != nil {
@@ -28,12 +40,20 @@ func migrateCmd() *cobra.Command {
 				}
 			}
 			return migrate.Run(c.Context(), migrate.Options{
+				Dir:               wd,
 				Config:            configDir,
 				ModulePath:        modulePath,
 				Replacements:      repl,
 				NoRewriteComments: noRewriteComments,
 				RemoveBuf:         removeBuf,
 				Out:               c.OutOrStdout(),
+				CacheDir:          mc.cacheDir,
+				Cache:             mc.cache,
+				ClientOptions:     mc.clientOpts,
+				MachineSettings:   mc.ms,
+				TrustedRoot:       mc.trustedRoot,
+				OCITransport:      env.ociTransport,
+				Getenv:            env.envFunc(),
 			})
 		},
 	}

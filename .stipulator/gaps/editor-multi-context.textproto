@@ -1,8 +1,0 @@
-# proto-file: proto/stipulator/v1/records.proto
-# proto-message: stipulator.v1.Gap
-
-requirement_id: "REQ-editor-multi-context"
-reason: "Design obligation scheduled for Chunk 7 (internal/lsp & cmd/pb) in docs/plans/rederivation.md"
-content_hash: "9f32613cd4995505c87a65e8e2751d941a2edc6f7ade62ec82c07e6bffd7ede0"
-source_hash: "4d545779c663fcd648f8cc7963db1b2125feaf14cf62e3124d0b48f252644bf9"
-lands { covered: "REQ-editor-multi-context" }

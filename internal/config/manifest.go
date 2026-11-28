@@ -33,7 +33,7 @@ func (r ReplaceTarget) String() string {
 // ParseReplaceTarget parses a `replace` value as either a local directory path
 // or `<module-path>@<version>`.
 func ParseReplaceTarget(raw, where string) (ReplaceTarget, error) {
-	if isLocalOrAbsDirPrefix(raw) {
+	if IsLocalOrAbsPath(raw) {
 		if err := ValidateLocalOrAbsDir(raw); err != nil {
 			return ReplaceTarget{}, fmt.Errorf("%w: %s: %v", ErrInvalidSchema, where, err)
 		}
@@ -507,7 +507,7 @@ func parseRulesetImports(n ast.Node, where string) ([]RulesetImport, error) {
 				if err != nil {
 					return err
 				}
-				if isLocalOrAbsDirPrefix(s) {
+				if IsLocalOrAbsPath(s) {
 					if err := ValidateLocalOrAbsDir(s); err != nil {
 						return fmt.Errorf("%w: %s.path: %v", ErrInvalidSchema, iw, err)
 					}
@@ -543,7 +543,7 @@ func parseRulesetImports(n ast.Node, where string) ([]RulesetImport, error) {
 		if err != nil {
 			return nil, err
 		}
-		if isLocalOrAbsDirPrefix(imp.Path) && imp.Version != "" {
+		if IsLocalOrAbsPath(imp.Path) && imp.Version != "" {
 			return nil, fmt.Errorf("%w: %s: local directory ruleset %q must not specify version", ErrInvalidSchema, iw, imp.Path)
 		}
 		if _, dup := seenAliases[imp.Alias]; dup {

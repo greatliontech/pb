@@ -1,543 +1,821 @@
-// Package lsp is pb's language server (docs/specs/lsp.md): the verbs'
-// engines behind the Language Server Protocol. The session is loaded
-// read-only as a check verb loads its own, open documents are
-// overlaid on the tree, and every change is judged by dep.Judge — the
-// lint verb's own assembly, compile and evaluation — the judgement
-// published as diagnostics over the publish set. The binding is
-// github.com/greatliontech/lsp (docs/specs/binding.md there: the
-// framing, the ids and cancellation, the handler chain, the codec);
-// the server implements the protocol's Server interface for the
-// methods it serves and leaves the rest unimplemented.
-//
-// Requests are handled one at a time on the connection's read loop,
-// in wire order, each answered before the next message is read: the
-// work a request does is a lookup in the last judgement's index, a
-// read of the content table, one file through the formatter, or
-// shutdown's wait for the judgement in flight — short enough that
-// serial handling is the simplest order-preserving shape, and the one
-// expensive thing, the judgement, is no request — a change starts it on its
-// own goroutine and the next change supersedes it. So the protocol's
-// cancellation has nothing to cancel and is accepted without effect
-// (REQ-lsp-lifecycle). The shape holds while every handler is short;
-// a handler whose work must outlast the loop (completion, references
-// across a large build, workspace symbols) would be released through
-// the binding's async path, and with it the chain would gain the
-// binding's cancel observer ahead of the dispatch, a witness that
-// cancels such a request mid-work, and the change trigger a state
-// check so a released handler starts no judgement after shutdown.
 package lsp
 
 import (
 	"context"
+	"io"
 	"log/slog"
-	"path/filepath"
-	"strings"
+	"os"
+	"runtime"
+	"slices"
 	"sync"
 
-	"github.com/go-git/go-billy/v6"
 	"github.com/greatliontech/lsp/jsonrpc2"
 	"github.com/greatliontech/lsp/protocol"
 	"github.com/greatliontech/lsp/uri"
+	"github.com/greatliontech/provenance"
 
-	"github.com/greatliontech/pb/internal/check/lintfile"
-	"github.com/greatliontech/pb/internal/dep"
-	"github.com/greatliontech/pb/internal/module"
-	"github.com/greatliontech/pb/internal/module/workspace"
-	"github.com/greatliontech/pb/internal/provenance/trust"
-	"github.com/greatliontech/pb/internal/source/fetch"
+	"github.com/greatliontech/pb/internal/config"
+	"github.com/greatliontech/pb/internal/fetch"
+	"github.com/greatliontech/pb/internal/schema"
 )
 
-// Deps is what the server is built over: the working tree — opened
-// at the client root's volume once initialize names it (OpenTree),
-// or given rooted at OSRoot — the fetch-verify client every session
-// is loaded with, the dependency source store's directory on the
-// host, and the logger (standard error, under the verb).
-type Deps struct {
-	WS       billy.Filesystem
-	OSRoot   string
-	OpenTree func(osRoot string) billy.Filesystem
-	// SameDirectory is supplied explicitly for native directory identity checks.
-	SameDirectory func(string, string) (bool, error)
-	Client        *fetch.Client
-	Sources       string
-	Logger        *slog.Logger
+// Options configures a `pb lsp` language server instance (`docs/specs/lsp.md`).
+type Options struct {
+	IncludeDirs     []string
+	ConfigPath      string
+	CacheDir        string
+	Cache           *fetch.Cache
+	ClientOptions   *fetch.ClientOptions
+	MachineSettings *config.MachineSettings
+	TrustedRoot     *provenance.TrustedRoot
+	Logger          *slog.Logger
+	Getenv          func(string) string
+
+	// Optional synchronization hooks for deterministic tests.
+	HoldBeforePublish func(gen uint64)
+	OnEvaluated       func(gen uint64)
 }
 
-// state is the connection's place in the protocol's lifecycle
-// (REQ-lsp-lifecycle).
-type state int
+type serverState uint8
 
 const (
-	uninitialized state = iota // before initialize
-	serving                    // initialize answered
-	shutdown                   // shutdown answered
+	stateUninitialized serverState = iota
+	stateServing
+	stateShutdown
 )
 
-// Server is one language server: one connection, one client root.
+// semanticTokenTypes and semanticTokenModifiers define the LSP 3.18 SemanticTokensLegend (`REQ-editor-intelligence`).
+var (
+	semanticTokenTypes = []string{
+		"namespace",  // 0: package
+		"type",       // 1: message
+		"enum",       // 2: enum
+		"enumMember", // 3: enum value
+		"struct",     // 4: oneof / group
+		"interface",  // 5: service
+		"method",     // 6: rpc
+		"property",   // 7: field / extension / option field
+		"keyword",    // 8: syntax, edition, message, enum, etc.
+		"string",     // 9: string literal
+		"number",     // 10: numeric literal / tag
+		"comment",    // 11: line or block comment
+		"decorator",  // 12: custom option / extension reference
+	}
+	semanticTokenModifiers = []string{
+		"declaration",    // 1 << 0
+		"readonly",       // 1 << 1
+		"deprecated",     // 1 << 2
+		"defaultLibrary", // 1 << 3
+	}
+)
+
+const (
+	tokNamespace uint32 = iota
+	tokType
+	tokEnum
+	tokEnumMember
+	tokStruct
+	tokInterface
+	tokMethod
+	tokProperty
+	tokKeyword
+	tokString
+	tokNumber
+	tokComment
+	tokDecorator
+)
+
+const (
+	modDeclaration uint32 = 1 << iota
+	modReadonly
+	modDeprecated
+	modDefaultLib
+)
+
+// Server implements `protocol.Server` over stdio or an arbitrary `jsonrpc2.Stream`.
 type Server struct {
 	protocol.UnimplementedServer
 
-	deps   Deps
-	conn   jsonrpc2.Conn
-	client protocol.Client
+	opts        Options
+	cacheDir    string
+	modCache    *fetch.Cache
+	ms          *config.MachineSettings
+	trustedRoot *provenance.TrustedRoot
+	wkt         *wktBundle
+	logger      *slog.Logger
+	getenv      func(string) string
 
-	mu    sync.Mutex
-	state state
+	conn      jsonrpc2.Conn
+	client    protocol.Client
+	serveCtx  context.Context
+	stopServe context.CancelFunc
 
-	// What initialize settled.
-	enc        encoding
-	content    bool   // the client offers workspace/textDocumentContent
-	watch      bool   // the client registers watched files dynamically
-	clientRoot string // the client root as a tree path; "" for none
-	hasRoot    bool
-	root       *workspace.Root // the resolution root as last read, nil where none reads (REQ-lsp-formatting's own files)
-	rootErr    error           // why none reads
-
-	docs          map[uri.URI]*document
-	published     map[uri.URI]publishState // the client's state per file
-	gen           uint64                   // the change the current judgement is for
-	cancel        context.CancelFunc       // the running judgement's
-	ended         chan struct{}            // closed when the running judgement has ended, after every earlier one
-	registered    chan struct{}            // closed when the watcher registration has been answered
-	reloadPending bool                     // a reload asked for and not yet committed by a judgement
-	sess          *dep.Session             // the last session loaded; nil before the first and after a failed initialize
-	files         *buildFiles              // the last committed judgement's file table, which content requests read
-	index         *index                   // the last committed judgement that compiled, indexed, which navigation answers from
-	standing      map[uri.URI]bool         // per document, whether the last judgement found it a build file; absent until one has
-	wellKnown     *wellKnownCopy           // the toolchain's set, digested once
-	filledFor     *dep.Session             // the session the source store was last filled for; the judgement goroutine's alone, judgements running one at a time
-	sourcesShown  bool                     // a filling failure shown since the last filling, so a failure standing is shown once
-
-	// hold, when set, is called by a judgement once computed and
-	// before it is published: the tests' seam for a judgement held
-	// while a later change supersedes it.
-	hold func(gen uint64)
+	pubMu              sync.Mutex // serializes (published-state commit + PublishDiagnostics wire writes); lock order: pubMu -> mu
+	mu                 sync.Mutex
+	state              serverState
+	enc                protocol.PositionEncodingKind
+	dynamicWatch       bool
+	workspaceFolders   []string
+	fsDelta            *schema.Overlay
+	openDocs           map[uri.URI]*openDoc
+	published          map[uri.URI][]protocol.Diagnostic // currently published non-empty diagnostics per URI
+	diagFixes          map[uri.URI][]publishedDiagnostic // enriched metadata (fixes, rules, project root) for CodeAction
+	contexts           map[string]*contextState          // evalContextSpec.key() -> latest + lastCompiling state
+	ruleMemo           map[[32]byte]map[uri.URI][]publishedDiagnostic
+	gen                uint64
+	evalCancel         context.CancelFunc
+	evalDone           chan struct{}
+	watchRegDone       chan struct{}
+	initializedStarted bool
 }
 
-// document is a file the client has opened, at the client's version;
-// the text is held for a `.proto` document alone, the contents of any
-// other feeding no judgement (REQ-lsp-outside).
-type document struct {
-	version int32
-	text    []byte
-	proto   bool
+type contextState struct {
+	spec          evalContextSpec
+	world         *schema.World
+	latest        *semanticIndex // non-nil only if the latest turn compiled
+	lastCompiling *semanticIndex // retained across broken compiles (`REQ-editor-navigation`)
+	disallowCmt   map[string]bool
 }
 
-// publishState is what the client holds for a file: the diagnostics
-// of its last non-empty publish, as marshalled, and the version the
-// publish carried.
-type publishState struct {
-	list    []byte
-	version int32
-	open    bool
-}
-
-// New is a server over deps, before any connection; the toolchain's
-// well-known set is read and digested here, once.
-func New(deps Deps) (*Server, error) {
-	if deps.Logger == nil {
-		deps.Logger = slog.New(slog.DiscardHandler)
+// New constructs a `Server` from `opts`.
+func New(opts Options) (*Server, error) {
+	getenv := opts.Getenv
+	if getenv == nil {
+		getenv = os.Getenv
 	}
-	wk, err := wellKnownSet(deps.Sources)
+	logger := opts.Logger
+	if logger == nil {
+		logger = slog.New(slog.DiscardHandler)
+	}
+	ms := opts.MachineSettings
+	var err error
+	if ms == nil {
+		ms, err = config.LoadMachineSettingsWithEnv(runtime.GOOS, getenv)
+		if err != nil {
+			return nil, err
+		}
+	}
+	tr := opts.TrustedRoot
+	if tr == nil {
+		trRes, tErr := ms.Resolve(config.KeyTrustedRoot, "", false)
+		if tErr != nil {
+			return nil, tErr
+		}
+		tr, err = fetch.LoadTrustedRoot(trRes.Value)
+		if err != nil {
+			return nil, err
+		}
+	}
+	cacheDir := opts.CacheDir
+	if cacheDir == "" && opts.Cache != nil {
+		cacheDir = opts.Cache.Root()
+	}
+	if cacheDir == "" {
+		cRes, cErr := ms.Resolve(config.KeyCache, "", false)
+		if cErr != nil {
+			return nil, cErr
+		}
+		if cRes.Value != "" {
+			cacheDir = cRes.Value
+		} else {
+			cacheDir, err = config.DefaultCacheDir(runtime.GOOS, getenv)
+			if err != nil {
+				return nil, err
+			}
+		}
+	}
+	modCache := opts.Cache
+	if modCache == nil {
+		modCache, err = fetch.NewCache(cacheDir)
+		if err != nil {
+			return nil, err
+		}
+	}
+	wkt, err := materializeWKTs(modCache.Root())
 	if err != nil {
 		return nil, err
 	}
-	return &Server{deps: deps, docs: map[uri.URI]*document{}, published: map[uri.URI]publishState{}, standing: map[uri.URI]bool{}, wellKnown: wk}, nil
+
+	return &Server{
+		opts:        opts,
+		cacheDir:    modCache.Root(),
+		modCache:    modCache,
+		ms:          ms,
+		trustedRoot: tr,
+		wkt:         wkt,
+		logger:      logger,
+		getenv:      getenv,
+		enc:         protocol.PositionEncodingKindUTF16,
+		fsDelta:     schema.NewOverlay(),
+		openDocs:    make(map[uri.URI]*openDoc),
+		published:   make(map[uri.URI][]protocol.Diagnostic),
+		diagFixes:   make(map[uri.URI][]publishedDiagnostic),
+		contexts:    make(map[string]*contextState),
+		ruleMemo:    make(map[[32]byte]map[uri.URI][]publishedDiagnostic),
+	}, nil
 }
 
-// serve runs the connection over stream to its end and returns the
-// exit status (REQ-lsp-lifecycle). The connection is the binding's,
-// dispatching through the server's chain; a failure the connection
-// survives — a notification whose params do not decode, dropped —
-// is logged.
-func (s *Server) serve(ctx context.Context, stream jsonrpc2.Stream) int {
+type readWriteCloser struct {
+	io.Reader
+	io.Writer
+}
+
+func (readWriteCloser) Close() error { return nil }
+
+// Serve runs `pb lsp` over `r` and `w` using LSP `Content-Length` header framing (`jsonrpc2.NewStream`),
+// returning exit code `0` after clean `shutdown` + `exit` and `1` otherwise.
+func (s *Server) Serve(ctx context.Context, r io.Reader, w io.Writer) int {
+	return s.ServeStream(ctx, jsonrpc2.NewStream(readWriteCloser{Reader: r, Writer: w}))
+}
+
+// ServeStream runs `pb lsp` over `stream` until disconnection or `exit`.
+func (s *Server) ServeStream(ctx context.Context, stream jsonrpc2.Stream) int {
 	ctx, stop := context.WithCancel(ctx)
 	defer stop()
+
 	s.mu.Lock()
-	_, conn, client := protocol.NewServer(ctx, s, stream,
-		protocol.WithHandlerChain(s.chain),
-		protocol.WithErrorObserver(func(err error) { s.deps.Logger.Warn("a message was dropped", "error", err) }),
+	srvCtx, conn, client := protocol.NewServer(ctx, s, stream,
+		protocol.WithHandlerChain(func(dispatch jsonrpc2.Handler) jsonrpc2.Handler {
+			return protocol.Handlers(s.chain(dispatch))
+		}),
+		protocol.WithErrorObserver(func(err error) {
+			s.logger.Warn("lsp message error", "error", err)
+		}),
 	)
-	s.conn, s.client = conn, client
+	s.conn = conn
+	s.client = client
+	s.serveCtx = srvCtx
+	s.stopServe = stop
 	s.mu.Unlock()
+
 	<-conn.Done()
+
 	s.mu.Lock()
-	if s.cancel != nil {
-		s.cancel()
+	if s.evalCancel != nil {
+		s.evalCancel()
 	}
-	st := s.state
-	s.state = shutdown
-	ended, registered := s.ended, s.registered
+	finalState := s.state
+	s.state = stateShutdown
+	evalDone := s.evalDone
+	watchRegDone := s.watchRegDone
 	s.mu.Unlock()
-	// A judgement in flight ends with the connection, before serve
-	// returns, and so does the watcher registration, which the
-	// connection's end answers: nothing of the server outlives it.
-	// The latest judgement ends after every earlier one, each
-	// waiting for the one before it.
-	if ended != nil {
-		<-ended
+
+	if evalDone != nil {
+		<-evalDone
 	}
-	if registered != nil {
-		<-registered
+	if watchRegDone != nil {
+		<-watchRegDone
 	}
-	if st == shutdown {
+	if finalState == stateShutdown {
 		return 0
 	}
 	return 1
 }
 
-// chain is the connection's inbound handler chain over the binding's
-// typed dispatch (whose fallback refuses an unhandled call and drops
-// an unhandled notification, `$/cancelRequest` among them): the
-// lifecycle's guard, then the dispatch, nothing released — every
-// message is handled on the read loop in wire order, so a change
-// never overtakes the one before it (REQ-lsp-lifecycle). No cancel
-// observer: nothing is released, so a cancellation is read only once
-// the request it names has been answered, its work finished, and an
-// observer would cost each call its context's materialization for no
-// effect (the package comment: the shape and what would change it).
-// The guard answers no notification with an error: under the binding
-// a notification handler's error ends the connection, and a
-// notification before `initialize` or after `shutdown` is dropped. The
-// work a change starts runs on its own goroutine (judge), and a
-// request the server makes of the client is made from one too, so
-// the loop is never held.
 func (s *Server) chain(dispatch jsonrpc2.Handler) jsonrpc2.Handler {
 	return func(ctx context.Context, req *jsonrpc2.Request) (any, error) {
 		s.mu.Lock()
 		st := s.state
 		s.mu.Unlock()
+
 		switch req.Method() {
 		case protocol.MethodExit:
+			return dispatch(ctx, req)
 		case protocol.MethodInitialize:
-			if st != uninitialized {
+			if st != stateUninitialized {
 				if req.IsCall() {
 					return nil, jsonrpc2.ErrInvalidRequest
 				}
 				return nil, nil
 			}
+			return dispatch(ctx, req)
 		default:
 			switch st {
-			case uninitialized:
+			case stateUninitialized:
 				if req.IsCall() {
 					return nil, jsonrpc2.NewError(jsonrpc2.Code(protocol.ErrorCodesServerNotInitialized), "server not initialized")
 				}
 				return nil, nil
-			case shutdown:
+			case stateShutdown:
 				if req.IsCall() {
 					return nil, jsonrpc2.ErrInvalidRequest
 				}
 				return nil, nil
 			}
+			return dispatch(ctx, req)
 		}
-		return dispatch(ctx, req)
 	}
 }
 
-// Initialize settles the connection: the client root, the position
-// encoding, what the client offers (REQ-lsp-session's load follows
-// on `initialized`, REQ-lsp-lifecycle).
-func (s *Server) Initialize(ctx context.Context, params *protocol.InitializeParams) (*protocol.InitializeResult, error) {
+func boolPtr(v bool) *bool { return &v }
+
+func syncKindPtr(v protocol.TextDocumentSyncKind) *protocol.TextDocumentSyncKind { return &v }
+
+// Initialize negotiates position encoding (`utf-8` > `utf-32` > `utf-16`), records initial
+// workspace folders, and advertises `pb lsp`'s LSP 3.18 capabilities (`REQ-editor-multi-context`).
+func (s *Server) Initialize(_ context.Context, params *protocol.InitializeParams) (*protocol.InitializeResult, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.clientRoot, s.hasRoot = s.clientRootOf(params)
-	if params.Capabilities.General != nil {
-		s.enc = selectEncoding(params.Capabilities.General.PositionEncodings)
+
+	var offered []protocol.PositionEncodingKind
+	if params != nil && params.Capabilities.General != nil {
+		offered = params.Capabilities.General.PositionEncodings
 	}
-	if w := params.Capabilities.Workspace; w != nil {
-		s.content = w.TextDocumentContent != nil
-		s.watch = w.DidChangeWatchedFiles != nil && w.DidChangeWatchedFiles.DynamicRegistration != nil && *w.DidChangeWatchedFiles.DynamicRegistration
+	s.enc = protocol.NegotiatePositionEncoding(offered)
+
+	if params != nil {
+		s.workspaceFolders = extractInitialFolders(params)
+		if w := params.Capabilities.Workspace; w != nil && w.DidChangeWatchedFiles != nil && w.DidChangeWatchedFiles.DynamicRegistration != nil {
+			s.dynamicWatch = *w.DidChangeWatchedFiles.DynamicRegistration
+		}
 	}
-	s.state = serving
-	yes := true
+	s.state = stateServing
+
+	var renameProv protocol.RenameProvider = protocol.Boolean(true)
+	if params != nil && params.Capabilities.TextDocument != nil &&
+		params.Capabilities.TextDocument.Rename != nil &&
+		params.Capabilities.TextDocument.Rename.PrepareSupport != nil &&
+		*params.Capabilities.TextDocument.Rename.PrepareSupport {
+		renameProv = &protocol.RenameOptions{PrepareProvider: boolPtr(true)}
+	}
+
+	var codeActionProv protocol.CodeActionProvider = protocol.Boolean(true)
+	if params != nil && params.Capabilities.TextDocument != nil &&
+		params.Capabilities.TextDocument.CodeAction != nil &&
+		params.Capabilities.TextDocument.CodeAction.CodeActionLiteralSupport.CodeActionKind.ValueSet != nil {
+		codeActionProv = &protocol.CodeActionOptions{
+			CodeActionKinds: []protocol.CodeActionKind{
+				protocol.CodeActionKindQuickFix,
+				protocol.CodeActionKindRefactorRewrite,
+				protocol.CodeActionKindSourceOrganizeImports,
+			},
+		}
+	}
+
+	fileFilters := []protocol.FileOperationFilter{
+		{Pattern: protocol.FileOperationPattern{Glob: "**/*.proto"}},
+		{Pattern: protocol.FileOperationPattern{Glob: "**/pb.yaml"}},
+		{Pattern: protocol.FileOperationPattern{Glob: "**/pb.work"}},
+		{Pattern: protocol.FileOperationPattern{Glob: "**/pb.lock"}},
+		{Pattern: protocol.FileOperationPattern{Glob: "**/*.rules.yaml"}},
+	}
+
 	caps := protocol.ServerCapabilities{
-		PositionEncoding: s.enc.kind(),
+		PositionEncoding: s.enc,
 		TextDocumentSync: &protocol.TextDocumentSyncOptions{
-			OpenClose: &yes,
-			Change:    ptr(protocol.TextDocumentSyncKindFull),
+			OpenClose: boolPtr(true),
+			Change:    syncKindPtr(protocol.TextDocumentSyncKindIncremental),
 			Save:      protocol.Boolean(true),
 		},
 		DefinitionProvider:         protocol.Boolean(true),
-		HoverProvider:              protocol.Boolean(true),
 		ReferencesProvider:         protocol.Boolean(true),
+		DocumentSymbolProvider:     protocol.Boolean(true),
+		WorkspaceSymbolProvider:    protocol.Boolean(true),
+		HoverProvider:              protocol.Boolean(true),
 		DocumentFormattingProvider: protocol.Boolean(true),
+		FoldingRangeProvider:       protocol.Boolean(true),
+		RenameProvider:             renameProv,
+		CodeActionProvider:         codeActionProv,
+		CodeLensProvider:           &protocol.CodeLensOptions{},
+		CompletionProvider: &protocol.CompletionOptions{
+			TriggerCharacters: []string{`"`, ".", "(", ":", " ", "/"},
+		},
+		SemanticTokensProvider: &protocol.SemanticTokensOptions{
+			Legend: protocol.SemanticTokensLegend{
+				TokenTypes:     slices.Clone(semanticTokenTypes),
+				TokenModifiers: slices.Clone(semanticTokenModifiers),
+			},
+			Full: protocol.Boolean(true),
+		},
+		ExecuteCommandProvider: protocol.ExecuteCommandOptions{
+			Commands: []string{"pb.test", "pb.test.rule"},
+		},
+		Workspace: &protocol.WorkspaceOptions{
+			WorkspaceFolders: &protocol.WorkspaceFoldersServerCapabilities{
+				Supported:           boolPtr(true),
+				ChangeNotifications: protocol.Boolean(true),
+			},
+			FileOperations: &protocol.FileOperationOptions{
+				DidCreate: protocol.FileOperationRegistrationOptions{Filters: fileFilters},
+				DidRename: protocol.FileOperationRegistrationOptions{Filters: fileFilters},
+				DidDelete: protocol.FileOperationRegistrationOptions{Filters: fileFilters},
+			},
+		},
 	}
-	if s.content {
-		caps.Workspace = &protocol.WorkspaceOptions{TextDocumentContent: &protocol.TextDocumentContentOptions{Schemes: []string{moduleScheme}}}
-	}
-	return &protocol.InitializeResult{Capabilities: caps, ServerInfo: protocol.ServerInfo{Name: "pb"}}, nil
+
+	return &protocol.InitializeResult{
+		Capabilities: caps,
+		ServerInfo: protocol.ServerInfo{
+			Name: "pb",
+		},
+	}, nil
 }
 
-// clientRootOf is the client root as a tree path (lsp.md, the client
-// root term): the first workspace folder, else the root URI, a path
-// under the tree's host root; none, or one the tree does not hold,
-// names no directory.
-func (s *Server) clientRootOf(params *protocol.InitializeParams) (string, bool) {
-	var u uri.URI
-	if folders, ok := params.WorkspaceFolders.Get(); ok && len(folders) > 0 {
-		u = folders[0].URI
-	} else if params.RootURI != nil {
-		u = *params.RootURI
-	} else {
-		return "", false
-	}
-	if s.deps.WS == nil {
-		if !u.IsFile() {
-			return "", false
+func extractInitialFolders(params *protocol.InitializeParams) []string {
+	var folders []string
+	add := func(dir string) {
+		c := canonicalDirPath(dir)
+		if c != "" && !slices.Contains(folders, c) {
+			folders = append(folders, c)
 		}
-		// The tree is rooted at the client root's own volume, which
-		// need not be the process's: a workspace on another volume
-		// than the directory the editor started pb in.
-		s.deps.OSRoot = filepath.VolumeName(filepath.Clean(u.FsPath())) + string(filepath.Separator)
-		s.deps.WS = s.deps.OpenTree(s.deps.OSRoot)
 	}
-	return s.treePath(u)
+	if wfs, ok := params.WorkspaceFolders.Get(); ok && len(wfs) > 0 {
+		for _, wf := range wfs {
+			if p, ok := uriToFilePath(uri.URI(wf.URI)); ok {
+				add(p)
+			}
+		}
+		return folders
+	}
+	if params.RootURI != nil && *params.RootURI != "" {
+		if p, ok := uriToFilePath(*params.RootURI); ok {
+			add(p)
+			return folders
+		}
+	}
+	if rawPath, ok := params.RootPath.Get(); ok && rawPath != "" {
+		add(rawPath)
+	}
+	return folders
 }
 
-// treePath is the tree path of a file URI: its host path relative to
-// the tree's root, slash-separated; false for a URI of another
-// scheme or a path outside the tree.
-func (s *Server) treePath(u uri.URI) (string, bool) {
-	if !u.IsFile() {
-		return "", false
-	}
-	rel, err := relPath(s.deps.OSRoot, u.FsPath())
-	if err != nil {
-		return "", false
-	}
-	if rel == "." {
-		return "", true
-	}
-	return filepath.ToSlash(rel), true
-}
-
-// fileURI is the file URI of a tree path.
-func (s *Server) fileURI(tree string) uri.URI {
-	if filepath.IsAbs(filepath.FromSlash(tree)) {
-		return uri.File(filepath.FromSlash(tree))
-	}
-	return uri.File(filepath.Join(s.deps.OSRoot, filepath.FromSlash(tree)))
-}
-
-// Initialized is the client's go: the watchers registered where the
-// client offers it (REQ-lsp-reload), the session loaded and judged
-// (REQ-lsp-diagnostics).
-func (s *Server) Initialized(ctx context.Context, _ *protocol.InitializedParams) error {
-	// The registration is asked once, on the first `initialized`: a
-	// client sending another is reloaded again and asked nothing.
+// Initialized registers dynamic file watchers when supported and triggers the initial
+// workspace evaluation (`REQ-editor-diagnostics`).
+func (s *Server) Initialized(_ context.Context, _ *protocol.InitializedParams) error {
 	s.mu.Lock()
-	var registered chan struct{}
-	if s.watch && s.registered == nil {
-		registered = make(chan struct{})
-		s.registered = registered
+	s.initializedStarted = true
+	watch := s.dynamicWatch
+	client := s.client
+	serveCtx := s.serveCtx
+	var regDone chan struct{}
+	if watch && client != nil && serveCtx != nil {
+		regDone = make(chan struct{})
+		s.watchRegDone = regDone
 	}
 	s.mu.Unlock()
-	if registered != nil {
-		go s.registerWatchers(registered)
+
+	if regDone != nil {
+		go func() {
+			defer close(regDone)
+			_ = client.RegisterCapability(serveCtx, &protocol.RegistrationParams{
+				Registrations: []protocol.Registration{{
+					ID:     "pb-watched-files",
+					Method: protocol.MethodWorkspaceDidChangeWatchedFiles,
+					RegisterOptions: mustLSPAny(protocol.DidChangeWatchedFilesRegistrationOptions{
+						Watchers: []protocol.FileSystemWatcher{
+							{GlobPattern: protocol.Pattern("**/*.proto")},
+							{GlobPattern: protocol.Pattern("**/pb.yaml")},
+							{GlobPattern: protocol.Pattern("**/pb.work")},
+							{GlobPattern: protocol.Pattern("**/pb.lock")},
+							{GlobPattern: protocol.Pattern("**/*.rules.yaml")},
+						},
+					}),
+				}},
+			})
+		}()
 	}
-	s.change(true)
+
+	s.triggerEvaluation()
 	return nil
 }
 
-// registerWatchers asks the client to report changes to the files
-// the resolution reads (REQ-lsp-reload), closing done once answered.
-func (s *Server) registerWatchers(done chan<- struct{}) {
-	defer close(done)
-	var watchers []protocol.FileSystemWatcher
-	for _, g := range watchedGlobs {
-		watchers = append(watchers, protocol.FileSystemWatcher{GlobPattern: protocol.Pattern(g)})
-	}
-	opts, err := protocol.Marshal(protocol.DidChangeWatchedFilesRegistrationOptions{Watchers: watchers})
-	if err != nil {
-		s.deps.Logger.Error("the watcher registration could not be encoded", "error", err)
-		return
-	}
-	err = s.client.RegisterCapability(context.Background(), &protocol.RegistrationParams{Registrations: []protocol.Registration{{
-		ID: "pb-watched-files", Method: protocol.MethodWorkspaceDidChangeWatchedFiles, RegisterOptions: protocol.LSPAny(opts),
-	}}})
-	if err != nil {
-		s.deps.Logger.Error("the client refused the watcher registration", "error", err)
-	}
-}
-
-// Shutdown ends every judgement in flight — cancelled and waited for
-// — and answers; what follows is refused by the handler's guard
-// (REQ-lsp-lifecycle).
-func (s *Server) Shutdown(ctx context.Context) error {
+// Shutdown cancels any in-flight evaluation, waits for it to finish cleanly, and transitions to shutdown.
+func (s *Server) Shutdown(_ context.Context) error {
 	s.mu.Lock()
-	s.state = shutdown
-	if s.cancel != nil {
-		s.cancel()
-		s.cancel = nil
+	if s.evalCancel != nil {
+		s.evalCancel()
 	}
-	ended := s.ended
+	s.state = stateShutdown
+	done := s.evalDone
 	s.mu.Unlock()
-	if ended != nil {
-		<-ended
+
+	if done != nil {
+		<-done
 	}
 	return nil
 }
 
-// Exit ends the connection, whenever it comes; serve then reports the
-// status (REQ-lsp-lifecycle).
-func (s *Server) Exit(ctx context.Context) error {
+// Exit closes the underlying JSON-RPC connection cleanly.
+func (s *Server) Exit(_ context.Context) error {
 	s.mu.Lock()
-	conn := s.conn
+	stop := s.stopServe
 	s.mu.Unlock()
-	// Close waits for the handlers to drain, this one among them.
-	go conn.Close()
-	return nil
-}
-
-// DidOpen holds the document; a `.proto` document changes what the
-// judgement reads or places on (REQ-lsp-overlay, REQ-lsp-outside).
-func (s *Server) DidOpen(ctx context.Context, params *protocol.DidOpenTextDocumentParams) error {
-	d := params.TextDocument
-	proto := isProto(d.URI)
-	s.mu.Lock()
-	doc := &document{version: d.Version, proto: proto}
-	if proto {
-		doc.text = []byte(d.Text)
-	}
-	s.docs[d.URI] = doc
-	s.mu.Unlock()
-	if proto {
-		s.change(false)
+	if stop != nil {
+		stop()
 	}
 	return nil
 }
 
-// DidChange takes the document's new contents, whole (the sync is
-// Full); a build file's change is judged, an outside document's
-// changes nothing (REQ-lsp-diagnostics).
-func (s *Server) DidChange(ctx context.Context, params *protocol.DidChangeTextDocumentParams) error {
-	s.mu.Lock()
-	doc := s.docs[params.TextDocument.URI]
-	if doc == nil {
-		s.mu.Unlock()
+// DidOpen records an open buffer in the snapshot overlay and triggers evaluation (`REQ-editor-snapshot-overlays`).
+func (s *Server) DidOpen(_ context.Context, params *protocol.DidOpenTextDocumentParams) error {
+	if params == nil {
 		return nil
 	}
-	doc.version = params.TextDocument.Version
-	if doc.proto {
-		for _, c := range params.ContentChanges {
-			switch c := c.(type) {
-			case *protocol.TextDocumentContentChangeWholeDocument:
-				doc.text = []byte(c.Text)
-			case *protocol.TextDocumentContentChangePartial:
-				// Not offered (Full sync); a client sending one anyway
-				// is read for its text as a whole document.
-				doc.text = []byte(c.Text)
+	u := uri.Canonicalize(string(params.TextDocument.URI))
+	absPath, ok := uriToFilePath(u)
+	if !ok {
+		return nil
+	}
+	s.mu.Lock()
+	s.openDocs[u] = &openDoc{
+		uri:     u,
+		absPath: absPath,
+		version: params.TextDocument.Version,
+		text:    []byte(params.TextDocument.Text),
+	}
+	ready := s.initializedStarted
+	s.mu.Unlock()
+
+	if ready {
+		s.triggerEvaluation()
+	}
+	return nil
+}
+
+// DidChange applies sequential full or incremental changes via `protocol.ApplyContentChanges`
+// and triggers evaluation (`REQ-editor-snapshot-overlays`).
+func (s *Server) DidChange(_ context.Context, params *protocol.DidChangeTextDocumentParams) error {
+	if params == nil {
+		return nil
+	}
+	u := uri.Canonicalize(string(params.TextDocument.URI))
+	s.mu.Lock()
+	doc, ok := s.openDocs[u]
+	if ok {
+		doc.text = protocol.ApplyContentChanges(doc.text, params.ContentChanges, s.enc)
+		doc.version = params.TextDocument.Version
+	}
+	ready := s.initializedStarted
+	s.mu.Unlock()
+
+	if ok && ready {
+		s.triggerEvaluation()
+	}
+	return nil
+}
+
+// DidClose removes the open buffer overlay so subsequent evaluations observe `fsDelta` + disk (`REQ-editor-snapshot-overlays`).
+func (s *Server) DidClose(_ context.Context, params *protocol.DidCloseTextDocumentParams) error {
+	if params == nil {
+		return nil
+	}
+	u := uri.Canonicalize(string(params.TextDocument.URI))
+	s.mu.Lock()
+	_, existed := s.openDocs[u]
+	delete(s.openDocs, u)
+	ready := s.initializedStarted
+	s.mu.Unlock()
+
+	if existed && ready {
+		s.triggerEvaluation()
+	}
+	return nil
+}
+
+// DidSave reconciles `fsDelta` with disk for the saved path and triggers evaluation.
+func (s *Server) DidSave(_ context.Context, params *protocol.DidSaveTextDocumentParams) error {
+	if params == nil {
+		return nil
+	}
+	u := uri.Canonicalize(string(params.TextDocument.URI))
+	if absPath, ok := uriToFilePath(u); ok {
+		s.mu.Lock()
+		if _, stErr := os.Lstat(absPath); stErr == nil {
+			if next, err := s.fsDelta.Without(absPath); err == nil {
+				s.fsDelta = next
+			}
+		}
+		ready := s.initializedStarted
+		s.mu.Unlock()
+		if ready {
+			s.triggerEvaluation()
+		}
+	}
+	return nil
+}
+
+// DidChangeWatchedFiles applies watched file create/change/delete events into the snapshot and triggers evaluation (`REQ-editor-snapshot-overlays`).
+func (s *Server) DidChangeWatchedFiles(_ context.Context, params *protocol.DidChangeWatchedFilesParams) error {
+	if params == nil || len(params.Changes) == 0 {
+		return nil
+	}
+	s.mu.Lock()
+	for _, ev := range params.Changes {
+		absPath, ok := uriToFilePath(ev.URI)
+		if !ok {
+			continue
+		}
+		switch ev.Type {
+		case protocol.FileChangeTypeDeleted:
+			// If the file still exists on disk (synthetic/pre-unlink notification), mask it in `fsDelta`;
+			// if already gone from disk, drop any stale `fsDelta` entry so disk's deletion is observed.
+			if _, stErr := os.Lstat(absPath); stErr == nil {
+				if next, err := s.fsDelta.WithDeleted(absPath); err == nil {
+					s.fsDelta = next
+				}
+			} else if next, err := s.fsDelta.Without(absPath); err == nil {
+				s.fsDelta = next
+			}
+		default:
+			// Created or Changed on disk: clear any prior virtual delete/create so fresh disk bytes are read.
+			if _, stErr := os.Lstat(absPath); stErr == nil {
+				if next, err := s.fsDelta.Without(absPath); err == nil {
+					s.fsDelta = next
+				}
 			}
 		}
 	}
-	// A document no judgement has placed yet is judged: its standing
-	// is unknown until one has.
-	st, known := s.standing[params.TextDocument.URI]
-	judge := doc.proto && (!known || st)
+	ready := s.initializedStarted
 	s.mu.Unlock()
-	if judge {
-		s.change(false)
+
+	if ready {
+		s.triggerEvaluation()
 	}
 	return nil
 }
 
-// DidClose lets the tree's file speak again; a `.proto` document's
-// close is judged (REQ-lsp-overlay).
-func (s *Server) DidClose(ctx context.Context, params *protocol.DidCloseTextDocumentParams) error {
+// DidCreateFiles records workspace file creation events and triggers evaluation (`REQ-editor-snapshot-overlays`).
+func (s *Server) DidCreateFiles(_ context.Context, params *protocol.CreateFilesParams) error {
+	if params == nil || len(params.Files) == 0 {
+		return nil
+	}
 	s.mu.Lock()
-	doc := s.docs[params.TextDocument.URI]
-	delete(s.docs, params.TextDocument.URI)
-	delete(s.standing, params.TextDocument.URI)
+	for _, f := range params.Files {
+		absPath, ok := uriToFilePath(uri.URI(f.URI))
+		if !ok {
+			continue
+		}
+		if _, stErr := os.Lstat(absPath); stErr == nil {
+			if next, err := s.fsDelta.Without(absPath); err == nil {
+				s.fsDelta = next
+			}
+		} else {
+			if next, err := s.fsDelta.WithFile(absPath, nil); err == nil {
+				s.fsDelta = next
+			}
+		}
+	}
+	ready := s.initializedStarted
 	s.mu.Unlock()
-	if doc != nil && doc.proto {
-		s.change(false)
+
+	if ready {
+		s.triggerEvaluation()
 	}
 	return nil
 }
 
-// DidSave reloads the session: the saved file may be one the
-// resolution reads (REQ-lsp-reload).
-func (s *Server) DidSave(ctx context.Context, params *protocol.DidSaveTextDocumentParams) error {
-	s.change(true)
+// DidDeleteFiles records workspace file deletion events and triggers evaluation (`REQ-editor-snapshot-overlays`).
+func (s *Server) DidDeleteFiles(_ context.Context, params *protocol.DeleteFilesParams) error {
+	if params == nil || len(params.Files) == 0 {
+		return nil
+	}
+	s.mu.Lock()
+	for _, f := range params.Files {
+		u := uri.Canonicalize(f.URI)
+		delete(s.openDocs, u)
+		absPath, ok := uriToFilePath(u)
+		if !ok {
+			continue
+		}
+		if _, stErr := os.Lstat(absPath); stErr == nil {
+			if next, err := s.fsDelta.WithDeleted(absPath); err == nil {
+				s.fsDelta = next
+			}
+		} else if next, err := s.fsDelta.Without(absPath); err == nil {
+			s.fsDelta = next
+		}
+	}
+	ready := s.initializedStarted
+	s.mu.Unlock()
+
+	if ready {
+		s.triggerEvaluation()
+	}
 	return nil
 }
 
-// DidChangeWatchedFiles reloads the session (REQ-lsp-reload).
-func (s *Server) DidChangeWatchedFiles(ctx context.Context, params *protocol.DidChangeWatchedFilesParams) error {
-	s.change(true)
+// DidRenameFiles records workspace file rename events (moving open/delta state when needed) and triggers evaluation (`REQ-editor-snapshot-overlays`).
+func (s *Server) DidRenameFiles(_ context.Context, params *protocol.RenameFilesParams) error {
+	if params == nil || len(params.Files) == 0 {
+		return nil
+	}
+	s.mu.Lock()
+	for _, rf := range params.Files {
+		oldU := uri.Canonicalize(rf.OldURI)
+		newU := uri.Canonicalize(rf.NewURI)
+		oldAbs, okOld := uriToFilePath(oldU)
+		newAbs, okNew := uriToFilePath(newU)
+		if !okOld || !okNew {
+			continue
+		}
+		if doc, wasOpen := s.openDocs[oldU]; wasOpen {
+			delete(s.openDocs, oldU)
+			s.openDocs[newU] = &openDoc{
+				uri:     newU,
+				absPath: newAbs,
+				version: doc.version,
+				text:    slices.Clone(doc.text),
+			}
+		}
+		_, oldOnDisk := os.Lstat(oldAbs)
+		_, newOnDisk := os.Lstat(newAbs)
+		if oldOnDisk != nil && newOnDisk == nil {
+			if next, err := s.fsDelta.Without(oldAbs); err == nil {
+				s.fsDelta = next
+			}
+			if next, err := s.fsDelta.Without(newAbs); err == nil {
+				s.fsDelta = next
+			}
+		} else if next, err := s.fsDelta.WithRenamed(oldAbs, newAbs); err == nil {
+			s.fsDelta = next
+		}
+	}
+	ready := s.initializedStarted
+	s.mu.Unlock()
+
+	if ready {
+		s.triggerEvaluation()
+	}
 	return nil
 }
 
-// TextDocumentContent serves a dependency's file under the
-// `pb-module` scheme with the bytes the build read
-// (REQ-lsp-dependency-files).
-func (s *Server) TextDocumentContent(ctx context.Context, params *protocol.TextDocumentContentParams) (*protocol.TextDocumentContentResult, error) {
-	b, err := s.moduleContent(params.URI)
-	if err != nil {
-		return nil, err
+// DidChangeWorkspaceFolders dynamically adds and removes multi-root workspace folders (`REQ-editor-multi-context`).
+func (s *Server) DidChangeWorkspaceFolders(_ context.Context, params *protocol.DidChangeWorkspaceFoldersParams) error {
+	if params == nil {
+		return nil
 	}
-	return &protocol.TextDocumentContentResult{Text: string(b)}, nil
+	s.mu.Lock()
+	for _, rem := range params.Event.Removed {
+		if p, ok := uriToFilePath(uri.URI(rem.URI)); ok {
+			c := canonicalDirPath(p)
+			s.workspaceFolders = slices.DeleteFunc(s.workspaceFolders, func(existing string) bool {
+				return existing == c
+			})
+		}
+	}
+	for _, add := range params.Event.Added {
+		if p, ok := uriToFilePath(uri.URI(add.URI)); ok {
+			c := canonicalDirPath(p)
+			if c != "" && !slices.Contains(s.workspaceFolders, c) {
+				s.workspaceFolders = append(s.workspaceFolders, c)
+			}
+		}
+	}
+	ready := s.initializedStarted
+	s.mu.Unlock()
+
+	if ready {
+		s.triggerEvaluation()
+	}
+	return nil
 }
 
-// change records a change to what a judgement reads or places on and
-// starts the judgement for it, the running one — now superseded —
-// cancelled and waited for first: judgements run one at a time, the
-// session's client being one object a load rewires, so no two loads
-// or reads of it overlap; reload has the session loaded again first,
-// and a reload a later change supersedes is carried to the judgement
-// that commits (REQ-lsp-diagnostics, REQ-lsp-reload).
-func (s *Server) change(reload bool) {
-	var root *workspace.Root
-	var rootErr error
-	if reload {
-		// The root is read here, on the read loop, so that the own
-		// files are judged by the tree as it is from this change on,
-		// a build loaded or not (REQ-lsp-formatting); the judgement
-		// loads the session from it.
-		root, rootErr = s.loadRoot()
+// TextDocumentContent serves read-only embedded WKT or cached dependency contents on demand.
+func (s *Server) TextDocumentContent(_ context.Context, params *protocol.TextDocumentContentParams) (*protocol.TextDocumentContentResult, error) {
+	if params == nil {
+		return &protocol.TextDocumentContentResult{}, nil
 	}
-	// The chain's guard keeps a notification before `initialize` or
-	// after `shutdown` from its handler, and nothing is released, so
-	// the state here is serving (REQ-lsp-lifecycle).
+	u := uri.Canonicalize(string(params.URI))
+	if imp, ok := s.wkt.imByURI[u]; ok {
+		return &protocol.TextDocumentContentResult{Text: string(s.wkt.byPath[imp])}, nil
+	}
+	if absPath, ok := uriToFilePath(u); ok {
+		snap := s.takeSnapshot()
+		if raw, exists, err := snap.ReadBytes(absPath); err == nil && exists {
+			return &protocol.TextDocumentContentResult{Text: string(raw)}, nil
+		}
+	}
+	return &protocol.TextDocumentContentResult{}, nil
+}
+
+// takeSnapshot captures an immutable `Snapshot` under `s.mu`.
+func (s *Server) takeSnapshot() *Snapshot {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if reload {
-		s.root, s.rootErr = root, rootErr
-	}
-	if s.cancel != nil {
-		s.cancel()
-	}
-	s.reloadPending = s.reloadPending || reload
-	reload = s.reloadPending
-	if reload {
-		// What the build reads may have changed under every document:
-		// each one's standing is judged afresh.
-		s.standing = map[uri.URI]bool{}
-	}
-	s.gen++
-	gen := s.gen
-	previous := s.ended
-	ctx, cancel := context.WithCancel(context.Background())
-	ended := make(chan struct{})
-	s.cancel, s.ended = cancel, ended
-	go func() {
-		defer close(ended)
-		if previous != nil {
-			<-previous
-		}
-		s.judge(ctx, gen, reload)
-	}()
+	return s.takeSnapshotLocked()
 }
 
-// isProto reports whether the URI names a `.proto` file.
-func isProto(u uri.URI) bool { return strings.HasSuffix(u.Path(), ".proto") }
-
-func ptr[T any](v T) *T { return &v }
-
-// watchedGlobs names the files the resolution reads, for the client's
-// watcher (REQ-lsp-reload): the workspace, module, lint, lock and
-// trust files, rule files and protobuf files.
-var watchedGlobs = []string{
-	"**/" + workspace.FileName, "**/" + module.ModuleFileName, "**/" + lintfile.FileName, "**/" + workspace.LockFileName, "**/" + trust.FileName,
-	"**/*" + module.RuleFileSuffix, "**/*" + module.ProtoFileSuffix,
+func (s *Server) takeSnapshotLocked() *Snapshot {
+	openByAbs := make(map[string]openDoc, len(s.openDocs))
+	openByURI := make(map[uri.URI]openDoc, len(s.openDocs))
+	for u, doc := range s.openDocs {
+		cp := openDoc{
+			uri:     u,
+			absPath: doc.absPath,
+			version: doc.version,
+			text:    slices.Clone(doc.text),
+		}
+		openByAbs[doc.absPath] = cp
+		openByURI[u] = cp
+	}
+	return &Snapshot{
+		gen:              s.gen,
+		enc:              s.enc,
+		workspaceFolders: slices.Clone(s.workspaceFolders),
+		includeDirs:      slices.Clone(s.opts.IncludeDirs),
+		configPath:       s.opts.ConfigPath,
+		fsDelta:          s.fsDelta.Clone(),
+		openDocs:         openByAbs,
+		openByURI:        openByURI,
+	}
 }

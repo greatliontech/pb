@@ -9,6 +9,7 @@ vars:
 # a newer one the host holds.
 env:
   GOTOOLCHAIN: go{{.GOVER}}
+  GOPRIVATE: github.com/greatliontech/*
 
 tasks:
   default:
@@ -47,17 +48,17 @@ tasks:
       - GOOS=windows go vet ./...
 
   test:
-    desc: "The suite but the runner's, under the race detector (minutes; the spec gate is `task check`)"
+    desc: "The suite outside ./internal/gen, under the race detector (the spec gate is `task check`)"
     cmds:
-      - go test -race $(go list ./... | grep -v /internal/plugin/runner) -count=1 -timeout=30m
+      - go test -race $(go list ./... | grep -v '/internal/gen$') -count=1 -timeout=30m
 
   test:runner:
-    desc: "The runner suite with the native sandbox arm the host provides demanded (the Strong row where user namespaces are allowed, the OS row elsewhere); CI's linux leg demands the cgroups and docker arms too, under a delegated scope, which this does not reproduce"
+    desc: "The generation and runner suite with the native sandbox arm the host provides demanded (Strong where user namespaces are allowed on Linux, OS elsewhere); CI's Linux leg demands the cgroups and docker arms too under a delegated scope"
     cmds:
-      - PB_TEST_REQUIRE_SANDBOX=1 go test ./internal/plugin/runner/ -count=1 -timeout=30m
+      - PB_TEST_REQUIRE_SANDBOX=1 go test ./internal/gen/ -count=1 -timeout=30m
 
   check:
-    desc: "The canonical verdict: hygiene, vet and the spec gate (the stipulator on PATH; CI pins its version and demands the live arms under a delegated scope, which this does not reproduce)"
+    desc: "The canonical verdict: hygiene, vet and the spec gate (stipulator on PATH; CI pins its version and demands the live arms under a delegated scope)"
     deps: [fmt-check, tidy-check]
     cmds:
       - task: vet
@@ -67,6 +68,6 @@ tasks:
     desc: Install pb to ~/.local/bin with zsh completion
     cmds:
       - mkdir -p $HOME/.local/bin $HOME/.local/share/zsh/site-functions
-      - go build -o $HOME/.local/bin/pb ./cmd/pb
+      - go build -trimpath -ldflags="-s -w -X main.version=$(git describe --tags --always --dirty 2>/dev/null || echo dev)" -o $HOME/.local/bin/pb ./cmd/pb
       - $HOME/.local/bin/pb completion zsh > $HOME/.local/share/zsh/site-functions/_pb
       - echo "note - ensure fpath includes ~/.local/share/zsh/site-functions before compinit"

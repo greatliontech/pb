@@ -74,6 +74,32 @@ func (o *Overlay) cloneMap() map[string]overlayEntry {
 	return m
 }
 
+// Clone returns an independent shallow copy of `o` (or a new empty `Overlay` if `o == nil`).
+func (o *Overlay) Clone() *Overlay {
+	if o == nil || len(o.entries) == 0 {
+		return NewOverlay()
+	}
+	return &Overlay{entries: o.cloneMap()}
+}
+
+// Without returns a new immutable Overlay removing any in-memory override or deletion marker
+// for `path`, restoring passthrough to disk for that path.
+func (o *Overlay) Without(path string) (*Overlay, error) {
+	abs, err := cleanAbsFilePath(path)
+	if err != nil {
+		return nil, err
+	}
+	if o == nil || len(o.entries) == 0 {
+		return NewOverlay(), nil
+	}
+	if _, exists := o.entries[abs]; !exists {
+		return o.Clone(), nil
+	}
+	m := o.cloneMap()
+	delete(m, abs)
+	return &Overlay{entries: m}, nil
+}
+
 // WithFile returns a new immutable Overlay with `path` set to `content` (creating or replacing it).
 func (o *Overlay) WithFile(path string, content []byte) (*Overlay, error) {
 	abs, err := cleanAbsFilePath(path)

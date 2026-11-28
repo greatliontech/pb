@@ -457,6 +457,85 @@ type ClientOptions struct {
 	MetaURLMapper func(modulePath string) string
 }
 
+// ClientOptionsFromMachineSettings populates a `*ClientOptions` template from
+// `ms` (`proxy`, `noproxy`, `netrc`, `ssh`, and `DefaultSSHCarrier`) while
+// preserving any non-zero caller overrides on `base`.
+func ClientOptionsFromMachineSettings(
+	ms *config.MachineSettings,
+	modCache *Cache,
+	tr *provenance.TrustedRoot,
+	base *ClientOptions,
+	getenv func(string) string,
+) (*ClientOptions, error) {
+	if getenv == nil {
+		getenv = os.Getenv
+	}
+	var copts ClientOptions
+	if base != nil {
+		copts = *base
+	}
+	copts.Cache = modCache
+	if copts.TrustedRoot == nil {
+		copts.TrustedRoot = tr
+	}
+	homeDir := getenv("HOME")
+	if homeDir == "" {
+		homeDir, _ = os.UserHomeDir()
+	}
+	if len(copts.ProxySources) == 0 && ms != nil {
+		pRes, err := ms.Resolve(config.KeyProxy, "", false)
+		if err != nil {
+			return nil, err
+		}
+		srcs, err := ParseProxyList(pRes.Value)
+		if err != nil {
+			return nil, err
+		}
+		copts.ProxySources = srcs
+	}
+	if copts.NoProxy.IsZero() && ms != nil {
+		npRes, err := ms.Resolve(config.KeyNoProxy, "", false)
+		if err != nil {
+			return nil, err
+		}
+		np, err := CompilePathMatchers(npRes.Value)
+		if err != nil {
+			return nil, err
+		}
+		copts.NoProxy = np
+	}
+	if copts.Netrc == nil && ms != nil {
+		nRes, err := ms.Resolve(config.KeyNetrc, "", false)
+		if err != nil {
+			return nil, err
+		}
+		nr, err := LoadHTTPSNetrc(nRes.Value, homeDir)
+		if err != nil {
+			return nil, err
+		}
+		copts.Netrc = nr
+	}
+	if copts.SSHMatchers.IsZero() && ms != nil {
+		sRes, err := ms.Resolve(config.KeySSH, "", false)
+		if err != nil {
+			return nil, err
+		}
+		sm, err := CompilePathMatchers(sRes.Value)
+		if err != nil {
+			return nil, err
+		}
+		copts.SSHMatchers = sm
+	}
+	if !copts.SSHMatchers.IsZero() && copts.SSHCarrier == nil {
+		sc, err := DefaultSSHCarrier(getenv("SSH_AUTH_SOCK"), getenv("SSH_KNOWN_HOSTS"), homeDir)
+		if err != nil {
+			return nil, err
+		}
+		copts.SSHCarrier = sc
+	}
+	return &copts, nil
+}
+
 // Client orchestrates module acquisition across the local content-addressed cache,
 // comma-separated stateless HTTP proxies (`proxy` + `noproxy`), and `DirectGitSource` (`REQ-mod-proxy-protocol`).
 type Client struct {
@@ -614,6 +693,54 @@ func (c *Client) Latest(ctx context.Context, modulePath string) (VersionInfo, er
 		}
 	}
 	return VersionInfo{}, fmt.Errorf("%w: @latest for %s not found across configured proxy sources", ErrVersionNotFound, modulePath)
+}
+
+// ResolveQuery resolves `"latest"`, a canonical SemVer/pseudo-version, or an arbitrary Git
+// branch/commit query (`main`, `<sha-prefix>`) for `modulePath` (`REQ-mod-pseudo-versions`, `REQ-mod-minimal-deps`).
+func (c *Client) ResolveQuery(ctx context.Context, modulePath, query string) (VersionInfo, error) {
+	if err := config.ValidateModulePath(modulePath); err != nil {
+		return VersionInfo{}, err
+	}
+	q := strings.TrimSpace(query)
+	if q == "" || q == "latest" {
+		return c.Latest(ctx, modulePath)
+	}
+	if v, err := mod.ParseVersion(q); err == nil {
+		return VersionInfo{Version: v, RawVer: v.String()}, nil
+	}
+	for _, src := range c.effectiveSources(modulePath) {
+		switch src.Kind {
+		case ProxyOff:
+			return VersionInfo{}, fmt.Errorf("%w: cannot resolve %s@%s", ErrProxyOff, modulePath, q)
+		case ProxyHTTPS:
+			pc := NewHTTPProxyClient(src.BaseURL, HTTPProxyOptions{
+				HTTPClient: c.httpClient,
+				TLSConfig:  c.tlsConfig,
+				Netrc:      c.netrc,
+			})
+			escPath, eErr := mod.EscapePath(modulePath)
+			if eErr != nil {
+				return VersionInfo{}, eErr
+			}
+			escQ, eErr := mod.EscapePath(q)
+			if eErr == nil {
+				if raw, gErr := pc.get(ctx, escPath+"/@v/"+escQ+".info", maxProxyInfoBytes); gErr == nil {
+					if vi, pErr := parseVersionInfoJSON(raw, ""); pErr == nil {
+						return vi, nil
+					}
+				} else if !errors.Is(gErr, errProxyNotFound) {
+					return VersionInfo{}, gErr
+				}
+			}
+		case ProxyDirect:
+			origin, err := c.discoverOrigin(ctx, modulePath)
+			if err != nil {
+				return VersionInfo{}, err
+			}
+			return c.direct.ResolveRevision(ctx, modulePath, origin, q)
+		}
+	}
+	return VersionInfo{}, fmt.Errorf("%w: revision %q for %s not found across configured proxy sources", ErrVersionNotFound, q, modulePath)
 }
 
 // FetchRequest specifies a module or external ruleset acquisition request.

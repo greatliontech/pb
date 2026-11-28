@@ -284,9 +284,15 @@ func buildStaticTestPluginBinary(t testing.TB) string {
 			repoRoot = parent
 		}
 
+		goCacheBytes, _ := exec.Command("go", "env", "GOCACHE").Output()
+		goCache := strings.TrimSpace(string(goCacheBytes))
+
 		cmd := exec.Command("go", "build", "-trimpath", "-o", outBin, srcPath)
 		cmd.Dir = repoRoot
 		cmd.Env = append(os.Environ(), "CGO_ENABLED=0")
+		if goCache != "" {
+			cmd.Env = append(cmd.Env, "GOCACHE="+goCache)
+		}
 		if out, bErr := cmd.CombinedOutput(); bErr != nil {
 			helperErr = fmt.Errorf("building static test plugin: %w: %s", bErr, out)
 			return
@@ -297,6 +303,45 @@ func buildStaticTestPluginBinary(t testing.TB) string {
 		t.Fatal(helperErr)
 	}
 	return helperExe
+}
+
+func buildStaticLinuxTestPluginBinary(t testing.TB, arch string) string {
+	t.Helper()
+	if runtime.GOOS == "linux" && runtime.GOARCH == arch {
+		return buildStaticTestPluginBinary(t)
+	}
+	dir := t.TempDir()
+	srcPath := filepath.Join(dir, "main.go")
+	if err := os.WriteFile(srcPath, []byte(pluginHelperSource), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	outBin := filepath.Join(dir, "protoc-gen-pbtest")
+	repoRoot, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for {
+		if _, sErr := os.Stat(filepath.Join(repoRoot, "go.mod")); sErr == nil {
+			break
+		}
+		parent := filepath.Dir(repoRoot)
+		if parent == repoRoot {
+			break
+		}
+		repoRoot = parent
+	}
+	goCacheBytes, _ := exec.Command("go", "env", "GOCACHE").Output()
+	goCache := strings.TrimSpace(string(goCacheBytes))
+	cmd := exec.Command("go", "build", "-trimpath", "-o", outBin, srcPath)
+	cmd.Dir = repoRoot
+	cmd.Env = append(os.Environ(), "CGO_ENABLED=0", "GOOS=linux", "GOARCH="+arch)
+	if goCache != "" {
+		cmd.Env = append(cmd.Env, "GOCACHE="+goCache)
+	}
+	if out, bErr := cmd.CombinedOutput(); bErr != nil {
+		t.Fatalf("building static linux/%s test plugin: %v: %s", arch, bErr, out)
+	}
+	return outBin
 }
 
 func TestMain(m *testing.M) {
@@ -1729,11 +1774,11 @@ message Consumer { vendor.v1.VendorPayload payload = 1; }
 	// 3a. Cross-unit `clean` overlap (`.` `out: sub/gen` vs `sub` `out: gen, clean: true`).
 	wsOverlap := t.TempDir()
 	writeTestFiles(t, wsOverlap, map[string]string{
-		"pb.work": "use:\n  - .\n  - sub\ntrust:\n  allow_local: true\n",
-		"pb.yaml": fmt.Sprintf("module: github.com/acme/root\nroot: proto\ngenerate:\n  plugins:\n    - local: %q\n      out: sub/gen\n", pluginBin),
+		"pb.work":               "use:\n  - .\n  - sub\ntrust:\n  allow_local: true\n",
+		"pb.yaml":               fmt.Sprintf("module: github.com/acme/root\nroot: proto\ngenerate:\n  plugins:\n    - local: %q\n      out: sub/gen\n", pluginBin),
 		"proto/root/v1/r.proto": "edition = \"2023\";\npackage root.v1;\nmessage R {}\n",
-		"sub/pb.yaml": fmt.Sprintf("module: github.com/acme/sub\ngenerate:\n  plugins:\n    - local: %q\n      out: gen\n      clean: true\n", pluginBin),
-		"sub/sub/v1/s.proto": "edition = \"2023\";\npackage sub.v1;\nmessage S {}\n",
+		"sub/pb.yaml":           fmt.Sprintf("module: github.com/acme/sub\ngenerate:\n  plugins:\n    - local: %q\n      out: gen\n      clean: true\n", pluginBin),
+		"sub/sub/v1/s.proto":    "edition = \"2023\";\npackage sub.v1;\nmessage S {}\n",
 	})
 	if _, err := Generate(ctx, GenerateOptions{WorkingDir: wsOverlap, CacheDir: t.TempDir()}); !errors.Is(err, ErrOutput) {
 		t.Fatalf("expected cross-unit clean overlap to fail with ErrOutput, got %v", err)
@@ -1742,11 +1787,11 @@ message Consumer { vendor.v1.VendorPayload payload = 1; }
 	// 3b. Cross-unit case-folding collision (`.` writes `sub/gen/summary.json`, `sub` writes `Gen/other.json`).
 	wsCase := t.TempDir()
 	writeTestFiles(t, wsCase, map[string]string{
-		"pb.work": "use:\n  - .\n  - sub\ntrust:\n  allow_local: true\n",
-		"pb.yaml": fmt.Sprintf("module: github.com/acme/root\nroot: proto\ngenerate:\n  plugins:\n    - local: %q\n      out: sub/gen\n      opt: out_file=summary.json\n", pluginBin),
+		"pb.work":               "use:\n  - .\n  - sub\ntrust:\n  allow_local: true\n",
+		"pb.yaml":               fmt.Sprintf("module: github.com/acme/root\nroot: proto\ngenerate:\n  plugins:\n    - local: %q\n      out: sub/gen\n      opt: out_file=summary.json\n", pluginBin),
 		"proto/root/v1/r.proto": "edition = \"2023\";\npackage root.v1;\nmessage R {}\n",
-		"sub/pb.yaml": fmt.Sprintf("module: github.com/acme/sub\ngenerate:\n  plugins:\n    - local: %q\n      out: Gen\n      opt: out_file=other.json\n", pluginBin),
-		"sub/sub/v1/s.proto": "edition = \"2023\";\npackage sub.v1;\nmessage S {}\n",
+		"sub/pb.yaml":           fmt.Sprintf("module: github.com/acme/sub\ngenerate:\n  plugins:\n    - local: %q\n      out: Gen\n      opt: out_file=other.json\n", pluginBin),
+		"sub/sub/v1/s.proto":    "edition = \"2023\";\npackage sub.v1;\nmessage S {}\n",
 	})
 	if _, err := Generate(ctx, GenerateOptions{WorkingDir: wsCase, CacheDir: t.TempDir()}); !errors.Is(err, ErrOutput) {
 		t.Fatalf("expected cross-unit case-folding directory collision to fail with ErrOutput, got %v", err)
@@ -1755,11 +1800,11 @@ message Consumer { vendor.v1.VendorPayload payload = 1; }
 	// 3c. Multi-unit CLI target scoping across `use: [apis, billing, sdk]`:
 	wsCLI := t.TempDir()
 	writeTestFiles(t, wsCLI, map[string]string{
-		"pb.work": "use:\n  - apis\n  - billing\n  - sdk\ntrust:\n  allow_local: true\n",
-		"apis/pb.yaml": fmt.Sprintf("module: github.com/acme/apis\ngenerate:\n  plugins:\n    - local: %q\n      out: gen\n      opt: out_file=apis.json\n", pluginBin),
-		"apis/acme/v1/a.proto": "edition = \"2023\";\npackage acme.v1;\nmessage A {}\n",
-		"apis/acme/v1/b.proto": "edition = \"2023\";\npackage acme.v1;\nmessage B {}\n",
-		"billing/pb.yaml": fmt.Sprintf("module: github.com/acme/billing\ngenerate:\n  plugins:\n    - local: %q\n      out: gen\n      clean: true\n      opt: out_file=billing.json\n", pluginBin),
+		"pb.work":                 "use:\n  - apis\n  - billing\n  - sdk\ntrust:\n  allow_local: true\n",
+		"apis/pb.yaml":            fmt.Sprintf("module: github.com/acme/apis\ngenerate:\n  plugins:\n    - local: %q\n      out: gen\n      opt: out_file=apis.json\n", pluginBin),
+		"apis/acme/v1/a.proto":    "edition = \"2023\";\npackage acme.v1;\nmessage A {}\n",
+		"apis/acme/v1/b.proto":    "edition = \"2023\";\npackage acme.v1;\nmessage B {}\n",
+		"billing/pb.yaml":         fmt.Sprintf("module: github.com/acme/billing\ngenerate:\n  plugins:\n    - local: %q\n      out: gen\n      clean: true\n      opt: out_file=billing.json\n", pluginBin),
 		"billing/bill/v1/x.proto": "edition = \"2023\";\npackage bill.v1;\nmessage X {}\n",
 		"billing/gen/keep.txt":    "DO_NOT_WIPE_UNTARGETED_MEMBER\n",
 		"sdk/pb.yaml": fmt.Sprintf(`generate:

@@ -869,11 +869,11 @@ const (
 
 // LoadedOverride represents a resolved `--plugin-override` target (`REQ-codegen-oci-verify`).
 type LoadedOverride struct {
-	Kind       OverrideKind
-	Executable string
-	Platforms  []v1.Platform
+	Kind        OverrideKind
+	Executable  string
+	Platforms   []v1.Platform
 	Materialize func(ctx context.Context, osName, arch string, exportRootfs bool) (*AcquiredOCIImage, error)
-	Cleanup    func()
+	Cleanup     func()
 }
 
 // LoadPluginOverride inspects `source` for `--plugin-override <ref>=<source>`

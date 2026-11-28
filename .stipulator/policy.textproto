@@ -4,19 +4,12 @@
 invocations {
   name: "default"
   timeout {
-    seconds: 600
+    seconds: 1200
   }
   go {
-    packages: "./internal/config"
-    packages: "./internal/mod"
-    packages: "./internal/fetch"
-    packages: "./internal/schema"
-    packages: "./internal/format"
-    packages: "./internal/check"
-    packages: "./internal/gen"
-    packages: "./internal/migrate"
+    packages: "./..."
     race: false
     plain_witness: true
-    args: "-test.timeout=5m"
+    args: "-test.timeout=15m"
   }
 }

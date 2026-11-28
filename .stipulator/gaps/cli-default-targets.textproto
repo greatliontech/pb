@@ -1,8 +1,0 @@
-# proto-file: proto/stipulator/v1/records.proto
-# proto-message: stipulator.v1.Gap
-
-requirement_id: "REQ-cli-default-targets"
-reason: "Design obligation scheduled for Chunk 7 (internal/lsp & cmd/pb) in docs/plans/rederivation.md"
-content_hash: "3ac9fc74eaf14a10ae27ded040e9df5e7ec3b53f775743a677cbe74005607910"
-source_hash: "04583af085bbc8777c0d7e59907be399911cb336d603549bfe6b794122557430"
-lands { covered: "REQ-cli-default-targets" }

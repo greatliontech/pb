@@ -24,18 +24,21 @@ import (
 
 // TestOptions configures `RunTests` (`pb test` — `REQ-rule-test-runner`).
 type TestOptions struct {
-	World         *schema.World
-	WorkingDir    string
-	IncludeDirs   []string
-	Targets       []string // optional fixture or directory targets
-	RuleIDs       []string // optional rule-ID filter (e.g. from `pb lsp` CodeLens)
-	Overlay       *schema.Overlay
-	Cache         *fetch.Cache
-	Client        *fetch.Client
-	ClientOptions *fetch.ClientOptions
-	TrustedRoot   *provenance.TrustedRoot
-	Locked        bool
-	OfflineOnly   bool
+	World             *schema.World
+	WorkingDir        string
+	IncludeDirs       []string
+	ForceManifestFree bool
+	ConfigOverride    *config.Manifest
+	ConfigDir         string
+	Targets           []string // optional fixture or directory targets
+	RuleIDs           []string // optional rule-ID filter (e.g. from `pb lsp` CodeLens)
+	Overlay           *schema.Overlay
+	Cache             *fetch.Cache
+	Client            *fetch.Client
+	ClientOptions     *fetch.ClientOptions
+	TrustedRoot       *provenance.TrustedRoot
+	Locked            bool
+	OfflineOnly       bool
 }
 
 // TestCaseResult records the outcome of one `*_test.proto` fixture or one `*.test.yaml` case.
@@ -106,16 +109,22 @@ func RunTests(ctx context.Context, opts TestOptions) (*TestSummary, error) {
 	if err != nil {
 		return nil, err
 	}
+	trustOv, repOv, err := overridesFromManifest(opts.ConfigOverride, cmp.Or(opts.ConfigDir, world.WorkingDir))
+	if err != nil {
+		return nil, err
+	}
 	if opts.Locked {
 		if err := verifyProjectLockedRulesets(ctx, world, RulesetLoadOptions{
-			World:         world,
-			Overlay:       opts.Overlay,
-			Cache:         opts.Cache,
-			Client:        opts.Client,
-			ClientOptions: opts.ClientOptions,
-			TrustedRoot:   opts.TrustedRoot,
-			Locked:        true,
-			OfflineOnly:   opts.OfflineOnly,
+			World:                world,
+			TrustOverride:        trustOv,
+			ReplacementsOverride: repOv,
+			Overlay:              opts.Overlay,
+			Cache:                opts.Cache,
+			Client:               opts.Client,
+			ClientOptions:        opts.ClientOptions,
+			TrustedRoot:          opts.TrustedRoot,
+			Locked:               true,
+			OfflineOnly:          opts.OfflineOnly,
 		}); err != nil {
 			return nil, err
 		}
@@ -135,15 +144,17 @@ func RunTests(ctx context.Context, opts TestOptions) (*TestSummary, error) {
 		}
 		ruleset, rErr := BuildRulesetFromFiles("test:"+root.includeDir, root.label, root.ruleFiles, func(imp config.RulesetImport, _ string) (*RulesetScope, error) {
 			loaded, _, lErr := LoadRulesets(ctx, RulesetLoadOptions{
-				World:         world,
-				BaseDir:       root.moduleDir,
-				Overlay:       opts.Overlay,
-				Cache:         opts.Cache,
-				Client:        opts.Client,
-				ClientOptions: opts.ClientOptions,
-				TrustedRoot:   opts.TrustedRoot,
-				Locked:        opts.Locked,
-				OfflineOnly:   opts.OfflineOnly,
+				World:                world,
+				BaseDir:              root.moduleDir,
+				TrustOverride:        trustOv,
+				ReplacementsOverride: repOv,
+				Overlay:              opts.Overlay,
+				Cache:                opts.Cache,
+				Client:               opts.Client,
+				ClientOptions:        opts.ClientOptions,
+				TrustedRoot:          opts.TrustedRoot,
+				Locked:               opts.Locked,
+				OfflineOnly:          opts.OfflineOnly,
 			}, []config.RulesetImport{imp})
 			if lErr != nil {
 				return nil, lErr
@@ -257,16 +268,17 @@ func discoverTestRoots(ctx context.Context, opts TestOptions) ([]discoveredTestR
 		}
 		var err error
 		world, err = schema.LoadWorld(ctx, schema.WorldOptions{
-			WorkingDir:    opts.WorkingDir,
-			IncludeDirs:   opts.IncludeDirs,
-			Targets:       worldTargets,
-			Overlay:       opts.Overlay,
-			Cache:         opts.Cache,
-			Client:        opts.Client,
-			ClientOptions: opts.ClientOptions,
-			TrustedRoot:   opts.TrustedRoot,
-			Locked:        opts.Locked,
-			OfflineOnly:   opts.OfflineOnly,
+			WorkingDir:        opts.WorkingDir,
+			IncludeDirs:       opts.IncludeDirs,
+			ForceManifestFree: opts.ForceManifestFree || opts.ConfigOverride != nil,
+			Targets:           worldTargets,
+			Overlay:           opts.Overlay,
+			Cache:             opts.Cache,
+			Client:            opts.Client,
+			ClientOptions:     opts.ClientOptions,
+			TrustedRoot:       opts.TrustedRoot,
+			Locked:            opts.Locked,
+			OfflineOnly:       opts.OfflineOnly,
 		})
 		if err != nil {
 			return nil, nil, err
@@ -350,11 +362,76 @@ func discoverTestRoots(ctx context.Context, opts TestOptions) ([]discoveredTestR
 		if world.Mode == schema.ModeWorkspace && len(opts.Targets) == 0 && world.ActiveMember != "." && src.RelDir != world.ActiveMember {
 			continue
 		}
-		var skipFn func(string, string) (bool, error)
-		if src.Kind == schema.SourceOwned && src.Module == "" {
-			skipFn = skipNestedManifests
+		effectiveManifest := src.Manifest
+		effectiveModDir := src.ModuleDir
+		if opts.ConfigOverride != nil {
+			effectiveManifest = opts.ConfigOverride
+			effectiveModDir = cmp.Or(opts.ConfigDir, src.ModuleDir)
 		}
-		if err := addWalkedRoot(src.Label, src.ModuleDir, src.IncludeDir, src.RuleFiles, skipFn); err != nil {
+		localRulesetDirs := make(map[string]bool)
+		noteLocalDirs := func(imps []config.RulesetImport) {
+			for _, imp := range imps {
+				if !config.IsLocalOrAbsPath(imp.Path) {
+					continue
+				}
+				absDir := imp.Path
+				if !filepath.IsAbs(absDir) {
+					absDir = filepath.Join(effectiveModDir, filepath.FromSlash(imp.Path))
+				}
+				absClean := filepath.Clean(absDir)
+				if eval, eErr := config.EvalExistingPath(absClean); eErr == nil {
+					absClean = eval
+				}
+				incClean := filepath.Clean(src.IncludeDir)
+				if eval, eErr := config.EvalExistingPath(incClean); eErr == nil {
+					incClean = eval
+				}
+				if absClean != incClean {
+					localRulesetDirs[absClean] = true
+				}
+			}
+		}
+		if effectiveManifest != nil {
+			if effectiveManifest.Lint != nil {
+				noteLocalDirs(effectiveManifest.Lint.Rulesets)
+			}
+			if effectiveManifest.Breaking != nil {
+				noteLocalDirs(effectiveManifest.Breaking.Rulesets)
+			}
+		}
+
+		filteredPreload := make(map[string][]byte, len(src.RuleFiles))
+		for rel, data := range src.RuleFiles {
+			absRuleDir := filepath.Dir(filepath.Join(src.IncludeDir, filepath.FromSlash(rel)))
+			if eval, eErr := config.EvalExistingPath(absRuleDir); eErr == nil {
+				absRuleDir = eval
+			}
+			skip := false
+			for ldir := range localRulesetDirs {
+				if absRuleDir == ldir || strings.HasPrefix(absRuleDir, ldir+string(filepath.Separator)) {
+					skip = true
+					break
+				}
+			}
+			if !skip {
+				filteredPreload[rel] = data
+			}
+		}
+
+		skipFn := func(absSubdir, relSlash string) (bool, error) {
+			subClean := filepath.Clean(absSubdir)
+			if eval, eErr := config.EvalExistingPath(subClean); eErr == nil {
+				subClean = eval
+			}
+			if localRulesetDirs[subClean] {
+				return true, nil
+			}
+			if src.Kind == schema.SourceOwned && src.Module == "" {
+				return skipNestedManifests(absSubdir, relSlash)
+			}
+			return false, nil
+		}
+		if err := addWalkedRoot(src.Label, src.ModuleDir, src.IncludeDir, filteredPreload, skipFn); err != nil {
 			return nil, nil, err
 		}
 
@@ -362,12 +439,12 @@ func discoverTestRoots(ctx context.Context, opts TestOptions) ([]discoveredTestR
 		// (e.g. `./rules` outside `root: proto`).
 		addManifestLocalRulesets := func(imps []config.RulesetImport) error {
 			for _, imp := range imps {
-				if !isLocalOrAbsPath(imp.Path) {
+				if !config.IsLocalOrAbsPath(imp.Path) {
 					continue
 				}
 				absDir := imp.Path
 				if !filepath.IsAbs(absDir) {
-					absDir = filepath.Join(src.ModuleDir, filepath.FromSlash(imp.Path))
+					absDir = filepath.Join(effectiveModDir, filepath.FromSlash(imp.Path))
 				}
 				if eval, eErr := config.EvalExistingPath(absDir); eErr == nil {
 					absDir = eval
@@ -384,14 +461,14 @@ func discoverTestRoots(ctx context.Context, opts TestOptions) ([]discoveredTestR
 			}
 			return nil
 		}
-		if src.Manifest != nil {
-			if src.Manifest.Lint != nil {
-				if err := addManifestLocalRulesets(src.Manifest.Lint.Rulesets); err != nil {
+		if effectiveManifest != nil {
+			if effectiveManifest.Lint != nil {
+				if err := addManifestLocalRulesets(effectiveManifest.Lint.Rulesets); err != nil {
 					return nil, nil, err
 				}
 			}
-			if src.Manifest.Breaking != nil {
-				if err := addManifestLocalRulesets(src.Manifest.Breaking.Rulesets); err != nil {
+			if effectiveManifest.Breaking != nil {
+				if err := addManifestLocalRulesets(effectiveManifest.Breaking.Rulesets); err != nil {
 					return nil, nil, err
 				}
 			}

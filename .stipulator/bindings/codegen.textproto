@@ -370,3 +370,23 @@ bindings {
   role: BINDING_ROLE_TESTS
   shape_hash: "ca7ed9b8993ce6c669db62f84d624668a6f61d4e5e205e70e07d7c2872b6f028"
 }
+
+bindings {
+  requirement_id: "REQ-codegen-sandbox-runner"
+  content_hash: "ceb009391397d2d2ef05f1a696d86b532206a8b45a98b0f40b731a74ecbf4cca"
+  source_hash: "eb16366184e8114e7178aba9b72a212a1f79865d705eea73911c93af489886a3"
+  backend: "go"
+  symbol: "github.com/greatliontech/pb/internal/gen.TestLiveRunnerArms"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "ef3fed0acbf3ef8b6f0b77d05b164b31541c3a9a8348260a2b61552bcd4897c5"
+}
+
+bindings {
+  requirement_id: "REQ-codegen-container-and-local"
+  content_hash: "c0c09fdf8dc08dc553c2e7b45c6953c6a37acba258f2dacc108ee0425507869c"
+  source_hash: "7cea4a7c13d1b64f8d51858ee43dd04914cfac698fe40e2b23208cf204499b65"
+  backend: "go"
+  symbol: "github.com/greatliontech/pb/internal/gen.TestLiveRunnerArms"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "ef3fed0acbf3ef8b6f0b77d05b164b31541c3a9a8348260a2b61552bcd4897c5"
+}

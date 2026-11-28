@@ -360,6 +360,170 @@ func (s *DirectGitSource) Latest(ctx context.Context, modulePath string, origin 
 	return VersionInfo{Version: pv, RawVer: pv.String(), Time: t}, nil
 }
 
+// ResolveRevision resolves a branch name (`main`), tag, or commit hash prefix (`abcdef123456`)
+// on `origin` into its canonical SemVer release or ancestor-anchored pseudo-version (`REQ-mod-pseudo-versions`).
+func (s *DirectGitSource) ResolveRevision(ctx context.Context, modulePath string, origin Origin, rev string) (VersionInfo, error) {
+	rev = strings.TrimSpace(rev)
+	if rev == "" || rev == "latest" {
+		return s.Latest(ctx, modulePath, origin)
+	}
+	if v, err := mod.ParseVersion(rev); err == nil {
+		return VersionInfo{Version: v, RawVer: v.String()}, nil
+	}
+
+	peer, err := s.dial(ctx, origin, s.opts.SSHMatchers.Match(modulePath))
+	if err != nil {
+		return VersionInfo{}, err
+	}
+	defer func() { _ = peer.Close() }()
+
+	lopts := transport.DefaultListRefsOptions()
+	res, err := peer.ListRefs(ctx, lopts)
+	if err != nil {
+		return VersionInfo{}, err
+	}
+	if res.Recognition != transport.RecognitionPresent {
+		return VersionInfo{}, fmt.Errorf("%w: %s", ErrOriginNotFound, origin.CanonicalRepoURL)
+	}
+
+	baseStore := objmem.NewStore(res.Format)
+	quar, err := transport.OpenFetchQuarantine(ctx, transport.OpenQuarantineOptions{
+		Format:    res.Format,
+		Objects:   baseStore,
+		Persister: baseStore,
+	})
+	if err != nil {
+		return VersionInfo{}, err
+	}
+	defer quar.Discard()
+
+	var wants []object.ID
+	seenWants := make(map[object.ID]bool)
+	var targetRefID object.ID
+	for _, r := range res.Refs {
+		if r.ID.IsSet() && !seenWants[r.ID] {
+			seenWants[r.ID] = true
+			wants = append(wants, r.ID)
+		}
+		name := r.Name.String()
+		if r.ID.IsSet() && (name == rev || name == "refs/heads/"+rev || name == "refs/tags/"+rev) {
+			targetRefID = r.ID
+		}
+	}
+	if len(wants) == 0 {
+		return VersionInfo{}, fmt.Errorf("%w: empty repository %s", ErrVersionNotFound, origin.CanonicalRepoURL)
+	}
+	if err := fetchSkeleton(ctx, peer, &res, quar, wants, false); err != nil {
+		return VersionInfo{}, err
+	}
+	for _, id := range quar.AdmittedIDs() {
+		obj, oErr := quar.UnionView().Object(ctx, id)
+		if oErr != nil {
+			return VersionInfo{}, oErr
+		}
+		if pErr := baseStore.Persist(ctx, obj); pErr != nil {
+			return VersionInfo{}, pErr
+		}
+	}
+
+	var commitObj object.Commit
+	if targetRefID.IsSet() {
+		commitObj, _, err = peelToCommit(ctx, quar.UnionView(), targetRefID)
+		if err != nil {
+			return VersionInfo{}, err
+		}
+	} else {
+		resolvedID, rErr := baseStore.ResolvePrefix(ctx, strings.ToLower(rev))
+		if rErr != nil {
+			return VersionInfo{}, fmt.Errorf("%w: revision %q not found in %s: %v", ErrVersionNotFound, rev, origin.CanonicalRepoURL, rErr)
+		}
+		commitObj, _, err = peelToCommit(ctx, quar.UnionView(), resolvedID)
+		if err != nil {
+			return VersionInfo{}, err
+		}
+	}
+
+	tagNamespace := ""
+	if origin.Subpath != "" {
+		hasSubpath, hasManifest, sErr := inspectSubpathAtCommit(ctx, quar.UnionView(), commitObj, origin.Subpath)
+		if sErr != nil {
+			return VersionInfo{}, sErr
+		}
+		if !hasSubpath {
+			return VersionInfo{}, fmt.Errorf("%w: subpath %q absent at %s", ErrVersionNotFound, origin.Subpath, commitObj.ID())
+		}
+		if hasManifest {
+			tagNamespace = origin.Subpath + "/"
+		}
+	}
+
+	ancestors := map[object.ID]bool{commitObj.ID(): true}
+	queue := []object.Commit{commitObj}
+	for len(queue) > 0 {
+		cur := queue[0]
+		queue = queue[1:]
+		parents, pErr := cur.Parents(ctx)
+		if pErr != nil {
+			return VersionInfo{}, pErr
+		}
+		for _, p := range parents {
+			if !ancestors[p.ID()] {
+				ancestors[p.ID()] = true
+				queue = append(queue, p)
+			}
+		}
+	}
+
+	byName := make(map[string]transport.ServedRef, len(res.Refs))
+	for _, r := range res.Refs {
+		byName[r.Name.String()] = r
+	}
+
+	var exactRelease *mod.Version
+	var highestAncestor *mod.Version
+	wantPrefix := "refs/tags/" + tagNamespace
+	for _, ref := range res.Refs {
+		rawVer, hasPrefix := strings.CutPrefix(ref.Name.String(), wantPrefix)
+		if !hasPrefix || strings.Contains(rawVer, "/") {
+			continue
+		}
+		tv, vErr := mod.ParseVersion(rawVer)
+		if vErr != nil || tv.IsPseudo() {
+			continue
+		}
+		c, _, resolvedTagName, lErr := evaluateReleaseTagLayout(ctx, quar.UnionView(), origin, tv, byName)
+		if lErr != nil || resolvedTagName != tagNamespace+tv.String() {
+			continue
+		}
+		if c.ID() == commitObj.ID() {
+			if exactRelease == nil || mod.Compare(tv, *exactRelease) > 0 {
+				cp := tv
+				exactRelease = &cp
+			}
+		}
+		if ancestors[c.ID()] {
+			if highestAncestor == nil || mod.Compare(tv, *highestAncestor) > 0 {
+				cp := tv
+				highestAncestor = &cp
+			}
+		}
+	}
+
+	committer, err := commitObj.Committer(ctx)
+	if err != nil {
+		return VersionInfo{}, err
+	}
+	t := committer.When.Time().UTC()
+	if exactRelease != nil {
+		return VersionInfo{Version: *exactRelease, RawVer: exactRelease.String(), Time: t}, nil
+	}
+	pv, err := mod.PseudoVersion(highestAncestor, t, commitObj.ID().String())
+	if err != nil {
+		return VersionInfo{}, err
+	}
+	return VersionInfo{Version: pv, RawVer: pv.String(), Time: t}, nil
+}
+
 // DirectFetchRequest specifies one module version to fetch directly from a Git origin.
 type DirectFetchRequest struct {
 	ModulePath         string // source module path being fetched

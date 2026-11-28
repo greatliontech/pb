@@ -36,7 +36,11 @@ type TidyOptions struct {
 	OCIAuth                   map[string]authn.AuthConfig
 	PluginPullFlag            string
 	PluginPullSet             bool
-	PruneUnreachableOverrides bool // set by `pb migrate` to prune `generate.overrides` referencing unused deps dropped by `tidy`
+	DownloadOnly              bool            // `pb dep download` / post-`get`/`update`: keep `pb.yaml` `deps` untouched while populating cache & `pb.lock`
+	Locked                    bool            // `--locked`: fail closed if `pb.yaml` or `pb.lock` would change
+	RefreshModules            map[string]bool // `pb dep update`: module/ruleset paths (`"*"` for all) permitted to re-resolve pins
+	RefreshPlugins            map[string]bool // `pb dep update`: OCI plugin refs (`"*"` for all) permitted to re-resolve and advance digest pins
+	PruneUnreachableOverrides bool            // set by `pb migrate` to prune `generate.overrides` referencing unused deps dropped by `tidy`
 	Getenv                    func(string) string
 }
 
@@ -311,11 +315,13 @@ func TidyProject(ctx context.Context, opts TidyOptions) (*config.LockFile, error
 		if client == nil {
 			return nil, fmt.Errorf("cannot fetch %s@%s: no fetch client configured", fetchModPath, fetchVer)
 		}
+		allowModUpdate := opts.RefreshModules["*"] || opts.RefreshModules[modPath] || opts.RefreshModules[fetchModPath]
 		art, extractedDir, pin, fErr := client.Fetch(ctx, fetch.FetchRequest{
 			ModulePath:         fetchModPath,
 			OriginalModulePath: origModPath,
 			Version:            fetchVer,
 			ExistingPin:        existingPin,
+			AllowPinUpdate:     allowModUpdate,
 		})
 		if fErr != nil {
 			return nil, fErr
@@ -424,141 +430,146 @@ func TidyProject(ctx context.Context, opts TidyOptions) (*config.LockFile, error
 		return providers[0], nil
 	}
 
-	// Reconcile minimal `deps` for each owned unit (`REQ-mod-minimal-deps`).
-	for idx, u := range units {
-		ownerName := u.manifest.Module
-		if ownerName == "" {
-			ownerName = u.useDir
-		}
+	// Reconcile minimal `deps` for each owned unit (`REQ-mod-minimal-deps`) unless `DownloadOnly` is set.
+	if !opts.DownloadOnly {
+		for idx, u := range units {
+			ownerName := u.manifest.Module
+			if ownerName == "" {
+				ownerName = u.useDir
+			}
 
-		ownedSiblingVers := make(map[string]mod.Version)
-		for depPath, verStr := range u.manifest.Deps {
-			if ownedModules[depPath] {
-				if v, vErr := mod.ParseVersion(verStr); vErr == nil {
-					ownedSiblingVers[depPath] = v
+			ownedSiblingVers := make(map[string]mod.Version)
+			for depPath, verStr := range u.manifest.Deps {
+				if ownedModules[depPath] {
+					if v, vErr := mod.ParseVersion(verStr); vErr == nil {
+						ownedSiblingVers[depPath] = v
+					}
 				}
 			}
-		}
 
-		var directImports []string
-		addDirect := func(modPath string) {
-			if modPath != "" && modPath != u.manifest.Module && !slices.Contains(directImports, modPath) {
-				directImports = append(directImports, modPath)
+			var directImports []string
+			addDirect := func(modPath string) {
+				if modPath != "" && modPath != u.manifest.Module && !slices.Contains(directImports, modPath) {
+					directImports = append(directImports, modPath)
+				}
 			}
-		}
 
-		type fileItem struct {
-			modPath string
-			impPath string
-		}
-		var queue []fileItem
-		visitedFiles := make(map[fileItem]bool)
-		enqueueFile := func(mp, ip string) {
-			fi := fileItem{modPath: mp, impPath: ip}
-			if !visitedFiles[fi] {
-				visitedFiles[fi] = true
-				queue = append(queue, fi)
+			type fileItem struct {
+				modPath string
+				impPath string
 			}
-		}
+			var queue []fileItem
+			visitedFiles := make(map[fileItem]bool)
+			enqueueFile := func(mp, ip string) {
+				fi := fileItem{modPath: mp, impPath: ip}
+				if !visitedFiles[fi] {
+					visitedFiles[fi] = true
+					queue = append(queue, fi)
+				}
+			}
 
-		// 1. Owned `.proto` imports.
-		for _, ownFile := range sortedKeys(unitProtos[idx]) {
-			for _, imp := range unitProtos[idx][ownFile] {
-				if _, selfHas := unitProtos[idx][imp]; selfHas || schema.IsWellKnownImport(imp) {
+			// 1. Owned `.proto` imports.
+			for _, ownFile := range sortedKeys(unitProtos[idx]) {
+				for _, imp := range unitProtos[idx][ownFile] {
+					if _, selfHas := unitProtos[idx][imp]; selfHas || schema.IsWellKnownImport(imp) {
+						continue
+					}
+					prov, pErr := resolveProvider(imp, u.manifest.Module)
+					if pErr != nil {
+						return nil, fmt.Errorf("%s (%s): %w", ownerName, ownFile, pErr)
+					}
+					addDirect(prov)
+					enqueueFile(prov, imp)
+				}
+			}
+
+			// 2. Explicit `inputs` referencing external or sibling modules (`lint`, `breaking`, `generate`, `generate.jobs.*`).
+			for _, expMod := range collectExplicitInputModules(u.manifest) {
+				if expMod == u.manifest.Module {
 					continue
 				}
-				prov, pErr := resolveProvider(imp, u.manifest.Module)
-				if pErr != nil {
-					return nil, fmt.Errorf("%s (%s): %w", ownerName, ownFile, pErr)
+				if !ownedModules[expMod] {
+					if _, ok := selectedVer[expMod]; !ok {
+						return nil, fmt.Errorf("%s: inputs references module %q which is not in deps", ownerName, expMod)
+					}
+					addDirect(expMod)
+					for imp := range extProtoImports[expMod] {
+						enqueueFile(expMod, imp)
+					}
+				} else if _, declaredInDeps := ownedSiblingVers[expMod]; declaredInDeps {
+					addDirect(expMod)
 				}
-				addDirect(prov)
-				enqueueFile(prov, imp)
 			}
-		}
 
-		// 2. Explicit `inputs` referencing external or sibling modules (`lint`, `breaking`, `generate`, `generate.jobs.*`).
-		for _, expMod := range collectExplicitInputModules(u.manifest) {
-			if expMod == u.manifest.Module {
-				continue
-			}
-			if !ownedModules[expMod] {
-				if _, ok := selectedVer[expMod]; !ok {
-					return nil, fmt.Errorf("%s: inputs references module %q which is not in deps", ownerName, expMod)
+			// 3. Walk reachable `.proto` import closure across `extProtoImports` and `ownedModules`.
+			closureSelected := make(map[string]mod.Version)
+			for _, di := range directImports {
+				if !ownedModules[di] {
+					closureSelected[di] = selectedVer[di]
 				}
-				addDirect(expMod)
-				for imp := range extProtoImports[expMod] {
-					enqueueFile(expMod, imp)
-				}
-			} else if _, declaredInDeps := ownedSiblingVers[expMod]; declaredInDeps {
-				addDirect(expMod)
 			}
-		}
-
-		// 3. Walk reachable `.proto` import closure across `extProtoImports` and `ownedModules`.
-		closureSelected := make(map[string]mod.Version)
-		for _, di := range directImports {
-			if !ownedModules[di] {
-				closureSelected[di] = selectedVer[di]
-			}
-		}
-		for len(queue) > 0 {
-			cur := queue[0]
-			queue = queue[1:]
-			if !ownedModules[cur.modPath] {
-				closureSelected[cur.modPath] = selectedVer[cur.modPath]
-				for _, childImp := range extProtoImports[cur.modPath][cur.impPath] {
-					if _, sameMod := extProtoImports[cur.modPath][childImp]; sameMod {
-						enqueueFile(cur.modPath, childImp)
-						continue
+			for len(queue) > 0 {
+				cur := queue[0]
+				queue = queue[1:]
+				if !ownedModules[cur.modPath] {
+					closureSelected[cur.modPath] = selectedVer[cur.modPath]
+					for _, childImp := range extProtoImports[cur.modPath][cur.impPath] {
+						if _, sameMod := extProtoImports[cur.modPath][childImp]; sameMod {
+							enqueueFile(cur.modPath, childImp)
+							continue
+						}
+						if schema.IsWellKnownImport(childImp) {
+							continue
+						}
+						prov, pErr := resolveProvider(childImp, cur.modPath)
+						if pErr != nil {
+							return nil, fmt.Errorf("%s@%s (%s): %w", cur.modPath, selectedVer[cur.modPath], cur.impPath, pErr)
+						}
+						if prov != "" {
+							enqueueFile(prov, childImp)
+						}
 					}
-					if schema.IsWellKnownImport(childImp) {
-						continue
-					}
-					prov, pErr := resolveProvider(childImp, cur.modPath)
-					if pErr != nil {
-						return nil, fmt.Errorf("%s@%s (%s): %w", cur.modPath, selectedVer[cur.modPath], cur.impPath, pErr)
-					}
-					if prov != "" {
-						enqueueFile(prov, childImp)
-					}
-				}
-			} else {
-				// Owned sibling module: expand its `.proto` file's imports as well.
-				for sibIdx, sibUnit := range units {
-					if sibUnit.manifest.Module == cur.modPath {
-						for _, childImp := range unitProtos[sibIdx][cur.impPath] {
-							if _, sameSib := unitProtos[sibIdx][childImp]; sameSib || schema.IsWellKnownImport(childImp) {
-								continue
-							}
-							prov, pErr := resolveProvider(childImp, cur.modPath)
-							if pErr != nil {
-								return nil, fmt.Errorf("%s (%s): %w", cur.modPath, cur.impPath, pErr)
-							}
-							if prov != "" {
-								enqueueFile(prov, childImp)
+				} else {
+					// Owned sibling module: expand its `.proto` file's imports as well.
+					for sibIdx, sibUnit := range units {
+						if sibUnit.manifest.Module == cur.modPath {
+							for _, childImp := range unitProtos[sibIdx][cur.impPath] {
+								if _, sameSib := unitProtos[sibIdx][childImp]; sameSib || schema.IsWellKnownImport(childImp) {
+									continue
+								}
+								prov, pErr := resolveProvider(childImp, cur.modPath)
+								if pErr != nil {
+									return nil, fmt.Errorf("%s (%s): %w", cur.modPath, cur.impPath, pErr)
+								}
+								if prov != "" {
+									enqueueFile(prov, childImp)
+								}
 							}
 						}
 					}
 				}
 			}
-		}
 
-		slices.Sort(directImports)
-		minDeps, mErr := mod.MinimalDeps(ownerName, directImports, closureSelected, ownedSiblingVers, ownedModules, mvsLoad)
-		if mErr != nil {
-			return nil, mErr
-		}
-		if len(minDeps) == 0 {
-			minDeps = nil
-		}
-		if !maps.Equal(u.manifest.Deps, minDeps) {
-			u.manifest.Deps = minDeps
-			formatted, fErr := config.FormatManifest(u.manifest)
-			if fErr != nil {
-				return nil, fErr
+			slices.Sort(directImports)
+			minDeps, mErr := mod.MinimalDeps(ownerName, directImports, closureSelected, ownedSiblingVers, ownedModules, mvsLoad)
+			if mErr != nil {
+				return nil, mErr
 			}
-			if wErr := AtomicWriteFile(u.manifestPath, formatted); wErr != nil {
-				return nil, wErr
+			if len(minDeps) == 0 {
+				minDeps = nil
+			}
+			if !maps.Equal(u.manifest.Deps, minDeps) {
+				if opts.Locked {
+					return nil, fmt.Errorf("%w: %s deps are out of date (--locked forbids manifest drift)", fetch.ErrLockedDrift, u.manifestPath)
+				}
+				u.manifest.Deps = minDeps
+				formatted, fErr := config.FormatManifest(u.manifest)
+				if fErr != nil {
+					return nil, fErr
+				}
+				if wErr := AtomicWriteFile(u.manifestPath, formatted); wErr != nil {
+					return nil, wErr
+				}
 			}
 		}
 	}
@@ -619,7 +630,7 @@ func TidyProject(ctx context.Context, opts TidyOptions) (*config.LockFile, error
 	visitedRS := make(map[string]bool)
 	enqueueRS := func(imp config.RulesetImport, baseDir string) {
 		key := imp.Path + "@" + imp.Version
-		if isLocalPathPrefix(imp.Path) {
+		if config.IsLocalOrAbsPath(imp.Path) {
 			abs := imp.Path
 			if !filepath.IsAbs(abs) {
 				abs = filepath.Join(baseDir, filepath.FromSlash(imp.Path))
@@ -661,7 +672,7 @@ func TidyProject(ctx context.Context, opts TidyOptions) (*config.LockFile, error
 		cur := rsQueue[0]
 		rsQueue = rsQueue[1:]
 
-		if isLocalPathPrefix(cur.path) {
+		if config.IsLocalOrAbsPath(cur.path) {
 			dir := cur.path
 			if !filepath.IsAbs(dir) {
 				dir = filepath.Join(cur.baseDir, filepath.FromSlash(cur.path))
@@ -785,13 +796,35 @@ func TidyProject(ctx context.Context, opts TidyOptions) (*config.LockFile, error
 		}
 		defer func() { _ = acquirer.Close() }()
 
+		var refreshAcquirer *gen.Acquirer
+		if len(opts.RefreshPlugins) > 0 {
+			alwaysPol, _ := gen.ParsePullPolicy("always")
+			refreshAcquirer, aErr = gen.NewAcquirer(gen.AcquirerOptions{
+				CacheDir:    cacheDir,
+				PullPolicy:  alwaysPol,
+				TrustConfig: layout.EffectiveTrust,
+				TrustedRoot: tr,
+				Transport:   opts.OCITransport,
+				Auth:        opts.OCIAuth,
+			})
+			if aErr != nil {
+				return nil, aErr
+			}
+			defer func() { _ = refreshAcquirer.Close() }()
+		}
+
 		for _, ref := range ociRefs {
 			var existing *config.PluginPin
 			if ep, ok := existingPluginPins[ref]; ok {
 				cp := ep
 				existing = &cp
 			}
-			resolved, rErr := acquirer.ResolvePlugin(ctx, ref, existing, false)
+			allowUpdate := opts.RefreshPlugins["*"] || opts.RefreshPlugins[ref]
+			acq := acquirer
+			if allowUpdate && refreshAcquirer != nil {
+				acq = refreshAcquirer
+			}
+			resolved, rErr := acq.ResolvePlugin(ctx, ref, existing, allowUpdate)
 			if rErr != nil {
 				return nil, rErr
 			}
@@ -818,6 +851,16 @@ func TidyProject(ctx context.Context, opts TidyOptions) (*config.LockFile, error
 	if err != nil {
 		return nil, err
 	}
+	if opts.Locked {
+		onDisk, rErr := os.ReadFile(layout.LockPath)
+		if rErr != nil {
+			return nil, fmt.Errorf("%w: %s does not exist (--locked requires an up-to-date lockfile)", fetch.ErrLockedDrift, layout.LockPath)
+		}
+		if string(onDisk) != string(lockBytes) {
+			return nil, fmt.Errorf("%w: %s is out of date (--locked forbids lockfile drift)", fetch.ErrLockedDrift, layout.LockPath)
+		}
+		return lf, nil
+	}
 	if err := AtomicWriteFile(layout.LockPath, lockBytes); err != nil {
 		return nil, err
 	}
@@ -834,16 +877,9 @@ func BuildFetchClient(
 	base *fetch.ClientOptions,
 	getenv func(string) string,
 ) (*fetch.Client, error) {
-	if getenv == nil {
-		getenv = os.Getenv
-	}
-	var copts fetch.ClientOptions
-	if base != nil {
-		copts = *base
-	}
-	copts.Cache = modCache
-	if copts.TrustedRoot == nil {
-		copts.TrustedRoot = tr
+	copts, err := fetch.ClientOptionsFromMachineSettings(ms, modCache, tr, base, getenv)
+	if err != nil {
+		return nil, err
 	}
 	if copts.TrustConfig == nil {
 		copts.TrustConfig = tc
@@ -851,62 +887,7 @@ func BuildFetchClient(
 	if copts.Replacements == nil {
 		copts.Replacements = replacements
 	}
-	homeDir := getenv("HOME")
-	if homeDir == "" {
-		homeDir, _ = os.UserHomeDir()
-	}
-	if len(copts.ProxySources) == 0 && ms != nil {
-		pRes, err := ms.Resolve(config.KeyProxy, "", false)
-		if err != nil {
-			return nil, err
-		}
-		srcs, err := fetch.ParseProxyList(pRes.Value)
-		if err != nil {
-			return nil, err
-		}
-		copts.ProxySources = srcs
-	}
-	if copts.NoProxy.IsZero() && ms != nil {
-		npRes, err := ms.Resolve(config.KeyNoProxy, "", false)
-		if err != nil {
-			return nil, err
-		}
-		np, err := fetch.CompilePathMatchers(npRes.Value)
-		if err != nil {
-			return nil, err
-		}
-		copts.NoProxy = np
-	}
-	if copts.Netrc == nil && ms != nil {
-		nRes, err := ms.Resolve(config.KeyNetrc, "", false)
-		if err != nil {
-			return nil, err
-		}
-		nr, err := fetch.LoadHTTPSNetrc(nRes.Value, homeDir)
-		if err != nil {
-			return nil, err
-		}
-		copts.Netrc = nr
-	}
-	if copts.SSHMatchers.IsZero() && ms != nil {
-		sRes, err := ms.Resolve(config.KeySSH, "", false)
-		if err != nil {
-			return nil, err
-		}
-		sm, err := fetch.CompilePathMatchers(sRes.Value)
-		if err != nil {
-			return nil, err
-		}
-		copts.SSHMatchers = sm
-	}
-	if !copts.SSHMatchers.IsZero() && copts.SSHCarrier == nil {
-		sc, err := fetch.DefaultSSHCarrier(getenv("SSH_AUTH_SOCK"), getenv("SSH_KNOWN_HOSTS"), homeDir)
-		if err != nil {
-			return nil, err
-		}
-		copts.SSHCarrier = sc
-	}
-	return fetch.NewClient(copts)
+	return fetch.NewClient(*copts)
 }
 
 func sortModulePins(pins []config.ModulePin) {
@@ -990,13 +971,6 @@ func collectExplicitInputModules(m *config.Manifest) []string {
 		}
 	}
 	return out
-}
-
-func isLocalPathPrefix(s string) bool {
-	if s == "." || s == ".." || strings.HasPrefix(s, "./") || strings.HasPrefix(s, "../") || strings.HasPrefix(s, "/") {
-		return true
-	}
-	return len(s) >= 3 && ((s[0] >= 'A' && s[0] <= 'Z') || (s[0] >= 'a' && s[0] <= 'z')) && s[1] == ':' && (s[2] == '/' || s[2] == '\\')
 }
 
 type cachedExtMod struct {

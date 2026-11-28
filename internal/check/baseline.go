@@ -2,6 +2,7 @@ package check
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -81,14 +82,14 @@ func ClassifyAgainst(raw string) (BaselineKind, error) {
 	if s == "pinned" {
 		return BaselineRemoteModule, nil
 	}
-	if !isLocalOrAbsPath(s) && !strings.Contains(s, ".git#") {
+	if !config.IsLocalOrAbsPath(s) && !strings.Contains(s, ".git#") {
 		if modPath, verStr, ok := strings.Cut(s, "@"); ok &&
 			config.ValidateModulePath(modPath) == nil &&
 			config.ValidateVersionString(verStr) == nil {
 			return BaselineRemoteModule, nil
 		}
 	}
-	if isLocalOrAbsPath(s) {
+	if config.IsLocalOrAbsPath(s) {
 		return BaselineLocalDir, nil
 	}
 	if idx := strings.Index(s, ".git#"); idx >= 0 {
@@ -2098,17 +2099,23 @@ func runLintPass(ctx context.Context, world *schema.World, opts LintOptions) (*R
 			return nil, nil, nil, pErr
 		}
 
+		trustOv, repOv, oErr := overridesFromManifest(opts.ConfigOverride, cmp.Or(opts.ConfigDir, u.baseDir))
+		if oErr != nil {
+			return nil, nil, nil, oErr
+		}
 		rulesets, _, rErr := LoadRulesets(ctx, RulesetLoadOptions{
-			World:         world,
-			BaseDir:       u.baseDir,
-			Overlay:       opts.Overlay,
-			Cache:         opts.Cache,
-			Client:        opts.Client,
-			ClientOptions: opts.ClientOptions,
-			TrustedRoot:   opts.TrustedRoot,
-			Locked:        opts.Locked,
-			OfflineOnly:   opts.OfflineOnly,
-			UpdateLock:    opts.UpdateLock,
+			World:                world,
+			BaseDir:              u.baseDir,
+			TrustOverride:        trustOv,
+			ReplacementsOverride: repOv,
+			Overlay:              opts.Overlay,
+			Cache:                opts.Cache,
+			Client:               opts.Client,
+			ClientOptions:        opts.ClientOptions,
+			TrustedRoot:          opts.TrustedRoot,
+			Locked:               opts.Locked,
+			OfflineOnly:          opts.OfflineOnly,
+			UpdateLock:           opts.UpdateLock,
 		}, lintCfg.Rulesets)
 		if rErr != nil {
 			return nil, nil, nil, rErr
@@ -2304,17 +2311,23 @@ func runBreakingUnit(
 		return nil, bErr
 	}
 
+	trustOv, repOv, oErr := overridesFromManifest(opts.ConfigOverride, cmp.Or(opts.ConfigDir, u.baseDir))
+	if oErr != nil {
+		return nil, oErr
+	}
 	rulesets, _, rErr := LoadRulesets(ctx, RulesetLoadOptions{
-		World:         world,
-		BaseDir:       u.baseDir,
-		Overlay:       opts.Overlay,
-		Cache:         opts.Cache,
-		Client:        opts.Client,
-		ClientOptions: opts.ClientOptions,
-		TrustedRoot:   opts.TrustedRoot,
-		Locked:        opts.Locked,
-		OfflineOnly:   opts.OfflineOnly,
-		UpdateLock:    opts.UpdateLock,
+		World:                world,
+		BaseDir:              u.baseDir,
+		TrustOverride:        trustOv,
+		ReplacementsOverride: repOv,
+		Overlay:              opts.Overlay,
+		Cache:                opts.Cache,
+		Client:               opts.Client,
+		ClientOptions:        opts.ClientOptions,
+		TrustedRoot:          opts.TrustedRoot,
+		Locked:               opts.Locked,
+		OfflineOnly:          opts.OfflineOnly,
+		UpdateLock:           opts.UpdateLock,
 	}, brkCfg.Rulesets)
 	if rErr != nil {
 		return nil, rErr

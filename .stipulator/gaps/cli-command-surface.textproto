@@ -1,8 +1,0 @@
-# proto-file: proto/stipulator/v1/records.proto
-# proto-message: stipulator.v1.Gap
-
-requirement_id: "REQ-cli-command-surface"
-reason: "Design obligation scheduled for Chunk 7 (internal/lsp & cmd/pb) in docs/plans/rederivation.md"
-content_hash: "4f34c75c40709ae708c7144789f01d326364eeae8813c8b6359da1afe385b1fb"
-source_hash: "798289c04e0c86bcc189a4162ec013bc79ad0205c9b05ce3dc1b172052053234"
-lands { covered: "REQ-cli-command-surface" }

@@ -256,16 +256,33 @@ func BuildRulesetFromFiles(
 
 // RulesetLoadOptions configures loading of external and local rulesets (`REQ-rule-ruleset-loading`).
 type RulesetLoadOptions struct {
-	World         *schema.World
-	BaseDir       string // base directory for relative local ruleset paths (`./rules`, `../rules`)
-	Overlay       *schema.Overlay
-	Cache         *fetch.Cache
-	Client        *fetch.Client
-	ClientOptions *fetch.ClientOptions
-	TrustedRoot   *provenance.TrustedRoot
-	Locked        bool
-	OfflineOnly   bool
-	UpdateLock    bool // when true (and !Locked && !OfflineOnly), persists newly resolved ruleset pins into LockPath
+	World                *schema.World
+	BaseDir              string // base directory for relative local ruleset paths (`./rules`, `../rules`)
+	TrustOverride        *config.TrustConfig
+	ReplacementsOverride map[string]mod.ResolvedReplace
+	Overlay              *schema.Overlay
+	Cache                *fetch.Cache
+	Client               *fetch.Client
+	ClientOptions        *fetch.ClientOptions
+	TrustedRoot          *provenance.TrustedRoot
+	Locked               bool
+	OfflineOnly          bool
+	UpdateLock           bool // when true (and !Locked && !OfflineOnly), persists newly resolved ruleset pins into LockPath
+}
+
+func overridesFromManifest(cfg *config.Manifest, cfgDir string) (*config.TrustConfig, map[string]mod.ResolvedReplace, error) {
+	if cfg == nil {
+		return nil, nil, nil
+	}
+	var reps map[string]mod.ResolvedReplace
+	if len(cfg.Replace) > 0 {
+		var err error
+		reps, err = mod.ComposeReplacements(cfgDir, nil, []config.MemberManifest{{UseDir: ".", Manifest: cfg}})
+		if err != nil {
+			return nil, nil, err
+		}
+	}
+	return cfg.Trust, reps, nil
 }
 
 // LoadRulesets loads `imports` (and their transitive `*.rules.yaml` `imports`), enforcing cycle
@@ -299,6 +316,19 @@ func LoadRulesets(ctx context.Context, opts RulesetLoadOptions, imports []config
 		effectiveTrust = opts.World.EffectiveTrust
 		lockPath = opts.World.LockPath
 		existingLock = opts.World.Lock
+	}
+	if opts.TrustOverride != nil {
+		effectiveTrust = opts.TrustOverride
+	}
+	if len(opts.ReplacementsOverride) > 0 {
+		merged := make(map[string]mod.ResolvedReplace, len(replacements)+len(opts.ReplacementsOverride))
+		for k, v := range replacements {
+			merged[k] = v
+		}
+		for k, v := range opts.ReplacementsOverride {
+			merged[k] = v
+		}
+		replacements = merged
 	}
 
 	lockPinsByKey := make(map[string]config.ModulePin)
@@ -395,7 +425,7 @@ func LoadRulesets(ctx context.Context, opts RulesetLoadOptions, imports []config
 	var loadOne func(imp config.RulesetImport, currentDir string) (*Ruleset, error)
 	loadOne = func(imp config.RulesetImport, currentDir string) (*Ruleset, error) {
 		// 1. Local directory path (`./...`, `../...`, or OS root/volume prefix).
-		if isLocalOrAbsPath(imp.Path) {
+		if config.IsLocalOrAbsPath(imp.Path) {
 			if currentDir == "" {
 				return nil, fmt.Errorf("%w: external ruleset cannot import local filesystem path %q", ErrRuleset, imp.Path)
 			}
@@ -776,7 +806,7 @@ func verifyProjectLockedRulesets(ctx context.Context, world *schema.World, opts 
 		coveredLocalDirs := make(map[string]bool)
 		noteLocalRulesetDirs := func(imps []config.RulesetImport) {
 			for _, imp := range imps {
-				if !isLocalOrAbsPath(imp.Path) {
+				if !config.IsLocalOrAbsPath(imp.Path) {
 					continue
 				}
 				absDir := imp.Path
@@ -906,16 +936,6 @@ func writeAtomicLockBytes(lockPath string, raw []byte) error {
 		return err
 	}
 	return nil
-}
-
-func isLocalOrAbsPath(p string) bool {
-	if p == "." || p == ".." ||
-		strings.HasPrefix(p, "./") || strings.HasPrefix(p, "../") ||
-		strings.HasPrefix(p, `.\\`) || strings.HasPrefix(p, `..\\`) ||
-		strings.HasPrefix(p, "/") || strings.HasPrefix(p, `\`) {
-		return true
-	}
-	return len(p) >= 3 && ((p[0] >= 'a' && p[0] <= 'z') || (p[0] >= 'A' && p[0] <= 'Z')) && p[1] == ':' && (p[2] == '/' || p[2] == '\\')
 }
 
 func readLocalRulesetDir(absModuleDir string, overlay *schema.Overlay) (map[string][]byte, string, error) {

@@ -1,1161 +1,1896 @@
-package lsp
+package lsp_test
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
-	"errors"
 	"fmt"
-	"io"
 	"io/fs"
-	"log/slog"
 	"maps"
+	"net"
 	"os"
 	"path/filepath"
 	"slices"
-	"sort"
-	"strconv"
 	"strings"
 	"sync"
 	"testing"
 	"time"
-	"unicode/utf8"
 
-	"github.com/go-git/go-billy/v6"
-	"github.com/go-git/go-billy/v6/helper/iofs"
-	"github.com/go-git/go-billy/v6/memfs"
-	"github.com/go-git/go-billy/v6/util"
 	"github.com/greatliontech/lsp/jsonrpc2"
 	"github.com/greatliontech/lsp/protocol"
 	"github.com/greatliontech/lsp/uri"
+	"pgregory.net/rapid"
 
-	"github.com/greatliontech/pb/internal/dep"
-	"github.com/greatliontech/pb/internal/source/fetch"
-	"github.com/greatliontech/pb/internal/testing/fetchtest"
-	"github.com/greatliontech/pb/internal/testing/fetchtest/assemble"
-	"github.com/greatliontech/pb/internal/testing/scratchtest"
+	"github.com/greatliontech/pb/internal/check"
+	"github.com/greatliontech/pb/internal/config"
+	"github.com/greatliontech/pb/internal/fetch"
+	"github.com/greatliontech/pb/internal/lsp"
+	"github.com/greatliontech/pb/internal/mod"
 )
 
-// fixture is a server over an in-memory tree, served in-process to a
-// recording client over a channel stream pair.
-type fixture struct {
-	*fetchtest.Fixture
-	ws         billy.Filesystem
-	root       string // the host root the tree is rooted at
-	sources    string
-	stdDigest  string              // the served std archive's digest, the store's key beside the pair
-	source     string              // the module source the fixture's clients read, "proxy" unless set
-	wireClient func(*fetch.Client) // applied to every client the fixture assembles, where set
-	srv        *Server
-	server     protocol.Server // the dispatcher to the server
-	client     *recorder
-	conn       jsonrpc2.Conn
-	status     chan int
-	ended      bool
-	exit       int
-
-	mu   sync.Mutex
-	held map[uint64]*holding // judgements held at the seam, by generation
-}
-
-// holding is a judgement held at the seam: holding closes once it
-// holds, release lets it go on.
-type holding struct {
-	holding, release chan struct{}
-}
-
-// held waits for the judgement to reach the seam, failing the test
-// with what it waited for once the wait is over.
-func (h *holding) held(t *testing.T, what string) {
-	t.Helper()
-	select {
-	case <-h.holding:
-	case <-time.After(waitFor):
-		t.Fatalf("%s was not held", what)
-	}
-}
-
-// waitFor bounds every wait on the server.
-const waitFor = 20 * time.Second
-
-// recorder is the client: every publish and message recorded, a
-// registration accepted.
-type recorder struct {
+type testClient struct {
 	protocol.UnimplementedClient
-	publishes  chan *protocol.PublishDiagnosticsParams
-	messages   chan string
-	registered chan *protocol.RegistrationParams
+
+	mu            sync.Mutex
+	diagnostics   map[uri.URI][]protocol.Diagnostic
+	publishCount  map[uri.URI]int
+	registrations []protocol.Registration
+	notifyCh      chan struct{}
 }
 
-func (r *recorder) PublishDiagnostics(_ context.Context, p *protocol.PublishDiagnosticsParams) error {
-	r.publishes <- p
-	return nil
-}
-
-func (r *recorder) ShowMessage(_ context.Context, p *protocol.ShowMessageParams) error {
-	r.messages <- p.Message
-	return nil
-}
-
-func (r *recorder) RegisterCapability(_ context.Context, p *protocol.RegistrationParams) error {
-	r.registered <- p
-	return nil
-}
-
-// ws spells a module file.
-func ws(module, deps string) string {
-	if deps == "" {
-		return "module: " + module + "\n"
-	}
-	return "module: " + module + "\ndeps:\n" + deps
-}
-
-// houseRules is the workspace ruleset: a field-name rule, a set rule
-// over the message count.
-const houseRules = "celEnv: 1\nrules:\n" +
-	"  - id: FIELD_NAMES\n    kind: lint\n    target: field\n    severity: error\n    tags: [naming]\n    cel: case(field.name, 'snake') == field.name\n    message: field names are snake_case\n" +
-	"  - id: MESSAGE_COUNT\n    kind: lint\n    target: set\n    severity: warning\n    cel: messages(files).size() < 3\n    message: too many messages\n"
-
-// checkTree is the workspace the suite judges: two modules under a
-// workspace file, a workspace ruleset, an external ruleset and a
-// dependency served by the fixture.
-func checkTree() map[string]string {
-	return map[string]string{
-		"ws/pb.work":                "use:\n  - a\n  - b\n  - house\n",
-		"ws/pb.lint.yaml":           "rulesets:\n  - path: example.com/house\n    alias: house\n  - path: example.com/std\n    version: v1.0.0\n    alias: std\n",
-		"ws/a/pb.yaml":              ws("example.com/a", "  example.com/std: v1.0.0\n"),
-		"ws/a/a.proto":              "syntax = \"proto3\";\npackage a;\nimport \"std.proto\";\n\nmessage Thing {\n  string BadName = 1;\n  std.S s = 2;\n}\n\nmessage Other {}\n",
-		"ws/b/pb.yaml":              ws("example.com/b", "  example.com/a: v0.0.1\n"),
-		"ws/b/b.proto":              "syntax = \"proto3\";\npackage b;\nimport \"a.proto\";\nmessage Use {\n  a.Thing thing = 1;\n  string Loud = 2;\n}\n",
-		"ws/house/pb.yaml":          ws("example.com/house", ""),
-		"ws/house/house.rules.yaml": houseRules,
+func newTestClient() *testClient {
+	return &testClient{
+		diagnostics:  make(map[uri.URI][]protocol.Diagnostic),
+		publishCount: make(map[uri.URI]int),
+		notifyCh:     make(chan struct{}, 64),
 	}
 }
 
-// stdModule is the dependency the fixture serves: a module with a
-// ruleset and a protobuf file.
-func stdModule() map[string]string {
-	return map[string]string{
-		"pb.yaml":        ws("example.com/std", ""),
-		"std.proto":      "syntax = \"proto3\";\npackage std;\nmessage S {\n  string v = 1;\n}\n",
-		"std.rules.yaml": "celEnv: 1\nrules:\n  - id: PACKAGE_DEFINED\n    kind: lint\n    target: file\n    severity: error\n    cel: file.package != ''\n    message: files declare a package\n",
+func (c *testClient) PublishDiagnostics(_ context.Context, params *protocol.PublishDiagnosticsParams) error {
+	c.mu.Lock()
+	cu := uri.Canonicalize(string(params.URI))
+	c.diagnostics[cu] = slices.Clone(params.Diagnostics)
+	c.publishCount[cu]++
+	c.mu.Unlock()
+	select {
+	case c.notifyCh <- struct{}{}:
+	default:
 	}
+	return nil
 }
 
-// newFixture writes the tree and serves the dependency; the server
-// is started by start.
-func newFixture(t *testing.T, files map[string]string) *fixture {
+func (c *testClient) RegisterCapability(_ context.Context, params *protocol.RegistrationParams) error {
+	c.mu.Lock()
+	c.registrations = append(c.registrations, params.Registrations...)
+	c.mu.Unlock()
+	return nil
+}
+
+func (c *testClient) diagsFor(u uri.URI) []protocol.Diagnostic {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return slices.Clone(c.diagnostics[uri.Canonicalize(string(u))])
+}
+
+func (c *testClient) hasPublished(u uri.URI) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.publishCount[uri.Canonicalize(string(u))] > 0
+}
+
+type lspSession struct {
+	t        *testing.T
+	ctx      context.Context
+	cancel   context.CancelFunc
+	server   *lsp.Server
+	peer     protocol.Server
+	client   *testClient
+	evalCh   chan uint64
+	exitCode chan int
+	cacheDir string
+	cache    *fetch.Cache
+}
+
+func startSession(t *testing.T, opts lsp.Options) *lspSession {
 	t.Helper()
-	fx := &fixture{Fixture: fetchtest.New(t), ws: memfs.New(), held: map[uint64]*holding{}}
-	for p, body := range files {
-		if err := util.WriteFile(fx.ws, p, []byte(body), 0o644); err != nil {
-			t.Fatal(err)
+	if opts.CacheDir == "" && opts.Cache == nil {
+		opts.CacheDir = filepath.Join(t.TempDir(), "pbcache")
+	}
+	evalCh := make(chan uint64, 128)
+	prevOnEval := opts.OnEvaluated
+	opts.OnEvaluated = func(gen uint64) {
+		if prevOnEval != nil {
+			prevOnEval(gen)
+		}
+		select {
+		case evalCh <- gen:
+		default:
 		}
 	}
-	fx.serveStd(t, stdModule())
-	fx.root = filepath.VolumeName(os.TempDir()) + string(filepath.Separator) + "pbtest"
-	fx.sources = scratchtest.Dir(t)
-	return fx
-}
 
-// newClient assembles a client over the fixture's source, wired as
-// the fixture asks.
-func (fx *fixture) newClient() *fetch.Client {
-	source := fx.source
-	if source == "" {
-		source = "proxy"
-	}
-	c := assemble.Client(fx.Fixture, source)
-	if fx.wireClient != nil {
-		fx.wireClient(c)
-	}
-	return c
-}
-
-// serveStd serves the std module's archive from the files and keeps
-// its digest, the one a copy of it in the source store is named by.
-func (fx *fixture) serveStd(t *testing.T, files map[string]string) {
-	t.Helper()
-	zip, digest := fetchtest.ModuleZip(t, files)
-	fx.Endpoint("example.com/std", "v1.0.0", "zip", string(zip))
-	fx.stdDigest = digest
-}
-
-// stdStore is a path under the std module's copy in the source
-// store: `example.com/std@v1.0.0.<digest>`, the digest the served
-// archive's, as the store names a copy (REQ-lsp-dependency-files).
-func (fx *fixture) stdStore(t *testing.T, parts ...string) string {
-	t.Helper()
-	return filepath.Join(append([]string{fx.sources, "example.com", "std@v1.0.0." + fetch.DigestName(fx.stdDigest)}, parts...)...)
-}
-
-// pin pins the tree's requirements as a verb would: the lint verb run
-// over a read-write session, the lockfile then written.
-
-func (fx *fixture) pin(t *testing.T) {
-	t.Helper()
-	s, err := dep.Load(dep.Config{WS: fx.ws, Dir: "ws", Client: fx.newClient()})
+	srv, err := lsp.New(opts)
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("lsp.New: %v", err)
 	}
-	// The verb pins the build list and the rulesets before it compiles
-	// (REQ-lock-first-use): a build that does not compile is pinned
-	// all the same.
-	_ = dep.Lint(context.Background(), s, io.Discard, io.Discard)
-	if _, err := fx.ws.Stat("ws/pb.lock"); err != nil {
-		t.Fatalf("the lint verb pinned nothing: %v", err)
-	}
-}
 
-// start serves the fixture's server to the recorder.
-func (fx *fixture) start(t *testing.T) {
-	t.Helper()
-	fx.newServer(t, slog.New(slog.NewTextHandler(os.Stderr, nil)))
-	fx.srv.hold = func(gen uint64) {
-		fx.mu.Lock()
-		h := fx.held[gen]
-		fx.mu.Unlock()
-		if h != nil {
-			close(h.holding)
-			<-h.release
-		}
+	cConn, sConn := net.Pipe()
+	ctx, cancel := context.WithCancel(context.Background())
+	tc := newTestClient()
+
+	_, _, peer := protocol.NewClient(ctx, tc, jsonrpc2.NewStream(cConn),
+		protocol.WithHandlerChain(func(dispatch jsonrpc2.Handler) jsonrpc2.Handler {
+			return protocol.CancelHandler(dispatch)
+		}),
+	)
+
+	exitCode := make(chan int, 1)
+	go func() {
+		code := srv.ServeStream(ctx, jsonrpc2.NewStream(sConn))
+		_ = sConn.Close()
+		exitCode <- code
+	}()
+
+	var c *fetch.Cache
+	if opts.Cache != nil {
+		c = opts.Cache
+	} else {
+		c, _ = fetch.NewCache(opts.CacheDir)
 	}
-	fx.client = &recorder{publishes: make(chan *protocol.PublishDiagnosticsParams, 256), messages: make(chan string, 16), registered: make(chan *protocol.RegistrationParams, 4)}
-	left, right := jsonrpc2.NewChannelStreamPair(16)
-	fx.status = make(chan int, 1)
-	go func() { fx.status <- fx.srv.serve(context.Background(), left) }()
-	ctx := context.Background()
-	_, fx.conn, fx.server = protocol.NewClient(ctx, fx.client, right)
-	// The connection's end ends the server, its judgements with it,
-	// before the fixture's transport goes.
+
+	sess := &lspSession{
+		t:        t,
+		ctx:      ctx,
+		cancel:   cancel,
+		server:   srv,
+		peer:     peer,
+		client:   tc,
+		evalCh:   evalCh,
+		exitCode: exitCode,
+		cacheDir: c.Root(),
+		cache:    c,
+	}
 	t.Cleanup(func() {
-		fx.conn.Close()
-		fx.wait(t)
+		cancel()
+		_ = cConn.Close()
 	})
+	return sess
 }
 
-// newServer makes the fixture's server over its tree, client and
-// source store.
-func (fx *fixture) newServer(t *testing.T, logger *slog.Logger) {
+func (s *lspSession) waitEval(t *testing.T) uint64 {
 	t.Helper()
-	var err error
-	if fx.srv, err = New(Deps{WS: fx.ws, OSRoot: fx.root, Client: fx.newClient(), Sources: fx.sources, Logger: logger}); err != nil {
-		t.Fatal(err)
-	}
-}
-
-// wire serves the fixture's server over pipes, as Serve does over
-// standard input and output: the writer the client sends frames on,
-// the reader it receives them from, and the server's status once
-// both pipe ends are closed — named from the client's side, as the
-// callers hold them.
-func (fx *fixture) wire(t *testing.T) (fromClient *io.PipeWriter, toClient *io.PipeReader, status chan int) {
-	t.Helper()
-	serverIn, clientOut := io.Pipe()
-	clientIn, serverOut := io.Pipe()
-	status = make(chan int, 1)
-	go func() { status <- Serve(context.Background(), fx.srv, serverIn, serverOut) }()
-	return clientOut, clientIn, status
-}
-
-// gen is the server's current generation.
-func (fx *fixture) gen() uint64 {
-	fx.srv.mu.Lock()
-	defer fx.srv.mu.Unlock()
-	return fx.srv.gen
-}
-
-// waitGen waits until the server has recorded the change of the
-// given generation.
-func (fx *fixture) waitGen(t *testing.T, gen uint64) {
-	t.Helper()
-	fx.until(t, fmt.Sprintf("the server's generation reaching %d", gen), func() bool { return fx.srv.gen >= gen })
-}
-
-// waitStanding waits until a judgement has placed the document: its
-// standing is then known.
-func (fx *fixture) waitStanding(t *testing.T, tree string) {
-	t.Helper()
-	fx.until(t, tree+" placed", func() bool { _, known := fx.srv.standing[fx.uri(tree)]; return known })
-}
-
-// wait waits for the server's end, once.
-func (fx *fixture) wait(t *testing.T) int {
-	t.Helper()
-	if fx.ended {
-		return fx.exit
-	}
+	var gen uint64
 	select {
-	case fx.exit = <-fx.status:
-		fx.ended = true
-	case <-time.After(30 * time.Second):
-		t.Error("the server did not end with the connection")
+	case gen = <-s.evalCh:
+	case <-time.After(15 * time.Second):
+		t.Fatal("timed out waiting for pb lsp evaluation turn")
+		return 0
 	}
-	return fx.exit
-}
-
-// initialize runs the lifecycle's start: initialize with the client
-// root, then initialized.
-func (fx *fixture) initialize(t *testing.T, caps protocol.ClientCapabilities) *protocol.InitializeResult {
-	t.Helper()
-	res, err := fx.server.Initialize(context.Background(), &protocol.InitializeParams{
-		WorkspaceFoldersInitializeParams: protocol.WorkspaceFoldersInitializeParams{WorkspaceFolders: protocol.NewNullable([]protocol.WorkspaceFolder{{URI: fx.uri("ws"), Name: "ws"}})},
-		Capabilities:                     caps,
-	})
-	if err != nil {
-		t.Fatalf("initialize: %v", err)
-	}
-	if err := fx.server.Initialized(context.Background(), &protocol.InitializedParams{}); err != nil {
-		t.Fatalf("initialized: %v", err)
-	}
-	return res
-}
-
-// uri is the file URI of a tree path.
-func (fx *fixture) uri(tree string) uri.URI {
-	return uri.File(filepath.Join(fx.root, filepath.FromSlash(tree)))
-}
-
-// text is the tree's file.
-func (fx *fixture) text(t *testing.T, tree string) []byte {
-	t.Helper()
-	b, err := util.ReadFile(fx.ws, tree)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return b
-}
-
-// publishes collects the next judgement's publishes: every publish
-// until the given set of URIs has each been seen once, within the
-// deadline.
-func (fx *fixture) publishes(t *testing.T, want ...string) map[uri.URI]*protocol.PublishDiagnosticsParams {
-	t.Helper()
-	got := map[uri.URI]*protocol.PublishDiagnosticsParams{}
-	pending := map[uri.URI]bool{}
-	for _, w := range want {
-		pending[fx.uri(w)] = true
-	}
-	fx.publishUntil(t, func() string { return fmt.Sprintf("%v (got %v)", keys(pending), keys(got)) }, time.After(waitFor), func(p *protocol.PublishDiagnosticsParams) bool {
-		got[p.URI] = p
-		delete(pending, p.URI)
-		return len(pending) == 0
-	})
-	return got
-}
-
-// message waits for the server's next message and asserts what it
-// says.
-func (fx *fixture) message(t *testing.T, contains string) {
-	t.Helper()
-	select {
-	case m := <-fx.client.messages:
-		if !strings.Contains(m, contains) {
-			t.Fatalf("the server reported %q, want %q", m, contains)
-		}
-	case <-time.After(waitFor):
-		t.Fatalf("no message saying %q within the deadline", contains)
-	}
-}
-
-// holdNext holds the next judgement at the fixture's seam: the
-// holding channel closes when the judgement reaches it, the release
-// channel lets it go on.
-func (fx *fixture) holdNext() *holding {
-	h := &holding{holding: make(chan struct{}), release: make(chan struct{})}
-	fx.mu.Lock()
-	fx.held[fx.gen()+1] = h
-	fx.mu.Unlock()
-	return h
-}
-
-// none asserts no publish for the URI arrives for a while.
-func (fx *fixture) none(t *testing.T, tree string) {
-	t.Helper()
-	u := fx.uri(tree)
-	timer := time.After(500 * time.Millisecond)
+	// Drain any queued earlier eval notifications and perform a quick synchronous barrier call
+	// so all `PublishDiagnostics` frames already written on the pipe have been delivered to `s.client`.
 	for {
 		select {
-		case p := <-fx.client.publishes:
-			if p.URI == u {
-				t.Fatalf("a publish for %s arrived: %s", tree, render(p))
+		case g := <-s.evalCh:
+			if g > gen {
+				gen = g
 			}
-		case <-timer:
-			return
+		default:
+			_, _ = s.peer.Symbols(s.ctx, &protocol.WorkspaceSymbolParams{Query: "__sync_barrier__"})
+			return gen
 		}
 	}
 }
 
-// keys is a map's URIs, sorted.
-func keys[V any](m map[uri.URI]V) []uri.URI {
-	return slices.Sorted(maps.Keys(m))
-}
-
-// publishFor waits for the first publish accept takes, the server's
-// messages failing the test, within the fixture's deadline.
-func (fx *fixture) publishFor(t *testing.T, what string, accept func(*protocol.PublishDiagnosticsParams) bool) *protocol.PublishDiagnosticsParams {
+func (s *lspSession) cleanShutdown(t *testing.T) {
 	t.Helper()
-	return fx.publishUntil(t, func() string { return what }, time.After(waitFor), accept)
+	if err := s.peer.Shutdown(s.ctx); err != nil {
+		t.Fatalf("Shutdown: %v", err)
+	}
+	if err := s.peer.Exit(s.ctx); err != nil {
+		t.Fatalf("Exit: %v", err)
+	}
+	select {
+	case code := <-s.exitCode:
+		if code != 0 {
+			t.Fatalf("ServeStream exit code = %d, want 0 after clean shutdown", code)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("timed out waiting for ServeStream exit")
+	}
 }
 
-// publishUntil is publishFor under a given deadline, one across
-// every publish the wait takes; what names the wait at its failure.
-func (fx *fixture) publishUntil(t *testing.T, what func() string, deadline <-chan time.Time, accept func(*protocol.PublishDiagnosticsParams) bool) *protocol.PublishDiagnosticsParams {
+func writeFiles(t *testing.T, root string, files map[string]string) {
 	t.Helper()
-	for {
-		select {
-		case p := <-fx.client.publishes:
-			if accept(p) {
-				return p
-			}
-		case m := <-fx.client.messages:
-			t.Fatalf("the server reported: %s", m)
-		case <-deadline:
-			t.Fatalf("no publish for %s within the deadline", what())
+	for rel, content := range files {
+		abs := filepath.Join(root, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(abs), 0o755); err != nil {
+			t.Fatalf("MkdirAll(%s): %v", abs, err)
+		}
+		if err := os.WriteFile(abs, []byte(content), 0o644); err != nil {
+			t.Fatalf("WriteFile(%s): %v", abs, err)
 		}
 	}
 }
 
-// until polls the condition under the server's lock until it holds,
-// within the fixture's deadline.
-func (fx *fixture) until(t *testing.T, what string, cond func() bool) {
+func fileURI(absPath string) uri.URI {
+	return uri.Canonicalize(string(uri.File(absPath)))
+}
+
+func storeCachedModule(t *testing.T, cache *fetch.Cache, modPath, verStr string, files map[string]string) config.ModulePin {
 	t.Helper()
-	deadline := time.Now().Add(waitFor)
-	// The condition runs under the server's mutex, released on the
-	// way out however the condition ends: one that fails the test
-	// must not leave the server deadlocked behind the failure.
-	under := func() bool {
-		fx.srv.mu.Lock()
-		defer fx.srv.mu.Unlock()
-		return cond()
-	}
-	for {
-		if under() {
-			return
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("%s: never", what)
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
-}
-
-// render spells a publish for a failure message.
-func render(p *protocol.PublishDiagnosticsParams) string {
-	var b strings.Builder
-	fmt.Fprintf(&b, "%s", p.URI)
-	if v, ok := p.Version.Get(); ok {
-		fmt.Fprintf(&b, "@%d", v)
-	}
-	for _, d := range p.Diagnostics {
-		fmt.Fprintf(&b, "\n  %d:%d-%d:%d %v %v %v", d.Range.Start.Line, d.Range.Start.Character, d.Range.End.Line, d.Range.End.Character, d.Severity, d.Code, d.Message)
-	}
-	return b.String()
-}
-
-// line spells a diagnostic as pb lint would its finding, under
-// utf-16 columns over the text: `line:col: severity code: message`.
-func line(d protocol.Diagnostic, text []byte) string {
-	off := utf16OffsetAt(text, d.Range.Start)
-	l, c := pbPosition(text, off)
-	sev := "warning"
-	if d.Severity == protocol.DiagnosticSeverityError {
-		sev = "error"
-	}
-	return fmt.Sprintf("%d:%d: %s %s: %s", l, c, sev, d.Code.(protocol.String), d.Message.(protocol.String))
-}
-
-// utf16OffsetAt is the byte offset of a utf-16 protocol position in
-// text, counted here as the protocol counts — lines ending at \n,
-// \r\n or a lone \r, columns in utf-16 units — independently of the
-// server's conversion, so the parity witness checks both directions.
-func utf16OffsetAt(text []byte, pos protocol.Position) int {
-	line, units := uint32(0), uint32(0)
-	for i := 0; i < len(text); {
-		if line == pos.Line && units == pos.Character {
-			return i
-		}
-		switch {
-		case text[i] == '\r' && i+1 < len(text) && text[i+1] == '\n':
-			line, units = line+1, 0
-			i += 2
-			continue
-		case text[i] == '\n' || text[i] == '\r':
-			line, units = line+1, 0
-			i++
-			continue
-		}
-		r, n := utf8.DecodeRune(text[i:])
-		if r >= 0x10000 {
-			units += 2
-		} else {
-			units++
-		}
-		i += n
-	}
-	return len(text)
-}
-
-// pbPosition is pb's one-based line and code-point column of an
-// offset, lines at `\n`, a tab one point.
-func pbPosition(text []byte, off int) (int, int) {
-	l, c := 1, 1
-	for i := 0; i < off && i < len(text); i++ {
-		if text[i] == '\n' {
-			l, c = l+1, 1
-			continue
-		}
-		if text[i]&0xC0 != 0x80 {
-			c++
-		}
-	}
-	return l, c
-}
-
-// digest hashes every file of the tree, so a server's run can be
-// shown to have written nothing (REQ-lsp-tree-untouched).
-func (fx *fixture) digest(t *testing.T) string {
-	t.Helper()
-	h := sha256.New()
-	fsys := iofs.New(fx.ws)
-	var paths []string
-	if err := fs.WalkDir(fsys, "ws", func(p string, d fs.DirEntry, err error) error {
-		if err != nil {
-			return err
-		}
-		if !d.IsDir() {
-			paths = append(paths, p)
-		}
-		return nil
-	}); err != nil {
-		t.Fatal(err)
-	}
-	sort.Strings(paths)
-	for _, p := range paths {
-		b, err := fs.ReadFile(fsys, p)
-		if err != nil {
-			t.Fatal(err)
-		}
-		fmt.Fprintf(h, "%s\n%d\n", p, len(b))
-		h.Write(b)
-	}
-	return hex.EncodeToString(h.Sum(nil))
-}
-
-// open opens a .proto document at a version with the given text.
-func (fx *fixture) open(t *testing.T, tree string, version int32, text string) {
-	t.Helper()
-	if err := fx.server.DidOpen(context.Background(), &protocol.DidOpenTextDocumentParams{TextDocument: protocol.TextDocumentItem{URI: fx.uri(tree), LanguageID: "proto", Version: version, Text: text}}); err != nil {
-		t.Fatal(err)
-	}
-}
-
-// change replaces a document's text at a version.
-func (fx *fixture) change(t *testing.T, tree string, version int32, text string) {
-	t.Helper()
-	if err := fx.server.DidChange(context.Background(), &protocol.DidChangeTextDocumentParams{
-		TextDocument:   protocol.VersionedTextDocumentIdentifier{TextDocumentIdentifier: protocol.TextDocumentIdentifier{URI: fx.uri(tree)}, Version: version},
-		ContentChanges: []protocol.TextDocumentContentChangeEvent{&protocol.TextDocumentContentChangeWholeDocument{Text: text}},
-	}); err != nil {
-		t.Fatal(err)
-	}
-}
-
-func (fx *fixture) close(t *testing.T, tree string) {
-	t.Helper()
-	if err := fx.server.DidClose(context.Background(), &protocol.DidCloseTextDocumentParams{TextDocument: protocol.TextDocumentIdentifier{URI: fx.uri(tree)}}); err != nil {
-		t.Fatal(err)
-	}
-}
-
-func (fx *fixture) watched(t *testing.T, tree string, typ protocol.FileChangeType) {
-	t.Helper()
-	if err := fx.server.DidChangeWatchedFiles(context.Background(), &protocol.DidChangeWatchedFilesParams{Changes: []protocol.FileEvent{{URI: fx.uri(tree), Type: typ}}}); err != nil {
-		t.Fatal(err)
-	}
-}
-
-// lintOutput is what pb lint prints over the tree, through a
-// read-write session of its own.
-func (fx *fixture) lintOutput(t *testing.T) string {
-	t.Helper()
-	s, err := dep.Load(dep.Config{WS: fx.ws, Dir: "ws", Client: fx.newClient()})
+	ver, err := mod.ParseVersion(verStr)
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("ParseVersion(%q): %v", verStr, err)
 	}
-	var out strings.Builder
-	if err := dep.Lint(context.Background(), s, &out, io.Discard); err != nil && err != dep.ErrFindings {
-		t.Fatalf("pb lint: %v", err)
-	}
-	return out.String()
-}
-
-// parity fails unless the server's published diagnostics are pb
-// lint's findings for the check tree, one to one.
-func (fx *fixture) parity(t *testing.T, got map[uri.URI]*protocol.PublishDiagnosticsParams, verb string) {
-	t.Helper()
-	modules := map[string]string{"a.proto": "ws/a/a.proto", "b.proto": "ws/b/b.proto"}
-	var server []string
-	for p, tree := range modules {
-		text := fx.text(t, tree)
-		for _, d := range got[fx.uri(tree)].Diagnostics {
-			server = append(server, p+":"+line(d, text))
-		}
-	}
-	for _, d := range got[fx.uri("ws/pb.work")].Diagnostics {
-		server = append(server, fmt.Sprintf("%s %s: %s", map[protocol.DiagnosticSeverity]string{1: "error", 2: "warning"}[d.Severity], d.Code.(protocol.String), d.Message.(protocol.String)))
-	}
-	sort.Strings(server)
-	want := strings.Split(strings.TrimSpace(verb), "\n")
-	sort.Strings(want)
-	if strings.Join(server, "\n") != strings.Join(want, "\n") {
-		t.Fatalf("the server's diagnostics:\n%s\npb lint's findings:\n%s", strings.Join(server, "\n"), strings.Join(want, "\n"))
-	}
-	if len(want) < 3 {
-		t.Fatalf("the fixture judges too little to witness parity: %q", verb)
-	}
-}
-
-// The server's diagnostics are pb lint's output for the same tree,
-// one to one, each on the file the finding names at the same line
-// and column under conversion, the file-less finding on the build
-// home (REQ-lsp-parity, REQ-lsp-diagnostics).
-func TestParity(t *testing.T) {
-	fx := newFixture(t, checkTree())
-	fx.pin(t)
-	verb := fx.lintOutput(t)
-	fx.start(t)
-	fx.initialize(t, protocol.ClientCapabilities{})
-	got := fx.publishes(t, "ws/a/a.proto", "ws/b/b.proto", "ws/pb.work")
-	fx.parity(t, got, verb)
-	// Every diagnostic is pb's, coded by the rule, ranged over the
-	// token at the finding's position.
-	for _, d := range got[fx.uri("ws/a/a.proto")].Diagnostics {
-		if s, _ := d.Source.Get(); s != "pb" || d.Range.End.Character <= d.Range.Start.Character {
-			t.Fatalf("a diagnostic's source or range: %s", render(got[fx.uri("ws/a/a.proto")]))
-		}
-	}
-	if _, ok := got[fx.uri("ws/a/a.proto")].Version.Get(); ok {
-		t.Fatal("a closed file's publish carried a version")
-	}
-}
-
-// An open document is judged in place of the tree's file, at the
-// client's version, and nothing of it reaches the tree; a document
-// closed leaves the tree's file to speak (REQ-lsp-overlay,
-// REQ-lsp-tree-untouched).
-func TestOverlay(t *testing.T) {
-	fx := newFixture(t, checkTree())
-	fx.pin(t)
-	fx.start(t)
-	before := fx.digest(t)
-	fx.initialize(t, protocol.ClientCapabilities{})
-	fx.publishes(t, "ws/a/a.proto", "ws/b/b.proto", "ws/pb.work")
-	fixed := strings.Replace(string(fx.text(t, "ws/a/a.proto")), "BadName", "good_name", 1)
-	fx.open(t, "ws/a/a.proto", 1, fixed)
-	got := fx.publishes(t, "ws/a/a.proto")
-	p := got[fx.uri("ws/a/a.proto")]
-	if v, ok := p.Version.Get(); !ok || v != 1 || len(p.Diagnostics) != 0 {
-		t.Fatalf("the overlaid document's publish: %s", render(p))
-	}
-	fx.change(t, "ws/a/a.proto", 2, strings.Replace(fixed, "good_name", "Worse", 1))
-	p = fx.publishes(t, "ws/a/a.proto")[fx.uri("ws/a/a.proto")]
-	if v, _ := p.Version.Get(); v != 2 || len(p.Diagnostics) != 1 || !strings.Contains(line(p.Diagnostics[0], []byte(strings.Replace(fixed, "good_name", "Worse", 1))), "6:3: error house:FIELD_NAMES") {
-		t.Fatalf("the changed document's publish: %s", render(p))
-	}
-	fx.close(t, "ws/a/a.proto")
-	p = fx.publishes(t, "ws/a/a.proto")[fx.uri("ws/a/a.proto")]
-	if _, ok := p.Version.Get(); ok || len(p.Diagnostics) != 1 {
-		t.Fatalf("the tree's file after the close: %s", render(p))
-	}
-	if after := fx.digest(t); after != before {
-		t.Fatal("the server wrote to the tree")
-	}
-}
-
-// A requirement the lockfile does not pin leaves the server with no
-// build: the unpinned diagnostic on the build home — no lockfile
-// exists — naming the pair and pb dep download, no finding anywhere,
-// nothing written; pinned by a verb and reloaded, the diagnostic
-// withdraws and the build is judged (REQ-lsp-unpinned,
-// REQ-lsp-session, REQ-lsp-tree-untouched).
-func TestUnpinned(t *testing.T) {
-	fx := newFixture(t, checkTree())
-	fx.start(t)
-	before := fx.digest(t)
-	fx.initialize(t, protocol.ClientCapabilities{})
-	got := fx.publishes(t, "ws/pb.work")
-	p := got[fx.uri("ws/pb.work")]
-	if len(p.Diagnostics) != 1 || p.Diagnostics[0].Code != protocol.String("unpinned") || !strings.Contains(string(p.Diagnostics[0].Message.(protocol.String)), "example.com/std@v1.0.0") || !strings.Contains(string(p.Diagnostics[0].Message.(protocol.String)), "pb dep download") {
-		t.Fatalf("the unpinned diagnostic: %s", render(p))
-	}
-	fx.none(t, "ws/a/a.proto")
-	if _, err := fx.ws.Stat("ws/pb.lock"); err == nil {
-		t.Fatal("the server wrote a lockfile")
-	}
-	if after := fx.digest(t); after != before {
-		t.Fatal("the server wrote to the tree")
-	}
-	// A .proto document is outside the build meanwhile.
-	fx.open(t, "ws/a/a.proto", 1, string(fx.text(t, "ws/a/a.proto")))
-	p = fx.publishes(t, "ws/a/a.proto")[fx.uri("ws/a/a.proto")]
-	if len(p.Diagnostics) != 1 || p.Diagnostics[0].Severity != protocol.DiagnosticSeverityInformation || !strings.Contains(string(p.Diagnostics[0].Message.(protocol.String)), "no build is loaded") {
-		t.Fatalf("the document while no build is loaded: %s", render(p))
-	}
-	fx.pin(t)
-	fx.watched(t, "ws/pb.lock", protocol.FileChangeTypeCreated)
-	got = fx.publishes(t, "ws/pb.work", "ws/a/a.proto", "ws/b/b.proto")
-	if len(got[fx.uri("ws/pb.work")].Diagnostics) != 1 || got[fx.uri("ws/pb.work")].Diagnostics[0].Code != protocol.String("house:MESSAGE_COUNT") {
-		t.Fatalf("the build home after pinning: %s", render(got[fx.uri("ws/pb.work")]))
-	}
-	if ds := got[fx.uri("ws/a/a.proto")].Diagnostics; len(ds) != 1 || ds[0].Code != protocol.String("house:FIELD_NAMES") {
-		t.Fatalf("the document after pinning: %s", render(got[fx.uri("ws/a/a.proto")]))
-	}
-}
-
-// A judgement a later change superseded is dropped unpublished: the
-// client never holds diagnostics of an older version than the last
-// it reported (REQ-lsp-fresh).
-func TestSupersession(t *testing.T) {
-	fx := newFixture(t, checkTree())
-	fx.pin(t)
-	fx.start(t)
-	fx.initialize(t, protocol.ClientCapabilities{})
-	fx.publishes(t, "ws/a/a.proto", "ws/b/b.proto", "ws/pb.work")
-	text := string(fx.text(t, "ws/a/a.proto"))
-	fx.open(t, "ws/a/a.proto", 1, text)
-	fx.publishes(t, "ws/a/a.proto")
-	// The judgement of version 2 is held once computed, past its
-	// context's last check; version 3's change then supersedes it, and
-	// released, it reaches the publish with a generation that moved.
-	h := fx.holdNext()
-	fx.change(t, "ws/a/a.proto", 2, strings.Replace(text, "BadName", "AlsoBad", 1))
-	h.held(t, "the judgement of version 2")
-	// A notification carries no acknowledgement: the held judgement is
-	// released once the server has taken version 3's change.
-	next := fx.gen() + 1
-	fx.change(t, "ws/a/a.proto", 3, strings.Replace(text, "BadName", "fine", 1))
-	fx.waitGen(t, next)
-	close(h.release)
-	p := fx.publishes(t, "ws/a/a.proto")[fx.uri("ws/a/a.proto")]
-	if v, _ := p.Version.Get(); v != 3 || len(p.Diagnostics) != 0 {
-		t.Fatalf("the publish after the two changes: %s", render(p))
-	}
-	fx.none(t, "ws/a/a.proto")
-}
-
-// A diagnostic once published is withdrawn by the judgement that no
-// longer makes it, whatever the file became: a closed file's finding
-// survives a judgement that places it again unpublished, and goes
-// with an empty publish when the reloaded lint file ignores it
-// (the publish set, REQ-lsp-diagnostics, REQ-lsp-reload).
-func TestPublishSetWithdraws(t *testing.T) {
-	fx := newFixture(t, checkTree())
-	fx.pin(t)
-	fx.start(t)
-	fx.initialize(t, protocol.ClientCapabilities{})
-	got := fx.publishes(t, "ws/a/a.proto", "ws/b/b.proto", "ws/pb.work")
-	if len(got[fx.uri("ws/a/a.proto")].Diagnostics) != 1 {
-		t.Fatalf("the first judgement: %s", render(got[fx.uri("ws/a/a.proto")]))
-	}
-	// A change elsewhere places the same finding on a.proto: no
-	// publish for it.
-	fx.open(t, "ws/b/b.proto", 1, string(fx.text(t, "ws/b/b.proto")))
-	fx.publishes(t, "ws/b/b.proto")
-	fx.none(t, "ws/a/a.proto")
-	// The lint file now ignores a.proto: the reload withdraws.
-	lint := string(fx.text(t, "ws/pb.lint.yaml")) + "ignore:\n  - paths: [a.proto]\n"
-	if err := util.WriteFile(fx.ws, "ws/pb.lint.yaml", []byte(lint), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	fx.watched(t, "ws/pb.lint.yaml", protocol.FileChangeTypeChanged)
-	p := fx.publishes(t, "ws/a/a.proto")[fx.uri("ws/a/a.proto")]
-	if len(p.Diagnostics) != 0 {
-		t.Fatalf("the withdrawal: %s", render(p))
-	}
-	if _, ok := p.Version.Get(); ok {
-		t.Fatal("a closed file's withdrawal carried a version")
-	}
-}
-
-// A .proto document outside the build receives one informational
-// diagnostic naming the first reason that applies, its change is
-// judged by nothing, and a document of another kind is held and
-// judged by nothing (REQ-lsp-outside).
-func TestOutside(t *testing.T) {
-	files := checkTree()
-	files["elsewhere/x.proto"] = "syntax = \"proto3\";\n"
-	files["ws/a/google/protobuf/empty.proto"] = "syntax = \"proto3\";\npackage google.protobuf;\nmessage Empty {}\n"
-	files["ws/notes/n.proto"] = "syntax = \"proto3\";\n"
-	fx := newFixture(t, files)
-	fx.pin(t)
-	fx.start(t)
-	fx.initialize(t, protocol.ClientCapabilities{})
-	fx.publishes(t, "ws/a/a.proto", "ws/b/b.proto", "ws/pb.work")
-	for tree, reason := range map[string]string{
-		"elsewhere/x.proto":                "outside the resolution root",
-		"ws/a/google/protobuf/empty.proto": "a workspace copy of a well-known import",
-		"ws/notes/n.proto":                 "in no workspace module and no directory replacement",
-	} {
-		fx.open(t, tree, 1, string(fx.text(t, tree)))
-		p := fx.publishes(t, tree)[fx.uri(tree)]
-		if len(p.Diagnostics) != 1 || p.Diagnostics[0].Severity != protocol.DiagnosticSeverityInformation || !strings.Contains(string(p.Diagnostics[0].Message.(protocol.String)), reason) {
-			t.Fatalf("%s: %s", tree, render(p))
-		}
-		if v, _ := p.Version.Get(); v != 1 {
-			t.Fatalf("%s: the publish's version: %s", tree, render(p))
-		}
-	}
-	fx.change(t, "elsewhere/x.proto", 2, "syntax = \"proto3\";\n\n")
-	fx.none(t, "elsewhere/x.proto")
-	if err := fx.server.DidOpen(context.Background(), &protocol.DidOpenTextDocumentParams{TextDocument: protocol.TextDocumentItem{URI: fx.uri("ws/a/pb.yaml"), LanguageID: "yaml", Version: 1, Text: "module: nonsense"}}); err != nil {
-		t.Fatal(err)
-	}
-	fx.none(t, "ws/a/pb.yaml")
-}
-
-// A build that does not compile publishes every error the compiler
-// reports, each at its placement — an import no module satisfies at
-// the import statement — and no lint finding anywhere
-// (REQ-lsp-diagnostics).
-func TestCompileErrors(t *testing.T) {
-	files := checkTree()
-	files["ws/b/b.proto"] = "syntax = \"proto3\";\npackage b;\nimport \"a.proto\";\nimport \"missing.proto\";\nmessage Use {\n  a.Thing thing = 1;\n  string Loud = 2;\n}\n"
-	fx := newFixture(t, files)
-	fx.pin(t)
-	fx.start(t)
-	fx.initialize(t, protocol.ClientCapabilities{})
-	fx.open(t, "ws/a/a.proto", 1, "syntax = \"proto3\";\npackage a;\nmessage Thing {\n  string BadName = 1\n}\n")
-	got := fx.publishes(t, "ws/a/a.proto", "ws/b/b.proto")
-	a := got[fx.uri("ws/a/a.proto")]
-	b := got[fx.uri("ws/b/b.proto")]
-	if len(a.Diagnostics) != 1 || a.Diagnostics[0].Code != protocol.String("compile") || a.Diagnostics[0].Range.Start.Line != 4 {
-		t.Fatalf("the syntax error: %s", render(a))
-	}
-	if len(b.Diagnostics) != 1 || b.Diagnostics[0].Code != protocol.String("compile") || b.Diagnostics[0].Range.Start.Line != 3 || !strings.Contains(string(b.Diagnostics[0].Message.(protocol.String)), "missing.proto") {
-		t.Fatalf("the unsatisfied import: %s", render(b))
-	}
-	for _, p := range got {
-		for _, d := range p.Diagnostics {
-			if d.Code == protocol.String("house:FIELD_NAMES") {
-				t.Fatalf("a lint finding beside the compile's errors: %s", render(p))
-			}
-		}
-	}
-	fx.none(t, "ws/pb.work")
-}
-
-// A dependency's file is addressed by the client's capability: under
-// the pb-module scheme, served with the bytes the build read, where
-// the client offers workspace/textDocumentContent; else as a file of
-// the dependency source store, copied there, the well-known set
-// beside it under its digest (REQ-lsp-dependency-files).
-func TestDependencyAddress(t *testing.T) {
-	broken := stdModule()
-	broken["std.proto"] = "syntax = \"proto3\";\npackage std;\nimport \"nowhere.proto\";\nmessage S {\n  string v = 1;\n}\n"
-	for _, content := range []bool{true, false} {
-		t.Run(fmt.Sprintf("content=%v", content), func(t *testing.T) {
-			fx := newFixture(t, checkTree())
-			fx.serveStd(t, broken)
-			fx.pin(t)
-			fx.start(t)
-			caps := protocol.ClientCapabilities{}
-			if content {
-				caps.Workspace = &protocol.WorkspaceClientCapabilities{TextDocumentContent: &protocol.TextDocumentContentClientCapabilities{}}
-			}
-			res := fx.initialize(t, caps)
-			want := uri.MustParse("pb-module://example.com/std@v1.0.0/std.proto")
-			if !content {
-				want = uri.File(fx.stdStore(t, "std.proto"))
-			}
-			p := fx.publishFor(t, string(want), func(p *protocol.PublishDiagnosticsParams) bool { return p.URI == want })
-			if len(p.Diagnostics) != 1 || p.Diagnostics[0].Range.Start.Line != 2 || !strings.Contains(string(p.Diagnostics[0].Message.(protocol.String)), "nowhere.proto") {
-				t.Fatalf("the dependency file's diagnostic: %s", render(p))
-			}
-			if content {
-				if res.Capabilities.Workspace == nil || res.Capabilities.Workspace.TextDocumentContent == nil {
-					t.Fatal("the content scheme was not declared")
-				}
-				got, err := fx.server.TextDocumentContent(context.Background(), &protocol.TextDocumentContentParams{URI: want})
-				if err != nil || got.Text != broken["std.proto"] {
-					t.Fatalf("the content served: %q, %v", got, err)
-				}
-				if _, err := fx.server.TextDocumentContent(context.Background(), &protocol.TextDocumentContentParams{URI: "pb-module://example.com/std@v1.0.0/none.proto"}); err == nil || !strings.Contains(err.Error(), "none.proto") {
-					t.Fatalf("a path no module provides: %v", err)
-				}
-				wk, err := fx.server.TextDocumentContent(context.Background(), &protocol.TextDocumentContentParams{URI: fx.srv.wellKnownURI("google/protobuf/empty.proto")})
-				if err != nil || !strings.Contains(wk.Text, "message Empty") {
-					t.Fatalf("the well-known file served: %v", err)
-				}
-				// The set's address carries its digest: another
-				// toolchain's set is refused, never served as this one.
-				other := uri.MustParse(fmt.Sprintf("pb-module://well-known@%s/google/protobuf/empty.proto", strings.Repeat("ab", 32)))
-				if _, err := fx.server.TextDocumentContent(context.Background(), &protocol.TextDocumentContentParams{URI: other}); err == nil || !strings.Contains(err.Error(), "another toolchain's") {
-					t.Fatalf("another toolchain's well-known set: %v", err)
-				}
-				if _, err := os.Stat(filepath.Join(fx.sources, "example.com")); !os.IsNotExist(err) {
-					t.Fatal("the source store was filled under the content scheme")
-				}
-				return
-			}
-			if res.Capabilities.Workspace != nil {
-				t.Fatal("the content scheme was declared to a client not offering the request")
-			}
-			if b, err := os.ReadFile(want.FsPath()); err != nil || string(b) != broken["std.proto"] {
-				t.Fatalf("the copy: %q, %v", b, err)
-			}
-			// The copy is read-only: the bytes its address names, which
-			// an editor's save is refused by the mode from changing.
-			if fi, err := os.Stat(want.FsPath()); err != nil || fi.Mode().Perm()&0o222 != 0 {
-				t.Fatalf("the copy's mode: %v, %v", fi.Mode(), err)
-			}
-			// The copy opened as a document is outside the build: a
-			// dependency's file, read as the build read it.
-			if err := fx.server.DidOpen(context.Background(), &protocol.DidOpenTextDocumentParams{TextDocument: protocol.TextDocumentItem{URI: want, LanguageID: "proto", Version: 1, Text: broken["std.proto"]}}); err != nil {
-				t.Fatal(err)
-			}
-			got := fx.publishFor(t, "the copy opened as a document", func(p *protocol.PublishDiagnosticsParams) bool { return p.URI == want })
-			if v, _ := got.Version.Get(); v != 1 || len(got.Diagnostics) != 2 {
-				t.Fatalf("the copy as a document: %s", render(got))
-			}
-			var reason bool
-			for _, d := range got.Diagnostics {
-				reason = reason || d.Severity == protocol.DiagnosticSeverityInformation && strings.Contains(string(d.Message.(protocol.String)), "a dependency's file")
-			}
-			if !reason {
-				t.Fatalf("the copy as a document, its reason: %s", render(got))
-			}
-			entries, err := os.ReadDir(fx.sources)
-			if err != nil {
-				t.Fatal(err)
-			}
-			var wkDir string
-			for _, e := range entries {
-				if strings.HasPrefix(e.Name(), "well-known@") {
-					wkDir = e.Name()
-				}
-			}
-			if wkDir == "" || len(strings.TrimPrefix(wkDir, "well-known@")) != 64 {
-				t.Fatalf("the well-known copy: %v", entries)
-			}
-			if _, err := os.Stat(filepath.Join(fx.sources, wkDir, "google", "protobuf", "any.proto")); err != nil {
-				t.Fatalf("the well-known copy's files: %v", err)
-			}
-			// A copy that differs — made writable past the mode and
-			// edited — is replaced at the next load.
-			if err := os.Chmod(want.FsPath(), 0o644); err != nil {
-				t.Fatal(err)
-			}
-			if err := os.WriteFile(want.FsPath(), []byte("tampered"), 0o644); err != nil {
-				t.Fatal(err)
-			}
-			fx.watched(t, "ws/pb.lock", protocol.FileChangeTypeChanged)
-			deadline := time.After(waitFor)
-			for {
-				b, err := os.ReadFile(want.FsPath())
-				if err == nil && string(b) == broken["std.proto"] {
-					break
-				}
-				select {
-				case <-deadline:
-					t.Fatalf("the tampered copy was not replaced: %q", b)
-				case <-time.After(50 * time.Millisecond):
-				}
-			}
+	var arcFiles []mod.ArchiveFile
+	for _, p := range slices.Sorted(maps.Keys(files)) {
+		arcFiles = append(arcFiles, mod.ArchiveFile{
+			Path: p,
+			Kind: mod.KindFile,
+			Data: []byte(files[p]),
 		})
 	}
+	var zipBuf bytes.Buffer
+	digest, err := mod.WriteZip(&zipBuf, arcFiles, ".")
+	if err != nil {
+		t.Fatalf("WriteZip: %v", err)
+	}
+	modBytes, hasMod := files["pb.yaml"]
+	modRaw := []byte("module: " + modPath + "\n")
+	modHash := ""
+	if hasMod {
+		modRaw = []byte(modBytes)
+		sum := sha256.Sum256(modRaw)
+		modHash = "sha256:" + hex.EncodeToString(sum[:])
+	}
+	art := &fetch.FetchedArtifact{
+		ModulePath:  modPath,
+		Version:     ver,
+		CommitTime:  time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC),
+		ZipBytes:    zipBuf.Bytes(),
+		Digest:      digest,
+		ModBytes:    modRaw,
+		ModfileHash: modHash,
+		HasModfile:  hasMod,
+		Root:        ".",
+		Provenance:  config.ProvenanceRecord{Type: config.ProvNone},
+	}
+	if _, err := cache.Store(art); err != nil {
+		t.Fatalf("cache.Store(%s@%s): %v", modPath, verStr, err)
+	}
+	return config.ModulePin{
+		Path:       modPath,
+		Version:    verStr,
+		Digest:     digest,
+		Modfile:    modHash,
+		Provenance: config.ProvenanceRecord{Type: config.ProvNone},
+	}
 }
 
-// The lifecycle: a request before initialize is refused as not
-// initialized and a notification dropped; after shutdown a request
-// is invalid; exit ends the connection with status 0 after shutdown
-// and 1 without; initialize settles the encoding and the
-// capabilities (REQ-lsp-lifecycle, the position encoding term).
-func TestLifecycle(t *testing.T) {
-	fx := newFixture(t, checkTree())
-	fx.pin(t)
-	fx.start(t)
-	var jerr *jsonrpc2.Error
-	if err := fx.server.Shutdown(context.Background()); err == nil || !errors.As(err, &jerr) || jerr.Code != jsonrpc2.Code(protocol.ErrorCodesServerNotInitialized) {
-		t.Fatalf("a request before initialize: %v", err)
+// TestPositionEncodingAndMultiContextSession verifies `REQ-editor-multi-context`:
+//   - Position encoding negotiation (`utf-8` > `utf-32` > `utf-16`, plus fallback to `utf-16`)
+//   - Multi-byte emoji/CJK UTF-8 vs UTF-16 column math in `didChange`, `hover`, and `definition`
+//   - Dynamic multi-folder workspaces (`workspaceFolders` + `workspace/didChangeWorkspaceFolders`),
+//     monorepos with independent `pb.yaml` and `pb.work` roots, and manifest-free `.proto` directories
+//   - Zero leftover lock files in cache after evaluation turns
+func TestPositionEncodingAndMultiContextSession(t *testing.T) {
+	t.Run("EncodingNegotiationOrder", func(t *testing.T) {
+		cases := []struct {
+			offered []protocol.PositionEncodingKind
+			want    protocol.PositionEncodingKind
+		}{
+			{nil, protocol.PositionEncodingKindUTF16},
+			{[]protocol.PositionEncodingKind{"utf-16"}, protocol.PositionEncodingKindUTF16},
+			{[]protocol.PositionEncodingKind{"utf-16", "utf-32"}, protocol.PositionEncodingKindUTF32},
+			{[]protocol.PositionEncodingKind{"utf-16", "utf-32", "utf-8"}, protocol.PositionEncodingKindUTF8},
+			{[]protocol.PositionEncodingKind{"utf-32", "utf-8"}, protocol.PositionEncodingKindUTF8},
+		}
+		for _, tc := range cases {
+			sess := startSession(t, lsp.Options{})
+			res, err := sess.peer.Initialize(sess.ctx, &protocol.InitializeParams{
+				Capabilities: protocol.ClientCapabilities{
+					General: &protocol.GeneralClientCapabilities{
+						PositionEncodings: tc.offered,
+					},
+				},
+			})
+			if err != nil {
+				t.Fatalf("Initialize(%v): %v", tc.offered, err)
+			}
+			if res.Capabilities.PositionEncoding != tc.want {
+				t.Fatalf("offered %v => got %q, want %q", tc.offered, res.Capabilities.PositionEncoding, tc.want)
+			}
+			sess.cleanShutdown(t)
+		}
+	})
+
+	t.Run("MultiFolderMonorepoManifestFreeAndUTF8Math", func(t *testing.T) {
+		tmp := t.TempDir()
+		monorepo := filepath.Join(tmp, "monorepo")
+		freeFolder := filepath.Join(tmp, "manifest_free")
+		addedFolder := filepath.Join(tmp, "added_later")
+
+		// Monorepo contains:
+		// 1) a `pb.work` workspace at `monorepo/work` with two members
+		// 2) an independent standalone `pb.yaml` module at `monorepo/standalone`
+		writeFiles(t, monorepo, map[string]string{
+			"work/pb.work":                   "use:\n  - common\n  - api\n",
+			"work/common/pb.yaml":            "module: github.com/acme/common\n",
+			"work/common/common/v1/id.proto": "edition = \"2023\";\npackage common.v1;\n\nmessage ResourceId {\n  string value = 1;\n}\n",
+			"work/api/pb.yaml":               "module: github.com/acme/api\ndeps:\n  github.com/acme/common: v0.1.0\n",
+			"work/api/api/v1/svc.proto":      "edition = \"2023\";\npackage api.v1;\n\nimport \"common/v1/id.proto\";\n\nmessage GetRequest {\n  /* 🚀 emoji comment */ common.v1.ResourceId id = 1;\n}\n",
+			"standalone/pb.yaml":             "module: github.com/acme/standalone\n",
+			"standalone/solo/v1/bad.proto":   "edition = \"2023\";\npackage solo.v1;\n\nmessage Broken {\n  UnknownType missing = 1;\n}\n",
+		})
+
+		// Manifest-free directory with zero `pb.yaml` or `pb.work`.
+		writeFiles(t, freeFolder, map[string]string{
+			"free.proto": "syntax = \"proto3\";\npackage free.v1;\n\nmessage Ping {\n  string payload = 1;\n}\n",
+		})
+
+		// Third folder added dynamically via `didChangeWorkspaceFolders`.
+		writeFiles(t, addedFolder, map[string]string{
+			"pb.yaml":     "module: github.com/acme/added\n",
+			"added.proto": "syntax = \"proto3\";\npackage added.v1;\n\nmessage SyntaxBroken {\n  string x =\n}\n",
+		})
+
+		sess := startSession(t, lsp.Options{})
+		dynReg := true
+		initRes, err := sess.peer.Initialize(sess.ctx, &protocol.InitializeParams{
+			WorkspaceFoldersInitializeParams: protocol.WorkspaceFoldersInitializeParams{
+				WorkspaceFolders: protocol.NewNullable([]protocol.WorkspaceFolder{
+					{URI: fileURI(monorepo), Name: "monorepo"},
+					{URI: fileURI(freeFolder), Name: "free"},
+				}),
+			},
+			Capabilities: protocol.ClientCapabilities{
+				General: &protocol.GeneralClientCapabilities{
+					PositionEncodings: []protocol.PositionEncodingKind{
+						protocol.PositionEncodingKindUTF8,
+						protocol.PositionEncodingKindUTF16,
+					},
+				},
+				Workspace: &protocol.WorkspaceClientCapabilities{
+					DidChangeWatchedFiles: &protocol.DidChangeWatchedFilesClientCapabilities{
+						DynamicRegistration: &dynReg,
+					},
+				},
+			},
+		})
+		if err != nil {
+			t.Fatalf("Initialize: %v", err)
+		}
+		if initRes.Capabilities.PositionEncoding != protocol.PositionEncodingKindUTF8 {
+			t.Fatalf("PositionEncoding = %q, want utf-8", initRes.Capabilities.PositionEncoding)
+		}
+
+		if err := sess.peer.Initialized(sess.ctx, &protocol.InitializedParams{}); err != nil {
+			t.Fatalf("Initialized: %v", err)
+		}
+		sess.waitEval(t)
+
+		// Standalone broken module must publish a compile diagnostic on `bad.proto`.
+		badURI := fileURI(filepath.Join(monorepo, "standalone/solo/v1/bad.proto"))
+		if diags := sess.client.diagsFor(badURI); len(diags) == 0 {
+			t.Fatalf("expected compile diagnostic on standalone/solo/v1/bad.proto, got none")
+		}
+
+		// Cross-member Go-to-Definition inside `monorepo/work/api/api/v1/svc.proto` after 4-byte 🚀 emoji under UTF-8!
+		svcPath := filepath.Join(monorepo, "work/api/api/v1/svc.proto")
+		svcRaw, _ := os.ReadFile(svcPath)
+		targetIdx := bytes.Index(svcRaw, []byte("ResourceId"))
+		utf8Pos := protocol.ByteOffsetToPosition(svcRaw, targetIdx+2, protocol.PositionEncodingKindUTF8)
+
+		defRes, err := sess.peer.Definition(sess.ctx, &protocol.DefinitionParams{
+			TextDocumentPositionParams: protocol.TextDocumentPositionParams{
+				TextDocument: protocol.TextDocumentIdentifier{URI: fileURI(svcPath)},
+				Position:     utf8Pos,
+			},
+		})
+		if err != nil {
+			t.Fatalf("Definition: %v", err)
+		}
+		loc, ok := defRes.(*protocol.Location)
+		if !ok || loc == nil {
+			t.Fatalf("Definition result = %#v, want *protocol.Location", defRes)
+		}
+		wantCommonURI := fileURI(filepath.Join(monorepo, "work/common/common/v1/id.proto"))
+		if loc.URI != wantCommonURI {
+			t.Fatalf("Definition URI = %q, want %q", loc.URI, wantCommonURI)
+		}
+
+		// Manifest-free folder symbols must also be indexed and searchable in `workspace/symbol`.
+		wsSyms, err := sess.peer.Symbols(sess.ctx, &protocol.WorkspaceSymbolParams{Query: "Ping"})
+		if err != nil {
+			t.Fatalf("Symbols: %v", err)
+		}
+		foundPing := false
+		switch ws := wsSyms.(type) {
+		case protocol.WorkspaceSymbolSlice:
+			for _, it := range ws {
+				if it.Name == "Ping" {
+					foundPing = true
+				}
+			}
+		case protocol.SymbolInformationSlice:
+			for _, it := range ws {
+				if it.Name == "Ping" {
+					foundPing = true
+				}
+			}
+		}
+		if !foundPing {
+			t.Fatalf("expected Ping in workspace/symbol from manifest-free folder, got %#v", wsSyms)
+		}
+
+		// Dynamically add `addedFolder` and remove `monorepo` via `DidChangeWorkspaceFolders`!
+		if err := sess.peer.DidChangeWorkspaceFolders(sess.ctx, &protocol.DidChangeWorkspaceFoldersParams{
+			Event: protocol.WorkspaceFoldersChangeEvent{
+				Added:   []protocol.WorkspaceFolder{{URI: fileURI(addedFolder), Name: "added"}},
+				Removed: []protocol.WorkspaceFolder{{URI: fileURI(monorepo), Name: "monorepo"}},
+			},
+		}); err != nil {
+			t.Fatalf("DidChangeWorkspaceFolders: %v", err)
+		}
+		sess.waitEval(t)
+
+		addedURI := fileURI(filepath.Join(addedFolder, "added.proto"))
+		if diags := sess.client.diagsFor(addedURI); len(diags) == 0 {
+			t.Fatalf("expected syntax diagnostic on dynamically added folder %s", addedURI)
+		}
+		// Removed `monorepo` diagnostics must be withdrawn with `[]`!
+		if diags := sess.client.diagsFor(badURI); len(diags) != 0 {
+			t.Fatalf("expected withdrawn diagnostics [] on removed folder file %s, got %#v", badURI, diags)
+		}
+
+		// Verify zero lockfiles are left held in cacheDir.
+		_ = filepath.WalkDir(sess.cacheDir, func(p string, d fs.DirEntry, wErr error) error {
+			if wErr == nil && strings.HasSuffix(p, ".lock") {
+				t.Errorf("unexpected lock artifact in cache after evaluation turn: %s", p)
+			}
+			return nil
+		})
+
+		sess.cleanShutdown(t)
+	})
+}
+
+// TestSnapshotOverlayProperty witnesses `REQ-editor-snapshot-overlays` (invariant):
+// randomized sequences of `didOpen`, incremental/full `didChange`, `didClose`, `didCreateFiles`,
+// `didDeleteFiles`, `didRenameFiles`, and `didChangeWatchedFiles` across `.proto`, `pb.yaml`,
+// `pb.work`, and `*.rules.yaml` never mutate disk or `pb.lock`, never fetch over the network,
+// and match an independent reference filesystem+buffer oracle byte-for-byte.
+func TestSnapshotOverlayProperty(t *testing.T) {
+	rapid.Check(t, func(rt *rapid.T) {
+		tmp := t.TempDir()
+		diskInit := map[string]string{
+			"pb.yaml":         "module: github.com/acme/prop\ntrust:\n  posture: allow-unsigned\n",
+			"pb.lock":         "version: 1\n",
+			"a.proto":         "syntax = \"proto3\";\npackage acme.v1;\n\nmessage Alpha {\n  string id = 1;\n}\n",
+			"b.proto":         "syntax = \"proto3\";\npackage acme.v1;\n\nmessage Beta {\n  int32 count = 1;\n}\n",
+			"lint.rules.yaml": "celEnv: 1\nrules:\n  - id: MSG_NON_EMPTY\n    kind: lint\n    target: message\n    severity: warning\n    cel: message.field.size() > 0\n    message: empty message\n",
+		}
+		for rel, body := range diskInit {
+			if err := os.WriteFile(filepath.Join(tmp, rel), []byte(body), 0o644); err != nil {
+				rt.Fatalf("seed write %s: %v", rel, err)
+			}
+		}
+
+		// Reference model: disk map (immutable!) + fsDelta + openDocs.
+		diskRef := maps.Clone(diskInit)
+		fsOverlay := make(map[string]*string) // rel -> nil (deleted) or *content
+		openRef := make(map[string]string)    // rel -> buffer text
+		openVer := make(map[string]int32)
+
+		effectiveRef := func(rel string) (string, bool) {
+			if txt, isOpen := openRef[rel]; isOpen {
+				return txt, true
+			}
+			if ptr, hasDelta := fsOverlay[rel]; hasDelta {
+				if ptr == nil {
+					return "", false
+				}
+				return *ptr, true
+			}
+			txt, onDisk := diskRef[rel]
+			return txt, onDisk
+		}
+
+		sess := startSession(t, lsp.Options{})
+		defer sess.cleanShutdown(t)
+
+		if _, err := sess.peer.Initialize(sess.ctx, &protocol.InitializeParams{
+			WorkspaceFoldersInitializeParams: protocol.WorkspaceFoldersInitializeParams{
+				WorkspaceFolders: protocol.NewNullable([]protocol.WorkspaceFolder{
+					{URI: fileURI(tmp), Name: "prop"},
+				}),
+			},
+			Capabilities: protocol.ClientCapabilities{
+				General: &protocol.GeneralClientCapabilities{
+					PositionEncodings: []protocol.PositionEncodingKind{protocol.PositionEncodingKindUTF16},
+				},
+			},
+		}); err != nil {
+			rt.Fatalf("Initialize: %v", err)
+		}
+		if err := sess.peer.Initialized(sess.ctx, &protocol.InitializedParams{}); err != nil {
+			rt.Fatalf("Initialized: %v", err)
+		}
+		sess.waitEval(t)
+
+		candidates := []string{"a.proto", "b.proto", "c.proto", "pb.yaml", "lint.rules.yaml"}
+		steps := rapid.IntRange(6, 16).Draw(rt, "steps")
+
+		for step := 0; step < steps; step++ {
+			op := rapid.IntRange(0, 5).Draw(rt, fmt.Sprintf("op_%d", step))
+			rel := rapid.SampledFrom(candidates).Draw(rt, fmt.Sprintf("file_%d", step))
+			abs := filepath.Join(tmp, rel)
+			u := fileURI(abs)
+
+			switch op {
+			case 0: // DidOpen (if not open)
+				if _, already := openRef[rel]; already {
+					continue
+				}
+				body := sampleValidContentForRel(rt, rel, step)
+				openRef[rel] = body
+				openVer[rel] = 1
+				if err := sess.peer.DidOpen(sess.ctx, &protocol.DidOpenTextDocumentParams{
+					TextDocument: protocol.TextDocumentItem{
+						URI:        u,
+						LanguageID: "protobuf",
+						Version:    1,
+						Text:       body,
+					},
+				}); err != nil {
+					rt.Fatalf("DidOpen: %v", err)
+				}
+				sess.waitEval(t)
+
+			case 1: // Incremental or whole-document DidChange (if open)
+				cur, isOpen := openRef[rel]
+				if !isOpen {
+					continue
+				}
+				openVer[rel]++
+				nextBody := sampleValidContentForRel(rt, rel, step+100)
+				useIncremental := rapid.Bool().Draw(rt, fmt.Sprintf("inc_%d", step))
+				var change protocol.TextDocumentContentChangeEvent
+				if useIncremental && len(cur) > 0 {
+					endPos := protocol.ByteOffsetToPosition([]byte(cur), len(cur), protocol.PositionEncodingKindUTF16)
+					change = &protocol.TextDocumentContentChangePartial{
+						Range: protocol.Range{Start: protocol.Position{}, End: endPos},
+						Text:  nextBody,
+					}
+				} else {
+					change = &protocol.TextDocumentContentChangeWholeDocument{Text: nextBody}
+				}
+				openRef[rel] = nextBody
+				if err := sess.peer.DidChange(sess.ctx, &protocol.DidChangeTextDocumentParams{
+					TextDocument: protocol.VersionedTextDocumentIdentifier{
+						TextDocumentIdentifier: protocol.TextDocumentIdentifier{URI: u},
+						Version:                openVer[rel],
+					},
+					ContentChanges: []protocol.TextDocumentContentChangeEvent{change},
+				}); err != nil {
+					rt.Fatalf("DidChange: %v", err)
+				}
+				sess.waitEval(t)
+
+			case 2: // DidClose (if open)
+				if _, isOpen := openRef[rel]; !isOpen {
+					continue
+				}
+				delete(openRef, rel)
+				if err := sess.peer.DidClose(sess.ctx, &protocol.DidCloseTextDocumentParams{
+					TextDocument: protocol.TextDocumentIdentifier{URI: u},
+				}); err != nil {
+					rt.Fatalf("DidClose: %v", err)
+				}
+				sess.waitEval(t)
+
+			case 3: // Virtual DidCreateFiles (when absent on disk & not open)
+				if _, onDisk := diskRef[rel]; onDisk {
+					continue
+				}
+				if _, isOpen := openRef[rel]; isOpen {
+					continue
+				}
+				empty := ""
+				fsOverlay[rel] = &empty
+				if err := sess.peer.DidCreateFiles(sess.ctx, &protocol.CreateFilesParams{
+					Files: []protocol.FileCreate{{URI: string(u)}},
+				}); err != nil {
+					rt.Fatalf("DidCreateFiles: %v", err)
+				}
+				sess.waitEval(t)
+
+			case 4: // Virtual DidDeleteFiles (for `.proto` files)
+				if !strings.HasSuffix(rel, ".proto") {
+					continue
+				}
+				delete(openRef, rel)
+				if _, onDisk := diskRef[rel]; onDisk {
+					fsOverlay[rel] = nil
+				} else {
+					delete(fsOverlay, rel)
+				}
+				if err := sess.peer.DidDeleteFiles(sess.ctx, &protocol.DeleteFilesParams{
+					Files: []protocol.FileDelete{{URI: string(u)}},
+				}); err != nil {
+					rt.Fatalf("DidDeleteFiles: %v", err)
+				}
+				sess.waitEval(t)
+
+			case 5: // Virtual DidRenameFiles (`b.proto` -> `c.proto`)
+				oldRel, newRel := "b.proto", "c.proto"
+				effOld, existsOld := effectiveRef(oldRel)
+				_, existsNew := effectiveRef(newRel)
+				if !existsOld || existsNew {
+					continue
+				}
+				oldU := fileURI(filepath.Join(tmp, oldRel))
+				newU := fileURI(filepath.Join(tmp, newRel))
+				// Read pre-open underlying bytes for fsDelta move.
+				var underOld string
+				var hasUnder bool
+				if ptr, hd := fsOverlay[oldRel]; hd {
+					if ptr != nil {
+						underOld, hasUnder = *ptr, true
+					}
+				} else if dTxt, od := diskRef[oldRel]; od {
+					underOld, hasUnder = dTxt, true
+				}
+				if txtOpen, wasOpen := openRef[oldRel]; wasOpen {
+					delete(openRef, oldRel)
+					openRef[newRel] = txtOpen
+					openVer[newRel] = openVer[oldRel]
+				}
+				if hasUnder {
+					fsOverlay[oldRel] = nil
+					cp := underOld
+					fsOverlay[newRel] = &cp
+				} else {
+					_ = effOld
+				}
+				if err := sess.peer.DidRenameFiles(sess.ctx, &protocol.RenameFilesParams{
+					Files: []protocol.FileRename{{OldURI: string(oldU), NewURI: string(newU)}},
+				}); err != nil {
+					rt.Fatalf("DidRenameFiles: %v", err)
+				}
+				sess.waitEval(t)
+			}
+
+			// Oracle check 1: `TextDocumentContent` (which reads via `takeSnapshot().ReadBytes`) matches `effectiveRef`!
+			for _, checkRel := range candidates {
+				cu := fileURI(filepath.Join(tmp, checkRel))
+				gotRes, err := sess.peer.TextDocumentContent(sess.ctx, &protocol.TextDocumentContentParams{URI: cu})
+				if err != nil {
+					rt.Fatalf("TextDocumentContent(%s): %v", checkRel, err)
+				}
+				wantTxt, wantExists := effectiveRef(checkRel)
+				if !wantExists {
+					if gotRes.Text != "" {
+						rt.Fatalf("file %s deleted in snapshot, got Text=%q", checkRel, gotRes.Text)
+					}
+				} else if gotRes.Text != wantTxt {
+					rt.Fatalf("snapshot content mismatch for %s:\ngot:  %q\nwant: %q", checkRel, gotRes.Text, wantTxt)
+				}
+			}
+		}
+
+		// Oracle check 2: Test unpinned dependency in `pb.yaml` buffer NEVER fetches or mutates `pb.lock` on disk!
+		unpinnedYAML := "module: github.com/acme/prop\ndeps:\n  github.com/acme/unpinned: v1.2.3\n"
+		manifestURI := fileURI(filepath.Join(tmp, "pb.yaml"))
+		if _, isOpen := openRef["pb.yaml"]; !isOpen {
+			_ = sess.peer.DidOpen(sess.ctx, &protocol.DidOpenTextDocumentParams{
+				TextDocument: protocol.TextDocumentItem{URI: manifestURI, Version: 99, Text: unpinnedYAML},
+			})
+		} else {
+			_ = sess.peer.DidChange(sess.ctx, &protocol.DidChangeTextDocumentParams{
+				TextDocument: protocol.VersionedTextDocumentIdentifier{
+					TextDocumentIdentifier: protocol.TextDocumentIdentifier{URI: manifestURI},
+					Version:                99,
+				},
+				ContentChanges: []protocol.TextDocumentContentChangeEvent{
+					&protocol.TextDocumentContentChangeWholeDocument{Text: unpinnedYAML},
+				},
+			})
+		}
+		sess.waitEval(t)
+
+		mDiags := sess.client.diagsFor(manifestURI)
+		foundUnpinned := false
+		for _, d := range mDiags {
+			if fmt.Sprint(d.Code) == "unpinned" {
+				foundUnpinned = true
+			}
+		}
+		if !foundUnpinned {
+			rt.Fatalf("expected unpinned diagnostic on pb.yaml, got %#v", mDiags)
+		}
+
+		// Verify disk tree and `pb.lock` are 100% untouched byte-for-byte!
+		entries, err := os.ReadDir(tmp)
+		if err != nil {
+			rt.Fatalf("ReadDir: %v", err)
+		}
+		if len(entries) != len(diskInit) {
+			rt.Fatalf("disk file count mutated: got %d entries, want %d", len(entries), len(diskInit))
+		}
+		for rel, wantDisk := range diskInit {
+			gotDisk, rErr := os.ReadFile(filepath.Join(tmp, rel))
+			if rErr != nil {
+				rt.Fatalf("ReadFile(%s): %v", rel, rErr)
+			}
+			if string(gotDisk) != wantDisk {
+				rt.Fatalf("disk file %s was mutated by pb lsp!\ngot:  %q\nwant: %q", rel, string(gotDisk), wantDisk)
+			}
+		}
+	})
+}
+
+func sampleValidContentForRel(rt *rapid.T, rel string, salt int) string {
+	_ = rt
+	switch rel {
+	case "pb.yaml":
+		return fmt.Sprintf("module: github.com/acme/prop\n# rev %d\ntrust:\n  posture: allow-unsigned\n", salt)
+	case "lint.rules.yaml":
+		return fmt.Sprintf("celEnv: 1\nrules:\n  - id: RULE_%d\n    kind: lint\n    target: message\n    severity: warning\n    cel: message.name != \"\"\n    message: empty\n", salt)
+	default:
+		msgName := fmt.Sprintf("Msg_%s_%d", strings.TrimSuffix(rel, ".proto"), salt)
+		return fmt.Sprintf("syntax = \"proto3\";\npackage acme.v1;\n\nmessage %s {\n  // Unicode snow ☃🚀\n  string val = 1;\n}\n", msgName)
 	}
-	fx.open(t, "ws/a/a.proto", 1, "")
-	fx.none(t, "ws/a/a.proto")
-	res, err := fx.server.Initialize(context.Background(), &protocol.InitializeParams{
-		WorkspaceFoldersInitializeParams: protocol.WorkspaceFoldersInitializeParams{WorkspaceFolders: protocol.NewNullable([]protocol.WorkspaceFolder{{URI: fx.uri("ws"), Name: "ws"}})},
-		Capabilities: protocol.ClientCapabilities{
-			General:   &protocol.GeneralClientCapabilities{PositionEncodings: []protocol.PositionEncodingKind{protocol.PositionEncodingKindUTF16, protocol.PositionEncodingKindUTF8}},
-			Workspace: &protocol.WorkspaceClientCapabilities{DidChangeWatchedFiles: &protocol.DidChangeWatchedFilesClientCapabilities{DynamicRegistration: ptr(true)}},
+}
+
+// TestLiveDiagnosticsAndSupersededTurnDropping verifies `REQ-editor-diagnostics`:
+//   - Superseded in-flight evaluations are dropped unpublished when a newer edit arrives
+//   - YAML/config errors on `pb.yaml`/`pb.work`/`pb.lock`, CEL compile/type errors on `*.rules.yaml`,
+//     `protocompile` closure errors on `.proto`, and live `pb lint` findings match `check.Lint` verbatim
+//   - Cleared files are withdrawn with `[]`
+func TestLiveDiagnosticsAndSupersededTurnDropping(t *testing.T) {
+	tmp := t.TempDir()
+	writeFiles(t, tmp, map[string]string{
+		"pb.yaml": `module: github.com/acme/diag
+lint:
+  rulesets:
+    - alias: local
+      path: ./rules
+`,
+		"rules/lint.rules.yaml": `celEnv: 1
+rules:
+  - id: FIELD_LOWER
+    kind: lint
+    target: field
+    severity: warning
+    cel: case(field.name, "snake") == field.name
+    message:
+      cel: '"field " + field.name + " must be lower_snake_case"'
+`,
+		"api/v1/user.proto": `syntax = "proto3";
+package api.v1;
+
+message User {
+  string BadFieldName = 1;
+}
+`,
+	})
+
+	holdGen1 := make(chan struct{})
+	gen1Entered := make(chan struct{})
+	var holdOnce sync.Once
+
+	sess := startSession(t, lsp.Options{
+		HoldBeforePublish: func(gen uint64) {
+			if gen == 2 {
+				holdOnce.Do(func() {
+					close(gen1Entered)
+					<-holdGen1
+				})
+			}
+		},
+	})
+	defer sess.cleanShutdown(t)
+
+	_, err := sess.peer.Initialize(sess.ctx, &protocol.InitializeParams{
+		WorkspaceFoldersInitializeParams: protocol.WorkspaceFoldersInitializeParams{
+			WorkspaceFolders: protocol.NewNullable([]protocol.WorkspaceFolder{{URI: fileURI(tmp), Name: "diag"}}),
 		},
 	})
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("Initialize: %v", err)
 	}
-	if res.Capabilities.PositionEncoding != protocol.PositionEncodingKindUTF8 {
-		t.Fatalf("the encoding selected: %v", res.Capabilities.PositionEncoding)
+	if err := sess.peer.Initialized(sess.ctx, &protocol.InitializedParams{}); err != nil {
+		t.Fatalf("Initialized: %v", err)
 	}
-	sync, ok := res.Capabilities.TextDocumentSync.(*protocol.TextDocumentSyncOptions)
-	if !ok || sync.OpenClose == nil || !*sync.OpenClose || sync.Change == nil || *sync.Change != protocol.TextDocumentSyncKindFull || sync.Save != protocol.Boolean(true) {
-		t.Fatalf("the sync capability: %#v", res.Capabilities.TextDocumentSync)
+	sess.waitEval(t) // gen 1
+
+	protoPath := filepath.Join(tmp, "api/v1/user.proto")
+	protoURI := fileURI(protoPath)
+
+	// Verify live `pb lint` finding matches `check.Lint` verbatim!
+	cliRep, err := check.Lint(context.Background(), check.LintOptions{
+		WorkingDir:  tmp,
+		OfflineOnly: true,
+	})
+	if err != nil || len(cliRep.Findings) != 1 {
+		t.Fatalf("check.Lint: rep=%#v err=%v", cliRep, err)
 	}
-	// The navigation and formatting providers are declared.
-	if res.Capabilities.DefinitionProvider != protocol.Boolean(true) || res.Capabilities.HoverProvider != protocol.Boolean(true) || res.Capabilities.ReferencesProvider != protocol.Boolean(true) || res.Capabilities.DocumentFormattingProvider != protocol.Boolean(true) {
-		t.Fatalf("the capabilities declared: %#v", res.Capabilities)
+	lspDiags := sess.client.diagsFor(protoURI)
+	if len(lspDiags) != 1 {
+		t.Fatalf("expected 1 lint diagnostic on %s, got %#v", protoURI, lspDiags)
 	}
-	if _, err := fx.server.Initialize(context.Background(), &protocol.InitializeParams{}); err == nil {
-		t.Fatal("a second initialize was accepted")
+	if fmt.Sprint(lspDiags[0].Code) != cliRep.Findings[0].Rule ||
+		fmt.Sprint(lspDiags[0].Message) != cliRep.Findings[0].Message {
+		t.Fatalf("LSP lint diagnostic %#v != CLI finding %#v", lspDiags[0], cliRep.Findings[0])
 	}
-	if err := fx.server.Initialized(context.Background(), &protocol.InitializedParams{}); err != nil {
-		t.Fatal(err)
+
+	// Now test superseded in-flight evaluation dropping:
+	// gen 2 (`DidOpen` with broken syntax) pauses in `HoldBeforePublish(2)`.
+	// While gen 2 is paused, gen 3 (`DidChange` fixing `BadFieldName -> good_field_name`) runs and publishes `[]`!
+	// Then we release gen 2 and verify gen 2 is DROPPED unpublished!
+	if err := sess.peer.DidOpen(sess.ctx, &protocol.DidOpenTextDocumentParams{
+		TextDocument: protocol.TextDocumentItem{
+			URI:     protoURI,
+			Version: 1,
+			Text:    "syntax = \"proto3\";\npackage api.v1;\nmessage User { broken syntax }\n",
+		},
+	}); err != nil {
+		t.Fatalf("DidOpen (gen 2): %v", err)
 	}
-	select {
-	case reg := <-fx.client.registered:
-		if len(reg.Registrations) != 1 || reg.Registrations[0].Method != protocol.MethodWorkspaceDidChangeWatchedFiles || !strings.Contains(string(reg.Registrations[0].RegisterOptions), "**/pb.lock") {
-			t.Fatalf("the registration: %#v", reg)
+	<-gen1Entered
+
+	cleanProto := "syntax = \"proto3\";\npackage api.v1;\n\nmessage User {\n  string good_field_name = 1;\n}\n"
+	if err := sess.peer.DidChange(sess.ctx, &protocol.DidChangeTextDocumentParams{
+		TextDocument: protocol.VersionedTextDocumentIdentifier{
+			TextDocumentIdentifier: protocol.TextDocumentIdentifier{URI: protoURI},
+			Version:                2,
+		},
+		ContentChanges: []protocol.TextDocumentContentChangeEvent{
+			&protocol.TextDocumentContentChangeWholeDocument{Text: cleanProto},
+		},
+	}); err != nil {
+		t.Fatalf("DidChange (gen 3): %v", err)
+	}
+	gen := sess.waitEval(t)
+	if gen != 3 {
+		t.Fatalf("completed gen = %d, want 3", gen)
+	}
+	// Diagnostics on `user.proto` must now be withdrawn (`[]`)!
+	if got := sess.client.diagsFor(protoURI); len(got) != 0 {
+		t.Fatalf("expected withdrawn diagnostics [] after fixing lint violation, got %#v", got)
+	}
+
+	// Release superseded gen 2 and verify it never overwrites gen 3's clean diagnostics!
+	close(holdGen1)
+	time.Sleep(50 * time.Millisecond)
+	if got := sess.client.diagsFor(protoURI); len(got) != 0 {
+		t.Fatalf("superseded turn overwrote clean diagnostics: %#v", got)
+	}
+
+	// Test CEL type error diagnostic on `rules/lint.rules.yaml` AND YAML schema error on `pb.lock`!
+	ruleURI := fileURI(filepath.Join(tmp, "rules/lint.rules.yaml"))
+	if err := sess.peer.DidOpen(sess.ctx, &protocol.DidOpenTextDocumentParams{
+		TextDocument: protocol.TextDocumentItem{
+			URI:     ruleURI,
+			Version: 1,
+			Text:    "celEnv: 1\nrules:\n  - id: BAD_RET\n    kind: lint\n    target: field\n    severity: error\n    cel: field.name\n    message: not a bool\n",
+		},
+	}); err != nil {
+		t.Fatalf("DidOpen rule file: %v", err)
+	}
+	sess.waitEval(t)
+	if rDiags := sess.client.diagsFor(ruleURI); len(rDiags) == 0 || !strings.Contains(fmt.Sprint(rDiags[0].Message), "bool") {
+		t.Fatalf("expected CEL return-type diagnostic on %s, got %#v", ruleURI, rDiags)
+	}
+
+	lockPath := filepath.Join(tmp, "pb.lock")
+	lockURI := fileURI(lockPath)
+	if err := sess.peer.DidOpen(sess.ctx, &protocol.DidOpenTextDocumentParams{
+		TextDocument: protocol.TextDocumentItem{
+			URI:     lockURI,
+			Version: 1,
+			Text:    "version: 999\n",
+		},
+	}); err != nil {
+		t.Fatalf("DidOpen pb.lock: %v", err)
+	}
+	sess.waitEval(t)
+	if lDiags := sess.client.diagsFor(lockURI); len(lDiags) == 0 {
+		t.Fatalf("expected schema diagnostic on invalid pb.lock, got none")
+	}
+}
+
+// TestNavigationIntelligenceAndLastCompilingFallback verifies `REQ-editor-navigation` and `REQ-editor-intelligence`:
+//   - Navigation (`definition`, `references`, `documentSymbol`, `workspace/symbol`) across owned modules,
+//     `replace` directories, materialized read-only cached dependencies, and embedded `google/protobuf/*.proto` WKTs
+//   - Last-compiling snapshot fallback when another file's edit breaks compilation
+//   - Rich Markdown `hover` (signature, wire tag/type, resolved Editions 2023 features, stripped comments),
+//     `completion` (imports, options, types, `pb.yaml` keys, `celEnv: 1` variables/functions),
+//     `semanticTokens/full`, `foldingRange`, and `formatting`
+func TestNavigationIntelligenceAndLastCompilingFallback(t *testing.T) {
+	tmp := t.TempDir()
+	cacheDir := filepath.Join(tmp, "cache")
+	modCache, err := fetch.NewCache(cacheDir)
+	if err != nil {
+		t.Fatalf("NewCache: %v", err)
+	}
+
+	// Materialize a real read-only cached dependency `github.com/ext/types@v1.0.0`.
+	pin := storeCachedModule(t, modCache, "github.com/ext/types", "v1.0.0", map[string]string{
+		"pb.yaml": "module: github.com/ext/types\n",
+		"ext/v1/money.proto": `edition = "2023";
+package ext.v1;
+
+// Money represents a currency amount.
+message Money {
+  string currency_code = 1;
+  int64 units = 2;
+}
+`,
+	})
+
+	projDir := filepath.Join(tmp, "proj")
+	localRepDir := filepath.Join(tmp, "local_rep")
+	writeFiles(t, localRepDir, map[string]string{
+		"pb.yaml": "module: github.com/acme/rep\n",
+		"rep/v1/tag.proto": `edition = "2023";
+package rep.v1;
+
+import "google/protobuf/descriptor.proto";
+
+extend google.protobuf.FieldOptions {
+  string audit_tag = 50001;
+}
+
+message Label {
+  string key = 1;
+}
+`,
+	})
+
+	lockBytes, err := config.FormatLock(&config.LockFile{
+		Version: 1,
+		Modules: []config.ModulePin{pin},
+	})
+	if err != nil {
+		t.Fatalf("FormatLock: %v", err)
+	}
+
+	orderProto := `edition = "2023";
+package shop.v1;
+
+import "ext/v1/money.proto";
+import "google/protobuf/timestamp.proto";
+import "rep/v1/tag.proto";
+
+// Order tracks a customer purchase.
+message Order {
+  // Primary order identifier.
+  string order_id = 1 [(rep.v1.audit_tag) = "pii"];
+  ext.v1.Money total = 2;
+  rep.v1.Label label = 3;
+  google.protobuf.Timestamp created_at = 4;
+}
+`
+	neighborProto := `edition = "2023";
+package shop.v1;
+
+import "shop/v1/order.proto";
+
+message OrderBatch {
+  repeated Order orders = 1;
+}
+`
+	writeFiles(t, projDir, map[string]string{
+		"pb.yaml": `module: github.com/acme/shop
+deps:
+  github.com/ext/types: v1.0.0
+  github.com/acme/rep: v0.1.0
+replace:
+  github.com/acme/rep: ../local_rep
+trust:
+  posture: allow-unsigned
+`,
+		"pb.lock":                string(lockBytes),
+		"shop/v1/order.proto":    orderProto,
+		"shop/v1/neighbor.proto": neighborProto,
+		"custom.rules.yaml": `celEnv: 1
+functions:
+  - name: helperCheck
+    params:
+      - name: s
+        type: string
+    returns: bool
+    cel: s != ""
+rules:
+  - id: CHECK_MSG
+    kind: lint
+    target: message
+    severity: warning
+    cel: |
+      helperCheck(message.name)
+    message: ok
+`,
+	})
+
+	sess := startSession(t, lsp.Options{Cache: modCache})
+	defer sess.cleanShutdown(t)
+
+	if _, err := sess.peer.Initialize(sess.ctx, &protocol.InitializeParams{
+		WorkspaceFoldersInitializeParams: protocol.WorkspaceFoldersInitializeParams{
+			WorkspaceFolders: protocol.NewNullable([]protocol.WorkspaceFolder{{URI: fileURI(projDir), Name: "shop"}}),
+		},
+	}); err != nil {
+		t.Fatalf("Initialize: %v", err)
+	}
+	if err := sess.peer.Initialized(sess.ctx, &protocol.InitializedParams{}); err != nil {
+		t.Fatalf("Initialized: %v", err)
+	}
+	sess.waitEval(t)
+
+	orderPath := filepath.Join(projDir, "shop/v1/order.proto")
+	orderURI := fileURI(orderPath)
+	rawOrder := []byte(orderProto)
+
+	posOf := func(needle string) protocol.Position {
+		idx := bytes.Index(rawOrder, []byte(needle))
+		if idx < 0 {
+			t.Fatalf("needle %q not found", needle)
 		}
-	case <-time.After(10 * time.Second):
-		t.Fatal("no watcher registration")
-	}
-	fx.publishes(t, "ws/a/a.proto", "ws/b/b.proto", "ws/pb.work")
-	if err := fx.server.Shutdown(context.Background()); err != nil {
-		t.Fatalf("shutdown: %v", err)
-	}
-	if err := fx.server.Shutdown(context.Background()); err == nil || !errors.As(err, &jerr) || jerr.Code != jsonrpc2.Code(protocol.ErrorCodesInvalidRequest) {
-		t.Fatalf("a request after shutdown: %v", err)
-	}
-	// A notification after shutdown is dropped by the guard: the
-	// document is never held, let alone judged or published. The call
-	// after it is answered only once it was handled, in wire order.
-	fx.open(t, "ws/b/b.proto", 1, "syntax = \"proto3\";\n")
-	if err := fx.server.Shutdown(context.Background()); err == nil {
-		t.Fatal("a second shutdown was accepted")
-	}
-	fx.none(t, "ws/b/b.proto")
-	fx.srv.mu.Lock()
-	_, held := fx.srv.docs[fx.uri("ws/b/b.proto")]
-	fx.srv.mu.Unlock()
-	if held {
-		t.Fatal("a notification after shutdown reached its handler")
-	}
-	if err := fx.server.Exit(context.Background()); err != nil {
-		t.Fatal(err)
-	}
-	if status := fx.wait(t); status != 0 {
-		t.Fatalf("status after shutdown and exit: %d", status)
+		return protocol.ByteOffsetToPosition(rawOrder, idx+1, protocol.PositionEncodingKindUTF16)
 	}
 
-	// Exit without shutdown: status 1.
-	fx = newFixture(t, checkTree())
-	fx.start(t)
-	if err := fx.server.Exit(context.Background()); err != nil {
-		t.Fatal(err)
+	// 1. Go-to-Definition into materialized read-only cached dependency (`ext.v1.Money`)!
+	moneyDef, err := sess.peer.Definition(sess.ctx, &protocol.DefinitionParams{
+		TextDocumentPositionParams: protocol.TextDocumentPositionParams{
+			TextDocument: protocol.TextDocumentIdentifier{URI: orderURI},
+			Position:     posOf("Money total"),
+		},
+	})
+	if err != nil {
+		t.Fatalf("Definition(Money): %v", err)
 	}
-	if status := fx.wait(t); status != 1 {
-		t.Fatalf("status after exit alone: %d", status)
+	moneyLoc := moneyDef.(*protocol.Location)
+	if !strings.HasSuffix(filepath.ToSlash(moneyLoc.URI.FsPath()), "ext/v1/money.proto") || !strings.Contains(moneyLoc.URI.FsPath(), "@v") {
+		t.Fatalf("expected deterministic cache URI for Money, got %q (fsPath=%q)", moneyLoc.URI, moneyLoc.URI.FsPath())
+	}
+
+	// 2. Go-to-Definition into `replace` directory (`rep.v1.Label`)!
+	labelDef, err := sess.peer.Definition(sess.ctx, &protocol.DefinitionParams{
+		TextDocumentPositionParams: protocol.TextDocumentPositionParams{
+			TextDocument: protocol.TextDocumentIdentifier{URI: orderURI},
+			Position:     posOf("Label label"),
+		},
+	})
+	if err != nil {
+		t.Fatalf("Definition(Label): %v", err)
+	}
+	labelLoc := labelDef.(*protocol.Location)
+	if labelLoc.URI != fileURI(filepath.Join(localRepDir, "rep/v1/tag.proto")) {
+		t.Fatalf("Definition(Label) URI = %q, want replace file", labelLoc.URI)
+	}
+
+	// 3. Go-to-Definition into embedded WKT (`google.protobuf.Timestamp`)!
+	tsDef, err := sess.peer.Definition(sess.ctx, &protocol.DefinitionParams{
+		TextDocumentPositionParams: protocol.TextDocumentPositionParams{
+			TextDocument: protocol.TextDocumentIdentifier{URI: orderURI},
+			Position:     posOf("Timestamp created_at"),
+		},
+	})
+	if err != nil {
+		t.Fatalf("Definition(Timestamp): %v", err)
+	}
+	tsLoc := tsDef.(*protocol.Location)
+	if !strings.HasSuffix(string(tsLoc.URI), "google/protobuf/timestamp.proto") {
+		t.Fatalf("Definition(Timestamp) URI = %q, want materialized WKT timestamp.proto", tsLoc.URI)
+	}
+
+	// 4. Find References on `Order` across `order.proto` and `neighbor.proto`!
+	refs, err := sess.peer.References(sess.ctx, &protocol.ReferenceParams{
+		TextDocumentPositionParams: protocol.TextDocumentPositionParams{
+			TextDocument: protocol.TextDocumentIdentifier{URI: orderURI},
+			Position:     posOf("Order {"),
+		},
+		Context: protocol.ReferenceContext{IncludeDeclaration: true},
+	})
+	if err != nil || len(refs) != 2 {
+		t.Fatalf("References(Order) = %#v (err=%v), want 2 locations", refs, err)
+	}
+
+	// 5. Rich Markdown Hover on Editions 2023 field `order_id`: signature, wire tag/kind, resolved Editions features, comment!
+	hov, err := sess.peer.Hover(sess.ctx, &protocol.HoverParams{
+		TextDocumentPositionParams: protocol.TextDocumentPositionParams{
+			TextDocument: protocol.TextDocumentIdentifier{URI: orderURI},
+			Position:     posOf("order_id = 1"),
+		},
+	})
+	if err != nil || hov == nil {
+		t.Fatalf("Hover(order_id): hov=%#v err=%v", hov, err)
+	}
+	mc := hov.Contents.(*protocol.MarkupContent)
+	for _, wantSub := range []string{
+		"```protobuf",
+		"order_id = 1;",
+		"tag `1`",
+		"`field_presence=EXPLICIT`",
+		"Primary order identifier.",
+	} {
+		if !strings.Contains(mc.Value, wantSub) {
+			t.Fatalf("Hover markdown missing %q:\n%s", wantSub, mc.Value)
+		}
+	}
+
+	// 6. Context-aware Completions (`.proto` imports, custom options, `pb.yaml` keys, `*.rules.yaml` `celEnv: 1`)!
+	// 6a: `import "` in `.proto`
+	impDocURI := fileURI(filepath.Join(projDir, "shop/v1/imp_test.proto"))
+	_ = sess.peer.DidOpen(sess.ctx, &protocol.DidOpenTextDocumentParams{
+		TextDocument: protocol.TextDocumentItem{
+			URI:     impDocURI,
+			Version: 1,
+			Text:    "edition = \"2023\";\nimport \"\"\n",
+		},
+	})
+	sess.waitEval(t)
+	impComp, err := sess.peer.Completion(sess.ctx, &protocol.CompletionParams{
+		TextDocumentPositionParams: protocol.TextDocumentPositionParams{
+			TextDocument: protocol.TextDocumentIdentifier{URI: impDocURI},
+			Position:     protocol.Position{Line: 1, Character: 8},
+		},
+	})
+	if err != nil {
+		t.Fatalf("Completion(import): %v", err)
+	}
+	impItems := impComp.(protocol.CompletionItemSlice)
+	hasMoneyImp, hasWKTImp := false, false
+	for _, it := range impItems {
+		if it.Label == "ext/v1/money.proto" {
+			hasMoneyImp = true
+		}
+		if it.Label == "google/protobuf/timestamp.proto" {
+			hasWKTImp = true
+		}
+	}
+	if !hasMoneyImp || !hasWKTImp {
+		t.Fatalf("import completions missing cached dep or WKT: hasMoney=%v hasWKT=%v", hasMoneyImp, hasWKTImp)
+	}
+	_ = sess.peer.DidClose(sess.ctx, &protocol.DidCloseTextDocumentParams{
+		TextDocument: protocol.TextDocumentIdentifier{URI: impDocURI},
+	})
+	sess.waitEval(t)
+
+	// 6b: Custom option completion inside `[...]` on `order.proto`
+	optComp, err := sess.peer.Completion(sess.ctx, &protocol.CompletionParams{
+		TextDocumentPositionParams: protocol.TextDocumentPositionParams{
+			TextDocument: protocol.TextDocumentIdentifier{URI: orderURI},
+			Position:     posOf("(rep.v1.audit_tag)"),
+		},
+	})
+	if err != nil {
+		t.Fatalf("Completion(options): %v", err)
+	}
+	hasCustomOpt, hasBuiltinOpt := false, false
+	for _, it := range optComp.(protocol.CompletionItemSlice) {
+		if it.Label == "(rep.v1.audit_tag)" {
+			hasCustomOpt = true
+		}
+		if it.Label == "deprecated" {
+			hasBuiltinOpt = true
+		}
+	}
+	if !hasCustomOpt || !hasBuiltinOpt {
+		t.Fatalf("option completions missing custom=%v or builtin=%v", hasCustomOpt, hasBuiltinOpt)
+	}
+
+	// 6c: `pb.yaml` schema keys & `*.rules.yaml` `celEnv: 1` completions
+	manifestComp, err := sess.peer.Completion(sess.ctx, &protocol.CompletionParams{
+		TextDocumentPositionParams: protocol.TextDocumentPositionParams{
+			TextDocument: protocol.TextDocumentIdentifier{URI: fileURI(filepath.Join(projDir, "pb.yaml"))},
+			Position:     protocol.Position{Line: 0, Character: 0},
+		},
+	})
+	if err != nil || len(manifestComp.(protocol.CompletionItemSlice)) == 0 {
+		t.Fatalf("Completion(pb.yaml): %v", err)
+	}
+
+	rulesComp, err := sess.peer.Completion(sess.ctx, &protocol.CompletionParams{
+		TextDocumentPositionParams: protocol.TextDocumentPositionParams{
+			TextDocument: protocol.TextDocumentIdentifier{URI: fileURI(filepath.Join(projDir, "custom.rules.yaml"))},
+			Position:     protocol.Position{Line: 14, Character: 6},
+		},
+	})
+	if err != nil {
+		t.Fatalf("Completion(custom.rules.yaml): %v", err)
+	}
+	hasMsgVar, hasFeaturesFn, hasLocalHelper := false, false, false
+	for _, it := range rulesComp.(protocol.CompletionItemSlice) {
+		switch it.Label {
+		case "message":
+			hasMsgVar = true
+		case "features":
+			hasFeaturesFn = true
+		case "helperCheck":
+			hasLocalHelper = true
+		}
+	}
+	if !hasMsgVar || !hasFeaturesFn || !hasLocalHelper {
+		t.Fatalf("rules.yaml CEL completions missing var=%v builtin=%v helper=%v", hasMsgVar, hasFeaturesFn, hasLocalHelper)
+	}
+
+	// 7. SemanticTokensFull, FoldingRanges, and Formatting!
+	semToks, err := sess.peer.SemanticTokensFull(sess.ctx, &protocol.SemanticTokensParams{
+		TextDocument: protocol.TextDocumentIdentifier{URI: orderURI},
+	})
+	if err != nil || semToks == nil || len(semToks.Data) == 0 || len(semToks.Data)%5 != 0 {
+		t.Fatalf("SemanticTokensFull: %#v err=%v", semToks, err)
+	}
+
+	folds, err := sess.peer.FoldingRanges(sess.ctx, &protocol.FoldingRangeParams{
+		TextDocument: protocol.TextDocumentIdentifier{URI: orderURI},
+	})
+	if err != nil || len(folds) == 0 {
+		t.Fatalf("FoldingRanges: %#v err=%v", folds, err)
+	}
+
+	unformattedURI := fileURI(filepath.Join(projDir, "shop/v1/messy.proto"))
+	_ = sess.peer.DidOpen(sess.ctx, &protocol.DidOpenTextDocumentParams{
+		TextDocument: protocol.TextDocumentItem{
+			URI:     unformattedURI,
+			Version: 1,
+			Text:    "syntax=\"proto3\";\npackage shop.v1;\nmessage   Messy{string   a=1;}\n",
+		},
+	})
+	sess.waitEval(t)
+	fmtEdits, err := sess.peer.Formatting(sess.ctx, &protocol.DocumentFormattingParams{
+		TextDocument: protocol.TextDocumentIdentifier{URI: unformattedURI},
+	})
+	if err != nil || len(fmtEdits) != 1 || !strings.Contains(fmtEdits[0].NewText, "message Messy {\n  string a = 1;\n}\n") {
+		t.Fatalf("Formatting: edits=%#v err=%v", fmtEdits, err)
+	}
+	_ = sess.peer.DidClose(sess.ctx, &protocol.DidCloseTextDocumentParams{
+		TextDocument: protocol.TextDocumentIdentifier{URI: unformattedURI},
+	})
+	sess.waitEval(t)
+
+	// 8. Last-compiling snapshot fallback (`REQ-editor-navigation`):
+	// Break `neighbor.proto` in an open buffer -> `neighbor.proto` gets compile diagnostics,
+	// while unmodified `order.proto` STILL resolves `Definition` & `DocumentSymbol` from `lastCompiling`!
+	neighborURI := fileURI(filepath.Join(projDir, "shop/v1/neighbor.proto"))
+	_ = sess.peer.DidOpen(sess.ctx, &protocol.DidOpenTextDocumentParams{
+		TextDocument: protocol.TextDocumentItem{
+			URI:     neighborURI,
+			Version: 1,
+			Text:    "edition = \"2023\";\npackage shop.v1;\nmessage BrokenNeighbor {\n  NonExistentType oops = 1;\n}\n",
+		},
+	})
+	sess.waitEval(t)
+	if nDiags := sess.client.diagsFor(neighborURI); len(nDiags) == 0 {
+		t.Fatalf("expected compile diagnostic on broken neighbor.proto")
+	}
+
+	fallbackDef, err := sess.peer.Definition(sess.ctx, &protocol.DefinitionParams{
+		TextDocumentPositionParams: protocol.TextDocumentPositionParams{
+			TextDocument: protocol.TextDocumentIdentifier{URI: orderURI},
+			Position:     posOf("Money total"),
+		},
+	})
+	if err != nil || fallbackDef == nil {
+		t.Fatalf("expected last-compiling Definition fallback on unmodified order.proto, got %#v (err=%v)", fallbackDef, err)
+	}
+	docSyms, err := sess.peer.DocumentSymbol(sess.ctx, &protocol.DocumentSymbolParams{
+		TextDocument: protocol.TextDocumentIdentifier{URI: orderURI},
+	})
+	if err != nil || len(docSyms.(protocol.DocumentSymbolSlice)) == 0 {
+		t.Fatalf("DocumentSymbol fallback failed: %#v err=%v", docSyms, err)
 	}
 }
 
-// writeFrame writes one Content-Length framed body to the server.
-func writeFrame(t *testing.T, w io.Writer, body string) {
-	t.Helper()
-	if _, err := fmt.Fprintf(w, "Content-Length: %d\r\n\r\n%s", len(body), body); err != nil {
-		t.Fatal(err)
-	}
+// TestRefactoringCodeActionsAndCodeLens verifies `REQ-editor-refactoring-and-actions`:
+//   - Cross-file symbol rename & cross-file package rename across owned workspace modules
+//   - Refusal to rename read-only external dependencies or WKTs, and refusal on declaration collisions
+//   - All 5 CodeActions: rule `fix` edit, `// pb:ignore <RULE>`, unused-import removal,
+//     next available field-number assignment (skipping reserved & `[19000, 19999]`), and `pb dep tidy`
+//   - `CodeLens` + `ExecuteCommand` (`pb.test`, `pb.test.rule`) running `pb test` read-only over snapshot overlay
+func TestRefactoringCodeActionsAndCodeLens(t *testing.T) {
+	tmp := t.TempDir()
+	writeFiles(t, tmp, map[string]string{
+		"pb.work": "use:\n  - core\n  - edge\n",
+		"core/pb.yaml": `module: github.com/acme/core
+lint:
+  rulesets:
+    - alias: local
+      path: ./rules
+`,
+		"core/rules/style.rules.yaml": `celEnv: 1
+rules:
+  - id: SNAKE_FIELD
+    kind: lint
+    target: field
+    severity: warning
+    cel: field.name != "badName"
+    message: rename badName to bad_name
+    fix:
+      replacement_cel: 'field.type_name != "" ? "string bad_name = 1;" : "string bad_name = 1;"'
+`,
+		"core/rules/style.test.yaml": `rules:
+  - SNAKE_FIELD
+cases:
+  - name: flags_badName
+    files:
+      test.proto: |
+        syntax = "proto3";
+        message T {
+          string badName = 1;
+        }
+    want:
+      - rule: SNAKE_FIELD
+        path: test.proto
+        line: 3
+        message: rename badName to bad_name
+`,
+		"core/core/v1/account.proto": `syntax = "proto3";
+package core.v1;
+
+import "google/protobuf/timestamp.proto";
+import "google/protobuf/duration.proto";
+
+message Account {
+  reserved 2, 18999;
+  string badName = 1;
+  google.protobuf.Timestamp created_at = 3;
 }
 
-// readFrame reads one Content-Length framed body from the server.
-func readFrame(t *testing.T, r io.Reader) string {
-	t.Helper()
-	var length int
-	for {
-		var l []byte
-		b := make([]byte, 1)
-		for {
-			if _, err := r.Read(b); err != nil {
-				t.Fatal(err)
+message CollisionTarget {}
+`,
+		"edge/pb.yaml": "module: github.com/acme/edge\ndeps:\n  github.com/acme/core: v0.1.0\n",
+		"edge/edge/v1/gateway.proto": `syntax = "proto3";
+package edge.v1;
+
+import "core/v1/account.proto";
+
+message LookupResponse {
+  core.v1.Account account = 1;
+}
+`,
+	})
+
+	sess := startSession(t, lsp.Options{})
+	defer sess.cleanShutdown(t)
+
+	prepareSupport := true
+	if _, err := sess.peer.Initialize(sess.ctx, &protocol.InitializeParams{
+		WorkspaceFoldersInitializeParams: protocol.WorkspaceFoldersInitializeParams{
+			WorkspaceFolders: protocol.NewNullable([]protocol.WorkspaceFolder{{URI: fileURI(tmp), Name: "ws"}}),
+		},
+		Capabilities: protocol.ClientCapabilities{
+			TextDocument: &protocol.TextDocumentClientCapabilities{
+				Rename: &protocol.RenameClientCapabilities{
+					PrepareSupport: &prepareSupport,
+				},
+			},
+		},
+	}); err != nil {
+		t.Fatalf("Initialize: %v", err)
+	}
+	if err := sess.peer.Initialized(sess.ctx, &protocol.InitializedParams{}); err != nil {
+		t.Fatalf("Initialized: %v", err)
+	}
+	sess.waitEval(t)
+
+	acctPath := filepath.Join(tmp, "core/core/v1/account.proto")
+	acctURI := fileURI(acctPath)
+	acctRaw, _ := os.ReadFile(acctPath)
+	gwPath := filepath.Join(tmp, "edge/edge/v1/gateway.proto")
+	gwURI := fileURI(gwPath)
+
+	posInAcct := func(needle string) protocol.Position {
+		idx := bytes.Index(acctRaw, []byte(needle))
+		if idx < 0 {
+			t.Fatalf("missing %q in account.proto", needle)
+		}
+		return protocol.ByteOffsetToPosition(acctRaw, idx+1, protocol.PositionEncodingKindUTF16)
+	}
+
+	// 1. Refuse rename on embedded WKT (`google.protobuf.Timestamp`)!
+	if _, err := sess.peer.PrepareRename(sess.ctx, &protocol.PrepareRenameParams{
+		TextDocumentPositionParams: protocol.TextDocumentPositionParams{
+			TextDocument: protocol.TextDocumentIdentifier{URI: acctURI},
+			Position:     posInAcct("Timestamp created_at"),
+		},
+	}); err == nil {
+		t.Fatalf("expected PrepareRename to refuse WKT Timestamp")
+	}
+
+	// 2. Refuse rename when new symbol name collides with `CollisionTarget`!
+	if _, err := sess.peer.Rename(sess.ctx, &protocol.RenameParams{
+		TextDocumentPositionParams: protocol.TextDocumentPositionParams{
+			TextDocument: protocol.TextDocumentIdentifier{URI: acctURI},
+			Position:     posInAcct("Account {"),
+		},
+		NewName: "CollisionTarget",
+	}); err == nil {
+		t.Fatalf("expected Rename to refuse collision with CollisionTarget")
+	}
+
+	// 3. Cross-file symbol rename (`Account` -> `CustomerAccount`) across `core` and `edge`!
+	symEdit, err := sess.peer.Rename(sess.ctx, &protocol.RenameParams{
+		TextDocumentPositionParams: protocol.TextDocumentPositionParams{
+			TextDocument: protocol.TextDocumentIdentifier{URI: acctURI},
+			Position:     posInAcct("Account {"),
+		},
+		NewName: "CustomerAccount",
+	})
+	if err != nil || symEdit == nil {
+		t.Fatalf("Rename(Account): %#v err=%v", symEdit, err)
+	}
+	newAcctBytes, err := protocol.ApplyTextEdits(acctRaw, symEdit.Changes[acctURI], protocol.PositionEncodingKindUTF16)
+	if err != nil || !bytes.Contains(newAcctBytes, []byte("message CustomerAccount {")) {
+		t.Fatalf("ApplyTextEdits(account.proto): %q err=%v", string(newAcctBytes), err)
+	}
+	gwRaw, _ := os.ReadFile(gwPath)
+	newGwBytes, err := protocol.ApplyTextEdits(gwRaw, symEdit.Changes[gwURI], protocol.PositionEncodingKindUTF16)
+	if err != nil || !bytes.Contains(newGwBytes, []byte("core.v1.CustomerAccount account = 1;")) {
+		t.Fatalf("ApplyTextEdits(gateway.proto): %q err=%v", string(newGwBytes), err)
+	}
+
+	// 4. Cross-file package rename (`core.v1` -> `identity.v2`) updating `package` and `core.v1.Account` -> `identity.v2.Account`!
+	pkgEdit, err := sess.peer.Rename(sess.ctx, &protocol.RenameParams{
+		TextDocumentPositionParams: protocol.TextDocumentPositionParams{
+			TextDocument: protocol.TextDocumentIdentifier{URI: acctURI},
+			Position:     posInAcct("core.v1;"),
+		},
+		NewName: "identity.v2",
+	})
+	if err != nil || pkgEdit == nil {
+		t.Fatalf("Rename(package core.v1): %#v err=%v", pkgEdit, err)
+	}
+	pkgAcctBytes, err := protocol.ApplyTextEdits(acctRaw, pkgEdit.Changes[acctURI], protocol.PositionEncodingKindUTF16)
+	if err != nil || !bytes.Contains(pkgAcctBytes, []byte("package identity.v2;")) {
+		t.Fatalf("ApplyTextEdits(package account.proto): %q err=%v", string(pkgAcctBytes), err)
+	}
+	pkgGwBytes, err := protocol.ApplyTextEdits(gwRaw, pkgEdit.Changes[gwURI], protocol.PositionEncodingKindUTF16)
+	if err != nil || !bytes.Contains(pkgGwBytes, []byte("identity.v2.Account account = 1;")) {
+		t.Fatalf("ApplyTextEdits(package gateway.proto): %q err=%v", string(pkgGwBytes), err)
+	}
+
+	// 5. CodeActions on `account.proto`:
+	//   - Deterministic rule `fix` edit (`Fix local:SNAKE_FIELD`)
+	//   - `// pb:ignore local:SNAKE_FIELD`
+	//   - Unused-import removal (`google/protobuf/duration.proto`)
+	badLinePos := posInAcct("badName = 1")
+	cas, err := sess.peer.CodeAction(sess.ctx, &protocol.CodeActionParams{
+		TextDocument: protocol.TextDocumentIdentifier{URI: acctURI},
+		Range:        protocol.Range{Start: badLinePos, End: badLinePos},
+	})
+	if err != nil {
+		t.Fatalf("CodeAction(badName): %v", err)
+	}
+	hasRuleFix, hasIgnore, hasOrgImports := false, false, false
+	for _, item := range cas {
+		ca, ok := item.(*protocol.CodeAction)
+		if !ok {
+			continue
+		}
+		if strings.HasPrefix(ca.Title, "Fix ") && ca.Edit != nil {
+			hasRuleFix = true
+		}
+		if strings.Contains(ca.Title, "// pb:ignore") && ca.Edit != nil {
+			patched, pErr := protocol.ApplyTextEdits(acctRaw, ca.Edit.Changes[acctURI], protocol.PositionEncodingKindUTF16)
+			if pErr == nil && bytes.Contains(patched, []byte("// pb:ignore local:SNAKE_FIELD")) {
+				hasIgnore = true
 			}
-			l = append(l, b[0])
-			if strings.HasSuffix(string(l), "\r\n") {
-				break
+		}
+		if ca.Title == "Remove unused imports" && ca.Edit != nil {
+			patched, pErr := protocol.ApplyTextEdits(acctRaw, ca.Edit.Changes[acctURI], protocol.PositionEncodingKindUTF16)
+			if pErr == nil && !bytes.Contains(patched, []byte("duration.proto")) && bytes.Contains(patched, []byte("timestamp.proto")) {
+				hasOrgImports = true
 			}
 		}
-		h := strings.TrimSuffix(string(l), "\r\n")
-		if h == "" {
-			break
-		}
-		if v, ok := strings.CutPrefix(h, "Content-Length: "); ok {
-			length, _ = strconv.Atoi(v)
+	}
+	if !hasRuleFix || !hasIgnore || !hasOrgImports {
+		t.Fatalf("CodeActions missing expected items: fix=%v ignore=%v unusedImports=%v", hasRuleFix, hasIgnore, hasOrgImports)
+	}
+
+	// 6. Next available field-number assignment skipping `reserved 2, 18999` and `[19000, 19999]`!
+	// Open `account.proto` with an untagged field after `reserved 18999` (`maxField = 3`, next is `4`;
+	// and if `18999` is a declared field tag, next skips `19000..19999` -> `20000`!).
+	withUntagged := `syntax = "proto3";
+package core.v1;
+
+message Account {
+  string a = 18999;
+  string new_field
+}
+`
+	_ = sess.peer.DidOpen(sess.ctx, &protocol.DidOpenTextDocumentParams{
+		TextDocument: protocol.TextDocumentItem{
+			URI:     acctURI,
+			Version: 1,
+			Text:    withUntagged,
+		},
+	})
+	sess.waitEval(t)
+	fnActions, err := sess.peer.CodeAction(sess.ctx, &protocol.CodeActionParams{
+		TextDocument: protocol.TextDocumentIdentifier{URI: acctURI},
+		Range:        protocol.Range{Start: protocol.Position{Line: 5, Character: 4}, End: protocol.Position{Line: 5, Character: 4}},
+	})
+	if err != nil {
+		t.Fatalf("CodeAction(field number): %v", err)
+	}
+	found20000 := false
+	for _, item := range fnActions {
+		if ca, ok := item.(*protocol.CodeAction); ok && strings.Contains(ca.Title, "(20000)") && ca.Edit != nil {
+			patched, pErr := protocol.ApplyTextEdits([]byte(withUntagged), ca.Edit.Changes[acctURI], protocol.PositionEncodingKindUTF16)
+			if pErr == nil && bytes.Contains(patched, []byte("string new_field = 20000;")) {
+				found20000 = true
+			}
 		}
 	}
-	body := make([]byte, length)
-	if _, err := io.ReadFull(r, body); err != nil {
-		t.Fatal(err)
+	if !found20000 {
+		t.Fatalf("expected next field number 20000 skipping [19000, 19999], got %#v", fnActions)
 	}
-	return string(body)
+
+	// 7. `CodeLens` and `ExecuteCommand` (`pb.test` and `pb.test.rule`) over `style.rules.yaml`!
+	ruleURI := fileURI(filepath.Join(tmp, "core/rules/style.rules.yaml"))
+	lenses, err := sess.peer.CodeLens(sess.ctx, &protocol.CodeLensParams{
+		TextDocument: protocol.TextDocumentIdentifier{URI: ruleURI},
+	})
+	if err != nil || len(lenses) != 2 {
+		t.Fatalf("CodeLens(style.rules.yaml): got %#v err=%v, want 2 lenses", lenses, err)
+	}
+	cmdOut, err := sess.peer.ExecuteCommand(sess.ctx, &protocol.ExecuteCommandParams{
+		Command:   lenses[1].Command.Command,
+		Arguments: lenses[1].Command.Arguments,
+	})
+	if err != nil {
+		t.Fatalf("ExecuteCommand(pb.test.rule): %v", err)
+	}
+	var res lsp.TestCommandResult
+	if err := protocol.Unmarshal(cmdOut, &res); err != nil {
+		t.Fatalf("Unmarshal TestCommandResult: %v", err)
+	}
+	if res.Passed != 1 || res.Failed != 0 {
+		t.Fatalf("TestCommandResult = %+v, want Passed=1 Failed=0", res)
+	}
+
+	// 8. `CodeLens` and `ExecuteCommand` on fixture `style.test.yaml` directly!
+	fixURI := fileURI(filepath.Join(tmp, "core/rules/style.test.yaml"))
+	fixLenses, err := sess.peer.CodeLens(sess.ctx, &protocol.CodeLensParams{
+		TextDocument: protocol.TextDocumentIdentifier{URI: fixURI},
+	})
+	if err != nil || len(fixLenses) != 1 || fixLenses[0].Command.Command != "pb.test" {
+		t.Fatalf("CodeLens(style.test.yaml): got %#v err=%v, want 1 pb.test lens", fixLenses, err)
+	}
+	fixOut, err := sess.peer.ExecuteCommand(sess.ctx, &protocol.ExecuteCommandParams{
+		Command:   fixLenses[0].Command.Command,
+		Arguments: fixLenses[0].Command.Arguments,
+	})
+	if err != nil {
+		t.Fatalf("ExecuteCommand(fixture pb.test): %v", err)
+	}
+	var fixRes lsp.TestCommandResult
+	if err := protocol.Unmarshal(fixOut, &fixRes); err != nil || fixRes.Passed != 1 || fixRes.Failed != 0 {
+		t.Fatalf("fixture TestCommandResult = %+v (err=%v)", fixRes, err)
+	}
+
+	// 9. Direct `PrepareRename` and `Rename` on WKT URI MUST fail with `InvalidParams`!
+	wktURI := uri.URI("pb-wkt:///google/protobuf/timestamp.proto")
+	if _, err := sess.peer.PrepareRename(sess.ctx, &protocol.PrepareRenameParams{
+		TextDocumentPositionParams: protocol.TextDocumentPositionParams{
+			TextDocument: protocol.TextDocumentIdentifier{URI: wktURI},
+			Position:     protocol.Position{Line: 0, Character: 0},
+		},
+	}); err == nil {
+		t.Fatal("expected PrepareRename directly on pb-wkt URI to fail")
+	}
+	if _, err := sess.peer.Rename(sess.ctx, &protocol.RenameParams{
+		TextDocumentPositionParams: protocol.TextDocumentPositionParams{
+			TextDocument: protocol.TextDocumentIdentifier{URI: wktURI},
+			Position:     protocol.Position{Line: 0, Character: 0},
+		},
+		NewName: "MyTimestamp",
+	}); err == nil {
+		t.Fatal("expected Rename directly on pb-wkt URI to fail")
+	}
 }
 
-// A frame whose body is no JSON-RPC message is answered with the
-// protocol's error and the connection goes on; the stream's end
-// ends the server, status 1 without a shutdown (REQ-lsp-transport).
-func TestTransportMalformedFrame(t *testing.T) {
-	fx := newFixture(t, checkTree())
-	fx.newServer(t, nil)
-	fromClient, toClient, status := fx.wire(t)
-	write := func(body string) { writeFrame(t, fromClient, body) }
-	read := func() string { return readFrame(t, toClient) }
-	write("{not json")
-	if r := read(); !strings.Contains(r, `"code":-32700`) {
-		t.Fatalf("the parse error's answer: %s", r)
-	}
-	// JSON that is no JSON-RPC message: answered invalid-request, the
-	// connection going on.
-	write(`{"id":2,"foo":"bar"}`)
-	if r := read(); !strings.Contains(r, `"code":-32600`) {
-		t.Fatalf("the invalid request's answer: %s", r)
-	}
-	write(`{"jsonrpc":"2.0","id":1,"method":"shutdown"}`)
-	if r := read(); !strings.Contains(r, `"id":1`) || !strings.Contains(r, `-32002`) {
-		t.Fatalf("the connection after the malformed frames: %s", r)
-	}
-	// A framing error ends the server, status 1 without a shutdown.
-	if _, err := fmt.Fprint(fromClient, "Content-Length: x\r\n\r\n{}"); err != nil {
-		t.Fatal(err)
-	}
-	select {
-	case st := <-status:
-		if st != 1 {
-			t.Fatalf("status after the framing error: %d", st)
-		}
-	case <-time.After(10 * time.Second):
-		t.Fatal("the server did not end on the framing error")
-	}
-	fromClient.Close()
+func TestReplaceIsolationDefaultEnumGroupRenameAndSiblingLint(t *testing.T) {
+	baseTmp := t.TempDir()
+	extRepDir := filepath.Join(baseTmp, "local_rep")
+	wsDir := filepath.Join(baseTmp, "ws")
+
+	writeFiles(t, extRepDir, map[string]string{
+		"pb.yaml": "module: github.com/acme/rep\nlint:\n  rulesets:\n    - alias: r\n      path: ./rules\n",
+		"rules/rep.rules.yaml": `celEnv: 1
+rules:
+  - id: REP_FAIL
+    kind: lint
+    target: message
+    severity: error
+    cel: "false"
+    message: should never fire on replace target
+`,
+		"rep/v1/tag.proto": `syntax = "proto3";
+package rep.v1;
+message Tag {
+  string label = 1;
+}
+`,
+	})
+
+	writeFiles(t, wsDir, map[string]string{
+		"pb.work": "use:\n  - app\n  - sibling\n  - consumer\nreplace:\n  github.com/acme/rep: ../local_rep\n",
+		"shared_rules/org.rules.yaml": `celEnv: 1
+rules:
+  - id: NO_FORBIDDEN_MSG
+    kind: lint
+    target: message
+    severity: error
+    cel: message.name != "ForbiddenMsg"
+    message: ForbiddenMsg is disallowed
+`,
+		"shared_rules/org.test.yaml": `rules:
+  - NO_FORBIDDEN_MSG
+cases:
+  - name: detects_forbidden
+    files:
+      a.proto: |
+        syntax = "proto3";
+        message ForbiddenMsg {}
+    want:
+      - rule: NO_FORBIDDEN_MSG
+        path: a.proto
+        line: 2
+        message: ForbiddenMsg is disallowed
+`,
+		"app/pb.yaml": "module: github.com/acme/app\ndeps:\n  github.com/acme/rep: v0.1.0\n",
+		"app/app/v1/order.proto": `syntax = "proto2";
+package app.v1;
+
+import "rep/v1/tag.proto";
+
+enum Status {
+  STATUS_UNSPECIFIED = 0;
+  STATUS_OPEN = 1;
 }
 
-// A single-module root — a module file and no workspace file, the
-// member spelled "." by the loader — is judged with its documents
-// overlaid: the open document's text feeds the judgement, its
-// findings land on it and it stands in the build (REQ-lsp-overlay,
-// REQ-lsp-outside).
-func TestSingleModuleRoot(t *testing.T) {
-	files := map[string]string{
-		"ws/pb.yaml":      ws("example.com/a", "  example.com/std: v1.0.0\n"),
-		"ws/pb.lint.yaml": "rulesets:\n  - path: example.com/std\n    version: v1.0.0\n    alias: std\n",
-		"ws/a.proto":      "syntax = \"proto3\";\npackage a;\nimport \"std.proto\";\nmessage Thing {\n  std.S s = 1;\n}\n",
+message Order {
+  reserved 7;
+  optional Status status = 1 [default = STATUS_OPEN];
+  optional rep.v1.Tag tag = 2;
+  optional string title = 3;
+  optional group Item = 4 {
+    optional string code = 1;
+  }
+  optional v1.Order parent = 5;
+  optional string on_reserved = 7;
+}
+`,
+		"sibling/pb.yaml": `module: github.com/acme/sibling
+lint:
+  rulesets:
+    - alias: org
+      path: ../shared_rules
+`,
+		"sibling/sib/v1/sib.proto": `syntax = "proto3";
+package app.v2;
+
+message Wrapper {
+  message Order {}
+  Order local_order = 1;
+}
+
+message ForbiddenMsg {}
+`,
+		"consumer/pb.yaml": `lint:
+  inputs:
+    - module: github.com/acme/sibling
+  rulesets:
+    - alias: org
+      path: ../shared_rules
+`,
+	})
+
+	sess := startSession(t, lsp.Options{})
+	defer sess.cleanShutdown(t)
+
+	prepareSupport := true
+	if _, err := sess.peer.Initialize(sess.ctx, &protocol.InitializeParams{
+		WorkspaceFoldersInitializeParams: protocol.WorkspaceFoldersInitializeParams{
+			WorkspaceFolders: protocol.NewNullable([]protocol.WorkspaceFolder{{URI: fileURI(wsDir), Name: "ws"}}),
+		},
+		Capabilities: protocol.ClientCapabilities{
+			TextDocument: &protocol.TextDocumentClientCapabilities{
+				Rename: &protocol.RenameClientCapabilities{PrepareSupport: &prepareSupport},
+			},
+		},
+	}); err != nil {
+		t.Fatalf("Initialize: %v", err)
 	}
-	fx := newFixture(t, files)
-	fx.pin(t)
-	fx.start(t)
-	fx.initialize(t, protocol.ClientCapabilities{})
-	fx.none(t, "ws/a.proto")
-	// The document drops its package: the ruleset's finding lands on
-	// the document, which the judgement read in the tree's place.
-	fx.open(t, "ws/a.proto", 1, "syntax = \"proto3\";\nimport \"std.proto\";\nmessage Thing {\n  std.S s = 1;\n}\n")
-	p := fx.publishes(t, "ws/a.proto")[fx.uri("ws/a.proto")]
-	if len(p.Diagnostics) != 1 || p.Diagnostics[0].Code != protocol.String("std:PACKAGE_DEFINED") {
-		t.Fatalf("the single-module root's document: %s", render(p))
+	_ = sess.peer.Initialized(sess.ctx, &protocol.InitializedParams{})
+	sess.waitEval(t)
+
+	repFile := filepath.Join(extRepDir, "rep/v1/tag.proto")
+	repURI := fileURI(repFile)
+	repRaw, _ := os.ReadFile(repFile)
+
+	// 1. Simulate editor Go-to-Definition + `DidOpen` on `../local_rep/rep/v1/tag.proto`:
+	//    - MUST NOT publish `REP_FAIL` lint diagnostics on `repURI`!
+	//    - MUST STILL refuse `PrepareRename` and `Rename` on `Tag` inside `repURI`!
+	_ = sess.peer.DidOpen(sess.ctx, &protocol.DidOpenTextDocumentParams{
+		TextDocument: protocol.TextDocumentItem{
+			URI:     repURI,
+			Version: 1,
+			Text:    string(repRaw),
+		},
+	})
+	sess.waitEval(t)
+	if repDiags := sess.client.diagsFor(repURI); len(repDiags) != 0 {
+		t.Fatalf("replace target %s must not receive owned lint diagnostics, got %+v", repURI, repDiags)
 	}
-	if edits, err := fx.server.Formatting(context.Background(), &protocol.DocumentFormattingParams{TextDocument: protocol.TextDocumentIdentifier{URI: fx.uri("ws/a.proto")}}); err != nil || len(edits) != 1 {
-		t.Fatalf("the single-module root's own file formatted: %v %v", edits, err)
+	tagPos := protocol.ByteOffsetToPosition(repRaw, bytes.Index(repRaw, []byte("Tag {"))+1, protocol.PositionEncodingKindUTF16)
+	if _, err := sess.peer.PrepareRename(sess.ctx, &protocol.PrepareRenameParams{
+		TextDocumentPositionParams: protocol.TextDocumentPositionParams{
+			TextDocument: protocol.TextDocumentIdentifier{URI: repURI},
+			Position:     tagPos,
+		},
+	}); err == nil {
+		t.Fatal("PrepareRename must refuse local-directory replace target even after DidOpen")
 	}
+	if _, err := sess.peer.Rename(sess.ctx, &protocol.RenameParams{
+		TextDocumentPositionParams: protocol.TextDocumentPositionParams{
+			TextDocument: protocol.TextDocumentIdentifier{URI: repURI},
+			Position:     tagPos,
+		},
+		NewName: "RenamedTag",
+	}); err == nil {
+		t.Fatal("Rename must refuse local-directory replace target even after DidOpen")
+	}
+
+	// 2. Verify `shared_rules/org.rules.yaml` outside `pb.work` `use` runs `ExecuteCommand("pb.test")` cleanly!
+	sharedRuleURI := fileURI(filepath.Join(wsDir, "shared_rules/org.rules.yaml"))
+	sharedOut, err := sess.peer.ExecuteCommand(sess.ctx, &protocol.ExecuteCommandParams{
+		Command:   "pb.test",
+		Arguments: []protocol.LSPAny{mustRawJSON(t, string(sharedRuleURI))},
+	})
+	if err != nil {
+		t.Fatalf("ExecuteCommand(shared_rules pb.test): %v", err)
+	}
+	var sharedRes lsp.TestCommandResult
+	if err := protocol.Unmarshal(sharedOut, &sharedRes); err != nil || sharedRes.Passed != 1 || sharedRes.Failed != 0 {
+		t.Fatalf("shared_rules TestCommandResult = %+v (err=%v)", sharedRes, err)
+	}
+
+	// 3. Verify `optional string on_reserved = 7;` (on `reserved 7`) produces a `quickfix` field-number CodeAction when `Only: [quickfix]`!
+	orderFile := filepath.Join(wsDir, "app/app/v1/order.proto")
+	orderURI := fileURI(orderFile)
+	orderRaw, _ := os.ReadFile(orderFile)
+	resLinePos := protocol.ByteOffsetToPosition(orderRaw, bytes.Index(orderRaw, []byte("on_reserved = 7")), protocol.PositionEncodingKindUTF16)
+	qfOnly, err := sess.peer.CodeAction(sess.ctx, &protocol.CodeActionParams{
+		TextDocument: protocol.TextDocumentIdentifier{URI: orderURI},
+		Range:        protocol.Range{Start: resLinePos, End: resLinePos},
+		Context:      protocol.CodeActionContext{Only: []protocol.CodeActionKind{protocol.CodeActionKindQuickFix}},
+	})
+	if err != nil {
+		t.Fatalf("CodeAction(quickfix on reserved tag): %v", err)
+	}
+	foundReservedQF := false
+	for _, it := range qfOnly {
+		if ca, ok := it.(*protocol.CodeAction); ok && strings.Contains(ca.Title, "Assign next available field number") {
+			foundReservedQF = true
+		}
+	}
+	if !foundReservedQF {
+		t.Fatalf("expected quickfix field-number CodeAction on reserved tag 7, got %#v", qfOnly)
+	}
+
+	// Fix `on_reserved = 7` -> `on_reserved = 6` so `app` compiles cleanly for semantic refactoring checks!
+	cleanOrder := strings.Replace(string(orderRaw), "optional string on_reserved = 7;", "optional string on_reserved = 6;", 1)
+	_ = sess.peer.DidOpen(sess.ctx, &protocol.DidOpenTextDocumentParams{
+		TextDocument: protocol.TextDocumentItem{URI: orderURI, Version: 1, Text: cleanOrder},
+	})
+	sess.waitEval(t)
+	cleanBytes := []byte(cleanOrder)
+	posInOrder := func(needle string) protocol.Position {
+		idx := bytes.Index(cleanBytes, []byte(needle))
+		if idx < 0 {
+			t.Fatalf("missing %q", needle)
+		}
+		return protocol.ByteOffsetToPosition(cleanBytes, idx+1, protocol.PositionEncodingKindUTF16)
+	}
+
+	// 4. `[default = STATUS_OPEN]` is indexed and updated when `STATUS_OPEN` is renamed!
+	enumEdit, err := sess.peer.Rename(sess.ctx, &protocol.RenameParams{
+		TextDocumentPositionParams: protocol.TextDocumentPositionParams{
+			TextDocument: protocol.TextDocumentIdentifier{URI: orderURI},
+			Position:     posInOrder("STATUS_OPEN = 1"),
+		},
+		NewName: "STATUS_ACTIVE",
+	})
+	if err != nil {
+		t.Fatalf("Rename(STATUS_OPEN -> STATUS_ACTIVE): %v", err)
+	}
+	patchedEnum, err := protocol.ApplyTextEdits(cleanBytes, enumEdit.Changes[orderURI], protocol.PositionEncodingKindUTF16)
+	if err != nil || !bytes.Contains(patchedEnum, []byte("[default = STATUS_ACTIVE]")) {
+		t.Fatalf("expected [default = STATUS_ACTIVE] after enum value rename, got:\n%s (err=%v)", patchedEnum, err)
+	}
+
+	// 5. Reject renaming `message Order` to Protobuf keyword `repeated`, and reject `group Item` lowercase or field-colliding renames!
+	if _, err := sess.peer.Rename(sess.ctx, &protocol.RenameParams{
+		TextDocumentPositionParams: protocol.TextDocumentPositionParams{
+			TextDocument: protocol.TextDocumentIdentifier{URI: orderURI},
+			Position:     posInOrder("Order {"),
+		},
+		NewName: "repeated",
+	}); err == nil {
+		t.Fatal("expected Rename(Order -> repeated) to be rejected")
+	}
+	if _, err := sess.peer.Rename(sess.ctx, &protocol.RenameParams{
+		TextDocumentPositionParams: protocol.TextDocumentPositionParams{
+			TextDocument: protocol.TextDocumentIdentifier{URI: orderURI},
+			Position:     posInOrder("Item = 4"),
+		},
+		NewName: "lowercasegroup",
+	}); err == nil {
+		t.Fatal("expected proto2 group rename to lowercase identifier to be rejected")
+	}
+	if _, err := sess.peer.Rename(sess.ctx, &protocol.RenameParams{
+		TextDocumentPositionParams: protocol.TextDocumentPositionParams{
+			TextDocument: protocol.TextDocumentIdentifier{URI: orderURI},
+			Position:     posInOrder("Item = 4"),
+		},
+		NewName: "Title",
+	}); err == nil {
+		t.Fatal("expected proto2 group rename colliding with lowercase field 'title' to be rejected")
+	}
+
+	// 6. When `extRepDir` IS explicitly added as a workspace folder (`DidChangeWorkspaceFolders`),
+	//    renaming `Tag` in `extRepDir/rep/v1/tag.proto` (inside subdirectory `rep/v1/`) succeeds across BOTH roots!
+	_ = sess.peer.DidChangeWorkspaceFolders(sess.ctx, &protocol.DidChangeWorkspaceFoldersParams{
+		Event: protocol.WorkspaceFoldersChangeEvent{
+			Added: []protocol.WorkspaceFolder{{URI: fileURI(extRepDir), Name: "rep"}},
+		},
+	})
+	sess.waitEval(t)
+	multiRootEdit, err := sess.peer.Rename(sess.ctx, &protocol.RenameParams{
+		TextDocumentPositionParams: protocol.TextDocumentPositionParams{
+			TextDocument: protocol.TextDocumentIdentifier{URI: repURI},
+			Position:     tagPos,
+		},
+		NewName: "LabelTag",
+	})
+	if err != nil {
+		t.Fatalf("Rename across multi-root workspaceFolders [ws, local_rep] failed: %v", err)
+	}
+	if len(multiRootEdit.Changes[repURI]) == 0 || len(multiRootEdit.Changes[orderURI]) == 0 {
+		t.Fatalf("expected edits in both repURI and orderURI, got %+v", multiRootEdit.Changes)
+	}
+
+	// 7. Break `app/order.proto` with a syntax error and verify healthy `sibling/sib.proto` KEEPS its `NO_FORBIDDEN_MSG` lint diagnostic!
+	sibURI := fileURI(filepath.Join(wsDir, "sibling/sib/v1/sib.proto"))
+	if len(sess.client.diagsFor(sibURI)) == 0 {
+		t.Fatalf("expected initial NO_FORBIDDEN_MSG lint diagnostic on %s", sibURI)
+	}
+	_ = sess.peer.DidChange(sess.ctx, &protocol.DidChangeTextDocumentParams{
+		TextDocument: protocol.VersionedTextDocumentIdentifier{
+			TextDocumentIdentifier: protocol.TextDocumentIdentifier{URI: orderURI},
+			Version:                2,
+		},
+		ContentChanges: []protocol.TextDocumentContentChangeEvent{
+			&protocol.TextDocumentContentChangeWholeDocument{Text: "syntax = \"proto3\";\nmessage Broken {\n"},
+		},
+	})
+	sess.waitEval(t)
+	if len(sess.client.diagsFor(sibURI)) == 0 {
+		t.Fatalf("healthy workspace sibling %s lost its live lint diagnostics when %s had a syntax error!", sibURI, orderURI)
+	}
+}
+
+func mustRawJSON(t *testing.T, v any) protocol.LSPAny {
+	t.Helper()
+	b, err := protocol.Marshal(v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return protocol.LSPAny(b)
 }

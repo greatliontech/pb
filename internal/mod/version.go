@@ -18,9 +18,9 @@ import (
 
 // Sentinel errors classifying module domain failures.
 var (
-	ErrInvalidPath     = config.ErrInvalidPath
-	ErrInvalidVersion  = errors.New("invalid module version")
-	ErrReplaceConflict = errors.New("conflicting module replacement")
+	ErrInvalidPath      = config.ErrInvalidPath
+	ErrInvalidVersion   = errors.New("invalid module version")
+	ErrReplaceConflict  = errors.New("conflicting module replacement")
 	ErrDowngradeBlocked = errors.New("downgrade blocked by external requirement")
 )
 

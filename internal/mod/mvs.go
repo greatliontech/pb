@@ -304,10 +304,10 @@ type GetRequest struct {
 
 // DowngradeBlockedError reports the shortest external dependency chain preventing a requested downgrade or `@none`.
 type DowngradeBlockedError struct {
-	Target  string
-	Wanted  string // version string or "none"
-	Actual  Version
-	Chain   []string
+	Target string
+	Wanted string // version string or "none"
+	Actual Version
+	Chain  []string
 }
 
 func (e *DowngradeBlockedError) Error() string {

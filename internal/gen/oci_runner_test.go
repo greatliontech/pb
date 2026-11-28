@@ -270,7 +270,7 @@ func pushTestPluginImage(t testing.TB, rt http.RoundTripper, ref string, pluginB
 		t.Fatal(err)
 	}
 	entryName := "/bin/protoc-gen-pbtest"
-	if runtime.GOOS == "windows" {
+	if len(platforms) > 0 && !slices.ContainsFunc(platforms, func(p string) bool { return !strings.HasPrefix(p, "windows/") }) {
 		entryName += ".exe"
 	}
 	platMap := make(map[string]string, len(platforms))
@@ -1328,7 +1328,7 @@ generate:
 	}
 	singleMacDir := t.TempDir()
 	writeTestFiles(t, singleMacDir, map[string]string{
-		"pb.yaml": fmt.Sprintf("module: github.com/acme/singlemanifest\ngenerate:\n  plugins:\n    - ref: %s\n      out: gen\n", singleLinuxRef),
+		"pb.yaml":         fmt.Sprintf("module: github.com/acme/singlemanifest\ngenerate:\n  plugins:\n    - ref: %s\n      out: gen\n", singleLinuxRef),
 		"acme/v1/m.proto": "edition = \"2023\";\npackage acme.v1;\nmessage M {}\n",
 	})
 	var singleManifestRuns [][]string
@@ -1427,5 +1427,199 @@ generate:
 	}
 	if slices.Contains(localDoc.EnvKeys, "SECRET_HOST_TOKEN") || slices.Contains(localDoc.EnvKeys, "HOME") {
 		t.Fatalf("local plugin leaked scrubbed host env keys: %v", localDoc.EnvKeys)
+	}
+}
+
+// TestLiveRunnerArms witnesses the host's live sandbox tier, delegated Linux
+// cgroup v2 accounting (`PB_TEST_REQUIRE_CGROUPS=1`), and live `docker` daemon
+// execution (`PB_TEST_REQUIRE_DOCKER=1`).
+func TestLiveRunnerArms(t *testing.T) {
+	ctx := context.Background()
+	reached, lacking, err := sandbox.Reach(ctx, sandbox.Spec{})
+	if err != nil {
+		t.Fatalf("sandbox.Reach: %v", err)
+	}
+	if os.Getenv("PB_TEST_REQUIRE_SANDBOX") == "1" {
+		wantTier := sandbox.OS
+		if runtime.GOOS == "linux" && os.Getenv("PB_TEST_REQUIRE_OS_ROW") != "1" {
+			wantTier = sandbox.Strong
+		}
+		if reached < wantTier {
+			t.Fatalf("PB_TEST_REQUIRE_SANDBOX=1 demanded tier %s on %s, reached %s (lacking=%v)", wantTier, runtime.GOOS, reached, lacking)
+		}
+	}
+
+	if os.Getenv("PB_TEST_REQUIRE_CGROUPS") == "1" {
+		pluginBin := buildStaticTestPluginBinary(t)
+		reqBytes, mErr := proto.Marshal(&pluginpb.CodeGeneratorRequest{
+			FileToGenerate: []string{"a.proto"},
+		})
+		if mErr != nil {
+			t.Fatal(mErr)
+		}
+		var stdout, stderr bytes.Buffer
+		workDir := t.TempDir()
+		sb, cErr := sandbox.New(sandbox.Spec{
+			Exec:       pluginBin,
+			Env:        []string{},
+			WorkDir:    workDir,
+			Network:    false,
+			PathGrants: []sandbox.PathGrant{{Path: workDir, Access: sandbox.ReadWrite}},
+			Limits: sandbox.Limits{
+				MemoryBytes: 512 << 20,
+				CPUSeconds:  30,
+				MaxProcs:    64,
+			},
+			MinTier: sandbox.OS,
+			Stdin:   bytes.NewReader(reqBytes),
+			Stdout:  &stdout,
+			Stderr:  &stderr,
+		})
+		if cErr != nil {
+			t.Fatalf("creating sandbox for cgroup check: %v", cErr)
+		}
+		defer func() { _ = sb.Destroy() }()
+		if sErr := sb.Start(ctx); sErr != nil {
+			t.Fatalf("starting sandbox for cgroup check: %v", sErr)
+		}
+		es, wErr := sb.Wait()
+		if wErr != nil || es.Code != 0 {
+			t.Fatalf("cgroup probe sandbox failed: code=%d waitErr=%v stderr=%s", es.Code, wErr, stderr.String())
+		}
+		st, stErr := sb.Stats()
+		if stErr != nil {
+			t.Fatalf("reading sandbox stats: %v", stErr)
+		}
+		if st.Accounting != sandbox.AccountingCgroups {
+			t.Fatalf("PB_TEST_REQUIRE_CGROUPS=1 demanded AccountingCgroups, got %s", st.Accounting)
+		}
+	}
+
+	dockerRunner := &ContainerRunner{Engine: RunnerDocker}
+	if _, probeErr := dockerRunner.Probe(ctx, runtime.GOARCH); probeErr != nil {
+		if os.Getenv("PB_TEST_REQUIRE_DOCKER") == "1" {
+			t.Fatalf("PB_TEST_REQUIRE_DOCKER=1 but live docker engine probe failed: %v", probeErr)
+		}
+		t.Logf("live docker daemon unavailable (%v); skipping live docker container run", probeErr)
+		return
+	}
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+
+	linuxBin := buildStaticLinuxTestPluginBinary(t, runtime.GOARCH)
+	reg := newReferrersTestRegistry()
+	rt := &hostBoundTransport{host: "livedocker.pb.invalid", handler: reg}
+	ref := "livedocker.pb.invalid/plugins/live:v1.0.0"
+	_ = pushTestPluginImage(t, rt, ref, linuxBin, "linux/"+runtime.GOARCH)
+
+	projDir := t.TempDir()
+	writeTestFiles(t, projDir, map[string]string{
+		"pb.yaml": fmt.Sprintf(`module: github.com/acme/livedocker
+generate:
+  plugins:
+    - ref: %s
+      out: gen
+      opt: probe_dial=%s
+`, ref, ln.Addr().String()),
+		"acme/v1/live.proto": "edition = \"2023\";\npackage acme.v1;\nmessage Live { string id = 1; }\n",
+	})
+
+	if _, err := Generate(ctx, GenerateOptions{
+		WorkingDir:    projDir,
+		CacheDir:      t.TempDir(),
+		OCITransport:  rt,
+		RunnerFlag:    "docker",
+		RunnerFlagSet: true,
+		UpdateLock:    true,
+	}); err != nil {
+		t.Fatalf("live --runner docker Generate failed: %v", err)
+	}
+	rawSummary, err := os.ReadFile(filepath.Join(projDir, "gen", "summary.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc struct {
+		DialBlocked bool `json:"dial_blocked"`
+	}
+	if err := json.Unmarshal(rawSummary, &doc); err != nil {
+		t.Fatal(err)
+	}
+	if !doc.DialBlocked {
+		t.Fatal("live docker container was able to dial outbound TCP socket (--network=none failed)")
+	}
+}
+
+// TestRunOnOSRow witnesses native OCI plugin execution on the `sandbox.OS` row
+// (`Seatbelt` on macOS, `AppContainer` on Windows, and `Landlock` + `seccomp`
+// on Linux when unprivileged user namespaces are disabled via `PB_TEST_REQUIRE_OS_ROW=1`).
+func TestRunOnOSRow(t *testing.T) {
+	ctx := context.Background()
+	reached, lacking, err := sandbox.Reach(ctx, sandbox.Spec{})
+	if err != nil {
+		t.Fatalf("sandbox.Reach: %v", err)
+	}
+	if reached != sandbox.OS {
+		if os.Getenv("PB_TEST_REQUIRE_OS_ROW") == "1" {
+			t.Fatalf("PB_TEST_REQUIRE_OS_ROW=1 demanded sandbox.OS tier, got %s (lacking=%v)", reached, lacking)
+		}
+		t.Skipf("host reaches %s tier; TestRunOnOSRow requires sandbox.OS", reached)
+	}
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+
+	pluginBin := buildStaticTestPluginBinary(t)
+	reg := newReferrersTestRegistry()
+	rt := &hostBoundTransport{host: "osrow.pb.invalid", handler: reg}
+	ref := "osrow.pb.invalid/plugins/static:v1.0.0"
+	_ = pushTestPluginImage(t, rt, ref, pluginBin, runtime.GOOS+"/"+runtime.GOARCH)
+
+	projDir := t.TempDir()
+	secretFile := filepath.Join(projDir, "OS_ROW_SECRET")
+	if err := os.WriteFile(secretFile, []byte("secret"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	writeTestFiles(t, projDir, map[string]string{
+		"pb.yaml": fmt.Sprintf(`module: github.com/acme/osrow
+generate:
+  plugins:
+    - ref: %s
+      out: gen
+      opt: probe_dial=%s,probe_path=%s
+`, ref, ln.Addr().String(), filepath.ToSlash(secretFile)),
+		"acme/v1/osrow.proto": "edition = \"2023\";\npackage acme.v1;\nmessage OSRow {}\n",
+	})
+
+	if _, err := Generate(ctx, GenerateOptions{
+		WorkingDir:    projDir,
+		CacheDir:      t.TempDir(),
+		OCITransport:  rt,
+		RunnerFlag:    "native",
+		RunnerFlagSet: true,
+		UpdateLock:    true,
+	}); err != nil {
+		t.Fatalf("OS-row native sandbox Generate failed: %v", err)
+	}
+	rawSummary, err := os.ReadFile(filepath.Join(projDir, "gen", "summary.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc struct {
+		EnvKeys          []string `json:"env_keys"`
+		DialBlocked      bool     `json:"dial_blocked"`
+		ProbePathMissing bool     `json:"probe_path_missing"`
+	}
+	if err := json.Unmarshal(rawSummary, &doc); err != nil {
+		t.Fatal(err)
+	}
+	if !doc.DialBlocked || !doc.ProbePathMissing || len(doc.EnvKeys) != 0 {
+		t.Fatalf("unexpected OS-row isolation summary: %+v", doc)
 	}
 }

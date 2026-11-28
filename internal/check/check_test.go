@@ -3889,3 +3889,28 @@ func mustTestdataDir(t *testing.T) string {
 	}
 	return abs
 }
+
+func TestRunTestsNoDuplicateForNestedLocalRulesetDir(t *testing.T) {
+	dir := t.TempDir()
+	rulesDir := filepath.Join(dir, "rules")
+	if err := os.MkdirAll(rulesDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "pb.yaml"), []byte("module: github.com/acme/testdup\nlint:\n  rulesets:\n    - alias: local\n      path: ./rules\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(rulesDir, "style.rules.yaml"), []byte("celEnv: 1\nrules:\n  - id: NO_FOO\n    kind: lint\n    target: message\n    severity: error\n    cel: message.name != \"Foo\"\n    message: message Foo is forbidden\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(rulesDir, "style.test.yaml"), []byte("rules:\n  - NO_FOO\ncases:\n  - name: catches_foo\n    files:\n      a.proto: |\n        syntax = \"proto3\";\n        message Foo {}\n    want:\n      - rule: NO_FOO\n        path: a.proto\n        line: 2\n        message: message Foo is forbidden\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	summary, err := RunTests(context.Background(), TestOptions{WorkingDir: rulesDir})
+	if err != nil {
+		t.Fatalf("RunTests: %v", err)
+	}
+	if summary.Passed != 1 || summary.Failed != 0 || len(summary.Cases) != 1 {
+		t.Fatalf("expected exactly 1 test case execution, got %+v", summary)
+	}
+}

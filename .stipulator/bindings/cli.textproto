@@ -1,0 +1,132 @@
+# proto-file: proto/stipulator/v1/records.proto
+# proto-message: stipulator.v1.BindingSet
+
+bindings {
+  requirement_id: "REQ-cli-platform-pure-go"
+  content_hash: "cf88c1fdbe46d8b754714f4e9339af7da413bafb7caa357396133269534278f2"
+  source_hash: "f24d0f3f2bd884c6e1df1bf9fbc129b8333eeb6e5cab7e59f3b6e69ffb6e14a1"
+  backend: "go"
+  symbol: "github.com/greatliontech/pb/cmd/pb.main"
+  role: BINDING_ROLE_IMPLEMENTS
+  shape_hash: "d2bfcfda845e5cd45ce796eca484970fa6cac8403a31e7009a4ebcd473797952"
+}
+
+bindings {
+  requirement_id: "REQ-cli-platform-pure-go"
+  content_hash: "cf88c1fdbe46d8b754714f4e9339af7da413bafb7caa357396133269534278f2"
+  source_hash: "f24d0f3f2bd884c6e1df1bf9fbc129b8333eeb6e5cab7e59f3b6e69ffb6e14a1"
+  backend: "go"
+  symbol: "github.com/greatliontech/pb/cmd/pb.TestPlatformPureGoAndForbiddenDependencies"
+  role: BINDING_ROLE_PROVES
+  shape_hash: "d56d50d8af93883718c061b1cca09ff4daf299f987d00af2ea606c55d9227e5f"
+}
+
+bindings {
+  requirement_id: "REQ-cli-command-surface"
+  content_hash: "4f34c75c40709ae708c7144789f01d326364eeae8813c8b6359da1afe385b1fb"
+  source_hash: "798289c04e0c86bcc189a4162ec013bc79ad0205c9b05ce3dc1b172052053234"
+  backend: "go"
+  symbol: "github.com/greatliontech/pb/cmd/pb.rootCmdWithEnv"
+  role: BINDING_ROLE_IMPLEMENTS
+  shape_hash: "0e1594bb2e13323d41dda1be72b37043438b5d236ba1d9d525b979b2c93f9e7b"
+}
+
+bindings {
+  requirement_id: "REQ-cli-command-surface"
+  content_hash: "4f34c75c40709ae708c7144789f01d326364eeae8813c8b6359da1afe385b1fb"
+  source_hash: "798289c04e0c86bcc189a4162ec013bc79ad0205c9b05ce3dc1b172052053234"
+  backend: "go"
+  symbol: "github.com/greatliontech/pb/cmd/pb.initCmd"
+  role: BINDING_ROLE_IMPLEMENTS
+  shape_hash: "fdd5483342be81f3a42361a0469827e1ec4723b11a14cfd043cc9c832b2b6618"
+}
+
+bindings {
+  requirement_id: "REQ-cli-command-surface"
+  content_hash: "4f34c75c40709ae708c7144789f01d326364eeae8813c8b6359da1afe385b1fb"
+  source_hash: "798289c04e0c86bcc189a4162ec013bc79ad0205c9b05ce3dc1b172052053234"
+  backend: "go"
+  symbol: "github.com/greatliontech/pb/cmd/pb.cleanCmd"
+  role: BINDING_ROLE_IMPLEMENTS
+  shape_hash: "dd5d8906320c6a6f49dc96298b7516f28ced8dab30b6c500a63da7d52b350a31"
+}
+
+bindings {
+  requirement_id: "REQ-cli-command-surface"
+  content_hash: "4f34c75c40709ae708c7144789f01d326364eeae8813c8b6359da1afe385b1fb"
+  source_hash: "798289c04e0c86bcc189a4162ec013bc79ad0205c9b05ce3dc1b172052053234"
+  backend: "go"
+  symbol: "github.com/greatliontech/pb/cmd/pb.depCmd"
+  role: BINDING_ROLE_IMPLEMENTS
+  shape_hash: "62cbc244d07f66246daab36b3021563cc0fd9a110f55b71e36e31252c989fa2a"
+}
+
+bindings {
+  requirement_id: "REQ-cli-command-surface"
+  content_hash: "4f34c75c40709ae708c7144789f01d326364eeae8813c8b6359da1afe385b1fb"
+  source_hash: "798289c04e0c86bcc189a4162ec013bc79ad0205c9b05ce3dc1b172052053234"
+  backend: "go"
+  symbol: "github.com/greatliontech/pb/cmd/pb.pluginCmd"
+  role: BINDING_ROLE_IMPLEMENTS
+  shape_hash: "3c849075814879157feb01f97c71c75a3117beffe6b5d1dae0987f891c29f0e2"
+}
+
+bindings {
+  requirement_id: "REQ-cli-command-surface"
+  content_hash: "4f34c75c40709ae708c7144789f01d326364eeae8813c8b6359da1afe385b1fb"
+  source_hash: "798289c04e0c86bcc189a4162ec013bc79ad0205c9b05ce3dc1b172052053234"
+  backend: "go"
+  symbol: "github.com/greatliontech/pb/cmd/pb.TestCommandSurfaceAndLifecycle"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "902aba7a5809d1492b9319eefa5b7947c4d45b2eab2ece462b47bd6d5b2477a7"
+}
+
+bindings {
+  requirement_id: "REQ-cli-command-surface"
+  content_hash: "4f34c75c40709ae708c7144789f01d326364eeae8813c8b6359da1afe385b1fb"
+  source_hash: "798289c04e0c86bcc189a4162ec013bc79ad0205c9b05ce3dc1b172052053234"
+  backend: "go"
+  symbol: "github.com/greatliontech/pb/cmd/pb.TestMigrateCommand"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "3d925f275aa57f642153c6f4460a57fcf3d25eda31e50d286d1a90ffed4c011c"
+}
+
+bindings {
+  requirement_id: "REQ-cli-default-targets"
+  content_hash: "3ac9fc74eaf14a10ae27ded040e9df5e7ec3b53f775743a677cbe74005607910"
+  source_hash: "04583af085bbc8777c0d7e59907be399911cb336d603549bfe6b794122557430"
+  backend: "go"
+  symbol: "github.com/greatliontech/pb/cmd/pb.runCLI"
+  role: BINDING_ROLE_IMPLEMENTS
+  shape_hash: "dad6766a7ff7ef905c65989752083cfbcd246ba6cdcf4c0678730cd52e9f63a0"
+}
+
+bindings {
+  requirement_id: "REQ-cli-default-targets"
+  content_hash: "3ac9fc74eaf14a10ae27ded040e9df5e7ec3b53f775743a677cbe74005607910"
+  source_hash: "04583af085bbc8777c0d7e59907be399911cb336d603549bfe6b794122557430"
+  backend: "go"
+  symbol: "github.com/greatliontech/pb/cmd/pb.fmtCmd"
+  role: BINDING_ROLE_IMPLEMENTS
+  shape_hash: "3b6d84195784b10d40d78d358c122d0b6225f3b7133a60a9c75f648544420710"
+}
+
+bindings {
+  requirement_id: "REQ-cli-default-targets"
+  content_hash: "3ac9fc74eaf14a10ae27ded040e9df5e7ec3b53f775743a677cbe74005607910"
+  source_hash: "04583af085bbc8777c0d7e59907be399911cb336d603549bfe6b794122557430"
+  backend: "go"
+  symbol: "github.com/greatliontech/pb/cmd/pb.TestDefaultTargetsStreamsAndExitCodes"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "6d6337347ae79c49cec7650818276c084a475fbca56e545a45c42168cbd9cd07"
+}
+
+bindings {
+  requirement_id: "REQ-cli-command-surface"
+  content_hash: "4f34c75c40709ae708c7144789f01d326364eeae8813c8b6359da1afe385b1fb"
+  source_hash: "798289c04e0c86bcc189a4162ec013bc79ad0205c9b05ce3dc1b172052053234"
+  backend: "go"
+  symbol: "github.com/greatliontech/pb/cmd/pb.TestDepGetWorkspaceSiblingsReplaceRootAndDepUpdateScoping"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "90cfc346a952344c73e01d6c21e427134d429e40aa8acc056ddadf3c7c7baf3e"
+}

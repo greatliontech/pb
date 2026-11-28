@@ -16,21 +16,25 @@ concurrency:
 jobs:
   test:
     runs-on: ubuntu-latest
-    timeout-minutes: 40
+    timeout-minutes: 45
     env:
-      # No toolchain is fetched: the one installed below is the one
-      # every step runs with.
       GOTOOLCHAIN: local
+      GOPRIVATE: github.com/greatliontech/*
     steps:
-      - uses: actions/checkout@v4
-      # Tests and spec witnesses use the toolchain declared by the module.
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/create-github-app-token@v2
+        id: app-token
+        with:
+          app-id: ${{ vars.GLT_RELEASER_APP_ID }}
+          private-key: ${{ secrets.GLT_RELEASER_APP_KEY }}
+          owner: greatliontech
+      - name: Configure private GitHub module access
+        run: git config --global url."https://x-access-token:${{ steps.app-token.outputs.token }}@github.com/".insteadOf "https://github.com/"
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
-      # The native runner's Strong row needs unprivileged user
-      # namespaces; Ubuntu 24.04 restricts them through AppArmor for
-      # unconfined programs. A host without the knob has no such
-      # restriction; a host with it that refuses the write fails here.
       - name: Allow unprivileged user namespaces
         run: |
           if [ -e /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
@@ -54,61 +58,26 @@ jobs:
           for platform in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64 windows/amd64 windows/arm64; do
             CGO_ENABLED=0 GOOS=${platform%/*} GOARCH=${platform#*/} go build -o /dev/null ./cmd/pb
           done
-      # The runner suite runs once, below, with its live arms demanded;
-      # running it here too would only double its exposure to the
-      # daemon's own losses. The two unit legs share the one list.
-      - run: echo "UNIT_PACKAGES=$(go list ./... | grep -v /internal/plugin/runner | tr '\n' ' ')" >> "$GITHUB_ENV"
+      - run: echo "UNIT_PACKAGES=$(go list ./... | grep -v '/internal/gen$' | tr '\n' ' ')" >> "$GITHUB_ENV"
       - run: go test -race $UNIT_PACKAGES -count=1 -timeout=30m
-      # The suites pin rapid's seed for oracle determinism, which fixes
-      # every property test to one trajectory. This leg restores the
-      # accumulating-coverage role: a per-run seed (the run id, so any
-      # failure is replayable and a re-run walks the same examples)
-      # explores fresh examples with every new run. The seed and the
-      # check count travel as rapid's environment defaults, which only
-      # a binary linking rapid reads, so a package without property
-      # tests is not handed a flag it does not define. The runner
-      # suite's properties vary the same way in its live leg below.
       - name: Property tests, varying seed
         run: go test $UNIT_PACKAGES -count=1 -timeout=30m
         env:
           RAPID_SEED: ${{ github.run_id }}
           RAPID_CHECKS: "500"
-      # The runner suite's live arms — the Strong row, the cgroups bound
-      # accounting the sandbox places a run under only inside a delegated
-      # cgroup subtree, and the docker runner against the daemon the
-      # runner image carries — are demanded: a host that cannot deliver
-      # the row or delegate, or whose daemon does not answer, fails this
-      # leg instead of letting the arms skip.
-      - name: Live runner arms under a delegated scope, against the daemon
-        run: systemd-run --user --scope -q -p Delegate=yes env PB_TEST_REQUIRE_SANDBOX=1 PB_TEST_REQUIRE_CGROUPS=1 PB_TEST_REQUIRE_DOCKER=1 RAPID_SEED=${{ github.run_id }} go test ./internal/plugin/runner/ -count=1 -timeout=30m
-      # The spec corpus against the tree: every requirement's witnesses
-      # executed, the live ones included — the runner suite's bound
-      # witnesses run a second time here, the whole suite having run
-      # above (its unbound tests are the leg's alone); the memory
-      # arm's exposure to the daemon's own record loss doubles with
-      # it, from about one job in three thousand to one in fifteen
-      # hundred at the worst measured rate, which is accepted.
-      # The verifier is built once under the toolchain its own module
-      # asks for, then runs the witnesses under the module's: a `go run`
-      # would hand its switched GOROOT down to every test it executes.
+      - name: Live generation and runner arms under a delegated scope, against the daemon
+        run: systemd-run --user --scope -q -p Delegate=yes env PB_TEST_REQUIRE_SANDBOX=1 PB_TEST_REQUIRE_CGROUPS=1 PB_TEST_REQUIRE_DOCKER=1 RAPID_SEED=${{ github.run_id }} go test -race ./internal/gen/ -count=1 -timeout=30m
       - name: Install the spec verifier
-        run: GOTOOLCHAIN=auto go install github.com/greatliontech/stipulator/cmd/stipulator@v0.64.11
+        run: GOTOOLCHAIN=auto go install github.com/greatliontech/stipulator/cmd/stipulator@v0.78.0
       - name: Spec verification
         run: systemd-run --user --scope -q -p Delegate=yes env PB_TEST_REQUIRE_SANDBOX=1 PB_TEST_REQUIRE_CGROUPS=1 PB_TEST_REQUIRE_DOCKER=1 "$(go env GOPATH)/bin/stipulator" check
-      # The native runner's OS row is reached only where user
-      # namespaces are refused, which no floor can ask for: the
-      # AppArmor knob is closed again and the row's arm demanded — a
-      # host that then reaches any other row fails the leg. A host
-      # without the knob cannot close them, and says so by failing.
       - name: Refuse unprivileged user namespaces
         run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=1
       - name: The OS row's arm under a delegated scope
-        run: systemd-run --user --scope -q -p Delegate=yes env PB_TEST_REQUIRE_OS_ROW=1 go test ./internal/plugin/runner/ -run '^TestRunOnOSRow$' -count=1 -timeout=10m
+        run: systemd-run --user --scope -q -p Delegate=yes env PB_TEST_REQUIRE_OS_ROW=1 go test ./internal/gen/ -run '^TestRunOnOSRow$' -count=1 -timeout=10m
 
-  # The portable half of the suite on the other operating systems
-  # (docs/specs/cli.md REQ-cli-platform-pure-go): what a contract states for darwin or
-  # windows is witnessed there. The runner suite's live arms, the race
-  # leg and the spec verification are Linux's.
+  # The portable half of the suite on macOS and Windows
+  # (docs/specs/cli.md REQ-cli-platform-pure-go).
   portable:
     strategy:
       fail-fast: false
@@ -118,8 +87,20 @@ jobs:
     timeout-minutes: 40
     env:
       GOTOOLCHAIN: local
+      GOPRIVATE: github.com/greatliontech/*
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/create-github-app-token@v2
+        id: app-token
+        with:
+          app-id: ${{ vars.GLT_RELEASER_APP_ID }}
+          private-key: ${{ secrets.GLT_RELEASER_APP_KEY }}
+          owner: greatliontech
+      - name: Configure private GitHub module access
+        run: git config --global url."https://x-access-token:${{ steps.app-token.outputs.token }}@github.com/".insteadOf "https://github.com/"
+        shell: bash
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
@@ -130,15 +111,12 @@ jobs:
         shell: bash
       - run: go build ./...
       - run: go vet ./...
-      - name: The suite but the runner's
-        run: go test $(go list ./... | grep -v /internal/plugin/runner) -count=1 -timeout=30m
+      - name: The suite outside ./internal/gen
+        run: go test $(go list ./... | grep -v '/internal/gen$') -count=1 -timeout=30m
         shell: bash
-      # The runner suite on this platform: the native arm demanded —
-      # the sandbox's OS row, Seatbelt's on macOS and the
-      # AppContainer's on windows, which these runners deliver — and
-      # the docker arms skipping: the macOS runner has no daemon and
-      # the windows runner's runs Windows containers, no daemon for
-      # the runner (docs/issues/docker-desktop-live.md).
-      - name: The runner suite, the native arm demanded
-        run: PB_TEST_REQUIRE_SANDBOX=1 go test ./internal/plugin/runner/ -count=1 -timeout=30m
+      # Native sandbox arm demanded (`Seatbelt` on macOS, `AppContainer` on Windows);
+      # live container fallback skips where no Linux container daemon is available
+      # (docs/issues/docker-desktop-live.md).
+      - name: The generation and runner suite, native arm demanded
+        run: PB_TEST_REQUIRE_SANDBOX=1 go test ./internal/gen/ -count=1 -timeout=30m
         shell: bash

@@ -1,0 +1,1236 @@
+package lsp
+
+import (
+	"bytes"
+	"cmp"
+	"context"
+	"crypto/sha256"
+	"errors"
+	"fmt"
+	"maps"
+	"path/filepath"
+	"regexp"
+	"slices"
+	"strconv"
+	"strings"
+
+	"github.com/bufbuild/protocompile"
+	"github.com/bufbuild/protocompile/ast"
+	"github.com/bufbuild/protocompile/linker"
+	"github.com/bufbuild/protocompile/parser"
+	"github.com/bufbuild/protocompile/reporter"
+	"github.com/greatliontech/lsp/protocol"
+	"github.com/greatliontech/lsp/uri"
+	"google.golang.org/protobuf/reflect/protoregistry"
+
+	"github.com/greatliontech/pb/internal/check"
+	"github.com/greatliontech/pb/internal/config"
+	"github.com/greatliontech/pb/internal/mod"
+	"github.com/greatliontech/pb/internal/schema"
+)
+
+// publishedDiagnostic pairs a published `protocol.Diagnostic` with check/project metadata
+// used by `textDocument/codeAction` (`REQ-editor-refactoring-and-actions`).
+type publishedDiagnostic struct {
+	diag                   protocol.Diagnostic
+	rule                   string
+	fix                    *check.TextEdit
+	projectRoot            string
+	disallowCommentIgnores bool
+}
+
+type diagCollector struct {
+	snap  *Snapshot
+	enc   protocol.PositionEncodingKind
+	diags map[uri.URI][]publishedDiagnostic
+}
+
+func newDiagCollector(snap *Snapshot) *diagCollector {
+	return &diagCollector{
+		snap:  snap,
+		enc:   snap.enc,
+		diags: make(map[uri.URI][]publishedDiagnostic),
+	}
+}
+
+func (dc *diagCollector) add(u uri.URI, pd publishedDiagnostic) {
+	if u == "" {
+		return
+	}
+	cu := uri.Canonicalize(string(u))
+	// Deduplicate identical diagnostics on the same URI.
+	for _, existing := range dc.diags[cu] {
+		if existing.diag.Range == pd.diag.Range &&
+			existing.diag.Severity == pd.diag.Severity &&
+			fmt.Sprint(existing.diag.Code) == fmt.Sprint(pd.diag.Code) &&
+			fmt.Sprint(existing.diag.Message) == fmt.Sprint(pd.diag.Message) {
+			return
+		}
+	}
+	dc.diags[cu] = append(dc.diags[cu], pd)
+}
+
+func (s *Server) triggerEvaluation() {
+	s.mu.Lock()
+	if s.state != stateServing {
+		s.mu.Unlock()
+		return
+	}
+	s.gen++
+	gen := s.gen
+	snap := s.takeSnapshotLocked()
+	if s.evalCancel != nil {
+		s.evalCancel()
+	}
+	prevDone := s.evalDone
+	evalCtx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	s.evalCancel = cancel
+	s.evalDone = done
+	s.mu.Unlock()
+
+	go func() {
+		defer func() {
+			cancel()
+			if prevDone != nil {
+				<-prevDone
+			}
+			close(done)
+		}()
+		s.runEvaluation(evalCtx, gen, snap)
+	}()
+}
+
+var yamlLineColRe = regexp.MustCompile(`\[(\d+):(\d+)\]`)
+
+func cleanYAMLDiagnosticMessage(err error) (int, int, string) {
+	msg := err.Error()
+	line1, col1 := 1, 1
+	if m := yamlLineColRe.FindStringSubmatch(msg); len(m) == 3 {
+		if l, lErr := strconv.Atoi(m[1]); lErr == nil && l > 0 {
+			line1 = l
+		}
+		if c, cErr := strconv.Atoi(m[2]); cErr == nil && c > 0 {
+			col1 = c
+		}
+	}
+	// Strip verbose multi-line source snippet appended by `goccy/go-yaml` when present.
+	if idx := strings.Index(msg, "\n"); idx >= 0 {
+		msg = strings.TrimSpace(msg[:idx])
+	}
+	return line1, col1, msg
+}
+
+func rangeFrom1BasedUTF32(text []byte, startLine, startCol, endLine, endCol int, enc protocol.PositionEncodingKind) protocol.Range {
+	if startLine <= 0 {
+		return protocol.Range{}
+	}
+	if startCol <= 0 {
+		startCol = 1
+	}
+	startB := protocol.PositionToByteOffset(text, protocol.Position{
+		Line:      uint32(startLine - 1),
+		Character: uint32(startCol - 1),
+	}, protocol.PositionEncodingKindUTF32)
+
+	var endB int
+	if endLine >= startLine && (endLine > startLine || endCol > startCol) {
+		endB = protocol.PositionToByteOffset(text, protocol.Position{
+			Line:      uint32(endLine - 1),
+			Character: uint32(max(0, endCol-1)),
+		}, protocol.PositionEncodingKindUTF32)
+	} else {
+		// Highlight until end of token or line when only a start position was reported.
+		endB = startB
+		for endB < len(text) && text[endB] != '\n' && text[endB] != '\r' {
+			endB++
+		}
+	}
+	return protocol.ByteRange(text, startB, endB, enc)
+}
+
+func substringRangeInBytes(text []byte, needle string, enc protocol.PositionEncodingKind) protocol.Range {
+	if needle != "" {
+		if idx := bytes.Index(text, []byte(needle)); idx >= 0 {
+			return protocol.ByteRange(text, idx, idx+len(needle), enc)
+		}
+	}
+	return protocol.Range{}
+}
+
+func (s *Server) runEvaluation(ctx context.Context, gen uint64, snap *Snapshot) {
+	overlay, err := snap.BuildOverlay()
+	if err != nil || ctx.Err() != nil {
+		return
+	}
+
+	dc := newDiagCollector(snap)
+
+	var cfgOverride *config.Manifest
+	var cfgDir string
+	if strings.TrimSpace(snap.configPath) != "" {
+		absCfg, cErr := canonicalFilePath(snap.configPath)
+		if cErr == nil {
+			cfgDir = filepath.Dir(absCfg)
+			if raw, exists, _, rErr := overlay.ReadRegularFile(absCfg); rErr == nil && exists {
+				m, pErr := config.ParseManifest(raw)
+				if pErr != nil {
+					l1, c1, msg := cleanYAMLDiagnosticMessage(pErr)
+					dc.add(filePathToURI(absCfg), publishedDiagnostic{
+						diag: protocol.Diagnostic{
+							Range:    rangeFrom1BasedUTF32(raw, l1, c1, 0, 0, snap.enc),
+							Severity: protocol.DiagnosticSeverityError,
+							Source:   protocol.NewOptional("pb config"),
+							Message:  protocol.String(msg),
+						},
+					})
+				} else {
+					cfgOverride = m
+				}
+			}
+		}
+	}
+
+	specs := discoverEvalContexts(snap, overlay, s.cacheDir)
+
+	s.mu.Lock()
+	prevContexts := make(map[string]*contextState, len(s.contexts))
+	maps.Copy(prevContexts, s.contexts)
+	s.mu.Unlock()
+
+	nextContexts := make(map[string]*contextState, len(specs))
+	checkedRuleFiles := make(map[string]bool)
+
+	for _, spec := range specs {
+		if ctx.Err() != nil {
+			return
+		}
+		cs := s.evaluateOneContext(ctx, snap, overlay, spec, prevContexts[spec.key()], cfgOverride, cfgDir, dc, checkedRuleFiles)
+		if cs != nil {
+			nextContexts[spec.key()] = cs
+		}
+	}
+
+	// Also check any standalone `*.rules.yaml` files inside workspace folders or open buffers
+	// that were not already part of an evaluated project's ruleset!
+	s.checkStandaloneRuleFiles(ctx, snap, overlay, cfgOverride, cfgDir, dc, checkedRuleFiles)
+
+	if ctx.Err() != nil {
+		return
+	}
+
+	if s.opts.HoldBeforePublish != nil {
+		s.opts.HoldBeforePublish(gen)
+	}
+
+	s.pubMu.Lock()
+	s.mu.Lock()
+	if ctx.Err() != nil || gen != s.gen || s.state != stateServing || s.client == nil {
+		s.mu.Unlock()
+		s.pubMu.Unlock()
+		return
+	}
+
+	s.contexts = nextContexts
+	client := s.client
+	serveCtx := s.serveCtx
+	if serveCtx == nil {
+		serveCtx = context.Background()
+	}
+
+	nextPublished := make(map[uri.URI][]protocol.Diagnostic, len(dc.diags))
+	nextFixes := make(map[uri.URI][]publishedDiagnostic, len(dc.diags))
+	for u, pds := range dc.diags {
+		if len(pds) == 0 {
+			continue
+		}
+		slices.SortStableFunc(pds, func(a, b publishedDiagnostic) int {
+			return cmp.Or(
+				cmp.Compare(a.diag.Range.Start.Line, b.diag.Range.Start.Line),
+				cmp.Compare(a.diag.Range.Start.Character, b.diag.Range.Start.Character),
+				strings.Compare(fmt.Sprint(a.diag.Code), fmt.Sprint(b.diag.Code)),
+				strings.Compare(fmt.Sprint(a.diag.Message), fmt.Sprint(b.diag.Message)),
+			)
+		})
+		rawDiags := make([]protocol.Diagnostic, len(pds))
+		for i, pd := range pds {
+			rawDiags[i] = pd.diag
+		}
+		nextPublished[u] = rawDiags
+		nextFixes[u] = pds
+	}
+
+	// Compute all URIs to publish (newly non-empty URIs + previously non-empty URIs now cleared -> `[]`).
+	var toPublish []protocol.PublishDiagnosticsParams
+	allURIs := make(map[uri.URI]bool, len(s.published)+len(nextPublished))
+	for u := range s.published {
+		allURIs[u] = true
+	}
+	for u := range nextPublished {
+		allURIs[u] = true
+	}
+	for _, u := range slices.SortedFunc(maps.Keys(allURIs), func(a, b uri.URI) int {
+		return strings.Compare(string(a), string(b))
+	}) {
+		diags := nextPublished[u]
+		if diags == nil {
+			diags = []protocol.Diagnostic{}
+		}
+		var ver protocol.Optional[int32]
+		if doc, ok := s.openDocs[u]; ok {
+			ver = protocol.NewOptional(doc.version)
+		}
+		toPublish = append(toPublish, protocol.PublishDiagnosticsParams{
+			URI:         u,
+			Version:     ver,
+			Diagnostics: diags,
+		})
+	}
+
+	s.published = nextPublished
+	s.diagFixes = nextFixes
+	s.mu.Unlock()
+
+	for i := range toPublish {
+		_ = client.PublishDiagnostics(serveCtx, &toPublish[i])
+	}
+	s.pubMu.Unlock()
+
+	if s.opts.OnEvaluated != nil {
+		s.opts.OnEvaluated(gen)
+	}
+}
+
+func (s *Server) evaluateOneContext(
+	ctx context.Context,
+	snap *Snapshot,
+	overlay *schema.Overlay,
+	spec evalContextSpec,
+	prev *contextState,
+	cfgOverride *config.Manifest,
+	cfgDir string,
+	dc *diagCollector,
+	checkedRuleFiles map[string]bool,
+) *contextState {
+	cs := &contextState{
+		spec:        spec,
+		disallowCmt: make(map[string]bool),
+	}
+	if prev != nil {
+		cs.lastCompiling = prev.lastCompiling
+	}
+
+	// Pre-validate `pb.work`, `pb.yaml`, and `pb.lock` in project contexts so syntax/schema errors
+	// on multiple config files are reported directly on their exact files!
+	if spec.kind == ctxProject {
+		s.validateProjectConfigFiles(spec.rootDir, overlay, dc)
+	}
+
+	wOpts := schema.WorldOptions{
+		WorkingDir:        spec.rootDir,
+		IncludeDirs:       spec.includeDirs,
+		ForceManifestFree: spec.kind == ctxManifestFree,
+		Overlay:           overlay,
+		Cache:             s.modCache,
+		ClientOptions:     s.opts.ClientOptions,
+		TrustedRoot:       s.trustedRoot,
+		OfflineOnly:       true,
+	}
+	world, err := schema.LoadWorld(ctx, wOpts)
+	if err != nil {
+		s.recordWorldLoadError(spec.rootDir, overlay, err, dc)
+		return cs
+	}
+	cs.world = world
+
+	// Record `disallow_comment_ignores` per owned host file path for CodeAction filtering.
+	for _, src := range world.Sources {
+		if !src.IsOwned() {
+			continue
+		}
+		disallow := false
+		if cfgOverride != nil && cfgOverride.Lint != nil {
+			disallow = cfgOverride.Lint.DisallowCommentIgnores
+		} else if src.Manifest != nil && src.Manifest.Lint != nil {
+			disallow = src.Manifest.Lint.DisallowCommentIgnores
+		}
+		if disallow {
+			for _, hp := range src.ProtoHostPath {
+				if clean, cErr := canonicalFilePath(hp); cErr == nil {
+					cs.disallowCmt[clean] = true
+				}
+			}
+		}
+	}
+
+	// Surface `unpinned` diagnostics on `pb.yaml` (or `pb.work`) when declared requirements lack `pb.lock` / cache entries (`REQ-editor-snapshot-overlays`).
+	for _, unp := range world.Unpinned {
+		targetAbs := s.findDeclaringConfigForDep(world, unp.Path)
+		raw, _, _, _ := overlay.ReadRegularFile(targetAbs)
+		msg := fmt.Sprintf("dependency %s@%s is not pinned in pb.lock or cached locally (run `pb dep tidy` or `pb dep download`)", unp.Path, unp.Version)
+		dc.add(filePathToURI(targetAbs), publishedDiagnostic{
+			diag: protocol.Diagnostic{
+				Range:    substringRangeInBytes(raw, unp.Path, snap.enc),
+				Severity: protocol.DiagnosticSeverityError,
+				Code:     protocol.String("unpinned"),
+				Source:   protocol.NewOptional("pb mod"),
+				Message:  protocol.String(msg),
+			},
+			rule:        "unpinned",
+			projectRoot: world.RootDir,
+		})
+	}
+
+	// Validate owned `*.rules.yaml` files (YAML schema + `celEnv: 1` compile/type errors).
+	s.validateWorldRuleFiles(ctx, world, overlay, cfgOverride, cfgDir, snap.enc, dc, checkedRuleFiles)
+
+	// Compile `.proto` closure and collect `protocompile` diagnostics (`REQ-editor-diagnostics`).
+	providers, ambErr := world.Providers()
+	if ambErr != nil {
+		var amb *schema.AmbiguousImportError
+		if errors.As(ambErr, &amb) {
+			for _, a := range amb.Paths {
+				for _, src := range world.Sources {
+					if hp := src.ProtoHostPath[a.Path]; hp != "" && src.IsOwned() {
+						dc.add(filePathToURI(hp), publishedDiagnostic{
+							diag: protocol.Diagnostic{
+								Range:    protocol.Range{},
+								Severity: protocol.DiagnosticSeverityError,
+								Source:   protocol.NewOptional("protocompile"),
+								Message:  protocol.String(fmt.Sprintf("ambiguous import path %q provided by %s", a.Path, strings.Join(a.Providers, " and "))),
+							},
+							projectRoot: world.RootDir,
+						})
+					}
+				}
+			}
+		}
+		return cs
+	}
+
+	var entries []string
+	seenEntry := make(map[string]bool)
+	for _, src := range world.Sources {
+		if !src.IsOwned() {
+			continue
+		}
+		for _, imp := range src.SortedProtos() {
+			if !seenEntry[imp] {
+				seenEntry[imp] = true
+				entries = append(entries, imp)
+			}
+		}
+	}
+	slices.Sort(entries)
+
+	if len(entries) == 0 {
+		cs.latest = buildSemanticIndex(world, nil, s.wkt, snap.enc)
+		cs.lastCompiling = cs.latest
+		s.runLiveLint(ctx, world, overlay, cfgOverride, cfgDir, providers, snap.enc, dc)
+		return cs
+	}
+
+	linkedFiles, compileOK := s.compileEntriesForDiagnostics(ctx, world, providers, entries, snap.enc, dc)
+	if !compileOK {
+		if world.Mode == schema.ModeWorkspace && cfgOverride == nil {
+			s.runLiveLint(ctx, world, overlay, cfgOverride, cfgDir, providers, snap.enc, dc)
+		}
+		return cs
+	}
+
+	semIdx := buildSemanticIndex(world, linkedFiles, s.wkt, snap.enc)
+	cs.latest = semIdx
+	cs.lastCompiling = semIdx
+
+	// Run live `pb lint` over the compiled world (`REQ-editor-diagnostics`).
+	s.runLiveLint(ctx, world, overlay, cfgOverride, cfgDir, providers, snap.enc, dc)
+
+	return cs
+}
+
+func (s *Server) validateProjectConfigFiles(rootDir string, overlay *schema.Overlay, dc *diagCollector) {
+	enc := dc.enc
+	workPath := filepath.Join(rootDir, config.WorkFileName)
+	if raw, exists, _, err := overlay.ReadRegularFile(workPath); err == nil && exists {
+		wf, pErr := config.ParseWork(raw)
+		if pErr != nil {
+			l1, c1, msg := cleanYAMLDiagnosticMessage(pErr)
+			dc.add(filePathToURI(workPath), publishedDiagnostic{
+				diag: protocol.Diagnostic{
+					Range:    rangeFrom1BasedUTF32(raw, l1, c1, 0, 0, enc),
+					Severity: protocol.DiagnosticSeverityError,
+					Source:   protocol.NewOptional("pb config"),
+					Message:  protocol.String(msg),
+				},
+				projectRoot: rootDir,
+			})
+		} else {
+			for _, u := range wf.Use {
+				memManifest := filepath.Join(rootDir, filepath.FromSlash(u), config.ManifestFileName)
+				if mRaw, mExists, _, mErr := overlay.ReadRegularFile(memManifest); mErr == nil && mExists {
+					if _, mpErr := config.ParseManifest(mRaw); mpErr != nil {
+						l1, c1, msg := cleanYAMLDiagnosticMessage(mpErr)
+						dc.add(filePathToURI(memManifest), publishedDiagnostic{
+							diag: protocol.Diagnostic{
+								Range:    rangeFrom1BasedUTF32(mRaw, l1, c1, 0, 0, enc),
+								Severity: protocol.DiagnosticSeverityError,
+								Source:   protocol.NewOptional("pb config"),
+								Message:  protocol.String(msg),
+							},
+							projectRoot: rootDir,
+						})
+					}
+				}
+			}
+		}
+	} else {
+		manifestPath := filepath.Join(rootDir, config.ManifestFileName)
+		if raw, exists, _, err := overlay.ReadRegularFile(manifestPath); err == nil && exists {
+			if _, pErr := config.ParseManifest(raw); pErr != nil {
+				l1, c1, msg := cleanYAMLDiagnosticMessage(pErr)
+				dc.add(filePathToURI(manifestPath), publishedDiagnostic{
+					diag: protocol.Diagnostic{
+						Range:    rangeFrom1BasedUTF32(raw, l1, c1, 0, 0, enc),
+						Severity: protocol.DiagnosticSeverityError,
+						Source:   protocol.NewOptional("pb config"),
+						Message:  protocol.String(msg),
+					},
+					projectRoot: rootDir,
+				})
+			}
+		}
+	}
+
+	lockPath := filepath.Join(rootDir, config.LockFileName)
+	if raw, exists, _, err := overlay.ReadRegularFile(lockPath); err == nil && exists {
+		if _, pErr := config.ParseLock(raw); pErr != nil {
+			l1, c1, msg := cleanYAMLDiagnosticMessage(pErr)
+			dc.add(filePathToURI(lockPath), publishedDiagnostic{
+				diag: protocol.Diagnostic{
+					Range:    rangeFrom1BasedUTF32(raw, l1, c1, 0, 0, enc),
+					Severity: protocol.DiagnosticSeverityError,
+					Source:   protocol.NewOptional("pb config"),
+					Message:  protocol.String(msg),
+				},
+				projectRoot: rootDir,
+			})
+		}
+	}
+}
+
+func (s *Server) recordWorldLoadError(rootDir string, overlay *schema.Overlay, err error, dc *diagCollector) {
+	// If `validateProjectConfigFiles` already attached the exact YAML parse error, avoid duplicating on a fallback URI unless needed.
+	candidates := []string{
+		filepath.Join(rootDir, config.WorkFileName),
+		filepath.Join(rootDir, config.ManifestFileName),
+		filepath.Join(rootDir, config.LockFileName),
+	}
+	errStr := err.Error()
+	for _, cand := range candidates {
+		if strings.Contains(errStr, cand) {
+			if len(dc.diags[filePathToURI(cand)]) > 0 {
+				return
+			}
+			raw, _, _, _ := overlay.ReadRegularFile(cand)
+			l1, c1, msg := cleanYAMLDiagnosticMessage(err)
+			dc.add(filePathToURI(cand), publishedDiagnostic{
+				diag: protocol.Diagnostic{
+					Range:    rangeFrom1BasedUTF32(raw, l1, c1, 0, 0, dc.enc),
+					Severity: protocol.DiagnosticSeverityError,
+					Source:   protocol.NewOptional("pb config"),
+					Message:  protocol.String(msg),
+				},
+				projectRoot: rootDir,
+			})
+			return
+		}
+	}
+	for _, cand := range candidates {
+		if raw, exists, _, rErr := overlay.ReadRegularFile(cand); rErr == nil && exists {
+			if len(dc.diags[filePathToURI(cand)]) > 0 {
+				return
+			}
+			l1, c1, msg := cleanYAMLDiagnosticMessage(err)
+			dc.add(filePathToURI(cand), publishedDiagnostic{
+				diag: protocol.Diagnostic{
+					Range:    rangeFrom1BasedUTF32(raw, l1, c1, 0, 0, dc.enc),
+					Severity: protocol.DiagnosticSeverityError,
+					Source:   protocol.NewOptional("pb config"),
+					Message:  protocol.String(msg),
+				},
+				projectRoot: rootDir,
+			})
+			return
+		}
+	}
+}
+
+func (s *Server) findDeclaringConfigForDep(world *schema.World, modPath string) string {
+	for _, src := range world.Sources {
+		if !src.IsOwned() || src.Manifest == nil {
+			continue
+		}
+		if _, ok := src.Manifest.Deps[modPath]; ok {
+			return filepath.Join(src.ModuleDir, config.ManifestFileName)
+		}
+	}
+	for _, src := range world.Sources {
+		if src.IsOwned() {
+			p := filepath.Join(src.ModuleDir, config.ManifestFileName)
+			if exists, _ := worldOverlayRegularExists(world, p); exists {
+				return p
+			}
+		}
+	}
+	if world.Work != nil {
+		return filepath.Join(world.RootDir, config.WorkFileName)
+	}
+	return filepath.Join(world.RootDir, config.ManifestFileName)
+}
+
+func worldOverlayRegularExists(world *schema.World, absPath string) (bool, error) {
+	if world == nil {
+		return false, nil
+	}
+	for _, src := range world.Sources {
+		if filepath.Join(src.ModuleDir, config.ManifestFileName) == absPath && src.Manifest != nil && !src.Synthesized {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+func (s *Server) validateWorldRuleFiles(
+	ctx context.Context,
+	world *schema.World,
+	overlay *schema.Overlay,
+	cfgOverride *config.Manifest,
+	cfgDir string,
+	enc protocol.PositionEncodingKind,
+	dc *diagCollector,
+	checkedRuleFiles map[string]bool,
+) {
+	for _, src := range world.Sources {
+		if !src.IsOwned() {
+			continue
+		}
+		ruleBytes := maps.Clone(src.RuleFiles)
+		ruleHosts := maps.Clone(src.RuleHostPath)
+		if ruleBytes == nil {
+			ruleBytes = make(map[string][]byte)
+		}
+		if ruleHosts == nil {
+			ruleHosts = make(map[string]string)
+		}
+		// If `root` is a subdirectory of `ModuleDir`, also pick up local `*.rules.yaml` directories under `ModuleDir` (e.g. `./rules`).
+		if filepath.Clean(src.ModuleDir) != filepath.Clean(src.IncludeDir) {
+			if walked, wErr := overlay.WalkRegularFiles(src.ModuleDir, func(absSub, _ string) (bool, error) {
+				b := filepath.Base(absSub)
+				if b == ".git" || b == "@v" {
+					return true, nil
+				}
+				if canonicalDirPath(absSub) == canonicalDirPath(src.IncludeDir) {
+					return true, nil
+				}
+				_, hasSub, _, _ := overlay.ReadRegularFile(filepath.Join(absSub, config.ManifestFileName))
+				return hasSub, nil
+			}); wErr == nil {
+				for rel, of := range walked {
+					leaf := filepath.Base(filepath.FromSlash(rel))
+					if strings.HasSuffix(leaf, ".rules.yaml") && len(leaf) > len(".rules.yaml") {
+						key := "extra/" + rel
+						ruleBytes[key] = of.Data
+						ruleHosts[key] = of.HostPath
+					}
+				}
+			}
+		}
+		if len(ruleBytes) == 0 {
+			continue
+		}
+		for _, hp := range ruleHosts {
+			if clean, err := canonicalFilePath(hp); err == nil {
+				checkedRuleFiles[clean] = true
+			}
+		}
+		s.validateRuleFileSet(ctx, world, src.ModuleDir, src.Label, ruleBytes, ruleHosts, overlay, cfgOverride, cfgDir, enc, dc)
+	}
+}
+
+func (s *Server) checkStandaloneRuleFiles(
+	ctx context.Context,
+	snap *Snapshot,
+	overlay *schema.Overlay,
+	cfgOverride *config.Manifest,
+	cfgDir string,
+	dc *diagCollector,
+	checkedRuleFiles map[string]bool,
+) {
+	byDir := make(map[string]map[string]string) // dir -> rel -> absPath
+	addCandidate := func(absFile string) {
+		clean, err := canonicalFilePath(absFile)
+		if err != nil || checkedRuleFiles[clean] {
+			return
+		}
+		leaf := filepath.Base(clean)
+		if !strings.HasSuffix(leaf, ".rules.yaml") || len(leaf) <= len(".rules.yaml") {
+			return
+		}
+		dir := canonicalDirPath(filepath.Dir(clean))
+		if byDir[dir] == nil {
+			byDir[dir] = make(map[string]string)
+		}
+		byDir[dir][leaf] = clean
+		checkedRuleFiles[clean] = true
+	}
+
+	for _, absPath := range slices.Sorted(maps.Keys(snap.openDocs)) {
+		addCandidate(absPath)
+	}
+	for _, rawFolder := range snap.workspaceFolders {
+		folder := canonicalDirPath(rawFolder)
+		if walked, err := overlay.WalkRegularFiles(folder, func(absSub, _ string) (bool, error) {
+			b := filepath.Base(absSub)
+			return b == ".git" || b == "@v" || b == "node_modules", nil
+		}); err == nil {
+			for rel, of := range walked {
+				leaf := filepath.Base(filepath.FromSlash(rel))
+				if strings.HasSuffix(leaf, ".rules.yaml") && len(leaf) > len(".rules.yaml") {
+					addCandidate(of.HostPath)
+				}
+			}
+		}
+	}
+
+	for _, dir := range slices.Sorted(maps.Keys(byDir)) {
+		filesMap := byDir[dir]
+		ruleBytes := make(map[string][]byte, len(filesMap))
+		ruleHosts := make(map[string]string, len(filesMap))
+		for rel, absPath := range filesMap {
+			if raw, exists, _, err := overlay.ReadRegularFile(absPath); err == nil && exists {
+				ruleBytes[rel] = raw
+				ruleHosts[rel] = absPath
+			}
+		}
+		if len(ruleBytes) > 0 {
+			s.validateRuleFileSet(ctx, nil, dir, dir, ruleBytes, ruleHosts, overlay, cfgOverride, cfgDir, snap.enc, dc)
+		}
+	}
+}
+
+func (s *Server) validateRuleFileSet(
+	ctx context.Context,
+	world *schema.World,
+	baseDir string,
+	label string,
+	ruleBytes map[string][]byte,
+	ruleHosts map[string]string,
+	overlay *schema.Overlay,
+	cfgOverride *config.Manifest,
+	cfgDir string,
+	enc protocol.PositionEncodingKind,
+	dc *diagCollector,
+) {
+	projRoot := baseDir
+	if world != nil && world.RootDir != "" {
+		projRoot = world.RootDir
+	}
+
+	// Memoize rule-file validation by `(enc, projRoot, sorted rel -> hostPath + bytes)` when no external `imports:` are used.
+	h := sha256.New()
+	_, _ = fmt.Fprintf(h, "%s\x00%s\x00", enc, projRoot)
+	hasExternalImport := false
+	for _, rel := range slices.Sorted(maps.Keys(ruleBytes)) {
+		raw := ruleBytes[rel]
+		if bytes.Contains(raw, []byte("imports:")) {
+			hasExternalImport = true
+		}
+		_, _ = fmt.Fprintf(h, "%s\x00%s\x00%d\x00", rel, ruleHosts[rel], len(raw))
+		_, _ = h.Write(raw)
+	}
+	var memoKey [32]byte
+	copy(memoKey[:], h.Sum(nil))
+
+	if !hasExternalImport {
+		s.mu.Lock()
+		cached, ok := s.ruleMemo[memoKey]
+		s.mu.Unlock()
+		if ok {
+			for u, pds := range cached {
+				for _, pd := range pds {
+					dc.add(u, pd)
+				}
+			}
+			return
+		}
+	}
+
+	parentDC := dc
+	subDC := newDiagCollector(dc.snap)
+	defer func() {
+		for u, pds := range subDC.diags {
+			for _, pd := range pds {
+				parentDC.add(u, pd)
+			}
+		}
+		if !hasExternalImport {
+			cloned := make(map[uri.URI][]publishedDiagnostic, len(subDC.diags))
+			for u, pds := range subDC.diags {
+				cloned[u] = slices.Clone(pds)
+			}
+			s.mu.Lock()
+			s.ruleMemo[memoKey] = cloned
+			s.mu.Unlock()
+		}
+	}()
+	dc = subDC
+
+	// Step 1: Parse each `.rules.yaml` file individually for exact YAML/schema error attribution.
+	validBytes := make(map[string][]byte, len(ruleBytes))
+	for _, rel := range slices.Sorted(maps.Keys(ruleBytes)) {
+		raw := ruleBytes[rel]
+		hp := ruleHosts[rel]
+		if _, pErr := config.ParseRuleFile(raw); pErr != nil {
+			l1, c1, msg := cleanYAMLDiagnosticMessage(pErr)
+			dc.add(filePathToURI(hp), publishedDiagnostic{
+				diag: protocol.Diagnostic{
+					Range:    rangeFrom1BasedUTF32(raw, l1, c1, 0, 0, enc),
+					Severity: protocol.DiagnosticSeverityError,
+					Source:   protocol.NewOptional("pb rules"),
+					Message:  protocol.String(msg),
+				},
+				projectRoot: projRoot,
+			})
+			continue
+		}
+		validBytes[rel] = raw
+	}
+	if len(validBytes) == 0 {
+		return
+	}
+
+	// Step 2: Build ruleset scope & resolve imports offline.
+	var trustOv *config.TrustConfig
+	var repOv map[string]mod.ResolvedReplace
+	if cfgOverride != nil {
+		trustOv = cfgOverride.Trust
+		if len(cfgOverride.Replace) > 0 {
+			repOv, _ = mod.ComposeReplacements(cmp.Or(cfgDir, baseDir), nil, []config.MemberManifest{{UseDir: ".", Manifest: cfgOverride}})
+		}
+	}
+	var unpinnedFromFile string
+	ruleset, bErr := check.BuildRulesetFromFiles("lsp:"+baseDir, label, validBytes, func(imp config.RulesetImport, fromFile string) (*check.RulesetScope, error) {
+		loaded, _, lErr := check.LoadRulesets(ctx, check.RulesetLoadOptions{
+			World:                world,
+			BaseDir:              baseDir,
+			TrustOverride:        trustOv,
+			ReplacementsOverride: repOv,
+			Overlay:              overlay,
+			Cache:                s.modCache,
+			ClientOptions:        s.opts.ClientOptions,
+			TrustedRoot:          s.trustedRoot,
+			OfflineOnly:          true,
+			UpdateLock:           false,
+		}, []config.RulesetImport{imp})
+		if lErr != nil {
+			unpinnedFromFile = fromFile
+			return nil, lErr
+		}
+		return loaded[0].Ruleset.Scope, nil
+	})
+	if bErr != nil {
+		targetRel := unpinnedFromFile
+		if targetRel == "" {
+			for _, rel := range slices.Sorted(maps.Keys(validBytes)) {
+				if strings.Contains(bErr.Error(), "("+rel+")") || strings.Contains(bErr.Error(), rel) {
+					targetRel = rel
+					break
+				}
+			}
+		}
+		if targetRel == "" {
+			targetRel = slices.Sorted(maps.Keys(validBytes))[0]
+		}
+		hp := ruleHosts[targetRel]
+		raw := validBytes[targetRel]
+		isUnpinned := strings.Contains(bErr.Error(), "offline mode")
+		code := protocol.ProgressToken(nil)
+		ruleStr := ""
+		rng := protocol.Range{}
+		if isUnpinned {
+			code = protocol.String("unpinned")
+			ruleStr = "unpinned"
+			rng = substringRangeInBytes(raw, "imports", enc)
+		}
+		dc.add(filePathToURI(hp), publishedDiagnostic{
+			diag: protocol.Diagnostic{
+				Range:    rng,
+				Severity: protocol.DiagnosticSeverityError,
+				Code:     code,
+				Source:   protocol.NewOptional("pb rules"),
+				Message:  protocol.String(bErr.Error()),
+			},
+			rule:        ruleStr,
+			projectRoot: projRoot,
+		})
+		return
+	}
+
+	// Step 3: Compile all helper functions and rules in `celEnv: 1` (passing empty `oldSet` too so `breaking` rules typecheck!).
+	env, eErr := check.NewEnv(check.NewSet(nil), check.NewSet(nil))
+	if eErr != nil {
+		return
+	}
+	if len(ruleset.Rules) == 0 && len(ruleset.Scope.Functions) > 0 {
+		// Force helper function compilation even when a `.rules.yaml` library defines only `functions:`.
+		dummy := &check.ResolvedRule{
+			RuleDefinition: check.RuleDefinition{
+				CELEnv:   check.Version,
+				ID:       "__FUNCTIONS_CHECK__",
+				Kind:     check.KindLint,
+				Target:   check.TargetFile,
+				Severity: check.SeverityError,
+				CEL:      "true",
+				Message:  config.RuleMessage{Text: "ok"},
+				Scope:    ruleset.Scope,
+			},
+		}
+		if _, cErr := env.CompileRule(dummy); cErr != nil {
+			targetRel := ruleset.Scope.Functions[0].File
+			for _, fn := range ruleset.Scope.Functions {
+				if strings.Contains(cErr.Error(), "function "+fn.Name) {
+					targetRel = fn.File
+					break
+				}
+			}
+			hp := ruleHosts[targetRel]
+			raw := validBytes[targetRel]
+			dc.add(filePathToURI(hp), publishedDiagnostic{
+				diag: protocol.Diagnostic{
+					Range:    substringRangeInBytes(raw, "cel:", enc),
+					Severity: protocol.DiagnosticSeverityError,
+					Source:   protocol.NewOptional("pb cel"),
+					Message:  protocol.String(cErr.Error()),
+				},
+				projectRoot: projRoot,
+			})
+		}
+		return
+	}
+
+	for _, rd := range ruleset.Rules {
+		if _, cErr := env.CompileRule(&check.ResolvedRule{RuleDefinition: rd}); cErr != nil {
+			targetRel := rd.File
+			needle := rd.ID
+			for _, fn := range ruleset.Scope.Functions {
+				if strings.Contains(cErr.Error(), "function "+fn.Name) {
+					targetRel = fn.File
+					needle = fn.Name
+					break
+				}
+			}
+			hp := ruleHosts[targetRel]
+			raw := validBytes[targetRel]
+			dc.add(filePathToURI(hp), publishedDiagnostic{
+				diag: protocol.Diagnostic{
+					Range:    substringRangeInBytes(raw, needle, enc),
+					Severity: protocol.DiagnosticSeverityError,
+					Code:     protocol.String(rd.ID),
+					Source:   protocol.NewOptional("pb cel"),
+					Message:  protocol.String(cErr.Error()),
+				},
+				projectRoot: projRoot,
+			})
+		}
+	}
+}
+
+func (s *Server) compileEntriesForDiagnostics(
+	ctx context.Context,
+	world *schema.World,
+	providers map[string]int,
+	entries []string,
+	enc protocol.PositionEncodingKind,
+	dc *diagCollector,
+) (linker.Files, bool) {
+	// First check reachable closure for unsatisfied imports (`UnsatisfiedImportError`) while collecting syntax errors too.
+	queue := slices.Clone(entries)
+	visited := make(map[string]bool, len(entries))
+	hasUnsatisfied := false
+
+	for head := 0; head < len(queue); head++ {
+		p := queue[head]
+		if visited[p] || schema.IsWellKnownImport(p) {
+			continue
+		}
+		visited[p] = true
+		srcIdx, ok := providers[p]
+		if !ok {
+			continue
+		}
+		modSrc := world.Sources[srcIdx]
+		raw := modSrc.ProtoFiles[p]
+		var pErrs []reporter.ErrorWithPos
+		h := reporter.NewHandler(reporter.NewReporter(
+			func(e reporter.ErrorWithPos) error { pErrs = append(pErrs, e); return nil },
+			func(reporter.ErrorWithPos) {},
+		))
+		astFile, _ := parser.Parse(p, bytes.NewReader(raw), h)
+		if astFile == nil {
+			continue
+		}
+		for _, decl := range astFile.Decls {
+			impNode, ok := decl.(*ast.ImportNode)
+			if !ok || impNode.Name == nil {
+				continue
+			}
+			impStr := impNode.Name.AsString()
+			if schema.IsWellKnownImport(impStr) {
+				continue
+			}
+			if _, exists := providers[impStr]; !exists {
+				hasUnsatisfied = true
+				hp := modSrc.ProtoHostPath[p]
+				if hp != "" {
+					m := protocol.NewMapper(raw, enc)
+					_, _, rng, okR := nodeRange(astFile, m, impNode)
+					if !okR {
+						rng = substringRangeInBytes(raw, impStr, enc)
+					}
+					dc.add(filePathToURI(hp), publishedDiagnostic{
+						diag: protocol.Diagnostic{
+							Range:    rng,
+							Severity: protocol.DiagnosticSeverityError,
+							Source:   protocol.NewOptional("protocompile"),
+							Message:  protocol.String(fmt.Sprintf("unsatisfied import %q: no root or dependency provides this file", impStr)),
+						},
+						projectRoot: world.RootDir,
+					})
+				}
+				continue
+			}
+			if !visited[impStr] {
+				queue = append(queue, impStr)
+			}
+		}
+	}
+
+	// Build source resolver over all satisfied files + embedded WKTs so `protocompile` reports
+	// every parse and link `ErrorWithPos` across the closure.
+	wktMap := s.wkt.byPath
+	resolver := protocompile.ResolverFunc(func(p string) (protocompile.SearchResult, error) {
+		if schema.IsWellKnownImport(p) {
+			if raw, ok := wktMap[p]; ok {
+				return protocompile.SearchResult{Source: bytes.NewReader(raw)}, nil
+			}
+			return protocompile.SearchResult{}, protoregistry.NotFound
+		}
+		if idx, ok := providers[p]; ok {
+			return protocompile.SearchResult{Source: bytes.NewReader(world.Sources[idx].ProtoFiles[p])}, nil
+		}
+		return protocompile.SearchResult{}, protoregistry.NotFound
+	})
+
+	var compileErrs []reporter.ErrorWithPos
+	comp := protocompile.Compiler{
+		Resolver:       resolver,
+		SourceInfoMode: protocompile.SourceInfoStandard,
+		Reporter: reporter.NewReporter(
+			func(e reporter.ErrorWithPos) error {
+				compileErrs = append(compileErrs, e)
+				return nil
+			},
+			func(reporter.ErrorWithPos) {},
+		),
+	}
+	linked, err := comp.Compile(ctx, entries...)
+	if len(compileErrs) > 0 || err != nil || hasUnsatisfied {
+		for _, ce := range compileErrs {
+			pos := ce.GetPosition()
+			endPos := ce.End()
+			impPath := pos.Filename
+			idx, ok := providers[impPath]
+			if !ok {
+				continue
+			}
+			src := world.Sources[idx]
+			hp := src.ProtoHostPath[impPath]
+			if hp == "" {
+				continue
+			}
+			// Suppress cascading "symbol not found" errors caused solely by an already-reported unsatisfied import.
+			msg := ce.Unwrap().Error()
+			if hasUnsatisfied && strings.Contains(msg, "not found") && strings.Contains(msg, "import") {
+				continue
+			}
+			raw := src.ProtoFiles[impPath]
+			var rng protocol.Range
+			if pos.Offset > 0 || (pos.Line == 1 && pos.Col <= 1 && endPos.Offset >= pos.Offset) {
+				// `protocompile` `SourceSpan.End().Offset` is the inclusive last byte offset of the token.
+				eOff := endPos.Offset + 1
+				if eOff <= pos.Offset {
+					eOff = pos.Offset + 1
+				}
+				rng = protocol.ByteRange(raw, pos.Offset, min(len(raw), eOff), enc)
+			} else {
+				rng = rangeFrom1BasedUTF32(raw, pos.Line, pos.Col, endPos.Line, endPos.Col, enc)
+			}
+			dc.add(filePathToURI(hp), publishedDiagnostic{
+				diag: protocol.Diagnostic{
+					Range:    rng,
+					Severity: protocol.DiagnosticSeverityError,
+					Source:   protocol.NewOptional("protocompile"),
+					Message:  protocol.String(msg),
+				},
+				projectRoot: world.RootDir,
+			})
+		}
+		return nil, false
+	}
+	return linked, true
+}
+
+func (s *Server) runLiveLint(
+	ctx context.Context,
+	world *schema.World,
+	overlay *schema.Overlay,
+	cfgOverride *config.Manifest,
+	cfgDir string,
+	providers map[string]int,
+	enc protocol.PositionEncodingKind,
+	dc *diagCollector,
+) {
+	runUnit := func(targets []string, unitManifestPath string, disallow bool) {
+		rep, err := check.Lint(ctx, check.LintOptions{
+			World:          world,
+			Targets:        targets,
+			ConfigOverride: cfgOverride,
+			ConfigDir:      cfgDir,
+			Overlay:        overlay,
+			Cache:          s.modCache,
+			ClientOptions:  s.opts.ClientOptions,
+			TrustedRoot:    s.trustedRoot,
+			OfflineOnly:    true,
+			UpdateLock:     false,
+		})
+		if err != nil {
+			var ewp reporter.ErrorWithPos
+			if errors.As(err, &ewp) || errors.Is(err, schema.ErrUnsatisfiedImport) || errors.Is(err, schema.ErrAmbiguousImport) {
+				return
+			}
+			if unitManifestPath != "" {
+				raw, exists, _, _ := overlay.ReadRegularFile(unitManifestPath)
+				if exists {
+					isUnpinned := strings.Contains(err.Error(), "offline mode")
+					var code protocol.ProgressToken
+					ruleStr := ""
+					if isUnpinned {
+						code = protocol.String("unpinned")
+						ruleStr = "unpinned"
+					}
+					dc.add(filePathToURI(unitManifestPath), publishedDiagnostic{
+						diag: protocol.Diagnostic{
+							Range:    substringRangeInBytes(raw, "rulesets", enc),
+							Severity: protocol.DiagnosticSeverityError,
+							Code:     code,
+							Source:   protocol.NewOptional("pb lint"),
+							Message:  protocol.String(err.Error()),
+						},
+						rule:        ruleStr,
+						projectRoot: world.RootDir,
+					})
+				}
+			}
+			return
+		}
+		for _, f := range rep.Findings {
+			sev := protocol.DiagnosticSeverityError
+			if f.Severity == check.SeverityWarning {
+				sev = protocol.DiagnosticSeverityWarning
+			}
+			var targetURI uri.URI
+			var rng protocol.Range
+			if f.Path != "" {
+				if srcIdx, ok := providers[f.Path]; ok {
+					src := world.Sources[srcIdx]
+					if hp := src.ProtoHostPath[f.Path]; hp != "" {
+						targetURI = filePathToURI(hp)
+						raw := src.ProtoFiles[f.Path]
+						rng = rangeFrom1BasedUTF32(raw, f.Line, f.Column, f.EndLine, f.EndColumn, enc)
+					}
+				}
+			} else if unitManifestPath != "" {
+				if _, exists, _, rErr := overlay.ReadRegularFile(unitManifestPath); rErr == nil && exists {
+					targetURI = filePathToURI(unitManifestPath)
+				}
+			}
+			if targetURI == "" {
+				// Fallback for unlocated `target: set` finding in manifest-free mode: attach to first owned `.proto`.
+				for _, src := range world.Sources {
+					if src.IsOwned() {
+						for _, imp := range src.SortedProtos() {
+							if hp := src.ProtoHostPath[imp]; hp != "" {
+								targetURI = filePathToURI(hp)
+								break
+							}
+						}
+					}
+					if targetURI != "" {
+						break
+					}
+				}
+			}
+			if targetURI == "" {
+				continue
+			}
+			var fixCopy *check.TextEdit
+			if f.Fix != nil {
+				cp := *f.Fix
+				fixCopy = &cp
+			}
+			dc.add(targetURI, publishedDiagnostic{
+				diag: protocol.Diagnostic{
+					Range:    rng,
+					Severity: sev,
+					Code:     protocol.String(f.Rule),
+					Source:   protocol.NewOptional("pb lint"),
+					Message:  protocol.String(f.Message),
+				},
+				rule:                   f.Rule,
+				fix:                    fixCopy,
+				projectRoot:            world.RootDir,
+				disallowCommentIgnores: disallow,
+			})
+		}
+	}
+
+	if world.Mode == schema.ModeWorkspace && cfgOverride == nil {
+		for _, src := range world.Sources {
+			if !src.IsOwned() {
+				continue
+			}
+			if len(src.ProtoFiles) == 0 && (src.Manifest == nil || src.Manifest.Lint == nil || (len(src.Manifest.Lint.Inputs) == 0 && len(src.Manifest.Lint.Rulesets) == 0)) {
+				continue
+			}
+			disallow := src.Manifest != nil && src.Manifest.Lint != nil && src.Manifest.Lint.DisallowCommentIgnores
+			mPath := filepath.Join(src.ModuleDir, config.ManifestFileName)
+			runUnit([]string{src.IncludeDir}, mPath, disallow)
+		}
+		return
+	}
+
+	mPath := ""
+	disallow := false
+	if cfgOverride != nil && strings.TrimSpace(dc.snap.configPath) != "" {
+		mPath, _ = canonicalFilePath(dc.snap.configPath)
+		disallow = cfgOverride.Lint != nil && cfgOverride.Lint.DisallowCommentIgnores
+	} else if world.Mode == schema.ModeStandalone {
+		mPath = filepath.Join(world.RootDir, config.ManifestFileName)
+		for _, src := range world.Sources {
+			if src.IsOwned() && src.Manifest != nil && src.Manifest.Lint != nil {
+				disallow = src.Manifest.Lint.DisallowCommentIgnores
+			}
+		}
+	}
+	runUnit(nil, mPath, disallow)
+}

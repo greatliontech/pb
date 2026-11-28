@@ -177,11 +177,16 @@ func ValidateCleanSubpath(p string) error {
 	return nil
 }
 
-func isLocalOrAbsDirPrefix(p string) bool {
-	if p == "." || p == ".." || strings.HasPrefix(p, "./") || strings.HasPrefix(p, "../") || strings.HasPrefix(p, "/") {
+// IsLocalOrAbsPath reports whether `p` has a relative (`.`, `..`, `./`, `../`,
+// `.\`, `..\`) or absolute (`/`, `\`, `<drive>:/`, `<drive>:\`) filesystem path prefix.
+func IsLocalOrAbsPath(p string) bool {
+	if p == "." || p == ".." ||
+		strings.HasPrefix(p, "./") || strings.HasPrefix(p, "../") ||
+		strings.HasPrefix(p, `.\`) || strings.HasPrefix(p, `..\`) ||
+		strings.HasPrefix(p, "/") || strings.HasPrefix(p, `\`) {
 		return true
 	}
-	return len(p) >= 3 && ((p[0] >= 'a' && p[0] <= 'z') || (p[0] >= 'A' && p[0] <= 'Z')) && p[1] == ':' && p[2] == '/'
+	return len(p) >= 3 && ((p[0] >= 'a' && p[0] <= 'z') || (p[0] >= 'A' && p[0] <= 'Z')) && p[1] == ':' && (p[2] == '/' || p[2] == '\\')
 }
 
 // ValidateLocalOrAbsDir validates a local directory path in `replace` or local ruleset imports
@@ -198,7 +203,7 @@ func ValidateLocalOrAbsDir(p string) error {
 			return fmt.Errorf("%w: directory %q contains control character", ErrInvalidPath, p)
 		}
 	}
-	if isLocalOrAbsDirPrefix(p) {
+	if IsLocalOrAbsPath(p) {
 		return nil
 	}
 	return fmt.Errorf("%w: local directory %q must be absolute or start with ./ or ../", ErrInvalidPath, p)

@@ -1095,4 +1095,3 @@ func VerifyPluginPinTransition(prev, next config.PluginPin, allowUpdate bool) er
 	}
 	return nil
 }
-
