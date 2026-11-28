@@ -6,7 +6,6 @@
 package gen
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -20,15 +19,14 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/bufbuild/protocompile"
-	"github.com/bufbuild/protocompile/ast"
-	"github.com/bufbuild/protocompile/linker"
-	"github.com/bufbuild/protocompile/parser"
-	"github.com/bufbuild/protocompile/protoutil"
-	"github.com/bufbuild/protocompile/reporter"
 	"github.com/greatliontech/glob"
+	"github.com/greatliontech/protoc-go/compile"
+	"github.com/greatliontech/protoc-go/descriptor"
+	protoplugin "github.com/greatliontech/protoc-go/plugin"
+	"github.com/greatliontech/protoc-go/source"
+	"github.com/greatliontech/protoc-go/syntax"
+	"github.com/greatliontech/protoc-go/wkt"
 	"google.golang.org/protobuf/proto"
-	"google.golang.org/protobuf/reflect/protodesc"
 	"google.golang.org/protobuf/reflect/protoreflect"
 	"google.golang.org/protobuf/reflect/protoregistry"
 	"google.golang.org/protobuf/types/descriptorpb"
@@ -273,12 +271,10 @@ func resolveDefaultModuleInputs(
 		order = append(order, p)
 		rawSrc := res.SourceProto(p)
 		if rawSrc == nil {
-			rawSrc = protoutil.ProtoFromFileDescriptor(fd)
+			rawSrc = descriptor.ToFileDescriptorProto(fd)
 		}
-		fdp, nErr := normalizeFileDescriptorProto(rawSrc, typesReg)
-		if nErr != nil {
-			return nil, nErr
-		}
+		fdp := proto.Clone(rawSrc).(*descriptorpb.FileDescriptorProto)
+		descriptor.HydrateOptions(fdp, typesReg)
 		protos[p] = fdp
 		if srcIdx, ok := res.ProviderOf(p); ok && srcIdx >= 0 && srcIdx < len(opts.World.Sources) {
 			fileModule[p] = opts.World.Sources[srcIdx].Module
@@ -524,10 +520,8 @@ func resolveExplicitInputs(
 
 	protos := make(map[string]*descriptorpb.FileDescriptorProto, len(order))
 	for _, p := range order {
-		fdp, nErr := normalizeFileDescriptorProto(rawProtos[p], typesReg)
-		if nErr != nil {
-			return nil, nErr
-		}
+		fdp := proto.Clone(rawProtos[p]).(*descriptorpb.FileDescriptorProto)
+		descriptor.HydrateOptions(fdp, typesReg)
 		protos[p] = fdp
 	}
 
@@ -659,12 +653,12 @@ func unmarshalIsolatedDescriptorSet(raw []byte) (*descriptorpb.FileDescriptorSet
 }
 
 func linkCombinedInputs(
-	ctx context.Context,
+	_ context.Context,
 	sourceBytes map[string][]byte,
 	protoTargets []string,
 	descSets []*descriptorpb.FileDescriptorSet,
 	allTargets []string,
-) ([]string, map[string]*descriptorpb.FileDescriptorProto, *protoregistry.Files, *dynamicpb.Types, error) {
+) ([]string, map[string]*descriptorpb.FileDescriptorProto, *protoregistry.Files, schema.TypeResolver, error) {
 	descByPath := make(map[string]*descriptorpb.FileDescriptorProto)
 	for _, ds := range descSets {
 		for _, fp := range ds.GetFile() {
@@ -687,38 +681,29 @@ func linkCombinedInputs(
 	}
 
 	if len(protoTargets) > 0 && len(descSets) == 0 {
-		linked, err := compileProtoSources(ctx, nil, sourceBytes, protoTargets)
+		mapRes, err := source.NewMap(sourceBytes)
 		if err != nil {
 			return nil, nil, nil, nil, err
 		}
-		rawByPath := make(map[string]*descriptorpb.FileDescriptorProto, len(linked))
-		filesReg := new(protoregistry.Files)
-		var order []string
-		seen := make(map[string]bool)
-		var visit func(fd protoreflect.FileDescriptor) error
-		visit = func(fd protoreflect.FileDescriptor) error {
-			p := fd.Path()
-			if seen[p] {
-				return nil
-			}
-			seen[p] = true
-			imps := fd.Imports()
-			for i := 0; i < imps.Len(); i++ {
-				if err := visit(imps.Get(i).FileDescriptor); err != nil {
-					return err
-				}
-			}
-			fdp := proto.Clone(protoutil.ProtoFromFileDescriptor(fd)).(*descriptorpb.FileDescriptorProto)
-			rawByPath[p] = fdp
-			order = append(order, p)
-			return filesReg.RegisterFile(fd)
+		compRes, err := compile.Compile(protoTargets, compile.Options{
+			Resolver:               mapRes,
+			IncludeStandardImports: true,
+			IncludeImports:         true,
+			IncludeSourceInfo:      true,
+			RetainSourceOptions:    true,
+		})
+		if err != nil {
+			return nil, nil, nil, nil, err
 		}
-		for _, root := range linked {
-			if err := visit(root); err != nil {
-				return nil, nil, nil, nil, err
-			}
+		files := compRes.Files()
+		order := make([]string, 0, len(files))
+		rawByPath := make(map[string]*descriptorpb.FileDescriptorProto, len(files))
+		for _, cf := range files {
+			order = append(order, cf.Path())
+			rawByPath[cf.Path()] = cf.SourceProto()
 		}
-		return order, rawByPath, filesReg, dynamicpb.NewTypes(filesReg), nil
+		set := compRes.Set()
+		return order, rawByPath, set.ProtoRegistry(), set.Types(), nil
 	}
 
 	wktMap, err := schema.CompileEmbeddedWellKnownFiles()
@@ -728,33 +713,26 @@ func linkCombinedInputs(
 
 	// Compute the exact topological dependency-before-importer order across all
 	// reachable `.proto` sources, `.binpb` descriptors, and embedded WKTs first,
-	// so every path is linked into a single `resolvedFD` + `filesReg` with at
-	// most ONE `protoreflect.FileDescriptor` instance per path!
+	// so every path materializes into a single unified `*descriptor.Set`.
 	reachableOrder, err := collectMixedTopologicalOrder(allTargets, sourceBytes, descByPath)
 	if err != nil {
 		return nil, nil, nil, nil, err
 	}
 
-	resolvedFD := make(map[string]protoreflect.FileDescriptor, len(reachableOrder))
-	filesReg := new(protoregistry.Files)
+	protoReg := new(protoregistry.Files)
+	builtList := make([]*descriptor.File, 0, len(reachableOrder))
+	builtSet := make(map[string]bool, len(reachableOrder))
 	rawByPath := make(map[string]*descriptorpb.FileDescriptorProto, len(reachableOrder))
 
-	var registerFD func(fd protoreflect.FileDescriptor) error
-	registerFD = func(fd protoreflect.FileDescriptor) error {
-		p := fd.Path()
-		if _, done := resolvedFD[p]; done {
+	registerBuilt := func(df *descriptor.File) error {
+		if df == nil || builtSet[df.Path()] {
 			return nil
 		}
-		imps := fd.Imports()
-		for i := 0; i < imps.Len(); i++ {
-			if err := registerFD(imps.Get(i).FileDescriptor); err != nil {
-				return err
-			}
+		if err := protoReg.RegisterFile(df); err != nil {
+			return fmt.Errorf("%w: registering %q: %v", ErrConfig, df.Path(), err)
 		}
-		if err := filesReg.RegisterFile(fd); err != nil {
-			return fmt.Errorf("%w: registering %q: %v", ErrConfig, p, err)
-		}
-		resolvedFD[p] = fd
+		builtSet[df.Path()] = true
+		builtList = append(builtList, df)
 		return nil
 	}
 
@@ -765,49 +743,78 @@ func linkCombinedInputs(
 			if !ok {
 				return nil, nil, nil, nil, fmt.Errorf("%w: missing embedded WKT %q", ErrConfig, p)
 			}
-			if err := registerFD(fd); err != nil {
+			df, ok := fd.(*descriptor.File)
+			if !ok {
+				return nil, nil, nil, nil, fmt.Errorf("%w: unexpected embedded WKT descriptor type for %q", ErrConfig, p)
+			}
+			if err := registerBuilt(df); err != nil {
 				return nil, nil, nil, nil, err
 			}
-			rawByPath[p] = proto.Clone(protoutil.ProtoFromFileDescriptor(fd)).(*descriptorpb.FileDescriptorProto)
+			rawByPath[p] = df.ToSourceProto()
 			i++
 			continue
 		}
 
 		if _, inSrc := sourceBytes[p]; inSrc {
-			// Batch contiguous `.proto` entries in topological order into one `protocompile` invocation.
+			// Batch contiguous `.proto` entries in topological order into one `protoc-go/compile` invocation.
 			var batch []string
+			batchMap := make(map[string][]byte)
 			for i < len(reachableOrder) {
 				cand := reachableOrder[i]
 				if schema.IsWellKnownImport(cand) {
 					break
 				}
-				if _, ok := sourceBytes[cand]; !ok {
+				raw, ok := sourceBytes[cand]
+				if !ok {
 					break
 				}
 				batch = append(batch, cand)
+				batchMap[cand] = raw
 				i++
 			}
-			linked, cErr := compileProtoSources(ctx, resolvedFD, sourceBytes, batch)
+			batchRes, mErr := source.NewMap(batchMap)
+			if mErr != nil {
+				return nil, nil, nil, nil, mErr
+			}
+			var prebuiltSet *descriptor.Set
+			if len(builtList) > 0 {
+				var sErr error
+				prebuiltSet, sErr = descriptor.NewSet(builtList...)
+				if sErr != nil {
+					return nil, nil, nil, nil, sErr
+				}
+			}
+			compRes, cErr := compile.Compile(batch, compile.Options{
+				Resolver:               batchRes,
+				Descriptors:            prebuiltSet,
+				IncludeStandardImports: true,
+				IncludeImports:         true,
+				IncludeSourceInfo:      true,
+				RetainSourceOptions:    true,
+			})
 			if cErr != nil {
 				return nil, nil, nil, nil, cErr
 			}
-			for _, fd := range linked {
-				fp := fd.Path()
-				if err := registerFD(fd); err != nil {
-					return nil, nil, nil, nil, err
+			for _, fp := range batch {
+				cf, ok := compRes.FileByPath(fp)
+				if !ok || cf.Descriptor() == nil {
+					return nil, nil, nil, nil, fmt.Errorf("%w: missing compiled descriptor for %q", ErrConfig, fp)
 				}
-				compiledFDP := proto.Clone(protoutil.ProtoFromFileDescriptor(fd)).(*descriptorpb.FileDescriptorProto)
+				compiledFDP := cf.SourceProto()
 				if existingDesc, hasDesc := descByPath[fp]; hasDesc {
 					if !equalDescriptorSchema(compiledFDP, existingDesc) {
 						return nil, nil, nil, nil, fmt.Errorf("%w: conflicting schema definitions for %q between .proto source and descriptor_set input", ErrConfig, fp)
 					}
+				}
+				if err := registerBuilt(cf.Descriptor()); err != nil {
+					return nil, nil, nil, nil, err
 				}
 				rawByPath[fp] = compiledFDP
 			}
 			continue
 		}
 
-		// `.binpb`-only descriptor: all its dependencies precede `p` in `reachableOrder` and are already in `filesReg`.
+		// `.binpb`-only descriptor: all its dependencies precede `p` in `reachableOrder` and are already in `protoReg`.
 		fdp, ok := descByPath[p]
 		if !ok {
 			return nil, nil, nil, nil, fmt.Errorf("%w: missing dependency %q", ErrConfig, p)
@@ -817,19 +824,24 @@ func linkCombinedInputs(
 				return nil, nil, nil, nil, fmt.Errorf("%w: descriptor %q has invalid weak_dependency index %d", ErrConfig, p, widx)
 			}
 		}
-		fd, nErr := protodesc.FileOptions{}.New(fdp, filesReg)
+		df, nErr := descriptor.BuildFile(proto.Clone(fdp).(*descriptorpb.FileDescriptorProto), protoReg, descriptor.BuildOptions{
+			Fallback: wkt.FallbackResolver(),
+		}, nil)
 		if nErr != nil {
 			return nil, nil, nil, nil, fmt.Errorf("%w: linking descriptor %q: %v", ErrConfig, p, nErr)
 		}
-		if err := filesReg.RegisterFile(fd); err != nil {
-			return nil, nil, nil, nil, fmt.Errorf("%w: registering descriptor %q: %v", ErrConfig, p, err)
+		if err := registerBuilt(df); err != nil {
+			return nil, nil, nil, nil, err
 		}
-		resolvedFD[p] = fd
 		rawByPath[p] = fdp
 		i++
 	}
 
-	return reachableOrder, rawByPath, filesReg, dynamicpb.NewTypes(filesReg), nil
+	finalSet, err := descriptor.NewSet(builtList...)
+	if err != nil {
+		return nil, nil, nil, nil, fmt.Errorf("%w: building combined descriptor set: %v", ErrConfig, err)
+	}
+	return reachableOrder, rawByPath, finalSet.ProtoRegistry(), finalSet.Types(), nil
 }
 
 func collectMixedTopologicalOrder(
@@ -873,23 +885,24 @@ func collectMixedTopologicalOrder(
 				}
 			}
 
-		case sourceBytes[p] != nil:
-			imps, ok := parsedImports[p]
-			if !ok {
-				var err error
-				imps, err = parseDeclaredProtoImports(p, sourceBytes[p])
-				if err != nil {
-					return err
-				}
-				parsedImports[p] = imps
-			}
-			for _, dep := range imps {
-				if err := visit(dep); err != nil {
-					return err
-				}
-			}
-
 		default:
+			if _, inSrc := sourceBytes[p]; inSrc {
+				imps, ok := parsedImports[p]
+				if !ok {
+					var err error
+					imps, err = parseDeclaredProtoImports(p, sourceBytes[p])
+					if err != nil {
+						return err
+					}
+					parsedImports[p] = imps
+				}
+				for _, dep := range imps {
+					if err := visit(dep); err != nil {
+						return err
+					}
+				}
+				break
+			}
 			fdp, ok := descByPath[p]
 			if !ok {
 				return fmt.Errorf("%w: missing dependency %q in descriptor inputs", ErrConfig, p)
@@ -900,7 +913,8 @@ func collectMixedTopologicalOrder(
 				}
 			}
 			for _, odep := range fdp.GetOptionDependency() {
-				if schema.IsWellKnownImport(odep) || sourceBytes[odep] != nil || descByPath[odep] != nil {
+				_, odepInSrc := sourceBytes[odep]
+				if schema.IsWellKnownImport(odep) || odepInSrc || descByPath[odep] != nil {
 					if err := visit(odep); err != nil {
 						return err
 					}
@@ -923,22 +937,18 @@ func collectMixedTopologicalOrder(
 }
 
 func parseDeclaredProtoImports(filename string, src []byte) ([]string, error) {
-	var errs []error
-	handler := reporter.NewHandler(reporter.NewReporter(
-		func(err reporter.ErrorWithPos) error { errs = append(errs, err); return nil },
-		func(reporter.ErrorWithPos) {},
-	))
-	f, err := parser.Parse(filename, bytes.NewReader(src), handler)
-	if err != nil || len(errs) > 0 {
-		if len(errs) > 0 {
-			err = errors.Join(errs...)
+	tree := syntax.Parse(src, syntax.Options{File: filename})
+	if tree.HasProtoErrors() {
+		diags := tree.Diagnostics()
+		if len(diags) > 0 {
+			return nil, fmt.Errorf("%w: parsing %s: %s", ErrConfig, filename, diags[0].Format(tree.LineIndex()))
 		}
-		return nil, fmt.Errorf("%w: parsing %s: %v", ErrConfig, filename, err)
+		return nil, fmt.Errorf("%w: parsing %s: syntax error", ErrConfig, filename)
 	}
 	var out []string
-	for _, decl := range f.Decls {
-		if imp, ok := decl.(*ast.ImportNode); ok && imp.Name != nil {
-			out = append(out, imp.Name.AsString())
+	for impDecl := range tree.View().Imports() {
+		if p, ok := impDecl.UnquotedPath(); ok {
+			out = append(out, p)
 		}
 	}
 	return out, nil
@@ -1002,31 +1012,6 @@ func stripNonSchemaMetadata(src *descriptorpb.FileDescriptorProto) *descriptorpb
 	return c
 }
 
-func compileProtoSources(
-	ctx context.Context,
-	resolvedFD map[string]protoreflect.FileDescriptor,
-	sourceBytes map[string][]byte,
-	entries []string,
-) (linker.Files, error) {
-	resolver := protocompile.ResolverFunc(func(p string) (protocompile.SearchResult, error) {
-		if fd, ok := resolvedFD[p]; ok {
-			return protocompile.SearchResult{Desc: fd}, nil
-		}
-		if raw, ok := schema.WellKnownBytes(p); ok {
-			return protocompile.SearchResult{Source: bytes.NewReader(raw)}, nil
-		}
-		if raw, ok := sourceBytes[p]; ok {
-			return protocompile.SearchResult{Source: bytes.NewReader(raw)}, nil
-		}
-		return protocompile.SearchResult{}, protoregistry.NotFound
-	})
-	compiler := protocompile.Compiler{
-		Resolver:       resolver,
-		SourceInfoMode: protocompile.SourceInfoStandard,
-	}
-	return compiler.Compile(ctx, entries...)
-}
-
 func topologicalProtoOrder(roots []string, pool map[string]*descriptorpb.FileDescriptorProto) ([]string, error) {
 	var order []string
 	seen := make(map[string]bool, len(pool))
@@ -1072,27 +1057,6 @@ func topologicalProtoOrder(roots []string, pool map[string]*descriptorpb.FileDes
 		}
 	}
 	return order, nil
-}
-
-// normalizeFileDescriptorProto clones `src` and re-decodes its `Options` message
-// with the isolated per-compilation `*dynamicpb.Types` resolver so custom file
-// options authored in `.proto` or `.binpb` are represented as typed extensions
-// without consulting `protoregistry.GlobalTypes` or duplicating `UnknownFields`.
-func normalizeFileDescriptorProto(src *descriptorpb.FileDescriptorProto, typesReg schema.TypeResolver) (*descriptorpb.FileDescriptorProto, error) {
-	cloned := proto.Clone(src).(*descriptorpb.FileDescriptorProto)
-	if cloned.Options == nil || typesReg == nil {
-		return cloned, nil
-	}
-	rawOpts, err := proto.Marshal(cloned.Options)
-	if err != nil {
-		return nil, err
-	}
-	freshOpts := new(descriptorpb.FileOptions)
-	if err := (proto.UnmarshalOptions{Resolver: typesReg}).Unmarshal(rawOpts, freshOpts); err != nil {
-		return nil, err
-	}
-	cloned.Options = freshOpts
-	return cloned, nil
 }
 
 func selectGlobFiles(candidates, patterns []string, where string) ([]string, error) {
@@ -1325,7 +1289,7 @@ func ApplyOverrides(inputs *CompiledInputs, overrides []config.OverrideSpec) err
 		if err != nil {
 			return fmt.Errorf("%w: overrides[%d].files: invalid glob %q: %v", ErrOverride, i, ov.Files, err)
 		}
-		targetOpt, err := resolveOptionTarget(ov.Option, extLookup)
+		targetOpt, err := resolveOptionTarget(ov.Option, extLookup, inputs.TypesReg)
 		if err != nil {
 			return fmt.Errorf("%w: overrides[%d].option %q: %v", ErrOverride, i, ov.Option, err)
 		}
@@ -1438,7 +1402,7 @@ func ValidateOverridesCEL(inputs *CompiledInputs, overrides []config.OverrideSpe
 				record(i, cErr)
 				continue
 			}
-			if targetOpt, tErr := resolveOptionTarget(ov.Option, extLookup); tErr == nil {
+			if targetOpt, tErr := resolveOptionTarget(ov.Option, extLookup, inputs.TypesReg); tErr == nil {
 				if kErr := cf.CheckOptionKind(targetOpt.leafField().Kind()); kErr != nil {
 					record(i, kErr)
 				}
@@ -1455,7 +1419,7 @@ func ValidateOverridesCEL(inputs *CompiledInputs, overrides []config.OverrideSpe
 		var targetOpt resolvedOptionTarget
 		hasBuiltInTarget := false
 		if !strings.HasPrefix(strings.TrimSpace(ov.Option), "(") {
-			if t, tErr := resolveOptionTarget(ov.Option, nil); tErr == nil {
+			if t, tErr := resolveOptionTarget(ov.Option, nil, nil); tErr == nil {
 				targetOpt = t
 				hasBuiltInTarget = true
 			}
@@ -1531,13 +1495,25 @@ func buildFileExtensionLookup(filesReg *protoregistry.Files) map[protoreflect.Fu
 	return out
 }
 
-func resolveOptionTarget(raw string, extLookup map[protoreflect.FullName]protoreflect.ExtensionDescriptor) (resolvedOptionTarget, error) {
+func resolveOptionTarget(
+	raw string,
+	extLookup map[protoreflect.FullName]protoreflect.ExtensionDescriptor,
+	typesReg schema.TypeResolver,
+) (resolvedOptionTarget, error) {
 	s := strings.TrimSpace(raw)
 	if s == "" {
 		return resolvedOptionTarget{}, errors.New("empty option name")
 	}
 
 	fileOptsDesc := (*descriptorpb.FileOptions)(nil).ProtoReflect().Descriptor()
+	extTypeFor := func(xd protoreflect.ExtensionDescriptor) protoreflect.ExtensionType {
+		if typesReg != nil {
+			if xt, err := typesReg.FindExtensionByName(xd.FullName()); err == nil && xt != nil {
+				return xt
+			}
+		}
+		return dynamicpb.NewExtensionType(xd)
+	}
 
 	if s[0] == '(' {
 		closeIdx := strings.IndexByte(s, ')')
@@ -1568,7 +1544,7 @@ func resolveOptionTarget(raw string, extLookup map[protoreflect.FullName]protore
 		if xd.ContainingMessage().FullName() != fileOptsDesc.FullName() {
 			return resolvedOptionTarget{}, fmt.Errorf("extension %q extends %s, not %s", extName, xd.ContainingMessage().FullName(), fileOptsDesc.FullName())
 		}
-		xt := dynamicpb.NewExtensionType(xd)
+		xt := extTypeFor(xd)
 		return resolveSubfieldChain(xt.TypeDescriptor(), subNames)
 	}
 
@@ -1584,7 +1560,7 @@ func resolveOptionTarget(raw string, extLookup map[protoreflect.FullName]protore
 		if xd.ContainingMessage().FullName() != fileOptsDesc.FullName() {
 			return resolvedOptionTarget{}, fmt.Errorf("extension %q extends %s, not %s", s, xd.ContainingMessage().FullName(), fileOptsDesc.FullName())
 		}
-		xt := dynamicpb.NewExtensionType(xd)
+		xt := extTypeFor(xd)
 		return resolveSubfieldChain(xt.TypeDescriptor(), nil)
 	}
 	return resolvedOptionTarget{}, fmt.Errorf("unknown FileOptions field %q", s)
@@ -1929,9 +1905,12 @@ func isQualifiedProtoIdent(s string) bool {
 
 // BuildCodeGeneratorRequest constructs a deterministic `CodeGeneratorRequest` as
 // a pure function of the overridden descriptor set in `inputs` and `plugin`
-// (`REQ-codegen-request`), populating `file_to_generate`, reachable topological
-// `proto_file` with full source-retention options, `source_file_descriptors`,
-// and `parameter` (`opt` verbatim), with zero compiler version or host metadata.
+// (`REQ-codegen-request`), delegating retention projection to
+// `protoc-go/plugin.BuildRequestFromSet` so `source_file_descriptors` holds full
+// source-retention descriptors strictly for `file_to_generate` entries while
+// `proto_file` strips `RETENTION_SOURCE` options strictly on `file_to_generate`
+// entries and preserves them on non-generated dependencies, with zero compiler
+// version or host metadata.
 func BuildCodeGeneratorRequest(inputs *CompiledInputs, plugin config.PluginSpec) (*pluginpb.CodeGeneratorRequest, error) {
 	if inputs == nil {
 		return nil, fmt.Errorf("%w: nil compiled inputs", ErrRequest)
@@ -1996,27 +1975,39 @@ func BuildCodeGeneratorRequest(inputs *CompiledInputs, plugin config.PluginSpec)
 		}
 	}
 
-	clonedByPath := make(map[string]*descriptorpb.FileDescriptorProto, len(entryOrder))
-	protoFile := make([]*descriptorpb.FileDescriptorProto, 0, len(entryOrder))
+	if len(fileToGenerate) == 0 {
+		protoFile := make([]*descriptorpb.FileDescriptorProto, 0, len(entryOrder))
+		for _, p := range entryOrder {
+			protoFile = append(protoFile, proto.Clone(inputs.Protos[p]).(*descriptorpb.FileDescriptorProto))
+		}
+		req := &pluginpb.CodeGeneratorRequest{
+			ProtoFile: protoFile,
+		}
+		if plugin.Opt != "" {
+			req.Parameter = proto.String(plugin.Opt)
+		}
+		return req, nil
+	}
+
+	fds := &descriptorpb.FileDescriptorSet{
+		File: make([]*descriptorpb.FileDescriptorProto, 0, len(entryOrder)),
+	}
 	for _, p := range entryOrder {
-		c := proto.Clone(inputs.Protos[p]).(*descriptorpb.FileDescriptorProto)
-		clonedByPath[p] = c
-		protoFile = append(protoFile, c)
+		fds.File = append(fds.File, proto.Clone(inputs.Protos[p]).(*descriptorpb.FileDescriptorProto))
 	}
-
-	srcDescs := make([]*descriptorpb.FileDescriptorProto, 0, len(fileToGenerate))
-	for _, p := range fileToGenerate {
-		srcDescs = append(srcDescs, clonedByPath[p])
+	descSet, err := descriptor.BuildFileDescriptorSet(fds, descriptor.BuildOptions{
+		Fallback: wkt.FallbackResolver(),
+	})
+	if err != nil {
+		return nil, fmt.Errorf("%w: materializing overridden descriptor set: %v", ErrRequest, err)
 	}
-
-	req := &pluginpb.CodeGeneratorRequest{
-		FileToGenerate:        fileToGenerate,
-		ProtoFile:             protoFile,
-		SourceFileDescriptors: srcDescs,
-	}
-	if plugin.Opt != "" {
-		optCopy := plugin.Opt
-		req.Parameter = &optCopy
+	req, err := protoplugin.BuildRequestFromSet(descSet, protoplugin.RequestOptions{
+		FilesToGenerate:   fileToGenerate,
+		Parameter:         plugin.Opt,
+		IncludeSourceInfo: true,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrRequest, err)
 	}
 	return req, nil
 }

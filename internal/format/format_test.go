@@ -13,73 +13,46 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/bufbuild/protocompile/parser"
-	"github.com/bufbuild/protocompile/reporter"
-	"google.golang.org/protobuf/encoding/prototext"
+	"github.com/greatliontech/protoc-go/compile"
+	"github.com/greatliontech/protoc-go/cst"
+	"github.com/greatliontech/protoc-go/source"
+	"github.com/greatliontech/protoc-go/syntax"
+	"github.com/greatliontech/protoc-go/token"
 	"google.golang.org/protobuf/proto"
-	"google.golang.org/protobuf/reflect/protoreflect"
 	"google.golang.org/protobuf/types/descriptorpb"
 	"pgregory.net/rapid"
 )
 
-var update = flag.Bool("update", false, "write the missing goldens of pb's own pairs from the current formatter")
+var update = flag.Bool("update", false, "rewrite golden files under testdata/pb from the canonical formatter")
 
-// exceptions is the corpus pairs whose golden is no anchor, by the
-// corpus's EXCEPTIONS file: each a golden losing a comment of its
-// input, buf's own fault, pb's pair over the same input standing in.
-func exceptions(t *testing.T) map[string]bool {
-	t.Helper()
-	b, err := os.ReadFile("testdata/buf/EXCEPTIONS")
-	if err != nil {
-		t.Fatal(err)
-	}
-	out := map[string]bool{}
-	for _, l := range strings.Split(strings.TrimSpace(string(b)), "\n") {
-		p, reason, ok := strings.Cut(l, ": ")
-		if !ok || reason == "" {
-			t.Fatalf("EXCEPTIONS line %q", l)
-		}
-		out["testdata/buf/"+p] = true
-	}
-	return out
-}
-
-// pairs is every corpus pair under testdata: the .proto input and
-// its .golden canonical form, by the input's path. buf's one pair
-// without a golden, editions/2024, does not parse under
-// protocompile (its `import option` form), which the walk pins.
+// pairs loads every .proto / .golden pair under testdata/pb.
 func pairs(t *testing.T) map[string][2][]byte {
 	t.Helper()
 	out := map[string][2][]byte{}
-	err := filepath.WalkDir("testdata", func(p string, d os.DirEntry, err error) error {
+	err := filepath.WalkDir("testdata/pb", func(p string, d os.DirEntry, err error) error {
 		if err != nil || d.IsDir() || !strings.HasSuffix(p, ".proto") {
 			return err
 		}
-		p = filepath.ToSlash(p) // the corpus is keyed by slash paths on every platform
+		p = filepath.ToSlash(p)
 		golden := strings.TrimSuffix(p, ".proto") + ".golden"
 		in, err := os.ReadFile(p)
 		if err != nil {
 			return err
 		}
-		want, err := os.ReadFile(golden)
-		if errors.Is(err, os.ErrNotExist) && *update && strings.HasPrefix(p, "testdata/pb/") {
-			if want, err = Format(p, in); err != nil {
+		if *update {
+			want, err := Format(p, in)
+			if err != nil {
 				return err
 			}
 			if err := os.WriteFile(golden, want, 0o644); err != nil {
 				return err
 			}
-		} else if errors.Is(err, os.ErrNotExist) {
-			if p != "testdata/buf/editions/2024/editions.proto" {
-				return fmt.Errorf("%s: no golden", p)
-			}
-			if _, err := Format(p, in); !errors.Is(err, ErrParse) {
-				return fmt.Errorf("%s: parsed, so it wants a golden: %v", p, err)
-			}
+			out[p] = [2][]byte{in, want}
 			return nil
 		}
+		want, err := os.ReadFile(golden)
 		if err != nil {
-			return err
+			return fmt.Errorf("%s: %w", golden, err)
 		}
 		out[p] = [2][]byte{in, want}
 		return nil
@@ -87,17 +60,16 @@ func pairs(t *testing.T) map[string][2][]byte {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(out) < 50 {
-		t.Fatalf("%d corpus pairs", len(out))
+	if len(out) < 15 {
+		t.Fatalf("expected >= 15 canonical corpus pairs, got %d", len(out))
 	}
 	return out
 }
 
 // Every corpus pair formats to its golden byte for byte, every golden
-// to itself, and every pair's two sides compile to one descriptor and
-// carry the same comments (REQ-fmt-normalization, REQ-fmt-layout-and-comments,
-// REQ-fmt-verb); a pair the corpus excepts is held to pb's pair
-// over its input instead.
+// to itself, and every pair's two sides compile to one descriptor
+// (preserving file-level option order) and carry the same comments
+// (REQ-fmt-normalization, REQ-fmt-layout-and-comments, REQ-fmt-verb).
 func TestCorpus(t *testing.T) {
 	ps := pairs(t)
 	names := make([]string, 0, len(ps))
@@ -105,7 +77,6 @@ func TestCorpus(t *testing.T) {
 		names = append(names, p)
 	}
 	sort.Strings(names)
-	excepted := exceptions(t)
 	for _, p := range names {
 		in, want := ps[p][0], ps[p][1]
 		got, err := Format(p, in)
@@ -113,131 +84,176 @@ func TestCorpus(t *testing.T) {
 			t.Errorf("%s: %v", p, err)
 			continue
 		}
-		if excepted[p] {
-			pbPair, ok := ps["testdata/pb/"+filepath.Base(p)]
-			if !ok {
-				t.Errorf("%s: excepted, but no pb pair over its input", p)
-			} else if !bytes.Equal(pbPair[0], in) {
-				t.Errorf("%s: excepted, but pb pair input differs", p)
-			}
-			delete(excepted, p)
-		} else {
-			if !bytes.Equal(got, want) {
-				t.Errorf("%s: formatted differs from the golden:\n%s", p, firstDifference(got, want))
-			}
-			again, err := Format(p, want)
-			if err != nil || !bytes.Equal(again, want) {
-				t.Errorf("%s: the golden is not a fixed point: %v\n%s", p, err, firstDifference(again, want))
-			}
+		if !bytes.Equal(got, want) {
+			t.Errorf("%s: formatted differs from the golden:\n%s", p, firstDifference(got, want))
+		}
+		again, err := Format(p, want)
+		if err != nil || !bytes.Equal(again, want) {
+			t.Errorf("%s: the golden is not a fixed point: %v\n%s", p, err, firstDifference(again, want))
 		}
 		if a, b := descriptor(t, p, in), descriptor(t, p, got); !proto.Equal(a, b) {
 			t.Errorf("%s: the formatted file compiles to another descriptor", p)
+		}
+		if a, b := optionSequence(t, p, in), optionSequence(t, p, got); !slices.Equal(a, b) {
+			t.Errorf("%s: option sequence changed:\n  in:  %q\n  out: %q", p, a, b)
 		}
 		if a, b := commentTexts(in), commentTexts(got); !slices.Equal(a, b) {
 			t.Errorf("%s: the comments differ:\n  in:  %q\n  out: %q", p, a, b)
 		}
 	}
-	for p := range excepted {
-		t.Errorf("EXCEPTIONS names %s, which is no corpus pair", p)
-	}
 }
 
-// descriptor compiles a file's source to its descriptor without
-// linking, source positions dropped, the header's order the canonical
-// form's — imports and file options compared as sets, a public or
-// weak import by name — and aggregate values compared by their
-// tokens.
+// descriptor lowers a single .proto file via protoc-go/compile (Partial mode so
+// standalone corpus fixtures with synthetic unresolvable imports still lower
+// cleanly), normalizing only sorted/deduplicated import sets while keeping
+// file-level option order untouched so repeated custom FileOptions wire-order
+// mutations fail immediately.
 func descriptor(t *testing.T, name string, src []byte) *descriptorpb.FileDescriptorProto {
 	t.Helper()
-	handler := reporter.NewHandler(nil)
-	file, err := parser.Parse(name, bytes.NewReader(src), handler)
+	virtualName := strings.TrimPrefix(filepath.ToSlash(name), "./")
+	res, err := compile.Compile([]string{virtualName}, compile.Options{
+		Resolver:               source.MustNewMap(map[string][]byte{virtualName: src}),
+		IncludeStandardImports: true,
+		IncludeSourceInfo:      false,
+		RetainSourceOptions:    true,
+		Partial:                true,
+	})
 	if err != nil {
 		t.Fatalf("%s: %v", name, err)
 	}
-	res, err := parser.ResultFromAST(file, false, handler)
-	if err != nil {
-		t.Fatalf("%s: %v", name, err)
+	cf, ok := res.FileByPath(virtualName)
+	if !ok || cf.SourceProto() == nil {
+		t.Fatalf("%s: missing lowered SourceProto", name)
 	}
-	fd := proto.Clone(res.FileDescriptorProto()).(*descriptorpb.FileDescriptorProto)
+	fd := cf.SourceProto()
 	fd.SourceCodeInfo = nil
 	for _, k := range fd.PublicDependency {
-		fd.Dependency[k] = "public " + fd.Dependency[k]
+		if int(k) >= 0 && int(k) < len(fd.Dependency) {
+			fd.Dependency[k] = "public " + fd.Dependency[k]
+		}
 	}
 	for _, k := range fd.WeakDependency {
-		fd.Dependency[k] = "weak " + fd.Dependency[k]
+		if int(k) >= 0 && int(k) < len(fd.Dependency) {
+			fd.Dependency[k] = "weak " + fd.Dependency[k]
+		}
 	}
 	fd.PublicDependency, fd.WeakDependency = nil, nil
 	sort.Strings(fd.Dependency)
 	fd.Dependency = slices.Compact(fd.Dependency)
-	if fd.Options != nil {
-		opts := fd.Options.UninterpretedOption
-		sort.Slice(opts, func(a, b int) bool { return prototext.Format(opts[a]) < prototext.Format(opts[b]) })
-	}
-	var walk func(m protoreflect.Message)
-	walk = func(m protoreflect.Message) {
-		m.Range(func(f protoreflect.FieldDescriptor, v protoreflect.Value) bool {
-			switch {
-			case f.Name() == "aggregate_value" && f.Kind() == protoreflect.StringKind:
-				m.Set(f, protoreflect.ValueOfString(canonicalAggregate(v.String())))
-			case f.IsList() && f.Kind() == protoreflect.MessageKind:
-				for k := range v.List().Len() {
-					walk(v.List().Get(k).Message())
-				}
-			case f.Kind() == protoreflect.MessageKind && !f.IsMap():
-				walk(v.Message())
-			}
-			return true
-		})
-	}
-	walk(fd.ProtoReflect())
+	sort.Strings(fd.OptionDependency)
+	fd.OptionDependency = slices.Compact(fd.OptionDependency)
 	return fd
 }
 
-// canonicalAggregate spells an aggregate value with its comments
-// dropped, its whitespace, `,`, `;` and `:` outside strings each one
-// space, runs of them collapsed, and `<` and `>` as braces, so the
-// value compares by its tokens.
-func canonicalAggregate(s string) string {
-	var b strings.Builder
-	scan(s, func(kind byte, text string) {
-		switch kind {
-		case 'c':
-		case 'w':
-			b.WriteByte(' ')
-		case 's':
-			b.WriteString(text)
-		default:
-			for _, r := range text {
-				switch r {
-				case ',', ';', ':':
-					b.WriteByte(' ')
-				case '<':
-					b.WriteByte('{')
-				case '>':
-					b.WriteByte('}')
-				default:
-					b.WriteRune(r)
+// optionSequence extracts every OptionDecl and CompactOption assignment in
+// pre-order CST traversal, preserving unresolved custom options and normalizing
+// trivia, `<...>` -> `{...}`, and optional aggregate separators so any dropped,
+// reordered, or value-mutated option is caught even when its extension import
+// is synthetic.
+func optionSequence(t *testing.T, name string, src []byte) []string {
+	t.Helper()
+	tree := syntax.Parse(src, syntax.Options{File: name})
+	var out []string
+	var walk func(n cst.Node)
+	walk = func(n cst.Node) {
+		switch n.Kind() {
+		case cst.KindOptionDecl:
+			if od, ok := syntax.CastOptionDecl(n); ok {
+				nm, hasName := od.Name()
+				val, hasVal := od.ValueElement()
+				if hasName && hasVal {
+					out = append(out, canonicalNodeTokens(nm.Node())+"="+canonicalElementTokens(val))
+				}
+			}
+		case cst.KindOptionAssign:
+			if oa, ok := syntax.CastOptionAssign(n); ok {
+				nm, hasName := oa.Name()
+				val, hasVal := oa.ValueElement()
+				if hasName && hasVal {
+					out = append(out, canonicalNodeTokens(nm.Node())+"="+canonicalElementTokens(val))
 				}
 			}
 		}
-	})
-	return strings.Join(strings.Fields(b.String()), " ")
+		for ch := range n.ChildNodes() {
+			walk(ch)
+		}
+	}
+	walk(tree.Root())
+	return out
 }
 
-// commentTexts is every comment of a source, sorted, its text
-// normalized as the canonical form may reflow it: the `//` or `/*
-// */` marks dropped, each line trimmed, the lines joined by one
-// space — so a comment lost or written twice shows, while the
-// header's reordering and an in-line `//` comment's block form do
-// not.
+func canonicalNodeTokens(n cst.Node) string {
+	type part struct {
+		text string
+		kind token.Kind
+	}
+	var parts []part
+	for tok := range n.Tokens() {
+		txt := normalizeOptionToken(tok.Text())
+		if txt == "" {
+			continue
+		}
+		k := tok.Kind()
+		if len(parts) > 0 {
+			prev := &parts[len(parts)-1]
+			if k != token.KindString && prev.kind != token.KindString &&
+				k != token.KindFloat && prev.kind != token.KindFloat &&
+				(strings.HasSuffix(prev.text, ".") || strings.HasSuffix(prev.text, "/") ||
+					strings.HasPrefix(txt, ".") || strings.HasPrefix(txt, "/")) {
+				prev.text += txt
+				prev.kind = k
+				continue
+			}
+		}
+		parts = append(parts, part{text: txt, kind: k})
+	}
+	strs := make([]string, len(parts))
+	for i, p := range parts {
+		strs[i] = p.text
+	}
+	return strings.Join(strs, " ")
+}
+
+func canonicalElementTokens(el cst.Element) string {
+	if tok, ok := el.AsToken(); ok {
+		return normalizeOptionToken(tok.Text())
+	}
+	if nd, ok := el.AsNode(); ok {
+		return canonicalNodeTokens(nd)
+	}
+	return ""
+}
+
+func normalizeOptionToken(txt string) string {
+	switch txt {
+	case ",", ";", ":":
+		return ""
+	case "<":
+		return "{"
+	case ">":
+		return "}"
+	default:
+		return txt
+	}
+}
+
+// commentTexts extracts every comment of a source, sorted, with line endings
+// and delimiter marks normalized so any lost or duplicated comment is caught.
 func commentTexts(src []byte) []string {
 	var out []string
-	scan(string(src), func(kind byte, text string) {
+	s := strings.TrimPrefix(string(src), "\xEF\xBB\xBF")
+	scan(s, func(kind byte, text string) {
 		if kind != 'c' {
 			return
 		}
-		text = strings.TrimPrefix(text, "//")
-		text = strings.TrimSuffix(strings.TrimPrefix(text, "/*"), "*/")
+		text = strings.ReplaceAll(text, "\r\n", "\n")
+		text = strings.TrimRight(text, "\r")
+		text = strings.ReplaceAll(text, "\r", " ")
+		if after, ok := strings.CutPrefix(text, "//"); ok {
+			text = after
+		} else {
+			text = strings.TrimSuffix(strings.TrimPrefix(text, "/*"), "*/")
+		}
 		lines := strings.Split(text, "\n")
 		for k := range lines {
 			lines[k] = strings.TrimSpace(lines[k])
@@ -248,9 +264,6 @@ func commentTexts(src []byte) []string {
 	return out
 }
 
-// scan walks a source, telling each run apart: a comment ('c', its
-// text, a `//` comment's without its newline), a string literal
-// ('s'), a run of whitespace ('w') or anything else ('o').
 func scan(s string, visit func(kind byte, text string)) {
 	for k := 0; k < len(s); {
 		c := s[k]
@@ -299,7 +312,6 @@ func scan(s string, visit func(kind byte, text string)) {
 	}
 }
 
-// firstDifference shows the lines around the first differing line.
 func firstDifference(got, want []byte) string {
 	gl, wl := strings.Split(string(got), "\n"), strings.Split(string(want), "\n")
 	for k := 0; k < len(gl) || k < len(wl); k++ {
@@ -361,16 +373,15 @@ func TestPureProperty(t *testing.T) {
 		if a, b := descriptor(t, name, []byte(redrawn)), descriptor(t, name, got); !proto.Equal(a, b) {
 			rt.Fatalf("%s redrawn: the form compiles to another descriptor", name)
 		}
+		if a, b := optionSequence(t, name, []byte(redrawn)), optionSequence(t, name, got); !slices.Equal(a, b) {
+			rt.Fatalf("%s redrawn: option sequence changed:\n  in:  %q\n  out: %q", name, a, b)
+		}
 		if a, b := commentTexts([]byte(redrawn)), commentTexts(got); !slices.Equal(a, b) {
 			rt.Fatalf("%s redrawn: the comments differ:\n  in:  %q\n  out: %q", name, a, b)
 		}
 	})
 }
 
-// redrawSpaces replaces each run of whitespace outside comments and
-// string literals by a random run with the same blank-line fact: as
-// many newlines where fewer than two, two or more otherwise, spaces
-// and tabs at random around them.
 func redrawSpaces(rt *rapid.T, s string) string {
 	var b strings.Builder
 	run := rapid.SampledFrom([]string{"", " ", "  ", "\t", " \t "})

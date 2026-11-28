@@ -1,4 +1,5 @@
 syntax = "proto3";
+
 package imports.v1;
 
 // kept: the duplicate carries a comment
@@ -7,7 +8,7 @@ import "b.proto";
 import public "c.proto";
 import weak "d.proto";
 
-option cc_enable_arenas = true;
+option (custom.z) = 1;
 option java_package = "z";
 option (custom.a) = 2;
-option (custom.z) = 1;
+option cc_enable_arenas = true;

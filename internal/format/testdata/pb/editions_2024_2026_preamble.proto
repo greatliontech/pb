@@ -1,0 +1,35 @@
+// Copyright 2026 Acme Corp.
+// Licensed under Apache-2.0.
+
+edition = "2026";
+
+import "z/runtime.proto";
+import "google/protobuf/descriptor.proto";
+import public "c.proto";
+import option "z/opt.proto";
+import option "a/opt.proto";
+option (acme.editions.v1.tag) = "second";
+option java_package = "com.acme.editions.v1";
+
+// Preserve author-intended blank-line option grouping and repeated custom FileOptions order.
+option (acme.editions.v1.tag) = "first";
+package acme.editions.v1;
+
+extend google.protobuf.FileOptions {
+  repeated string tag = 50001;
+}
+
+export enum VisibilityMode {
+  VISIBILITY_MODE_UNSPECIFIED = 0;
+  VISIBILITY_MODE_PUBLIC = 1;
+}
+
+local message InternalNote {
+  string body = 1;
+}
+
+export message Envelope {
+  string id = 1;
+  VisibilityMode mode = 2;
+  InternalNote note = 3;
+}

@@ -4,9 +4,7 @@ Tracked deferrals carrying a concrete `Lands:` trigger. On resolution, load-bear
 
 | slug | summary | Lands |
 |------|---------|-------|
-| [retention-source-stripping](retention-source-stripping.md) | `CodeGeneratorRequest` emits unstripped `RETENTION_SOURCE` options instead of matching `protoc` retention projection | `docs/plans/first-principles-and-protoc-go.md` Chunk 4 |
-| [proto-formatter-option-sorting](proto-formatter-option-sorting.md) | `pb fmt` byte-sorts file-level `option` lines (mutating repeated custom `FileOptions` wire order) and targets Buf's golden corpus instead of `protoc-go/format` | `docs/plans/first-principles-and-protoc-go.md` Chunk 4 |
-| [protocompile-replacement](protocompile-replacement.md) | `pb` depends on `github.com/bufbuild/protocompile` across `format`, `gen`, `check`, and `lsp` instead of `github.com/greatliontech/protoc-go` | `docs/plans/first-principles-and-protoc-go.md` Chunks 4 and 5 |
+| [protocompile-replacement](protocompile-replacement.md) | `pb` depends on `github.com/bufbuild/protocompile` across `check` and `lsp` instead of `github.com/greatliontech/protoc-go` | `docs/plans/first-principles-and-protoc-go.md` Chunk 5 |
 | [docker-desktop-live](docker-desktop-live.md) | GitHub Actions macOS and Windows runners lack a Linux-container Docker Desktop daemon, so live container-fallback tests skip there while native `sandbox` (`Seatbelt` / `AppContainer`) runs demanded | Banked live Docker Desktop verification log on macOS and Windows hosts |
 | [connectrpc-rust-buffa](connectrpc-rust-buffa.md) | `connectrpc/rust` generates code referencing `anthropics/buffa`, which `pb-plugins` does not currently mirror | User decision (authorized indefinite deferral) |
 | [connectrpc-rust-v0.9.0-glibc](connectrpc-rust-v0.9.0-glibc.md) | `connectrpc/rust:v0.9.0` in `pb-plugins` was published glibc-linked before static musl builds landed; tag immutability leaves `v0.9.0` as published until upstream's next version unless waived | User decision (authorized indefinite deferral) |

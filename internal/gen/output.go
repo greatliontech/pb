@@ -1,7 +1,6 @@
 package gen
 
 import (
-	"bytes"
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
@@ -14,224 +13,16 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/greatliontech/protoc-go/descriptor"
+	protoplugin "github.com/greatliontech/protoc-go/plugin"
 	"google.golang.org/protobuf/proto"
-	"google.golang.org/protobuf/reflect/protoregistry"
-	"google.golang.org/protobuf/types/descriptorpb"
 	"google.golang.org/protobuf/types/pluginpb"
 
 	"github.com/greatliontech/pb/internal/config"
 	"github.com/greatliontech/pb/internal/mod"
 )
 
-const allowedPluginFeatures = uint64(
-	pluginpb.CodeGeneratorResponse_FEATURE_PROTO3_OPTIONAL |
-		pluginpb.CodeGeneratorResponse_FEATURE_SUPPORTS_EDITIONS,
-)
-
-type parsedResponseFile struct {
-	name           string
-	insertionPoint string
-	content        string
-}
-
-// DecodeAndValidateResponse parses a serialized `CodeGeneratorResponse` and
-// enforces feature support (`FEATURE_PROTO3_OPTIONAL`, `FEATURE_SUPPORTS_EDITIONS`),
-// plugin error reporting, chunked continuation rules, and archive path hygiene
-// (`REQ-codegen-atomic-output`).
-func DecodeAndValidateResponse(
-	pluginLabel string,
-	req *pluginpb.CodeGeneratorRequest,
-	rawStdout []byte,
-) ([]parsedResponseFile, error) {
-	var resp pluginpb.CodeGeneratorResponse
-	if err := (proto.UnmarshalOptions{Resolver: new(protoregistry.Types)}).Unmarshal(rawStdout, &resp); err != nil {
-		return nil, fmt.Errorf("%w: %s: invalid CodeGeneratorResponse protobuf: %v", ErrOutput, pluginLabel, err)
-	}
-	if resp.Error != nil {
-		msg := resp.GetError()
-		if msg == "" {
-			msg = "<empty error string>"
-		}
-		return nil, fmt.Errorf("%w: %s reported error: %s", ErrOutput, pluginLabel, msg)
-	}
-
-	supported := resp.GetSupportedFeatures()
-	if unknown := supported &^ allowedPluginFeatures; unknown != 0 {
-		return nil, fmt.Errorf("%w: %s advertised unsupported feature mask 0x%x", ErrOutput, pluginLabel, unknown)
-	}
-	if err := checkRequestFeaturesSupported(pluginLabel, req, &resp); err != nil {
-		return nil, err
-	}
-
-	var files []parsedResponseFile
-	seenFullCreate := make(map[string]bool)
-
-	for i, rf := range resp.GetFile() {
-		if rf.Name == nil {
-			// Streamed chunk continuation appending `content` to the immediately preceding full file (`plugin.proto`).
-			if rf.InsertionPoint != nil {
-				return nil, fmt.Errorf("%w: %s: file[%d] sets insertion_point without name", ErrOutput, pluginLabel, i)
-			}
-			if len(files) == 0 || files[len(files)-1].insertionPoint != "" {
-				return nil, fmt.Errorf("%w: %s: file[%d] chunk continuation has no preceding generated file", ErrOutput, pluginLabel, i)
-			}
-			files[len(files)-1].content += rf.GetContent()
-			continue
-		}
-
-		name := rf.GetName()
-		if name == "" {
-			return nil, fmt.Errorf("%w: %s: file[%d] has empty filename", ErrOutput, pluginLabel, i)
-		}
-		if err := mod.ValidatePaths([]string{name}); err != nil {
-			return nil, fmt.Errorf("%w: %s: invalid output filename %q: %v", ErrOutput, pluginLabel, name, err)
-		}
-
-		ins := rf.GetInsertionPoint()
-		if rf.InsertionPoint != nil && ins == "" {
-			return nil, fmt.Errorf("%w: %s: file[%d] (%s) sets empty insertion_point", ErrOutput, pluginLabel, i, name)
-		}
-		if ins != "" {
-			if strings.ContainsAny(ins, "\r\n\x00)") {
-				return nil, fmt.Errorf("%w: %s: invalid insertion_point name %q on %s", ErrOutput, pluginLabel, ins, name)
-			}
-		} else {
-			if seenFullCreate[name] {
-				return nil, fmt.Errorf("%w: %s: duplicate output file %q in single plugin response", ErrOutput, pluginLabel, name)
-			}
-			seenFullCreate[name] = true
-		}
-
-		files = append(files, parsedResponseFile{
-			name:           name,
-			insertionPoint: ins,
-			content:        rf.GetContent(),
-		})
-	}
-	return files, nil
-}
-
-func checkRequestFeaturesSupported(
-	pluginLabel string,
-	req *pluginpb.CodeGeneratorRequest,
-	resp *pluginpb.CodeGeneratorResponse,
-) error {
-	if req == nil {
-		return nil
-	}
-	byName := make(map[string]*descriptorpb.FileDescriptorProto, len(req.GetProtoFile()))
-	for _, fdp := range req.GetProtoFile() {
-		byName[fdp.GetName()] = fdp
-	}
-	supported := resp.GetSupportedFeatures()
-	hasOptFeature := supported&uint64(pluginpb.CodeGeneratorResponse_FEATURE_PROTO3_OPTIONAL) != 0
-	hasEdFeature := supported&uint64(pluginpb.CodeGeneratorResponse_FEATURE_SUPPORTS_EDITIONS) != 0
-
-	for _, genName := range req.GetFileToGenerate() {
-		fdp := byName[genName]
-		if fdp == nil {
-			continue
-		}
-		if !hasOptFeature && fileUsesProto3Optional(fdp) {
-			return fmt.Errorf("%w: %s does not advertise FEATURE_PROTO3_OPTIONAL, required by %s", ErrOutput, pluginLabel, genName)
-		}
-		if fdp.GetSyntax() == "editions" {
-			if !hasEdFeature {
-				return fmt.Errorf("%w: %s does not advertise FEATURE_SUPPORTS_EDITIONS, required by %s", ErrOutput, pluginLabel, genName)
-			}
-			ed := int32(fdp.GetEdition())
-			if resp.MinimumEdition != nil && ed < resp.GetMinimumEdition() {
-				return fmt.Errorf("%w: %s edition %v on %s is below plugin minimum_edition %d", ErrOutput, pluginLabel, fdp.GetEdition(), genName, resp.GetMinimumEdition())
-			}
-			if resp.MaximumEdition != nil && ed > resp.GetMaximumEdition() {
-				return fmt.Errorf("%w: %s edition %v on %s exceeds plugin maximum_edition %d", ErrOutput, pluginLabel, fdp.GetEdition(), genName, resp.GetMaximumEdition())
-			}
-		}
-	}
-	return nil
-}
-
-func fileUsesProto3Optional(fdp *descriptorpb.FileDescriptorProto) bool {
-	var checkMsg func(md *descriptorpb.DescriptorProto) bool
-	checkMsg = func(md *descriptorpb.DescriptorProto) bool {
-		for _, f := range md.GetField() {
-			if f.GetProto3Optional() {
-				return true
-			}
-		}
-		for _, sub := range md.GetNestedType() {
-			if checkMsg(sub) {
-				return true
-			}
-		}
-		return false
-	}
-	for _, md := range fdp.GetMessageType() {
-		if checkMsg(md) {
-			return true
-		}
-	}
-	return false
-}
-
-// ApplyInsertionPoint merges `insertContent` immediately above the single line
-// containing `@@protoc_insertion_point(<markerName>)` in `base`, prepending that
-// marker line's leading whitespace (`' '` / `'\t'`) to each inserted line and
-// failing closed if the marker is absent or ambiguous (`REQ-codegen-atomic-output`).
-func ApplyInsertionPoint(base []byte, markerName, insertContent string) ([]byte, error) {
-	if markerName == "" || strings.ContainsAny(markerName, "\r\n\x00)") {
-		return nil, fmt.Errorf("%w: invalid insertion_point %q", ErrOutput, markerName)
-	}
-	token := []byte("@@protoc_insertion_point(" + markerName + ")")
-	firstIdx := bytes.Index(base, token)
-	if firstIdx < 0 {
-		return nil, fmt.Errorf("%w: insertion_point marker %q not found in target file", ErrOutput, markerName)
-	}
-	if secondIdx := bytes.Index(base[firstIdx+len(token):], token); secondIdx >= 0 {
-		return nil, fmt.Errorf("%w: ambiguous duplicate insertion_point marker %q in target file", ErrOutput, markerName)
-	}
-
-	// Locate start of the line holding the marker and extract its leading spaces/tabs.
-	lineStart := 0
-	if nl := bytes.LastIndexByte(base[:firstIdx], '\n'); nl >= 0 {
-		lineStart = nl + 1
-	}
-	indentEnd := lineStart
-	for indentEnd < firstIdx && (base[indentEnd] == ' ' || base[indentEnd] == '\t') {
-		indentEnd++
-	}
-	indent := string(base[lineStart:indentEnd])
-
-	if insertContent == "" {
-		return bytes.Clone(base), nil
-	}
-
-	normalized := insertContent
-	if !strings.HasSuffix(normalized, "\n") {
-		normalized += "\n"
-	}
-
-	var formatted strings.Builder
-	lines := strings.SplitAfter(normalized, "\n")
-	for _, ln := range lines {
-		if ln == "" {
-			continue
-		}
-		if ln == "\n" || ln == "\r\n" {
-			formatted.WriteString(ln)
-			continue
-		}
-		formatted.WriteString(indent)
-		formatted.WriteString(ln)
-	}
-
-	var out bytes.Buffer
-	out.Grow(len(base) + formatted.Len())
-	out.Write(base[:lineStart])
-	out.WriteString(formatted.String())
-	out.Write(base[lineStart:])
-	return out.Bytes(), nil
-}
+const allowedPluginFeatures = protoplugin.FeatureProto3Optional | protoplugin.FeatureSupportsEditions
 
 // --- `clean` Safety Validation & `os.Root` Atomic Staging (`REQ-codegen-atomic-output`) ---
 
@@ -258,14 +49,35 @@ type resolvedPluginOut struct {
 }
 
 // OutputStaging buffers generated files and insertion-point merges in memory
-// across all plugins in a job, then commits everything atomically inside
-// `os.Root` after all plugins succeed (`REQ-codegen-atomic-output`).
+// across all plugins in a job via `protoc-go/plugin.OutputSet`, then commits
+// everything atomically inside `os.Root` after all plugins succeed
+// (`REQ-codegen-atomic-output`).
 type OutputStaging struct {
-	baseDir     string
-	pluginOuts  []resolvedPluginOut
-	cleanRoots  []string          // maximal disjoint clean `outRel` directories
-	staged      map[string][]byte // baseDir-relative slash path -> content
-	createdFull map[string]bool   // tracks full-file creations to catch duplicate clobbers
+	baseDir    string
+	pluginOuts []resolvedPluginOut
+	cleanRoots []string               // maximal disjoint clean `outRel` directories
+	outputSet  *protoplugin.OutputSet // baseDir-relative slash paths -> OutputFile
+}
+
+func (s *OutputStaging) stagedPaths() []string {
+	files := s.outputSet.Files()
+	if len(files) == 0 {
+		return nil
+	}
+	names := make([]string, len(files))
+	for i, f := range files {
+		names[i] = f.Name()
+	}
+	slices.Sort(names)
+	return names
+}
+
+func (s *OutputStaging) stagedBytes(relSlash string) []byte {
+	f, ok := s.outputSet.File(relSlash)
+	if !ok {
+		return nil
+	}
+	return f.Bytes()
 }
 
 // NewOutputStaging validates all plugin `out` and `clean` directories against
@@ -354,16 +166,16 @@ func NewOutputStaging(guards OutputSafetyGuards, jobClean bool, plugins []config
 
 	cleanRoots := computeMaximalCleanRoots(outs)
 	return &OutputStaging{
-		baseDir:     baseDir,
-		pluginOuts:  outs,
-		cleanRoots:  cleanRoots,
-		staged:      make(map[string][]byte),
-		createdFull: make(map[string]bool),
+		baseDir:    baseDir,
+		pluginOuts: outs,
+		cleanRoots: cleanRoots,
+		outputSet:  protoplugin.NewOutputSet(),
 	}, nil
 }
 
-// RecordPluginResponse validates and merges one plugin's `CodeGeneratorResponse`
-// into `s` in declaration order (`REQ-codegen-atomic-output`).
+// RecordPluginResponse decodes, validates capabilities and archive path rules,
+// and merges one plugin's `CodeGeneratorResponse` into `s` in declaration order
+// via `protoc-go/plugin` (`REQ-codegen-atomic-output`).
 func (s *OutputStaging) RecordPluginResponse(
 	pluginIdx int,
 	pluginLabel string,
@@ -373,71 +185,95 @@ func (s *OutputStaging) RecordPluginResponse(
 	if pluginIdx < 0 || pluginIdx >= len(s.pluginOuts) {
 		return fmt.Errorf("%w: plugin index %d out of range", ErrOutput, pluginIdx)
 	}
-	files, err := DecodeAndValidateResponse(pluginLabel, req, rawStdout)
+	resp, err := protoplugin.UnmarshalResponse(rawStdout)
 	if err != nil {
-		return err
+		return fmt.Errorf("%w: %s: %w", ErrOutput, pluginLabel, err)
 	}
-	if len(files) == 0 {
-		return nil
+	if unknown := resp.GetSupportedFeatures() &^ allowedPluginFeatures; unknown != 0 {
+		return fmt.Errorf("%w: %s advertised unsupported feature mask 0x%x", ErrOutput, pluginLabel, unknown)
 	}
 
-	baseRoot, err := os.OpenRoot(s.baseDir)
-	if err != nil {
-		return fmt.Errorf("%w: opening os.Root on %s: %v", ErrOutput, s.baseDir, err)
-	}
-	defer baseRoot.Close()
-
-	outRel := s.pluginOuts[pluginIdx].outRel
-	for _, f := range files {
-		relSlash := f.name
-		if outRel != "." {
-			relSlash = path.Join(outRel, f.name)
+	var filesToGenerate []*descriptor.File
+	if req != nil && len(req.GetFileToGenerate()) > 0 {
+		hydratedReq, hErr := protoplugin.NewRequest(req, protoplugin.DefaultHydrateOptions())
+		if hErr != nil {
+			return fmt.Errorf("%w: %s: %w", ErrOutput, pluginLabel, hErr)
 		}
-		if err := mod.ValidatePaths([]string{relSlash}); err != nil {
-			return fmt.Errorf("%w: %s: output path %q: %v", ErrOutput, pluginLabel, relSlash, err)
-		}
+		filesToGenerate = hydratedReq.FilesToGenerate()
+	}
 
-		if f.insertionPoint == "" {
-			if s.createdFull[relSlash] {
-				return fmt.Errorf("%w: %s: output file %q was already generated by an earlier plugin (use insertion_point to merge)", ErrOutput, pluginLabel, relSlash)
+	rebasedResp := proto.Clone(resp).(*pluginpb.CodeGeneratorResponse)
+	if rebasedResp.Error == nil {
+		outRel := s.pluginOuts[pluginIdx].outRel
+		for i, rf := range rebasedResp.GetFile() {
+			if rf == nil {
+				continue
 			}
-			// Verify no existing path component on disk (when outside a clean root) is a symlink or file-vs-dir conflict.
-			if !s.isUnderCleanRoot(relSlash) {
+			if rf.InsertionPoint != nil {
+				ins := rf.GetInsertionPoint()
+				if strings.ContainsAny(ins, "\r\n\x00)") {
+					return fmt.Errorf("%w: %s: file[%d] invalid insertion_point name %q", ErrOutput, pluginLabel, i, ins)
+				}
+			}
+			if rf.Name != nil {
+				rawName := rf.GetName()
+				if rawName == "" {
+					continue
+				}
+				if err := mod.ValidatePaths([]string{rawName}); err != nil {
+					return fmt.Errorf("%w: %s: invalid output filename %q: %v", ErrOutput, pluginLabel, rawName, err)
+				}
+				relSlash := rawName
+				if outRel != "." {
+					relSlash = path.Join(outRel, rawName)
+				}
+				if err := mod.ValidatePaths([]string{relSlash}); err != nil {
+					return fmt.Errorf("%w: %s: output path %q: %v", ErrOutput, pluginLabel, relSlash, err)
+				}
+				rf.Name = proto.String(relSlash)
+			}
+		}
+	}
+
+	nextSet, err := protoplugin.ApplyResponse(pluginLabel, filesToGenerate, s.outputSet, rebasedResp)
+	if err != nil {
+		return fmt.Errorf("%w: %w", ErrOutput, err)
+	}
+
+	nextFiles := nextSet.Files()
+	if len(nextFiles) > 0 {
+		allPaths := make([]string, 0, len(nextFiles))
+		var newUncleanPaths []string
+		for _, of := range nextFiles {
+			relSlash := of.Name()
+			allPaths = append(allPaths, relSlash)
+			if _, existed := s.outputSet.File(relSlash); !existed {
+				if err := mod.ValidatePaths([]string{relSlash}); err != nil {
+					return fmt.Errorf("%w: %s: output path %q: %v", ErrOutput, pluginLabel, relSlash, err)
+				}
+				if !s.isUnderCleanRoot(relSlash) {
+					newUncleanPaths = append(newUncleanPaths, relSlash)
+				}
+			}
+		}
+		if len(newUncleanPaths) > 0 {
+			baseRoot, rErr := os.OpenRoot(s.baseDir)
+			if rErr != nil {
+				return fmt.Errorf("%w: opening os.Root on %s: %v", ErrOutput, s.baseDir, rErr)
+			}
+			defer baseRoot.Close()
+			for _, relSlash := range newUncleanPaths {
 				if err := verifyNoSymlinkComponentsInRoot(baseRoot, relSlash, false); err != nil {
 					return fmt.Errorf("%w: %s: destination %q: %v", ErrOutput, pluginLabel, relSlash, err)
 				}
 			}
-			s.createdFull[relSlash] = true
-			s.staged[relSlash] = []byte(f.content)
-			continue
 		}
-
-		// Insertion-point patch (`@@protoc_insertion_point(<name>)`).
-		baseBytes, hasStaged := s.staged[relSlash]
-		if !hasStaged {
-			if s.isUnderCleanRoot(relSlash) {
-				return fmt.Errorf("%w: %s: insertion_point %q targets %q, which does not exist after clean", ErrOutput, pluginLabel, f.insertionPoint, relSlash)
-			}
-			diskBytes, rErr := readExistingRegularFileInRoot(baseRoot, relSlash)
-			if rErr != nil {
-				return fmt.Errorf("%w: %s: insertion_point %q on %q: %v", ErrOutput, pluginLabel, f.insertionPoint, relSlash, rErr)
-			}
-			baseBytes = diskBytes
-		}
-		merged, mErr := ApplyInsertionPoint(baseBytes, f.insertionPoint, f.content)
-		if mErr != nil {
-			return fmt.Errorf("%s (%s): %w", pluginLabel, relSlash, mErr)
-		}
-		s.staged[relSlash] = merged
-	}
-
-	// Re-verify global case-folding uniqueness across all staged paths so far (`REQ-mod-archive-format`).
-	allPaths := sortedKeys(s.staged)
-	if len(allPaths) > 1 {
 		if err := mod.ValidatePaths(allPaths); err != nil {
 			return fmt.Errorf("%w: %s caused output path collision: %v", ErrOutput, pluginLabel, err)
 		}
 	}
+
+	s.outputSet = nextSet
 	return nil
 }
 
@@ -487,7 +323,7 @@ func ValidateCrossUnitOutputs(_ string, stagings []*OutputStaging) error {
 	var allAbsSlash []string
 
 	for _, st := range stagings {
-		for _, relSlash := range sortedKeys(st.staged) {
+		for _, relSlash := range st.stagedPaths() {
 			absFile := filepath.Clean(filepath.Join(st.baseDir, filepath.FromSlash(relSlash)))
 			slashAbs := filepath.ToSlash(absFile)
 			folded := mod.SimpleCaseFold(slashAbs)
@@ -566,7 +402,7 @@ func (s *OutputStaging) Commit() ([]string, error) {
 }
 
 func (s *OutputStaging) prepareAndSwap() ([]string, func(), func(), error) {
-	allRelSlash := sortedKeys(s.staged)
+	allRelSlash := s.stagedPaths()
 	if len(allRelSlash) > 1 {
 		if err := mod.ValidatePaths(allRelSlash); err != nil {
 			return nil, nil, nil, fmt.Errorf("%w: %v", ErrOutput, err)
@@ -676,7 +512,7 @@ func (s *OutputStaging) prepareAndSwap() ([]string, func(), func(), error) {
 					return nil, nil, nil, fmt.Errorf("%w: creating subdir in staging for %q: %v", ErrOutput, fullRel, err)
 				}
 			}
-			if err := writeExclFileInRoot(baseRoot, filepath.FromSlash(stageFileSlash), s.staged[fullRel]); err != nil {
+			if err := writeExclFileInRoot(baseRoot, filepath.FromSlash(stageFileSlash), s.stagedBytes(fullRel)); err != nil {
 				abortPhase1()
 				return nil, nil, nil, fmt.Errorf("%w: staging %q: %v", ErrOutput, fullRel, err)
 			}
@@ -706,7 +542,7 @@ func (s *OutputStaging) prepareAndSwap() ([]string, func(), func(), error) {
 			abortPhase1()
 			return nil, nil, nil, rErr
 		}
-		if err := writeExclFileInRoot(baseRoot, tmpOS, s.staged[rel]); err != nil {
+		if err := writeExclFileInRoot(baseRoot, tmpOS, s.stagedBytes(rel)); err != nil {
 			abortPhase1()
 			return nil, nil, nil, fmt.Errorf("%w: staging temp file for %q: %v", ErrOutput, rel, err)
 		}
@@ -1029,21 +865,6 @@ func isProtectedFilename(leaf string) bool {
 		return true
 	}
 	return false
-}
-
-func readExistingRegularFileInRoot(root *os.Root, relSlash string) ([]byte, error) {
-	if err := verifyNoSymlinkComponentsInRoot(root, relSlash, false); err != nil {
-		return nil, err
-	}
-	osRel := filepath.FromSlash(relSlash)
-	st, err := root.Lstat(osRel)
-	if err != nil {
-		return nil, err
-	}
-	if st.Mode()&fs.ModeSymlink != 0 || !st.Mode().IsRegular() {
-		return nil, fmt.Errorf("%q is not a regular file", relSlash)
-	}
-	return root.ReadFile(osRel)
 }
 
 func verifyNoOnDiskCaseCollisionInRoot(root *os.Root, parentSlash, wantLeaf string) error {

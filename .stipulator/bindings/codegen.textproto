@@ -73,8 +73,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-codegen-request"
-  content_hash: "d0cbcf3f1c0f4d9703dd7b011d75723ad1567fb06dcafb60cc7b19afd671973f"
-  source_hash: "a0d44e058f8a47174d41087a2770b12f55bca436fd9e4cf67ddb8d495fd6fc3c"
+  content_hash: "db7005cd9929050267e52a971328e774fe5490b091dbe2f69c9ce2b5312f1997"
+  source_hash: "560164964ffb19331b256eed5570b2df4d21a9f4e8b94dce8193b5d2a9c1b50a"
   backend: "go"
   symbol: "github.com/greatliontech/pb/internal/gen.BuildCodeGeneratorRequest"
   role: BINDING_ROLE_IMPLEMENTS
@@ -83,8 +83,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-codegen-request"
-  content_hash: "d0cbcf3f1c0f4d9703dd7b011d75723ad1567fb06dcafb60cc7b19afd671973f"
-  source_hash: "a0d44e058f8a47174d41087a2770b12f55bca436fd9e4cf67ddb8d495fd6fc3c"
+  content_hash: "db7005cd9929050267e52a971328e774fe5490b091dbe2f69c9ce2b5312f1997"
+  source_hash: "560164964ffb19331b256eed5570b2df4d21a9f4e8b94dce8193b5d2a9c1b50a"
   backend: "go"
   symbol: "github.com/greatliontech/pb/internal/gen.TestDeclarativeAndDerivedFileOptionOverridesAndRequestWire"
   role: BINDING_ROLE_TESTS
@@ -223,28 +223,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-codegen-atomic-output"
-  content_hash: "a929e73b34c74f5d3c19d5d1c0337cfc0a5e2fb3373e750d32156c6e101576e6"
-  source_hash: "a6d0baed98364ad49494e569fc4cf25afaf8202f8664f1fb3db529c3d41eea22"
-  backend: "go"
-  symbol: "github.com/greatliontech/pb/internal/gen.DecodeAndValidateResponse"
-  role: BINDING_ROLE_IMPLEMENTS
-  shape_hash: "1eef4675dddd410710aa2ec6f24d2ee23a4f38c857d72cc53f045b1fc00d3077"
-}
-
-bindings {
-  requirement_id: "REQ-codegen-atomic-output"
-  content_hash: "a929e73b34c74f5d3c19d5d1c0337cfc0a5e2fb3373e750d32156c6e101576e6"
-  source_hash: "a6d0baed98364ad49494e569fc4cf25afaf8202f8664f1fb3db529c3d41eea22"
-  backend: "go"
-  symbol: "github.com/greatliontech/pb/internal/gen.ApplyInsertionPoint"
-  role: BINDING_ROLE_IMPLEMENTS
-  shape_hash: "0753d794eb878132b91ce1ab43485c15382a66ef7dda7bca6bb1fa69206cb8ba"
-}
-
-bindings {
-  requirement_id: "REQ-codegen-atomic-output"
-  content_hash: "a929e73b34c74f5d3c19d5d1c0337cfc0a5e2fb3373e750d32156c6e101576e6"
-  source_hash: "a6d0baed98364ad49494e569fc4cf25afaf8202f8664f1fb3db529c3d41eea22"
+  content_hash: "26e9789ccb198ea6d3de383ebf635f9467361aa345cf13da95f0f8291f5c5c41"
+  source_hash: "6e1f953818ebfb78aefb09b3c303ff8193c6576a07fed06903ceda76e22c720b"
   backend: "go"
   symbol: "github.com/greatliontech/pb/internal/gen.NewOutputStaging"
   role: BINDING_ROLE_IMPLEMENTS
@@ -253,8 +233,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-codegen-atomic-output"
-  content_hash: "a929e73b34c74f5d3c19d5d1c0337cfc0a5e2fb3373e750d32156c6e101576e6"
-  source_hash: "a6d0baed98364ad49494e569fc4cf25afaf8202f8664f1fb3db529c3d41eea22"
+  content_hash: "26e9789ccb198ea6d3de383ebf635f9467361aa345cf13da95f0f8291f5c5c41"
+  source_hash: "6e1f953818ebfb78aefb09b3c303ff8193c6576a07fed06903ceda76e22c720b"
   backend: "go"
   symbol: "github.com/greatliontech/pb/internal/gen.OutputStaging.RecordPluginResponse"
   role: BINDING_ROLE_IMPLEMENTS
@@ -263,8 +243,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-codegen-atomic-output"
-  content_hash: "a929e73b34c74f5d3c19d5d1c0337cfc0a5e2fb3373e750d32156c6e101576e6"
-  source_hash: "a6d0baed98364ad49494e569fc4cf25afaf8202f8664f1fb3db529c3d41eea22"
+  content_hash: "26e9789ccb198ea6d3de383ebf635f9467361aa345cf13da95f0f8291f5c5c41"
+  source_hash: "6e1f953818ebfb78aefb09b3c303ff8193c6576a07fed06903ceda76e22c720b"
   backend: "go"
   symbol: "github.com/greatliontech/pb/internal/gen.OutputStaging.Commit"
   role: BINDING_ROLE_IMPLEMENTS
@@ -273,8 +253,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-codegen-atomic-output"
-  content_hash: "a929e73b34c74f5d3c19d5d1c0337cfc0a5e2fb3373e750d32156c6e101576e6"
-  source_hash: "a6d0baed98364ad49494e569fc4cf25afaf8202f8664f1fb3db529c3d41eea22"
+  content_hash: "26e9789ccb198ea6d3de383ebf635f9467361aa345cf13da95f0f8291f5c5c41"
+  source_hash: "6e1f953818ebfb78aefb09b3c303ff8193c6576a07fed06903ceda76e22c720b"
   backend: "go"
   symbol: "github.com/greatliontech/pb/internal/gen.ValidateCrossUnitStaging"
   role: BINDING_ROLE_IMPLEMENTS
@@ -283,8 +263,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-codegen-atomic-output"
-  content_hash: "a929e73b34c74f5d3c19d5d1c0337cfc0a5e2fb3373e750d32156c6e101576e6"
-  source_hash: "a6d0baed98364ad49494e569fc4cf25afaf8202f8664f1fb3db529c3d41eea22"
+  content_hash: "26e9789ccb198ea6d3de383ebf635f9467361aa345cf13da95f0f8291f5c5c41"
+  source_hash: "6e1f953818ebfb78aefb09b3c303ff8193c6576a07fed06903ceda76e22c720b"
   backend: "go"
   symbol: "github.com/greatliontech/pb/internal/gen.ValidateCrossUnitOutputs"
   role: BINDING_ROLE_IMPLEMENTS
@@ -293,8 +273,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-codegen-atomic-output"
-  content_hash: "a929e73b34c74f5d3c19d5d1c0337cfc0a5e2fb3373e750d32156c6e101576e6"
-  source_hash: "a6d0baed98364ad49494e569fc4cf25afaf8202f8664f1fb3db529c3d41eea22"
+  content_hash: "26e9789ccb198ea6d3de383ebf635f9467361aa345cf13da95f0f8291f5c5c41"
+  source_hash: "6e1f953818ebfb78aefb09b3c303ff8193c6576a07fed06903ceda76e22c720b"
   backend: "go"
   symbol: "github.com/greatliontech/pb/internal/gen.CommitAllStagings"
   role: BINDING_ROLE_IMPLEMENTS
@@ -303,8 +283,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-codegen-atomic-output"
-  content_hash: "a929e73b34c74f5d3c19d5d1c0337cfc0a5e2fb3373e750d32156c6e101576e6"
-  source_hash: "a6d0baed98364ad49494e569fc4cf25afaf8202f8664f1fb3db529c3d41eea22"
+  content_hash: "26e9789ccb198ea6d3de383ebf635f9467361aa345cf13da95f0f8291f5c5c41"
+  source_hash: "6e1f953818ebfb78aefb09b3c303ff8193c6576a07fed06903ceda76e22c720b"
   backend: "go"
   symbol: "github.com/greatliontech/pb/internal/gen.TestPropertyAtomicOutputInsertionPointsCleanAndRootConfinement"
   role: BINDING_ROLE_TESTS
@@ -313,8 +293,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-codegen-atomic-output"
-  content_hash: "a929e73b34c74f5d3c19d5d1c0337cfc0a5e2fb3373e750d32156c6e101576e6"
-  source_hash: "a6d0baed98364ad49494e569fc4cf25afaf8202f8664f1fb3db529c3d41eea22"
+  content_hash: "26e9789ccb198ea6d3de383ebf635f9467361aa345cf13da95f0f8291f5c5c41"
+  source_hash: "6e1f953818ebfb78aefb09b3c303ff8193c6576a07fed06903ceda76e22c720b"
   backend: "go"
   symbol: "github.com/greatliontech/pb/internal/gen.TestOutputStagingCleanAndSymlinkGuards"
   role: BINDING_ROLE_TESTS
@@ -323,8 +303,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-codegen-atomic-output"
-  content_hash: "a929e73b34c74f5d3c19d5d1c0337cfc0a5e2fb3373e750d32156c6e101576e6"
-  source_hash: "a6d0baed98364ad49494e569fc4cf25afaf8202f8664f1fb3db529c3d41eea22"
+  content_hash: "26e9789ccb198ea6d3de383ebf635f9467361aa345cf13da95f0f8291f5c5c41"
+  source_hash: "6e1f953818ebfb78aefb09b3c303ff8193c6576a07fed06903ceda76e22c720b"
   backend: "go"
   symbol: "github.com/greatliontech/pb/internal/gen.TestMixedProtoDescriptorInputsPHPReservedAndWorkspaceGuards"
   role: BINDING_ROLE_TESTS

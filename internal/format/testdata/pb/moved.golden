@@ -23,12 +23,14 @@ message A {
     b: 2
   };
   option (w) = {
-    a: {b: 1} /* t */
+    a: {b: 1} // t
     // c4
     d: 2
   };
-  optional int32 h = 4 [(o) = // x */ y
-    1];
+  optional int32 h = 4 [
+    (o) = // x */ y
+    1
+  ];
   optional int32 f = 5 [
     (p) = 1,
     (o) =
@@ -46,7 +48,7 @@ message A {
     a: [
       1,
       2
-    ] /* t7 */
+    ] // t7
     // c7
     b: 2
   };

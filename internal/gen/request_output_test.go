@@ -30,7 +30,9 @@ import (
 	"github.com/google/go-containerregistry/pkg/v1/static"
 	"github.com/google/go-containerregistry/pkg/v1/types"
 	"github.com/greatliontech/ocifs"
+	protoplugin "github.com/greatliontech/protoc-go/plugin"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/reflect/protoregistry"
 	"google.golang.org/protobuf/types/descriptorpb"
 	"google.golang.org/protobuf/types/pluginpb"
 	"pgregory.net/rapid"
@@ -596,8 +598,12 @@ extend google.protobuf.FileOptions {
   CustomMeta custom_meta = 50002;
 }
 
+extend google.protobuf.FieldOptions {
+  string dep_src_note = 50003 [retention = RETENTION_SOURCE];
+}
+
 message SharedDep {
-  string id = 1;
+  string id = 1 [(dep_src_note) = "non-generated-dep-source-retention"];
 }
 `,
 		"mainmod/pb.yaml": "module: github.com/acme/mainmod\n",
@@ -932,8 +938,55 @@ message Payload {
 		t.Fatal("expected SourceCodeInfo to be preserved on proto_file")
 	}
 	rawInvProto, _ := proto.Marshal(invProto)
-	if !bytes.Contains(rawInvProto, []byte("confidential-source-retention")) {
-		t.Fatal("expected RETENTION_SOURCE field option to be preserved in CodeGeneratorRequest.proto_file")
+	if bytes.Contains(rawInvProto, []byte("confidential-source-retention")) {
+		t.Fatal("expected RETENTION_SOURCE field option on file_to_generate entry to be stripped from CodeGeneratorRequest.proto_file")
+	}
+	var invSrcDesc *descriptorpb.FileDescriptorProto
+	for _, sd := range req1.GetSourceFileDescriptors() {
+		if sd.GetName() == "billing_service/namespace/v2beta1/invoice-api.proto" {
+			invSrcDesc = sd
+			break
+		}
+	}
+	if invSrcDesc == nil {
+		t.Fatal("missing invoice-api.proto in source_file_descriptors")
+	}
+	rawInvSrcDesc, _ := proto.Marshal(invSrcDesc)
+	if !bytes.Contains(rawInvSrcDesc, []byte("confidential-source-retention")) {
+		t.Fatal("expected RETENTION_SOURCE field option on file_to_generate entry to be preserved in CodeGeneratorRequest.source_file_descriptors")
+	}
+	rawDepInReq1, _ := proto.Marshal(req1.GetProtoFile()[seenInProtoFile["dep/v1/ext.proto"]])
+	if bytes.Contains(rawDepInReq1, []byte("non-generated-dep-source-retention")) {
+		t.Fatal("expected RETENTION_SOURCE option on generated dep/v1/ext.proto (include_imports: true) to be stripped in proto_file")
+	}
+
+	// With `include_imports: false`, non-generated dependency `dep/v1/ext.proto` is omitted from
+	// `source_file_descriptors` and MUST retain its `RETENTION_SOURCE` options in `proto_file`!
+	noImpSpec := pluginSpec
+	noImpSpec.IncludeImports = false
+	reqNoImp, err := BuildCodeGeneratorRequest(inputs, noImpSpec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(reqNoImp.GetFileToGenerate(), []string{"billing_service/namespace/v2beta1/invoice-api.proto"}) {
+		t.Fatalf("unexpected file_to_generate with include_imports=false: %v", reqNoImp.GetFileToGenerate())
+	}
+	if len(reqNoImp.GetSourceFileDescriptors()) != 1 || reqNoImp.GetSourceFileDescriptors()[0].GetName() != "billing_service/namespace/v2beta1/invoice-api.proto" {
+		t.Fatalf("expected source_file_descriptors strictly for file_to_generate, got %d entries", len(reqNoImp.GetSourceFileDescriptors()))
+	}
+	var depInNoImp *descriptorpb.FileDescriptorProto
+	for _, fp := range reqNoImp.GetProtoFile() {
+		if fp.GetName() == "dep/v1/ext.proto" {
+			depInNoImp = fp
+			break
+		}
+	}
+	if depInNoImp == nil {
+		t.Fatal("missing non-generated dependency dep/v1/ext.proto in proto_file")
+	}
+	rawDepNoImp, _ := proto.Marshal(depInNoImp)
+	if !bytes.Contains(rawDepNoImp, []byte("non-generated-dep-source-retention")) {
+		t.Fatal("expected RETENTION_SOURCE option on non-generated dependency dep/v1/ext.proto to be preserved in proto_file")
 	}
 
 	// With `include_wkt: true`, WKTs enter `file_to_generate` too!
@@ -1171,19 +1224,21 @@ func TestPropertyAtomicOutputInsertionPointsCleanAndRootConfinement(t *testing.T
 		}
 		beforeSnap := snapshotTree()
 
-		// Plugin 0 creates `created.go` with `@@protoc_insertion_point(imports)`.
-		// Plugin 1 inserts into `created.go` (`imports`) AND (when !cleanOut) into `existing.txt` (`disk_hook`).
-		// Plugin 2 either succeeds (inserting a second ordered snippet into `created.go`) OR triggers one of 8 failure modes!
-		faultKind := rapid.IntRange(0, 8).Draw(rt, "faultKind")
-		// 0 = all succeed!
-		// 1 = missing insertion_point marker
-		// 2 = plugin error field set
-		// 3 = path traversal "../escape.go"
-		// 4 = Windows-illegal / reserved device name ("CON.go" or "bad:colon.go")
-		// 5 = Unicode simple-case-folding collision ("Created.go" vs "created.go")
-		// 6 = missing FEATURE_SUPPORTS_EDITIONS on editions request
-		// 7 = missing FEATURE_PROTO3_OPTIONAL on proto3-optional request
-		// 8 = insertion_point targeting `existing.txt` AFTER `clean: true` wiped it!
+		// Plugin 0 creates `created.go` (with both line-start and inline markers) and `created.go.pb.meta`.
+		// Plugin 1 inserts a chunked annotated snippet into `created.go` (`imports`) and an inline snippet into `inline_tag`.
+		// Plugin 2 either succeeds (inserting a second ordered snippet into `created.go`) OR triggers one of 10 failure modes!
+		faultKind := rapid.IntRange(0, 10).Draw(rt, "faultKind")
+		// 0  = all succeed!
+		// 1  = missing insertion_point marker
+		// 2  = plugin error field set
+		// 3  = path traversal "../escape.go"
+		// 4  = Windows-illegal / reserved device name ("CON.go" or "bad:colon.go")
+		// 5  = Unicode simple-case-folding collision ("Created.go" vs "created.go")
+		// 6  = missing FEATURE_SUPPORTS_EDITIONS on editions request
+		// 7  = missing FEATURE_PROTO3_OPTIONAL on proto3-optional request
+		// 8  = insertion_point targeting pre-existing on-disk `existing.txt` (not generated in this invocation)
+		// 9  = edition above plugin maximum_edition
+		// 10 = duplicate full-file clobber on `created.go`
 
 		plugins := []config.PluginSpec{
 			{Ref: "ghcr.io/acme/p0:v1", Out: "gen", Clean: cleanOut},
@@ -1209,6 +1264,8 @@ func TestPropertyAtomicOutputInsertionPointsCleanAndRootConfinement(t *testing.T
 			}},
 		}
 		allFeats := uint64(pluginpb.CodeGeneratorResponse_FEATURE_PROTO3_OPTIONAL | pluginpb.CodeGeneratorResponse_FEATURE_SUPPORTS_EDITIONS)
+		minEd := int32(descriptorpb.Edition_EDITION_PROTO2)
+		maxEd := int32(descriptorpb.Edition_EDITION_2026)
 
 		marshalResp := func(r *pluginpb.CodeGeneratorResponse) []byte {
 			b, mErr := proto.Marshal(r)
@@ -1218,35 +1275,61 @@ func TestPropertyAtomicOutputInsertionPointsCleanAndRootConfinement(t *testing.T
 			return b
 		}
 
-		// Plugin 0: chunked full-file creation with marker.
-		p0Content := "package gen\n" + indent + "// @@protoc_insertion_point(imports)\nfunc Init() {}\n"
+		// Plugin 0: chunked full-file creation with line-start & inline markers + `.pb.meta` sidecar!
+		p0Content := "package gen\n" + indent + "// @@protoc_insertion_point(imports)\nfunc Init() {} /* @@protoc_insertion_point(inline_tag) */\n"
+		initIdx := strings.Index(p0Content, "Init")
+		baseMetaBytes, _ := (proto.MarshalOptions{Deterministic: true}).Marshal(&descriptorpb.GeneratedCodeInfo{
+			Annotation: []*descriptorpb.GeneratedCodeInfo_Annotation{{
+				Path:       []int32{4, 0},
+				SourceFile: proto.String("test.proto"),
+				Begin:      proto.Int32(int32(initIdx)),
+				End:        proto.Int32(int32(initIdx + len("Init"))),
+			}},
+		})
 		resp0 := &pluginpb.CodeGeneratorResponse{
 			SupportedFeatures: proto.Uint64(allFeats),
+			MinimumEdition:    proto.Int32(minEd),
+			MaximumEdition:    proto.Int32(maxEd),
 			File: []*pluginpb.CodeGeneratorResponse_File{
 				{Name: proto.String("created.go"), Content: proto.String(p0Content[:12])},
 				{Content: proto.String(p0Content[12:])},
+				{Name: proto.String("created.go.pb.meta"), Content: proto.String(string(baseMetaBytes))},
 			},
 		}
 		if err := staging.RecordPluginResponse(0, "p0", reqEditions, marshalResp(resp0)); err != nil {
 			rt.Fatalf("p0 failed unexpectedly: %v", err)
 		}
 
-		// Plugin 1: first insertion into `created.go` (+ `existing.txt` when !cleanOut).
-		p1Files := []*pluginpb.CodeGeneratorResponse_File{{
-			Name:           proto.String("created.go"),
-			InsertionPoint: proto.String("imports"),
-			Content:        proto.String("import \"alpha\"\n"),
-		}}
-		if !cleanOut {
-			p1Files = append(p1Files, &pluginpb.CodeGeneratorResponse_File{
-				Name:           proto.String("existing.txt"),
-				InsertionPoint: proto.String("disk_hook"),
-				Content:        proto.String("patched_from_p1\n"),
-			})
-		}
+		// Plugin 1: chunked annotated insertion into `imports` + inline insertion into `inline_tag`!
+		ins1Text := "import \"alpha\"\n"
+		alphaStart := strings.Index(ins1Text, "alpha")
 		resp1 := &pluginpb.CodeGeneratorResponse{
 			SupportedFeatures: proto.Uint64(allFeats),
-			File:              p1Files,
+			MinimumEdition:    proto.Int32(minEd),
+			MaximumEdition:    proto.Int32(maxEd),
+			File: []*pluginpb.CodeGeneratorResponse_File{
+				{
+					Name:           proto.String("created.go"),
+					InsertionPoint: proto.String("imports"),
+					Content:        proto.String(ins1Text[:7]),
+					GeneratedCodeInfo: &descriptorpb.GeneratedCodeInfo{
+						Annotation: []*descriptorpb.GeneratedCodeInfo_Annotation{{
+							Path:       []int32{4, 0, 2, 0},
+							SourceFile: proto.String("test.proto"),
+							Begin:      proto.Int32(int32(alphaStart)),
+							End:        proto.Int32(int32(alphaStart + len("alpha"))),
+						}},
+					},
+				},
+				{
+					Content: proto.String(ins1Text[7:]),
+				},
+				{
+					Name:           proto.String("created.go"),
+					InsertionPoint: proto.String("inline_tag"),
+					Content:        proto.String("// inline_ok"),
+				},
+			},
 		}
 		if err := staging.RecordPluginResponse(1, "p1", reqEditions, marshalResp(resp1)); err != nil {
 			rt.Fatalf("p1 failed unexpectedly: %v", err)
@@ -1260,12 +1343,15 @@ func TestPropertyAtomicOutputInsertionPointsCleanAndRootConfinement(t *testing.T
 		// Plugin 2: either valid second insertion or fault injection.
 		reqForP2 := reqEditions
 		var resp2 *pluginpb.CodeGeneratorResponse
+		var wantSentinel error
 		expectFail := faultKind != 0
 
 		switch faultKind {
 		case 0:
 			resp2 = &pluginpb.CodeGeneratorResponse{
 				SupportedFeatures: proto.Uint64(allFeats),
+				MinimumEdition:    proto.Int32(minEd),
+				MaximumEdition:    proto.Int32(maxEd),
 				File: []*pluginpb.CodeGeneratorResponse_File{{
 					Name:           proto.String("created.go"),
 					InsertionPoint: proto.String("imports"),
@@ -1273,8 +1359,11 @@ func TestPropertyAtomicOutputInsertionPointsCleanAndRootConfinement(t *testing.T
 				}},
 			}
 		case 1:
+			wantSentinel = protoplugin.ErrInsertionPoint
 			resp2 = &pluginpb.CodeGeneratorResponse{
 				SupportedFeatures: proto.Uint64(allFeats),
+				MinimumEdition:    proto.Int32(minEd),
+				MaximumEdition:    proto.Int32(maxEd),
 				File: []*pluginpb.CodeGeneratorResponse_File{{
 					Name:           proto.String("created.go"),
 					InsertionPoint: proto.String("missing_marker"),
@@ -1282,13 +1371,18 @@ func TestPropertyAtomicOutputInsertionPointsCleanAndRootConfinement(t *testing.T
 				}},
 			}
 		case 2:
+			wantSentinel = protoplugin.ErrGeneratorFailure
+			// Deliberately omit SupportedFeatures / MinimumEdition / MaximumEdition (matching real-world
+			// plugins like protogen when parameter parsing fails) to ensure ErrGeneratorFailure is never
+			// masked by ErrUnsupportedFeature on editions or proto3_optional targets.
 			resp2 = &pluginpb.CodeGeneratorResponse{
-				SupportedFeatures: proto.Uint64(allFeats),
-				Error:             proto.String("boom from plugin 2"),
+				Error: proto.String("boom from plugin 2"),
 			}
 		case 3:
 			resp2 = &pluginpb.CodeGeneratorResponse{
 				SupportedFeatures: proto.Uint64(allFeats),
+				MinimumEdition:    proto.Int32(minEd),
+				MaximumEdition:    proto.Int32(maxEd),
 				File: []*pluginpb.CodeGeneratorResponse_File{{
 					Name:    proto.String("../escape.go"),
 					Content: proto.String("pwn"),
@@ -1301,6 +1395,8 @@ func TestPropertyAtomicOutputInsertionPointsCleanAndRootConfinement(t *testing.T
 			}
 			resp2 = &pluginpb.CodeGeneratorResponse{
 				SupportedFeatures: proto.Uint64(allFeats),
+				MinimumEdition:    proto.Int32(minEd),
+				MaximumEdition:    proto.Int32(maxEd),
 				File: []*pluginpb.CodeGeneratorResponse_File{{
 					Name:    proto.String(badName),
 					Content: proto.String("x"),
@@ -1309,16 +1405,20 @@ func TestPropertyAtomicOutputInsertionPointsCleanAndRootConfinement(t *testing.T
 		case 5:
 			resp2 = &pluginpb.CodeGeneratorResponse{
 				SupportedFeatures: proto.Uint64(allFeats),
+				MinimumEdition:    proto.Int32(minEd),
+				MaximumEdition:    proto.Int32(maxEd),
 				File: []*pluginpb.CodeGeneratorResponse_File{{
 					Name:    proto.String("Created.go"), // case-collides with "created.go"!
 					Content: proto.String("x"),
 				}},
 			}
 		case 6:
+			wantSentinel = protoplugin.ErrUnsupportedFeature
 			resp2 = &pluginpb.CodeGeneratorResponse{
 				SupportedFeatures: proto.Uint64(uint64(pluginpb.CodeGeneratorResponse_FEATURE_PROTO3_OPTIONAL)), // missing editions!
 			}
 		case 7:
+			wantSentinel = protoplugin.ErrUnsupportedFeature
 			reqForP2 = &pluginpb.CodeGeneratorRequest{
 				FileToGenerate: []string{"opt.proto"},
 				ProtoFile: []*descriptorpb.FileDescriptorProto{{
@@ -1329,7 +1429,13 @@ func TestPropertyAtomicOutputInsertionPointsCleanAndRootConfinement(t *testing.T
 						Field: []*descriptorpb.FieldDescriptorProto{{
 							Name:           proto.String("x"),
 							Number:         proto.Int32(1),
+							Label:          descriptorpb.FieldDescriptorProto_LABEL_OPTIONAL.Enum(),
+							Type:           descriptorpb.FieldDescriptorProto_TYPE_INT32.Enum(),
+							OneofIndex:     proto.Int32(0),
 							Proto3Optional: proto.Bool(true),
+						}},
+						OneofDecl: []*descriptorpb.OneofDescriptorProto{{
+							Name: proto.String("_x"),
 						}},
 					}},
 				}},
@@ -1338,32 +1444,53 @@ func TestPropertyAtomicOutputInsertionPointsCleanAndRootConfinement(t *testing.T
 				SupportedFeatures: proto.Uint64(0), // missing FEATURE_PROTO3_OPTIONAL!
 			}
 		case 8:
-			if !cleanOut {
-				// Force a duplicate full-file clobber failure when !cleanOut so faultKind 8 always fails!
-				resp2 = &pluginpb.CodeGeneratorResponse{
-					SupportedFeatures: proto.Uint64(allFeats),
-					File: []*pluginpb.CodeGeneratorResponse_File{{
-						Name:    proto.String("created.go"),
-						Content: proto.String("clobber without insertion_point"),
-					}},
-				}
-			} else {
-				// Targets `existing.txt` via insertion_point even though `clean: true` logically emptied `gen`!
-				resp2 = &pluginpb.CodeGeneratorResponse{
-					SupportedFeatures: proto.Uint64(allFeats),
-					File: []*pluginpb.CodeGeneratorResponse_File{{
-						Name:           proto.String("existing.txt"),
-						InsertionPoint: proto.String("disk_hook"),
-						Content:        proto.String("should fail"),
-					}},
-				}
+			wantSentinel = protoplugin.ErrInsertionTarget
+			resp2 = &pluginpb.CodeGeneratorResponse{
+				SupportedFeatures: proto.Uint64(allFeats),
+				MinimumEdition:    proto.Int32(minEd),
+				MaximumEdition:    proto.Int32(maxEd),
+				File: []*pluginpb.CodeGeneratorResponse_File{{
+					Name:           proto.String("existing.txt"),
+					InsertionPoint: proto.String("disk_hook"),
+					Content:        proto.String("should fail: not generated in this invocation"),
+				}},
+			}
+		case 9:
+			wantSentinel = protoplugin.ErrUnsupportedEdition
+			ed2024 := descriptorpb.Edition_EDITION_2024
+			reqForP2 = &pluginpb.CodeGeneratorRequest{
+				FileToGenerate: []string{"ed2024.proto"},
+				ProtoFile: []*descriptorpb.FileDescriptorProto{{
+					Name:    proto.String("ed2024.proto"),
+					Syntax:  proto.String("editions"),
+					Edition: &ed2024,
+				}},
+			}
+			resp2 = &pluginpb.CodeGeneratorResponse{
+				SupportedFeatures: proto.Uint64(allFeats),
+				MinimumEdition:    proto.Int32(int32(descriptorpb.Edition_EDITION_2023)),
+				MaximumEdition:    proto.Int32(int32(descriptorpb.Edition_EDITION_2023)),
+			}
+		case 10:
+			wantSentinel = protoplugin.ErrDuplicateFile
+			resp2 = &pluginpb.CodeGeneratorResponse{
+				SupportedFeatures: proto.Uint64(allFeats),
+				MinimumEdition:    proto.Int32(minEd),
+				MaximumEdition:    proto.Int32(maxEd),
+				File: []*pluginpb.CodeGeneratorResponse_File{{
+					Name:    proto.String("created.go"),
+					Content: proto.String("clobber without insertion_point"),
+				}},
 			}
 		}
 
 		err = staging.RecordPluginResponse(2, "p2", reqForP2, marshalResp(resp2))
 		if expectFail {
-			if err == nil {
-				rt.Fatalf("faultKind %d MUST fail closed, but succeeded", faultKind)
+			if !errors.Is(err, ErrOutput) {
+				rt.Fatalf("faultKind %d MUST fail closed with ErrOutput, got %v", faultKind, err)
+			}
+			if wantSentinel != nil && !errors.Is(err, wantSentinel) {
+				rt.Fatalf("faultKind %d expected sentinel %v, got %v", faultKind, wantSentinel, err)
 			}
 			afterFailSnap := snapshotTree()
 			if !mapsEqual(beforeSnap, afterFailSnap) {
@@ -1384,10 +1511,26 @@ func TestPropertyAtomicOutputInsertionPointsCleanAndRootConfinement(t *testing.T
 			indent + "import \"alpha\"\n" +
 			indent + "import \"beta\"\n" +
 			indent + "// @@protoc_insertion_point(imports)\n" +
-			"func Init() {}\n"
+			"func Init() {} // inline_ok\n/* @@protoc_insertion_point(inline_tag) */\n"
 		if afterSnap["gen/created.go"] != wantCreated {
 			rt.Fatalf("created.go mismatch:\ngot:\n%q\nwant:\n%q", afterSnap["gen/created.go"], wantCreated)
 		}
+
+		// Verify `.pb.meta` GeneratedCodeInfo byte offsets shifted accurately across both insertions!
+		var shiftedMeta descriptorpb.GeneratedCodeInfo
+		if err := (proto.UnmarshalOptions{Resolver: new(protoregistry.Types)}).Unmarshal([]byte(afterSnap["gen/created.go.pb.meta"]), &shiftedMeta); err != nil {
+			rt.Fatalf("unmarshaling shifted created.go.pb.meta: %v", err)
+		}
+		if len(shiftedMeta.GetAnnotation()) != 2 {
+			rt.Fatalf("expected 2 shifted annotations in created.go.pb.meta, got %d", len(shiftedMeta.GetAnnotation()))
+		}
+		if gotAlpha := wantCreated[shiftedMeta.Annotation[0].GetBegin():shiftedMeta.Annotation[0].GetEnd()]; gotAlpha != "alpha" {
+			rt.Fatalf("shifted annotation[0] = %q, want \"alpha\"", gotAlpha)
+		}
+		if gotInit := wantCreated[shiftedMeta.Annotation[1].GetBegin():shiftedMeta.Annotation[1].GetEnd()]; gotInit != "Init" {
+			rt.Fatalf("shifted annotation[1] = %q, want \"Init\"", gotInit)
+		}
+
 		if cleanOut {
 			if _, hasStale := afterSnap["gen/stale.txt"]; hasStale {
 				rt.Fatalf("clean: true left stale.txt behind: %v", afterSnap)
@@ -1399,9 +1542,8 @@ func TestPropertyAtomicOutputInsertionPointsCleanAndRootConfinement(t *testing.T
 			if afterSnap["gen/stale.txt"] != "stale-before-run\n" {
 				rt.Fatalf("clean: false lost stale.txt: %v", afterSnap)
 			}
-			wantExisting := "line0\n" + indent + "patched_from_p1\n" + indent + "// @@protoc_insertion_point(disk_hook)\nline_end\n"
-			if afterSnap["gen/existing.txt"] != wantExisting {
-				rt.Fatalf("existing.txt mismatch:\ngot:\n%q\nwant:\n%q", afterSnap["gen/existing.txt"], wantExisting)
+			if afterSnap["gen/existing.txt"] != initialDisk["gen/existing.txt"] {
+				rt.Fatalf("clean: false mutated pre-existing existing.txt: %q", afterSnap["gen/existing.txt"])
 			}
 		}
 		for k := range afterSnap {
@@ -1824,7 +1966,7 @@ message Consumer {
 		t.Fatalf("bundled .binpb shadowed embedded WKT go_package: got %q", tsProto.GetOptions().GetGoPackage())
 	}
 	if tsProto.GetSourceCodeInfo() == nil {
-		t.Fatal("expected embedded WKT SourceCodeInfo to be preserved via protoutil.ProtoFromFileDescriptor")
+		t.Fatal("expected embedded WKT SourceCodeInfo to be preserved via schema.CompileEmbeddedWellKnownFiles")
 	}
 
 	// Verify field-type conflict (`int64` -> `string`) on `common/v1/shared.proto` between `.proto` and `.binpb` fails closed!

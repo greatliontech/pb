@@ -53,8 +53,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-fmt-normalization"
-  content_hash: "431bda229ecf482b3666339180f314bed6422f2dd0f87c8d0acf099dec8364b3"
-  source_hash: "4c9f22845af2722609d76d1ebfed31205e10c81ce4f485619a1656ac48f6c754"
+  content_hash: "91179502f5e343e85dc6e15f4ca2c01bfa971c657dc74b020b243a478ddb2bd1"
+  source_hash: "c466603a4a82a5bd8f67363c7dbb234dd90a2b0bb12e8913ec5aae12d3f47abc"
   backend: "go"
   symbol: "github.com/greatliontech/pb/internal/format.Format"
   role: BINDING_ROLE_IMPLEMENTS
@@ -63,8 +63,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-fmt-normalization"
-  content_hash: "431bda229ecf482b3666339180f314bed6422f2dd0f87c8d0acf099dec8364b3"
-  source_hash: "4c9f22845af2722609d76d1ebfed31205e10c81ce4f485619a1656ac48f6c754"
+  content_hash: "91179502f5e343e85dc6e15f4ca2c01bfa971c657dc74b020b243a478ddb2bd1"
+  source_hash: "c466603a4a82a5bd8f67363c7dbb234dd90a2b0bb12e8913ec5aae12d3f47abc"
   backend: "go"
   symbol: "github.com/greatliontech/pb/internal/format.TestCorpus"
   role: BINDING_ROLE_TESTS
@@ -73,8 +73,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-fmt-normalization"
-  content_hash: "431bda229ecf482b3666339180f314bed6422f2dd0f87c8d0acf099dec8364b3"
-  source_hash: "4c9f22845af2722609d76d1ebfed31205e10c81ce4f485619a1656ac48f6c754"
+  content_hash: "91179502f5e343e85dc6e15f4ca2c01bfa971c657dc74b020b243a478ddb2bd1"
+  source_hash: "c466603a4a82a5bd8f67363c7dbb234dd90a2b0bb12e8913ec5aae12d3f47abc"
   backend: "go"
   symbol: "github.com/greatliontech/pb/internal/format.TestPureProperty"
   role: BINDING_ROLE_TESTS
@@ -83,8 +83,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-fmt-layout-and-comments"
-  content_hash: "5937597744bfe3065b4758558e0d9c1de02bdab0fca691cb3c283c40f27a226e"
-  source_hash: "4071486e22991846c265fe22f4db4a86a670327de7cd9ebc4a49bcea4231c70f"
+  content_hash: "b6904ffce0db5e85c0c7d1e666b79b03afcc7a903ee5accc30480435734ba5be"
+  source_hash: "28ec4472f766a7187b225338c5d2196ff34b11ca015a24cb76995a2528418117"
   backend: "go"
   symbol: "github.com/greatliontech/pb/internal/format.Format"
   role: BINDING_ROLE_IMPLEMENTS
@@ -93,8 +93,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-fmt-layout-and-comments"
-  content_hash: "5937597744bfe3065b4758558e0d9c1de02bdab0fca691cb3c283c40f27a226e"
-  source_hash: "4071486e22991846c265fe22f4db4a86a670327de7cd9ebc4a49bcea4231c70f"
+  content_hash: "b6904ffce0db5e85c0c7d1e666b79b03afcc7a903ee5accc30480435734ba5be"
+  source_hash: "28ec4472f766a7187b225338c5d2196ff34b11ca015a24cb76995a2528418117"
   backend: "go"
   symbol: "github.com/greatliontech/pb/internal/format.Unified"
   role: BINDING_ROLE_IMPLEMENTS
@@ -103,8 +103,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-fmt-layout-and-comments"
-  content_hash: "5937597744bfe3065b4758558e0d9c1de02bdab0fca691cb3c283c40f27a226e"
-  source_hash: "4071486e22991846c265fe22f4db4a86a670327de7cd9ebc4a49bcea4231c70f"
+  content_hash: "b6904ffce0db5e85c0c7d1e666b79b03afcc7a903ee5accc30480435734ba5be"
+  source_hash: "28ec4472f766a7187b225338c5d2196ff34b11ca015a24cb76995a2528418117"
   backend: "go"
   symbol: "github.com/greatliontech/pb/internal/format.TestCorpus"
   role: BINDING_ROLE_TESTS
@@ -113,8 +113,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-fmt-layout-and-comments"
-  content_hash: "5937597744bfe3065b4758558e0d9c1de02bdab0fca691cb3c283c40f27a226e"
-  source_hash: "4071486e22991846c265fe22f4db4a86a670327de7cd9ebc4a49bcea4231c70f"
+  content_hash: "b6904ffce0db5e85c0c7d1e666b79b03afcc7a903ee5accc30480435734ba5be"
+  source_hash: "28ec4472f766a7187b225338c5d2196ff34b11ca015a24cb76995a2528418117"
   backend: "go"
   symbol: "github.com/greatliontech/pb/internal/format.TestUnified"
   role: BINDING_ROLE_TESTS
@@ -123,8 +123,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-fmt-layout-and-comments"
-  content_hash: "5937597744bfe3065b4758558e0d9c1de02bdab0fca691cb3c283c40f27a226e"
-  source_hash: "4071486e22991846c265fe22f4db4a86a670327de7cd9ebc4a49bcea4231c70f"
+  content_hash: "b6904ffce0db5e85c0c7d1e666b79b03afcc7a903ee5accc30480435734ba5be"
+  source_hash: "28ec4472f766a7187b225338c5d2196ff34b11ca015a24cb76995a2528418117"
   backend: "go"
   symbol: "github.com/greatliontech/pb/internal/format.TestYAMLFormattingPreservesCommentsAndCanonicalizesOrder"
   role: BINDING_ROLE_TESTS

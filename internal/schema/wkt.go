@@ -61,7 +61,6 @@ func WellKnownSet() (map[string][]byte, error) {
 func CompileEmbeddedWellKnownFiles() (map[string]protoreflect.FileDescriptor, error) {
 	paths := wkt.Paths()
 	res, err := compile.Compile(paths, compile.Options{
-		Resolver:               wkt.Resolver(),
 		IncludeStandardImports: true,
 		IncludeImports:         true,
 		IncludeSourceInfo:      true,

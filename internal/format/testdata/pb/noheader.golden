@@ -1,5 +1,5 @@
 message Bare {
-  int32 x = 1;
+  optional int32 x = 1;
 }
 
 enum E {
