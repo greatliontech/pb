@@ -398,6 +398,154 @@ func wrapCELEvalError(where string, err error) error {
 	return fmt.Errorf("%w: %s: %v", ErrEval, where, err)
 }
 
+// CompiledFileExpr is a cost-bounded `celEnv: 1` expression compiled over `target: file`
+// (`file` bound as `google.protobuf.FileDescriptorProto`), used by `generate.overrides` (`REQ-codegen-overrides`).
+type CompiledFileExpr struct {
+	env        *Env
+	prg        cel.Program
+	outputType *cel.Type
+	scalarType *cel.Type
+}
+
+// ParseFileExpr checks pure CEL syntax of `expr` without resolving schema-dependent references.
+func (e *Env) ParseFileExpr(expr string) error {
+	if strings.TrimSpace(expr) == "" {
+		return fmt.Errorf("%w: empty cel expression", ErrCompile)
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if _, iss := e.base.Parse(expr); iss != nil && iss.Err() != nil {
+		return fmt.Errorf("%w: %v", ErrCompile, iss.Err())
+	}
+	return nil
+}
+
+// CompileFileExpr compiles `expr` in `celEnv: 1` over `target: file` under `e`'s runtime cost ceiling,
+// admitting scalar return types (`bool`, `int`, `uint`, `double`, `string`, `bytes`, `dyn`) or
+// `optional_type(<scalar>)` (`REQ-codegen-overrides`).
+func (e *Env) CompileFileExpr(expr string) (*CompiledFileExpr, error) {
+	if strings.TrimSpace(expr) == "" {
+		return nil, fmt.Errorf("%w: empty cel expression", ErrCompile)
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+
+	targetOpts, err := targetBindingOptions(KindLint, TargetFile)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrCompile, err)
+	}
+	fileEnv, err := e.base.Extend(targetOpts...)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrCompile, err)
+	}
+	ast, iss := fileEnv.Compile(expr)
+	if iss != nil && iss.Err() != nil {
+		return nil, fmt.Errorf("%w: %v", ErrCompile, iss.Err())
+	}
+	outType := ast.OutputType()
+	scalarType := outType
+	if outType.Kind() == cel.OpaqueKind && outType.TypeName() == "optional_type" && len(outType.Parameters()) == 1 {
+		scalarType = outType.Parameters()[0]
+	}
+	if !isAllowedOverrideScalarCELType(scalarType) {
+		return nil, fmt.Errorf("%w: cel override expression must return a scalar or optional scalar, got %s", ErrCompile, outType)
+	}
+	prg, err := fileEnv.Program(ast, cel.CostLimit(e.limit), cel.CostTracking(costTracker{e}), cel.EvalOptions(cel.OptOptimize))
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrCompile, err)
+	}
+	return &CompiledFileExpr{
+		env:        e,
+		prg:        prg,
+		outputType: outType,
+		scalarType: scalarType,
+	}, nil
+}
+
+func isAllowedOverrideScalarCELType(t *cel.Type) bool {
+	if t == nil {
+		return false
+	}
+	if t.IsExactType(cel.DynType) || t.Kind() == cel.TypeParamKind {
+		return true
+	}
+	return t.IsExactType(cel.BoolType) ||
+		t.IsExactType(cel.IntType) ||
+		t.IsExactType(cel.UintType) ||
+		t.IsExactType(cel.DoubleType) ||
+		t.IsExactType(cel.StringType) ||
+		t.IsExactType(cel.BytesType)
+}
+
+// CheckOptionKind verifies at compile time that `cf`'s static output type is compatible with a
+// target file option of `kind`.
+func (cf *CompiledFileExpr) CheckOptionKind(kind protoreflect.Kind) error {
+	st := cf.scalarType
+	if st.IsExactType(cel.DynType) || st.Kind() == cel.TypeParamKind {
+		return nil
+	}
+	ok := false
+	switch kind {
+	case protoreflect.StringKind:
+		ok = st.IsExactType(cel.StringType)
+	case protoreflect.BytesKind:
+		ok = st.IsExactType(cel.BytesType) || st.IsExactType(cel.StringType)
+	case protoreflect.BoolKind:
+		ok = st.IsExactType(cel.BoolType)
+	case protoreflect.EnumKind:
+		ok = st.IsExactType(cel.StringType) || st.IsExactType(cel.IntType)
+	case protoreflect.Int32Kind, protoreflect.Sint32Kind, protoreflect.Sfixed32Kind,
+		protoreflect.Int64Kind, protoreflect.Sint64Kind, protoreflect.Sfixed64Kind:
+		ok = st.IsExactType(cel.IntType)
+	case protoreflect.Uint32Kind, protoreflect.Fixed32Kind,
+		protoreflect.Uint64Kind, protoreflect.Fixed64Kind:
+		ok = st.IsExactType(cel.UintType) || st.IsExactType(cel.IntType)
+	case protoreflect.FloatKind, protoreflect.DoubleKind:
+		ok = st.IsExactType(cel.DoubleType)
+	}
+	if !ok {
+		return fmt.Errorf("%w: cel expression returns %s, incompatible with %s option", ErrCompile, cf.outputType, kind)
+	}
+	return nil
+}
+
+// Eval evaluates `cf` against `act` under `Env`'s runtime cost ceiling, returning `(val, true, nil)`
+// for a concrete scalar value or `(nil, false, nil)` when `optional.none()` skips setting the option.
+func (cf *CompiledFileExpr) Eval(act EntityActivation) (any, bool, error) {
+	cf.env.mu.Lock()
+	defer cf.env.mu.Unlock()
+
+	out, _, err := cf.prg.Eval(act.Vars)
+	if err != nil {
+		return nil, false, wrapCELEvalError("cel", err)
+	}
+	if opt, isOpt := out.(*types.Optional); isOpt {
+		if !opt.HasValue() {
+			return nil, false, nil
+		}
+		out = opt.GetValue()
+	}
+	if out == types.NullValue {
+		return nil, false, fmt.Errorf("%w: cel expression evaluated to null (use optional.none() to skip)", ErrEval)
+	}
+	switch v := out.(type) {
+	case types.Bool:
+		return bool(v), true, nil
+	case types.Int:
+		return int64(v), true, nil
+	case types.Uint:
+		return uint64(v), true, nil
+	case types.Double:
+		return float64(v), true, nil
+	case types.String:
+		return string(v), true, nil
+	case types.Bytes:
+		return slices.Clone([]byte(v)), true, nil
+	default:
+		return nil, false, fmt.Errorf("%w: unsupported cel result type %s", ErrEval, out.Type().TypeName())
+	}
+}
+
 func targetBindingOptions(kind Kind, target Target) ([]cel.EnvOption, error) {
 	nullable := types.NewNullableType
 	switch kind {

@@ -1365,11 +1365,8 @@ func emitGenerateJobBodyYAML(e *yamlEmitter, sub map[string]*ast.MappingValueNod
 						if ov.HasValue {
 							e.scalar("value", ov.Value, ann.kv[osub["value"]])
 						}
-						if ov.Prefix != "" {
-							e.scalar("prefix", ov.Prefix, ann.kv[osub["prefix"]])
-						}
-						if ov.Suffix != "" {
-							e.scalar("suffix", ov.Suffix, ann.kv[osub["suffix"]])
+						if ov.CEL != "" {
+							e.scalar("cel", ov.CEL, ann.kv[osub["cel"]])
 						}
 					})
 				}

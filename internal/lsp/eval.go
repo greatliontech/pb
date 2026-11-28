@@ -25,6 +25,7 @@ import (
 
 	"github.com/greatliontech/pb/internal/check"
 	"github.com/greatliontech/pb/internal/config"
+	"github.com/greatliontech/pb/internal/gen"
 	"github.com/greatliontech/pb/internal/mod"
 	"github.com/greatliontech/pb/internal/schema"
 )
@@ -426,12 +427,14 @@ func (s *Server) evaluateOneContext(
 	if len(entries) == 0 {
 		cs.latest = buildSemanticIndex(world, nil, s.wkt, snap.enc)
 		cs.lastCompiling = cs.latest
+		s.validateWorldManifestOverridesCEL(ctx, snap, world, overlay, snap.enc, dc)
 		s.runLiveLint(ctx, world, overlay, cfgOverride, cfgDir, providers, snap.enc, dc)
 		return cs
 	}
 
 	linkedFiles, compileOK := s.compileEntriesForDiagnostics(ctx, world, providers, entries, snap.enc, dc)
 	if !compileOK {
+		s.validateWorldManifestOverridesCEL(ctx, snap, world, overlay, snap.enc, dc)
 		if world.Mode == schema.ModeWorkspace && cfgOverride == nil {
 			s.runLiveLint(ctx, world, overlay, cfgOverride, cfgDir, providers, snap.enc, dc)
 		}
@@ -441,6 +444,8 @@ func (s *Server) evaluateOneContext(
 	semIdx := buildSemanticIndex(world, linkedFiles, s.wkt, snap.enc)
 	cs.latest = semIdx
 	cs.lastCompiling = semIdx
+
+	s.validateWorldManifestOverridesCEL(ctx, snap, world, overlay, snap.enc, dc)
 
 	// Run live `pb lint` over the compiled world (`REQ-editor-diagnostics`).
 	s.runLiveLint(ctx, world, overlay, cfgOverride, cfgDir, providers, snap.enc, dc)
@@ -514,6 +519,141 @@ func (s *Server) validateProjectConfigFiles(rootDir string, overlay *schema.Over
 				},
 				projectRoot: rootDir,
 			})
+		}
+	}
+}
+
+func (s *Server) validateWorldManifestOverridesCEL(
+	ctx context.Context,
+	snap *Snapshot,
+	world *schema.World,
+	overlay *schema.Overlay,
+	enc protocol.PositionEncodingKind,
+	dc *diagCollector,
+) {
+	if world == nil {
+		return
+	}
+	type manifestUnit struct {
+		absPath        string
+		baseDir        string
+		ownedRelDir    string
+		hasOwnedRelDir bool
+		multiUnit      bool
+	}
+	var units []manifestUnit
+	seenPath := make(map[string]bool)
+	addUnit := func(u manifestUnit) {
+		clean, err := canonicalFilePath(u.absPath)
+		if err != nil {
+			return
+		}
+		if seenPath[clean] {
+			return
+		}
+		seenPath[clean] = true
+		u.absPath = clean
+		units = append(units, u)
+	}
+
+	if world.Mode != schema.ModeManifestFree {
+		isWS := world.Mode == schema.ModeWorkspace
+		for _, src := range world.Sources {
+			if src.Kind == schema.SourceOwned && src.ModuleDir != "" {
+				addUnit(manifestUnit{
+					absPath:        filepath.Join(src.ModuleDir, config.ManifestFileName),
+					baseDir:        src.ModuleDir,
+					ownedRelDir:    src.RelDir,
+					hasOwnedRelDir: isWS,
+					multiUnit:      isWS,
+				})
+			}
+		}
+		if world.RootDir != "" {
+			addUnit(manifestUnit{
+				absPath:   filepath.Join(world.RootDir, config.ManifestFileName),
+				baseDir:   world.RootDir,
+				multiUnit: isWS,
+			})
+		}
+	}
+	if snap != nil && strings.TrimSpace(snap.configPath) != "" {
+		if absCfg, err := canonicalFilePath(snap.configPath); err == nil {
+			addUnit(manifestUnit{
+				absPath: absCfg,
+				baseDir: filepath.Dir(absCfg),
+			})
+		}
+	}
+
+	hasCELOverride := func(overrides []config.OverrideSpec) bool {
+		for _, ov := range overrides {
+			if ov.CEL != "" {
+				return true
+			}
+		}
+		return false
+	}
+
+	for _, u := range units {
+		raw, exists, _, err := overlay.ReadRegularFile(u.absPath)
+		if err != nil || !exists {
+			continue
+		}
+		m, pErr := config.ParseManifest(raw)
+		if pErr != nil || m == nil || m.Generate == nil {
+			continue
+		}
+		checkJob := func(where string, job config.GenerateJob) {
+			if !hasCELOverride(job.Overrides) {
+				return
+			}
+			var compIn *gen.CompiledInputs
+			if len(world.Unpinned) == 0 {
+				if resolved, rErr := gen.ResolveInputs(ctx, gen.InputOptions{
+					World:              world,
+					BaseDir:            u.baseDir,
+					Manifest:           m,
+					Inputs:             job.Inputs,
+					Overlay:            overlay,
+					OwnedRelDir:        u.ownedRelDir,
+					HasOwnedRelDir:     u.hasOwnedRelDir,
+					MultiUnitWorkspace: u.multiUnit,
+				}); rErr == nil {
+					compIn = resolved
+				}
+			}
+			errs := gen.ValidateOverridesCEL(compIn, job.Overrides)
+			if len(errs) == 0 {
+				return
+			}
+			projRoot := world.RootDir
+			if projRoot == "" {
+				projRoot = u.baseDir
+			}
+			for _, i := range slices.Sorted(maps.Keys(errs)) {
+				ov := job.Overrides[i]
+				needle := strings.TrimSpace(ov.CEL)
+				if nl := strings.IndexByte(needle, '\n'); nl >= 0 {
+					needle = strings.TrimSpace(needle[:nl])
+				}
+				if needle == "" {
+					needle = "overrides"
+				}
+				dc.add(filePathToURI(u.absPath), publishedDiagnostic{
+					diag: protocol.Diagnostic{
+						Range:    substringRangeInBytes(raw, needle, enc),
+						Severity: protocol.DiagnosticSeverityError,
+						Source:   protocol.NewOptional("pb config"),
+						Message:  protocol.String(fmt.Sprintf("%s[%d].cel: %v", where, i, errs[i])),
+					},
+					projectRoot: projRoot,
+				})
+			}
+		}
+		checkJob("generate.overrides", m.Generate.GenerateJob)
+		for _, jobName := range slices.Sorted(maps.Keys(m.Generate.Jobs)) {
+			checkJob("generate.jobs."+jobName+".overrides", m.Generate.Jobs[jobName])
 		}
 	}
 }

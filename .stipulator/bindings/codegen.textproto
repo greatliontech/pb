@@ -43,18 +43,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-codegen-overrides"
-  content_hash: "edd29093c0020478d38278eb2af6f70678b3a90664c0cce0ddc275328ea2da6c"
-  source_hash: "356185f4a82dea26f4c4d271a791f89a23f8a18e06ff37e4a8a2331ae5ba591c"
-  backend: "go"
-  symbol: "github.com/greatliontech/pb/internal/gen.DeriveFileOption"
-  role: BINDING_ROLE_IMPLEMENTS
-  shape_hash: "2df2dc39d8edc2a2aea244b1dacbe511b2c2b6b5d02b7482c774da8a6595ac82"
-}
-
-bindings {
-  requirement_id: "REQ-codegen-overrides"
-  content_hash: "edd29093c0020478d38278eb2af6f70678b3a90664c0cce0ddc275328ea2da6c"
-  source_hash: "356185f4a82dea26f4c4d271a791f89a23f8a18e06ff37e4a8a2331ae5ba591c"
+  content_hash: "c08dd06ff3782af0eae618af2e3294aa13c216b05e1bbe1d3075a40edde761a0"
+  source_hash: "d5ab3dfb39d5a3bd2110dba57e197253ad91f4fd6d377deae889bcaa1af5090b"
   backend: "go"
   symbol: "github.com/greatliontech/pb/internal/gen.ApplyOverrides"
   role: BINDING_ROLE_IMPLEMENTS
@@ -63,8 +53,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-codegen-overrides"
-  content_hash: "edd29093c0020478d38278eb2af6f70678b3a90664c0cce0ddc275328ea2da6c"
-  source_hash: "356185f4a82dea26f4c4d271a791f89a23f8a18e06ff37e4a8a2331ae5ba591c"
+  content_hash: "c08dd06ff3782af0eae618af2e3294aa13c216b05e1bbe1d3075a40edde761a0"
+  source_hash: "d5ab3dfb39d5a3bd2110dba57e197253ad91f4fd6d377deae889bcaa1af5090b"
   backend: "go"
   symbol: "github.com/greatliontech/pb/internal/gen.TestDeclarativeAndDerivedFileOptionOverridesAndRequestWire"
   role: BINDING_ROLE_TESTS
@@ -73,8 +63,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-codegen-overrides"
-  content_hash: "edd29093c0020478d38278eb2af6f70678b3a90664c0cce0ddc275328ea2da6c"
-  source_hash: "356185f4a82dea26f4c4d271a791f89a23f8a18e06ff37e4a8a2331ae5ba591c"
+  content_hash: "c08dd06ff3782af0eae618af2e3294aa13c216b05e1bbe1d3075a40edde761a0"
+  source_hash: "d5ab3dfb39d5a3bd2110dba57e197253ad91f4fd6d377deae889bcaa1af5090b"
   backend: "go"
   symbol: "github.com/greatliontech/pb/internal/gen.TestMixedProtoDescriptorInputsPHPReservedAndWorkspaceGuards"
   role: BINDING_ROLE_TESTS
@@ -389,4 +379,14 @@ bindings {
   symbol: "github.com/greatliontech/pb/internal/gen.TestLiveRunnerArms"
   role: BINDING_ROLE_TESTS
   shape_hash: "ef3fed0acbf3ef8b6f0b77d05b164b31541c3a9a8348260a2b61552bcd4897c5"
+}
+
+bindings {
+  requirement_id: "REQ-codegen-overrides"
+  content_hash: "c08dd06ff3782af0eae618af2e3294aa13c216b05e1bbe1d3075a40edde761a0"
+  source_hash: "d5ab3dfb39d5a3bd2110dba57e197253ad91f4fd6d377deae889bcaa1af5090b"
+  backend: "go"
+  symbol: "github.com/greatliontech/pb/internal/check.Env.CompileFileExpr"
+  role: BINDING_ROLE_IMPLEMENTS
+  shape_hash: "b15c655cc10e6a7375767ead1074fc0c02728df275726d6b938fd47187c7b1b7"
 }

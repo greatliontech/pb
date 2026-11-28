@@ -9,6 +9,7 @@ import (
 	"regexp"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/google/go-containerregistry/pkg/authn"
@@ -843,13 +844,105 @@ func (d managedDisableRule) drops(r managedRule) bool {
 }
 
 type emittedOverride struct {
-	spec  config.OverrideSpec
-	scope overrideScope
-	key   string
+	spec      config.OverrideSpec
+	scope     overrideScope
+	key       string
+	isDerived bool
+	hasBare   bool
+	prefix    string
+	suffix    string
 }
 
-func isDerivedSpec(s config.OverrideSpec) bool {
-	return !s.Preserve && (!s.HasValue || s.Prefix != "" || s.Suffix != "")
+const bufPkgVersionCELRegex = `^v(0*[1-9][0-9]{0,8})(test.*|(p(0*[1-9][0-9]{0,8}))?(alpha|beta)(0*[1-9][0-9]{0,8})?)?$`
+
+var phpReservedWordsCELLiteral = func() string {
+	words := strings.Fields(`abstract and array arithmeticerror as assertionerror bool break callable case catch
+		class clone closure const continue declare default die directory divisionbyzeroerror do echo else
+		elseif empty enddeclare endfor endforeach endif endswitch endwhile error errorexception eval
+		exception exit extends false final finally float fn for foreach function generator global goto if
+		implements include include_once instanceof insteadof int interface isset iterable list match
+		namespace new null or parseerror print private protected public require require_once return static
+		string switch throw throwable trait true try typeerror unset use var void while xor yield`)
+	quoted := make([]string, len(words))
+	for i, w := range words {
+		quoted[i] = strconv.Quote(w)
+	}
+	return "[" + strings.Join(quoted, ", ") + "]"
+}()
+
+// managedDerivedCEL synthesizes the deterministic `celEnv: 1` `target: file` expression matching
+// Buf's legacy `managed:` derivation rule for `(option, prefix, suffix)` (`REQ-mig-generation`).
+func managedDerivedCEL(option, prefix, suffix string) string {
+	switch option {
+	case "go_package":
+		cleanPfx := strings.TrimRight(prefix, "/")
+		if cleanPfx == "" && strings.HasPrefix(prefix, "/") {
+			cleanPfx = "/"
+		}
+		qBase := strconv.Quote(cleanPfx)
+		qSlash := strconv.Quote(cleanPfx + "/")
+		if cleanPfx == "/" {
+			qSlash = strconv.Quote("/")
+		}
+		return fmt.Sprintf(
+			`cel.bind(base, dir(file) == "" ? %s : %s + dir(file), cel.bind(parts, file.package == "" ? [] : file.package.split("."), size(parts) >= 2 && parts[size(parts) - 1].matches(%s) ? base + ";" + parts[size(parts) - 2] + parts[size(parts) - 1] : base))`,
+			qBase, qSlash, strconv.Quote(bufPkgVersionCELRegex),
+		)
+
+	case "java_package":
+		expr := "file.package"
+		if prefix != "" {
+			expr = strconv.Quote(prefix+".") + " + " + expr
+		}
+		if suffix != "" {
+			expr = expr + " + " + strconv.Quote("."+suffix)
+		}
+		return `file.package == "" ? optional.none() : optional.of(` + expr + `)`
+
+	case "csharp_namespace":
+		expr := `file.package.split(".").map(p, case(p, "pascal")).join(".")`
+		if prefix != "" {
+			expr = strconv.Quote(prefix+".") + " + " + expr
+		}
+		return `file.package == "" ? optional.none() : optional.of(` + expr + `)`
+
+	case "php_namespace":
+		nsExpr := fmt.Sprintf(
+			`file.package.split(".").map(p, cel.bind(w, case(p, "pascal"), w.lowerAscii() in %s ? w + "_" : w)).join(%s)`,
+			phpReservedWordsCELLiteral, strconv.Quote(`\`),
+		)
+		return `file.package == "" ? optional.none() : optional.of(` + nsExpr + `)`
+
+	case "php_metadata_namespace":
+		sfx := suffix
+		if sfx == "" {
+			sfx = "GPBMetadata"
+		}
+		nsExpr := fmt.Sprintf(
+			`file.package.split(".").map(p, cel.bind(w, case(p, "pascal"), w.lowerAscii() in %s ? w + "_" : w)).join(%s) + %s`,
+			phpReservedWordsCELLiteral, strconv.Quote(`\`), strconv.Quote(`\`+sfx),
+		)
+		return `file.package == "" ? optional.none() : optional.of(` + nsExpr + `)`
+
+	case "ruby_package":
+		expr := `file.package.split(".").map(p, case(p, "pascal")).join("::")`
+		if suffix != "" {
+			expr += " + " + strconv.Quote("::"+suffix)
+		}
+		return `file.package == "" ? optional.none() : optional.of(` + expr + `)`
+
+	case "java_outer_classname":
+		return `cel.bind(idx, file.name.lastIndexOf("/"), case(idx < 0 ? file.name : file.name.substring(idx + 1), "pascal"))`
+
+	case "objc_class_prefix":
+		return fmt.Sprintf(
+			`file.package == "" ? optional.none() : cel.bind(parts, file.package.split("."), cel.bind(kept, size(parts) >= 2 && parts[size(parts) - 1].matches(%s) ? parts.slice(0, size(parts) - 1) : parts, cel.bind(init, kept.filter(p, p != "").map(p, p.substring(0, 1).upperAscii()).join(""), size(init) == 0 ? optional.none() : cel.bind(padded, size(init) == 1 ? init + "XX" : (size(init) == 2 ? init + "X" : init), optional.of(padded == "GPB" ? "GPX" : padded)))))`,
+			strconv.Quote(bufPkgVersionCELRegex),
+		)
+
+	default:
+		return ""
+	}
 }
 
 func translateManagedOverrides(fileName, targetPrefix string, m *BufManaged, l *Layout) ([]config.OverrideSpec, []Fact) {
@@ -1197,26 +1290,25 @@ func evalManagedRuleSequence(targetPrefix string, rules []managedRule, forModule
 		}
 		facts = append(facts, f)
 	}
-	spellSpec := func(s config.OverrideSpec) string {
+	spellSpec := func(eo emittedOverride) string {
+		s := eo.spec
 		t := targetPrefix + ".overrides: files " + s.Files
 		if s.Module != "" {
 			t += " module " + s.Module
 		}
 		t += " option " + s.Option
-		if !isDerivedSpec(s) {
+		switch {
+		case s.Preserve:
+			return t + " preserve: true"
+		case s.HasValue:
 			return t + " value " + s.Value
+		default:
+			return t + " cel"
 		}
-		if s.Prefix != "" {
-			t += " prefix " + s.Prefix
-		}
-		if s.Suffix != "" {
-			t += " suffix " + s.Suffix
-		}
-		return t
 	}
-	emit := func(key string, s config.OverrideSpec, sc overrideScope, note string) {
-		out = append(out, emittedOverride{spec: s, scope: sc, key: key})
-		report(mapped(key, spellSpec(s)+note))
+	emit := func(eo emittedOverride, note string) {
+		out = append(out, eo)
+		report(mapped(eo.key, spellSpec(eo)+note))
 	}
 	settle := func(key string) {
 		kept := out[:0]
@@ -1244,12 +1336,13 @@ func evalManagedRuleSequence(targetPrefix string, rules []managedRule, forModule
 			s := r.sc.toSpec(r.option)
 			s.Value = r.value
 			s.HasValue = true
-			emit(r.key, s, r.sc, r.note)
+			emit(emittedOverride{spec: s, scope: r.sc, key: r.key}, r.note)
 			settle(r.key)
 
 		case mgRuleBareDerived:
 			s := r.sc.toSpec(r.option)
-			emit(r.key, s, r.sc, r.note)
+			s.CEL = managedDerivedCEL(r.option, "", "")
+			emit(emittedOverride{spec: s, scope: r.sc, key: r.key, isDerived: true, hasBare: true}, r.note)
 			settle(r.key)
 
 		case mgRuleDeriveAxis:
@@ -1258,25 +1351,32 @@ func evalManagedRuleSequence(targetPrefix string, rules []managedRule, forModule
 			if isPrefix {
 				axisName = "prefix"
 			}
-			if r.value == "" {
-				// Empty prefix/suffix clears the axis; if no other axis remains, `preserve: true` restores authored option!
-				s := r.sc.toSpec(baseOpt)
-				s.Preserve = true
-				emit(r.key, s, r.sc, " (empty "+axisName+" -> preserve: true)"+r.note)
-				settle(r.key)
-				continue
-			}
-			setAxis := func(s *config.OverrideSpec) {
+			applyAxis := func(pfx, sfx string) (string, string) {
 				if isPrefix {
-					s.Prefix = r.value
-				} else {
-					s.Suffix = r.value
+					return r.value, sfx
 				}
+				return pfx, r.value
+			}
+			buildAxisOverride := func(sc overrideScope, pfx, sfx string, hasBare bool) (emittedOverride, string) {
+				s := sc.toSpec(baseOpt)
+				if pfx == "" && sfx == "" && !hasBare {
+					s.Preserve = true
+					return emittedOverride{spec: s, scope: sc, key: r.key}, " (empty " + axisName + " -> preserve: true)" + r.note
+				}
+				s.CEL = managedDerivedCEL(baseOpt, pfx, sfx)
+				return emittedOverride{
+					spec:      s,
+					scope:     sc,
+					key:       r.key,
+					isDerived: true,
+					hasBare:   hasBare,
+					prefix:    pfx,
+					suffix:    sfx,
+				}, r.note
 			}
 			type pending struct {
-				spec  config.OverrideSpec
-				scope overrideScope
-				note  string
+				eo   emittedOverride
+				note string
 			}
 			var adds []pending
 			covered := false
@@ -1284,9 +1384,9 @@ func evalManagedRuleSequence(targetPrefix string, rules []managedRule, forModule
 				covered = covered || (m.spec.Option == baseOpt && m.scope.contains(r.sc))
 			}
 			if !covered {
-				start := r.sc.toSpec(baseOpt)
-				setAxis(&start)
-				adds = append(adds, pending{spec: start, scope: r.sc, note: r.note})
+				pfx, sfx := applyAxis("", "")
+				eo, note := buildAxisOverride(r.sc, pfx, sfx, false)
+				adds = append(adds, pending{eo: eo, note: note})
 			}
 			for _, m := range out {
 				if m.spec.Option != baseOpt {
@@ -1296,18 +1396,20 @@ func evalManagedRuleSequence(targetPrefix string, rules []managedRule, forModule
 				if !ok {
 					continue
 				}
-				s := inter.toSpec(baseOpt)
-				if isDerivedSpec(m.spec) {
-					s.Prefix, s.Suffix = m.spec.Prefix, m.spec.Suffix
+				var pfx, sfx string
+				hasBare := false
+				if m.isDerived {
+					pfx, sfx, hasBare = m.prefix, m.suffix, m.hasBare
 				}
-				setAxis(&s)
-				if n := len(adds); n > 0 && adds[n-1].scope == inter {
+				pfx, sfx = applyAxis(pfx, sfx)
+				eo, note := buildAxisOverride(inter, pfx, sfx, hasBare)
+				if n := len(adds); n > 0 && adds[n-1].eo.scope == inter {
 					adds = adds[:n-1]
 				}
-				adds = append(adds, pending{spec: s, scope: inter, note: r.note})
+				adds = append(adds, pending{eo: eo, note: note})
 			}
 			for _, a := range adds {
-				emit(r.key, a.spec, a.scope, a.note)
+				emit(a.eo, a.note)
 			}
 			settle(r.key)
 		}

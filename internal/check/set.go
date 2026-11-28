@@ -117,6 +117,61 @@ func NewSetFromResult(res *schema.Result) *Set {
 	return NewSet(res.Files)
 }
 
+// NewSetFromFilesRegistry constructs an immutable `Set` directly from an already-linked
+// `*protoregistry.Files` and ordered `FileDescriptorProto` map without re-linking via `protodesc`
+// (preserving `protocompile` MessageSet descriptors while remaining isolated from GlobalFiles/GlobalTypes).
+func NewSetFromFilesRegistry(
+	order []string,
+	filesReg *protoregistry.Files,
+	protos map[string]*descriptorpb.FileDescriptorProto,
+) (*Set, error) {
+	if filesReg == nil {
+		fds := &descriptorpb.FileDescriptorSet{
+			File: make([]*descriptorpb.FileDescriptorProto, 0, len(order)),
+		}
+		for _, p := range order {
+			if fp := protos[p]; fp != nil {
+				fds.File = append(fds.File, fp)
+			}
+		}
+		return NewSetFromDescriptorSet(fds)
+	}
+	s := &Set{
+		byPath:      make(map[string]int, len(order)),
+		featureExts: make(map[protoreflect.FullName]protoreflect.ExtensionType),
+	}
+	var addFD func(fd protoreflect.FileDescriptor)
+	addFD = func(fd protoreflect.FileDescriptor) {
+		if _, ok := s.byPath[fd.Path()]; ok {
+			return
+		}
+		imps := fd.Imports()
+		for i := 0; i < imps.Len(); i++ {
+			addFD(imps.Get(i).FileDescriptor)
+		}
+		var fp *descriptorpb.FileDescriptorProto
+		if raw := protos[fd.Path()]; raw != nil {
+			fp = proto.Clone(raw).(*descriptorpb.FileDescriptorProto)
+		} else if res, ok := fd.(linker.Result); ok {
+			fp = proto.Clone(res.FileDescriptorProto()).(*descriptorpb.FileDescriptorProto)
+		} else {
+			fp = protodesc.ToFileDescriptorProto(fd)
+		}
+		s.byPath[fd.Path()] = len(s.files)
+		s.files = append(s.files, rawSchemaFile{fd: fd, rawProto: fp})
+		s.totalDecls += countFileDecls(fd)
+	}
+	for _, p := range order {
+		fd, err := filesReg.FindFileByPath(p)
+		if err != nil {
+			return nil, fmt.Errorf("file %q missing from compiled files registry: %w", p, err)
+		}
+		addFD(fd)
+	}
+	s.collectFeatureExtensions()
+	return s, nil
+}
+
 // unmarshalIsolatedDescriptorSet decodes serialized `FileDescriptorSet` bytes using an empty
 // `protoregistry.Types` resolver so `protoregistry.GlobalTypes` is never consulted (`REQ-schema-registry-isolation`).
 func unmarshalIsolatedDescriptorSet(raw []byte) (*descriptorpb.FileDescriptorSet, error) {

@@ -1592,6 +1592,161 @@ message Account {
 	}); err == nil {
 		t.Fatal("expected Rename directly on pb-wkt URI to fail")
 	}
+
+	// 10. `pb.yaml` `generate.overrides[*].cel` live compile/type diagnostics (both while `.proto` has syntax errors
+	// and once `.proto` compiles with custom `FileOptions` extensions) and multi-line block-scalar CEL completions!
+	coreManifestPath := filepath.Join(tmp, "core/pb.yaml")
+	coreManifestOrig, err := os.ReadFile(coreManifestPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	coreManifestURI := fileURI(coreManifestPath)
+	// Note: `acctURI` currently holds `withUntagged` (syntax error), so `gen.ResolveInputs` returns an error (`compIn == nil`).
+	// Override[0] references custom extension `core.v1.custom_tag` (must NOT produce a false-positive diagnostic while `.proto` is broken),
+	// whereas override[1] assigns `bool` to `features.field_presence` (built-in subfield type mismatch — MUST still report!).
+	badOverrideManifest := string(coreManifestOrig) + `
+generate:
+  plugins:
+    - local: protoc-gen-go
+      out: gen
+  overrides:
+    - files: "**"
+      option: (core.v1.custom_tag)
+      cel: "proto.getExt(file.options, core.v1.custom_tag)"
+    - cel: |
+        true
+          && true
+      except:
+        - github.com/acme/edge
+      files: "**"
+      option: features.field_presence
+`
+	_ = sess.peer.DidOpen(sess.ctx, &protocol.DidOpenTextDocumentParams{
+		TextDocument: protocol.TextDocumentItem{
+			URI:     coreManifestURI,
+			Version: 1,
+			Text:    badOverrideManifest,
+		},
+	})
+	sess.waitEval(t)
+	manifestDiags := sess.client.diagsFor(coreManifestURI)
+	if len(manifestDiags) != 1 || !strings.Contains(fmt.Sprint(manifestDiags[0].Message), "generate.overrides[1].cel") {
+		t.Fatalf("expected exactly generate.overrides[1].cel diagnostic while .proto is broken (no false positive on override[0]), got %#v", manifestDiags)
+	}
+
+	// Verify CEL completions (`file`, `optional`, `dir`) inside deeper-indented continuation line of `- cel: |`,
+	// AND YAML key completions (`option`, NOT CEL `file`) on a nested line under a sibling key (`except:`) after `- cel: |`!
+	manifestLines := strings.Split(badOverrideManifest, "\n")
+	contLineIdx, nestedAfterBlockIdx := -1, -1
+	for idx, l := range manifestLines {
+		if strings.Contains(l, "&& true") {
+			contLineIdx = idx
+		}
+		if strings.Contains(l, "- github.com/acme/edge") {
+			nestedAfterBlockIdx = idx
+		}
+	}
+	if contLineIdx < 0 || nestedAfterBlockIdx < 0 {
+		t.Fatal("missing continuation or nested sibling line in badOverrideManifest")
+	}
+	celComp, err := sess.peer.Completion(sess.ctx, &protocol.CompletionParams{
+		TextDocumentPositionParams: protocol.TextDocumentPositionParams{
+			TextDocument: protocol.TextDocumentIdentifier{URI: coreManifestURI},
+			Position:     protocol.Position{Line: uint32(contLineIdx), Character: 12},
+		},
+	})
+	if err != nil {
+		t.Fatalf("Completion(pb.yaml cel continuation): %v", err)
+	}
+	sawFile, sawDir, sawOptional := false, false, false
+	for _, item := range celComp.(protocol.CompletionItemSlice) {
+		switch item.Label {
+		case "file":
+			sawFile = true
+		case "dir":
+			sawDir = true
+		case "optional":
+			sawOptional = true
+		}
+	}
+	if !sawFile || !sawDir || !sawOptional {
+		t.Fatalf("expected file, dir, and optional completions on - cel: | continuation line, got file=%v dir=%v optional=%v", sawFile, sawDir, sawOptional)
+	}
+
+	sibComp, err := sess.peer.Completion(sess.ctx, &protocol.CompletionParams{
+		TextDocumentPositionParams: protocol.TextDocumentPositionParams{
+			TextDocument: protocol.TextDocumentIdentifier{URI: coreManifestURI},
+			Position:     protocol.Position{Line: uint32(nestedAfterBlockIdx), Character: 10},
+		},
+	})
+	if err != nil {
+		t.Fatalf("Completion(pb.yaml nested sibling line after - cel: |): %v", err)
+	}
+	sawOptionKey, leakedFileVar := false, false
+	for _, item := range sibComp.(protocol.CompletionItemSlice) {
+		switch item.Label {
+		case "option":
+			sawOptionKey = true
+		case "file":
+			leakedFileVar = true
+		}
+	}
+	if !sawOptionKey || leakedFileVar {
+		t.Fatalf("expected YAML key completions (option=true, file=false) after - cel: | exited on except:, got option=%v file=%v", sawOptionKey, leakedFileVar)
+	}
+
+	// Now restore `acctURI` to valid `.proto` declaring `core.v1.custom_tag` and verify:
+	// - valid `proto.getExt(file.options, core.v1.custom_tag)` produces 0 diagnostics on `coreManifestURI`,
+	// - unknown extension `proto.getExt(file.options, core.v1.missing_ext)` IS caught against `compIn != nil`!
+	validExtAcct := `syntax = "proto3";
+package core.v1;
+
+import "google/protobuf/descriptor.proto";
+
+extend google.protobuf.FileOptions {
+  string custom_tag = 50001;
+}
+
+message Account {
+  string ok_name = 1;
+}
+`
+	_ = sess.peer.DidChange(sess.ctx, &protocol.DidChangeTextDocumentParams{
+		TextDocument: protocol.VersionedTextDocumentIdentifier{
+			TextDocumentIdentifier: protocol.TextDocumentIdentifier{URI: acctURI},
+			Version:                2,
+		},
+		ContentChanges: []protocol.TextDocumentContentChangeEvent{
+			&protocol.TextDocumentContentChangeWholeDocument{Text: validExtAcct},
+		},
+	})
+	validAndBadExtManifest := string(coreManifestOrig) + `
+generate:
+  plugins:
+    - local: protoc-gen-go
+      out: gen
+  overrides:
+    - files: "**"
+      option: (core.v1.custom_tag)
+      cel: "proto.getExt(file.options, core.v1.custom_tag)"
+    - files: "**"
+      option: go_package
+      cel: "proto.getExt(file.options, core.v1.missing_ext)"
+`
+	_ = sess.peer.DidChange(sess.ctx, &protocol.DidChangeTextDocumentParams{
+		TextDocument: protocol.VersionedTextDocumentIdentifier{
+			TextDocumentIdentifier: protocol.TextDocumentIdentifier{URI: coreManifestURI},
+			Version:                2,
+		},
+		ContentChanges: []protocol.TextDocumentContentChangeEvent{
+			&protocol.TextDocumentContentChangeWholeDocument{Text: validAndBadExtManifest},
+		},
+	})
+	sess.waitEval(t)
+	extDiags := sess.client.diagsFor(coreManifestURI)
+	if len(extDiags) != 1 || !strings.Contains(fmt.Sprint(extDiags[0].Message), "generate.overrides[1].cel") {
+		t.Fatalf("expected override[0] (declared custom_tag) clean and override[1] (missing_ext) flagged, got %#v", extDiags)
+	}
 }
 
 func TestReplaceIsolationDefaultEnumGroupRenameAndSiblingLint(t *testing.T) {

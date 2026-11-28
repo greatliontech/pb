@@ -1349,6 +1349,20 @@ option go_package = "github.com/acme/legacy/kept;keptpb";
 
 message Old {}
 `,
+		"google/protobuf_like/baz/v1/gpb_case.proto": `syntax = "proto3";
+package google.protobuf_like.baz.v1;
+
+message GpbMsg {}
+`,
+		"acme/parse_error/division_by_zero_error/class/v1/err-api.proto": `syntax = "proto3";
+package acme.parse_error.division_by_zero_error.class.v1;
+
+message ErrItem {}
+`,
+		"root_nopkg.proto": `syntax = "proto3";
+
+message RootNoPkg {}
+`,
 		"buf.gen.yaml": `version: v2
 clean: true
 managed:
@@ -1483,7 +1497,7 @@ plugins:
 	if err := gen.ApplyOverrides(compIn, m.Generate.Overrides); err != nil {
 		t.Fatalf("ApplyOverrides: %v", err)
 	}
-	// `acme/v1/item.proto` gets derived `go_package` (`github.com/acme/genproj/gen/go/acme/v1;acmev1`)
+	// `acme/v1/item.proto` gets CEL-derived `go_package` (`github.com/acme/genproj/gen/go/acme/v1;acmev1`)
 	// AND composed `java_package` (`com.acme.v1.pb`), while `acme/legacy/old.proto` PRESERVED its authored
 	// `github.com/acme/legacy/kept;keptpb` thanks to `preserve: true`!
 	if got := compIn.Protos["acme/v1/item.proto"].GetOptions().GetGoPackage(); got != "github.com/acme/genproj/gen/go/acme/v1;acmev1" {
@@ -1492,8 +1506,138 @@ plugins:
 	if got := compIn.Protos["acme/v1/item.proto"].GetOptions().GetJavaPackage(); got != "com.acme.v1.pb" {
 		t.Fatalf("item.proto java_package = %q", got)
 	}
+	if got := compIn.Protos["acme/v1/item.proto"].GetOptions().GetCsharpNamespace(); got != "Acme.V1" {
+		t.Fatalf("item.proto csharp_namespace = %q", got)
+	}
+	if got := compIn.Protos["acme/v1/item.proto"].GetOptions().GetRubyPackage(); got != "Acme::V1" {
+		t.Fatalf("item.proto ruby_package = %q", got)
+	}
+	if got := compIn.Protos["acme/v1/item.proto"].GetOptions().GetJavaOuterClassname(); got != "ItemProto" {
+		t.Fatalf("item.proto java_outer_classname = %q", got)
+	}
+	if got := compIn.Protos["acme/v1/item.proto"].GetOptions().GetObjcClassPrefix(); got != "AXX" {
+		t.Fatalf("item.proto objc_class_prefix = %q", got)
+	}
+	if got := compIn.Protos["google/protobuf_like/baz/v1/gpb_case.proto"].GetOptions().GetObjcClassPrefix(); got != "GPX" {
+		t.Fatalf("gpb_case.proto objc_class_prefix = %q, want GPX", got)
+	}
+	errOpts := compIn.Protos["acme/parse_error/division_by_zero_error/class/v1/err-api.proto"].GetOptions()
+	if got, want := errOpts.GetPhpNamespace(), `Acme\ParseError_\DivisionByZeroError_\Class_\V1`; got != want {
+		t.Fatalf("err-api.proto php_namespace = %q, want %q", got, want)
+	}
+	if got, want := errOpts.GetPhpMetadataNamespace(), `Acme\ParseError_\DivisionByZeroError_\Class_\V1\GPBMetadata`; got != want {
+		t.Fatalf("err-api.proto php_metadata_namespace = %q, want %q", got, want)
+	}
+	if got, want := errOpts.GetJavaOuterClassname(), "ErrApiProto"; got != want {
+		t.Fatalf("err-api.proto java_outer_classname = %q, want %q", got, want)
+	}
+	rootNoPkgOpts := compIn.Protos["root_nopkg.proto"].GetOptions()
+	if got, want := rootNoPkgOpts.GetGoPackage(), "github.com/acme/genproj/gen/go"; got != want {
+		t.Fatalf("root_nopkg.proto go_package = %q, want %q", got, want)
+	}
+	if rootNoPkgOpts.JavaPackage != nil || rootNoPkgOpts.CsharpNamespace != nil || rootNoPkgOpts.PhpNamespace != nil || rootNoPkgOpts.ObjcClassPrefix != nil {
+		t.Fatalf("root_nopkg.proto package-dependent managed options must be skipped via optional.none(), got %+v", rootNoPkgOpts)
+	}
 	if got := compIn.Protos["acme/legacy/old.proto"].GetOptions().GetGoPackage(); got != "github.com/acme/legacy/kept;keptpb" {
 		t.Fatalf("old.proto go_package should be preserved, got %q", got)
+	}
+
+	// Verify `value: ""` on path-scoped derived-axis overrides (`java_package_suffix`, `csharp_namespace_prefix`,
+	// and `go_package_prefix`) preserves sibling axes and bare `managed.enabled: true` derivations (`hasBare`)
+	// while emitting `preserve: true` only when no derived axis or bare rule survives (`REQ-mig-generation`).
+	axisClearDir := t.TempDir()
+	initGitRepoWithOrigin(t, axisClearDir, "https://github.com/acme/axisclear.git")
+	for rel, content := range map[string]string{
+		"buf.yaml": "version: v2\nname: buf.build/acme/axisclear\n",
+		"acme/v1/item.proto": `syntax = "proto3";
+package acme.v1;
+
+option go_package = "github.com/acme/authored/v1;authoredv1";
+option java_package = "authored.java.should_not_win";
+option csharp_namespace = "Authored.Csharp.ShouldNotWin";
+
+message Item {}
+`,
+		"buf.gen.yaml": `version: v2
+managed:
+  enabled: true
+  override:
+    - file_option: go_package_prefix
+      value: github.com/acme/axisclear/gen/go
+    - file_option: java_package_prefix
+      value: org.acme
+    - file_option: java_package_suffix
+      value: pb
+    - file_option: csharp_namespace_prefix
+      value: Acme
+    - file_option: java_package_suffix
+      path: acme/v1
+      value: ""
+    - file_option: csharp_namespace_prefix
+      path: acme/v1
+      value: ""
+    - file_option: go_package_prefix
+      path: acme/v1
+      value: ""
+plugins:
+  - remote: buf.build/protocolbuffers/go:v1.36.5
+    out: gen/go
+`,
+	} {
+		full := filepath.Join(axisClearDir, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := Run(ctx, Options{
+		Dir:           axisClearDir,
+		CacheDir:      cacheDir,
+		ClientOptions: clientOpts,
+		OCITransport:  ociRT,
+		Getenv:        func(string) string { return "" },
+	}); err != nil {
+		t.Fatalf("Run(axisClear): %v", err)
+	}
+	acMB, err := os.ReadFile(filepath.Join(axisClearDir, "pb.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	acM, err := config.ParseManifest(acMB)
+	if err != nil {
+		t.Fatalf("ParseManifest(axisClear): %v", err)
+	}
+	acWorld, err := schema.LoadWorld(ctx, schema.WorldOptions{
+		WorkingDir:    axisClearDir,
+		Cache:         modCache,
+		ClientOptions: clientOpts,
+		Locked:        true,
+	})
+	if err != nil {
+		t.Fatalf("LoadWorld(axisClear): %v", err)
+	}
+	acIn, err := gen.ResolveInputs(ctx, gen.InputOptions{
+		World:    acWorld,
+		BaseDir:  axisClearDir,
+		Manifest: acM,
+	})
+	if err != nil {
+		t.Fatalf("ResolveInputs(axisClear): %v", err)
+	}
+	if err := gen.ApplyOverrides(acIn, acM.Generate.Overrides); err != nil {
+		t.Fatalf("ApplyOverrides(axisClear): %v", err)
+	}
+	acOpts := acIn.Protos["acme/v1/item.proto"].GetOptions()
+	if got, want := acOpts.GetJavaPackage(), "org.acme.acme.v1"; got != want {
+		t.Fatalf("clearing java_package_suffix must preserve java_package_prefix: got %q, want %q", got, want)
+	}
+	if got, want := acOpts.GetCsharpNamespace(), "Acme.V1"; got != want {
+		t.Fatalf("clearing csharp_namespace_prefix must fall back to bare managed csharp_namespace: got %q, want %q", got, want)
+	}
+	if got, want := acOpts.GetGoPackage(), "github.com/acme/authored/v1;authoredv1"; got != want {
+		t.Fatalf("clearing go_package_prefix with no bare default must preserve authored go_package: got %q, want %q", got, want)
 	}
 
 	// 2. Also verify multi-module workspace WITH `buf.gen.yaml` + `local` plugin emits `.` consumer `pb.yaml`

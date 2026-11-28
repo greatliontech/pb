@@ -64,6 +64,20 @@ lint:
       version: v0.1.0
       path: github.com/greatliontech/buf-rules
 
+# Generation block
+generate:
+  overrides:
+    # CEL override
+    - cel: "'github.com/acme/orders/gen/' + dir(file)" # inline cel
+      option: go_package
+      files: "**"
+    - preserve: true
+      option: go_package
+      files: legacy/**
+  plugins:
+    - out: gen/go
+      ref: ghcr.io/greatliontech/pb-plugins/protocolbuffers/go:v1.36.12
+
 # Dependencies
 deps: # deps header
   # Second sorted dep

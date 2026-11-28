@@ -386,12 +386,41 @@ func completeManifestYAML(raw []byte, offset int, linePrefix string) []protocol.
 			{"inputs", "Explicit checked input population"},
 		})
 	case "generate":
+		if isInsideCELBlock(raw, offset, linePrefix) {
+			items := []protocol.CompletionItem{
+				{
+					Label:  "file",
+					Kind:   protocol.CompletionItemKindVariable,
+					Detail: protocol.NewOptional("Current FileDescriptorProto (`target: file` override)"),
+				},
+				{
+					Label:  "optional",
+					Kind:   protocol.CompletionItemKindModule,
+					Detail: protocol.NewOptional("CEL optionals (`optional.of(v)`, `optional.none()`)"),
+				},
+			}
+			for _, fn := range celEnv1BuiltinFunctions {
+				items = append(items, protocol.CompletionItem{
+					Label:  fn.name,
+					Kind:   protocol.CompletionItemKindFunction,
+					Detail: protocol.NewOptional(fn.sig),
+				})
+			}
+			return items
+		}
 		return makeYAMLKeyItems([]yamlKeyDoc{
 			{"inputs", "Explicit generation inputs (`module`, `path`, `descriptor_set`, `files`)"},
 			{"clean", "Remove managed output directories before writing generated files"},
-			{"overrides", "Declarative or derived file-option overrides (`files`, `module`, `except`, `option`, `preserve`, `value`, `prefix`, `suffix`)"},
+			{"overrides", "Declarative or CEL file-option overrides (`files`, `module`, `except`, `option`, `preserve`, `value`, `cel`)"},
 			{"plugins", "Ordered OCI or local plugin invocations (`ref`, `local`, `out`, `opt`, `files`, `include_imports`, `include_wkt`, `clean`)"},
 			{"jobs", "Named generation jobs (`generate.jobs.<name>`)"},
+			{"files", "Target `.proto` path glob(s)"},
+			{"module", "Module path scope"},
+			{"except", "Excluded module path(s)"},
+			{"option", "Target `FileOptions` field or custom extension"},
+			{"preserve", "Restore `.proto`-authored option (`preserve: true`)"},
+			{"value", "Exact literal option value"},
+			{"cel", "Bounded-cost `celEnv: 1` expression over `file` (`optional.none()` skips)"},
 		})
 	case "trust":
 		return makeYAMLKeyItems([]yamlKeyDoc{
@@ -517,26 +546,57 @@ func completeRulesYAML(raw []byte, offset int, linePrefix string) []protocol.Com
 	})
 }
 
-func isInsideCELBlock(raw []byte, offset int, linePrefix string) bool {
-	trimmed := strings.TrimSpace(linePrefix)
-	if strings.HasPrefix(trimmed, "cel:") || strings.HasPrefix(trimmed, "replacement_cel:") {
-		after := trimmed[strings.IndexByte(trimmed, ':')+1:]
-		return !strings.HasPrefix(strings.TrimSpace(after), "|") && !strings.HasPrefix(strings.TrimSpace(after), ">")
+func yamlLineKeyColumnAndText(line string) (lineIndent int, keyCol int, rest string) {
+	lineIndent = len(line) - len(strings.TrimLeft(line, " \t"))
+	s := line[lineIndent:]
+	keyCol = lineIndent
+	if strings.HasPrefix(s, "-") && (len(s) == 1 || s[1] == ' ' || s[1] == '\t') {
+		afterDash := strings.TrimLeft(s[1:], " \t")
+		keyCol = len(line) - len(afterDash)
+		s = afterDash
 	}
-	// Walk upward to see if the current indented line sits inside a `cel: |` or `replacement_cel: |` block scalar.
+	return lineIndent, keyCol, s
+}
+
+func isCELYAMLHeader(rest string) (isHeader bool, isBlockScalar bool) {
+	if !strings.HasPrefix(rest, "cel:") && !strings.HasPrefix(rest, "replacement_cel:") {
+		return false, false
+	}
+	after := strings.TrimSpace(rest[strings.IndexByte(rest, ':')+1:])
+	if strings.HasPrefix(after, "|") || strings.HasPrefix(after, ">") {
+		return true, true
+	}
+	return true, false
+}
+
+func isInsideCELBlock(raw []byte, offset int, linePrefix string) bool {
 	prefix := string(raw[:min(len(raw), max(0, offset))])
 	lines := strings.Split(strings.ReplaceAll(prefix, "\r\n", "\n"), "\n")
-	curIndent := len(linePrefix) - len(strings.TrimLeft(linePrefix, " \t"))
-	for i := len(lines) - 2; i >= 0; i-- {
+	inBlock := false
+	blockKeyIndent := 0
+	for i := 0; i < len(lines)-1; i++ {
 		l := lines[i]
 		if strings.TrimSpace(l) == "" {
 			continue
 		}
-		ind := len(l) - len(strings.TrimLeft(l, " \t"))
-		if ind < curIndent {
-			lt := strings.TrimSpace(l)
-			return strings.HasPrefix(lt, "cel:") || strings.HasPrefix(lt, "replacement_cel:")
+		lineInd, keyCol, rest := yamlLineKeyColumnAndText(l)
+		if inBlock && lineInd <= blockKeyIndent {
+			inBlock = false
 		}
+		if !inBlock {
+			if isHdr, isBlk := isCELYAMLHeader(rest); isHdr && isBlk {
+				inBlock = true
+				blockKeyIndent = keyCol
+			}
+		}
+	}
+
+	curLineInd, _, curRest := yamlLineKeyColumnAndText(linePrefix)
+	if isHdr, isBlk := isCELYAMLHeader(curRest); isHdr {
+		return !isBlk
+	}
+	if inBlock {
+		return curLineInd > blockKeyIndent
 	}
 	return false
 }

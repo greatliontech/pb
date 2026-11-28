@@ -331,7 +331,7 @@ func TestManifestSchemaAndTrustKeyValidation(t *testing.T) {
 		Generate: &config.GenerateConfig{
 			GenerateJob: config.GenerateJob{
 				Overrides: []config.OverrideSpec{
-					{Files: "**", Option: "go_package", Prefix: "github.com/acme/weather/gen/go"},
+					{Files: "**", Option: "go_package", CEL: "'github.com/acme/weather/gen/go/' + dir(file)"},
 					{Files: "legacy/**", Option: "go_package", Preserve: true},
 				},
 				Plugins: []config.PluginSpec{
@@ -390,6 +390,12 @@ func TestManifestSchemaAndTrustKeyValidation(t *testing.T) {
 		{"plugin require-provenance without identity or keys", "module: github.com/acme/a\ntrust:\n  plugins:\n    - prefix: ghcr.io/acme/\n      posture: require-provenance\n"},
 		{"removed lint.ignore_only key", "module: github.com/acme/a\nlint:\n  ignore_only:\n    buf:ENUM_PASCAL_CASE:\n      - acme/v1/**\n"},
 		{"removed breaking.ignore_only key", "module: github.com/acme/a\nbreaking:\n  ignore_only:\n    buf:FIELD_NO_DELETE:\n      - acme/v1/**\n"},
+		{"removed overrides.prefix key", "module: github.com/acme/a\ngenerate:\n  plugins:\n    - local: p\n      out: gen\n  overrides:\n    - files: \"**\"\n      option: go_package\n      prefix: github.com/acme/a\n"},
+		{"removed overrides.suffix key", "module: github.com/acme/a\ngenerate:\n  plugins:\n    - local: p\n      out: gen\n  overrides:\n    - files: \"**\"\n      option: java_package\n      suffix: pb\n"},
+		{"override missing mode", "module: github.com/acme/a\ngenerate:\n  plugins:\n    - local: p\n      out: gen\n  overrides:\n    - files: \"**\"\n      option: csharp_namespace\n"},
+		{"override preserve false", "module: github.com/acme/a\ngenerate:\n  plugins:\n    - local: p\n      out: gen\n  overrides:\n    - files: \"**\"\n      option: go_package\n      preserve: false\n"},
+		{"override blank cel", "module: github.com/acme/a\ngenerate:\n  plugins:\n    - local: p\n      out: gen\n  overrides:\n    - files: \"**\"\n      option: go_package\n      cel: \"   \"\n"},
+		{"override cel combined with value", "module: github.com/acme/a\ngenerate:\n  plugins:\n    - local: p\n      out: gen\n  overrides:\n    - files: \"**\"\n      option: go_package\n      value: x\n      cel: \"'y'\"\n"},
 		{"unknown top-level key", "module: github.com/acme/a\nbogus: 1\n"},
 	}
 	for _, tc := range invalidCases {

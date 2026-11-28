@@ -634,8 +634,23 @@ option go_package = "authored.example/preserved/v1;preservedv1";
 option (dep.v1.file_tag) = "keep-authored-ext";
 message Keep {}
 `,
-		"mainmod/bare/no_pkg.proto": `edition = "2023";
+		"mainmod/bare/no_pkg.proto": `syntax = "proto3";
 message BareNoPkg {}
+`,
+		"mainmod/legacy/msgset.proto": `syntax = "proto2";
+package legacy.v1;
+
+message WireContainer {
+  option message_set_wire_format = true;
+  extensions 4 to max;
+}
+
+message Payload {
+  extend WireContainer {
+    optional Payload message_set_extension = 100;
+  }
+  optional string label = 1;
+}
 `,
 	})
 
@@ -654,46 +669,128 @@ message BareNoPkg {}
 		t.Fatal(err)
 	}
 
-	// 1. Naming a module absent from the build in `module` or `except` MUST fail closed.
+	inputs.Protos["bare/no_pkg.proto"].Options = nil
+
+	// 1. Naming a module absent from the build in `module`/`except`, omitting/duplicating override modes,
+	// or supplying an ill-typed/invalid/null `cel` expression MUST fail closed with `ErrOverride`!
 	for _, badOv := range []config.OverrideSpec{
 		{Files: "**", Module: "github.com/unknown/absent", Option: "go_package", Value: "x", HasValue: true},
 		{Files: "**", Except: []string{"github.com/unknown/absent"}, Option: "go_package", Value: "x", HasValue: true},
+		{Files: "**", Option: "go_package"},
+		{Files: "**", Option: "go_package", Preserve: true, Value: "x", HasValue: true},
+		{Files: "**", Option: "go_package", Value: "x", HasValue: true, CEL: "'y'"},
+		{Files: "**", Option: "go_package", CEL: "   "},
+		{Files: "nonexistent/**", Option: "go_package", CEL: "1 + 'bad'"},
+		{Files: "nonexistent/**", Option: "go_package", CEL: "true"},
+		{Files: "nonexistent/**", Option: "go_package", CEL: "null"},
+		{Files: "**", Option: "(dep.v1.custom_meta).tier", CEL: "9999999999"},
+		{Files: "**", Option: "optimize_for", CEL: "'NOT_AN_ENUM_VALUE'"},
+		{Files: "**", Option: "optimize_for", CEL: "999"},
 	} {
 		if err := ApplyOverrides(inputs, []config.OverrideSpec{badOv}); !errors.Is(err, ErrOverride) {
-			t.Fatalf("expected absent module scope to fail with ErrOverride, got %v", err)
+			t.Fatalf("expected invalid override %+v to fail with ErrOverride, got %v", badOv, err)
 		}
 	}
 
-	// 2. Apply all 8 derived option rules + exact `value` (built-in, enum, custom extensions) + `preserve: true` + `module`/`except` scopes!
+	// 2. Apply `cel` overrides (`dir(file)`, `case`, `words`, `optional.of`/`optional.none()`, enum by name & number,
+	// pre-override `file` snapshot isolation across sequential overrides), exact `value` (built-in, enum, custom extensions),
+	// `preserve: true`, and `module`/`except` scopes!
 	overrides := []config.OverrideSpec{
-		{Files: "**", Except: []string{"github.com/acme/depmod"}, Option: "go_package", Prefix: "github.com/acme/gen/go"},
-		{Files: "**", Option: "java_package", Prefix: "com.acme", Suffix: "pb"},
-		{Files: "**", Option: "csharp_namespace", Prefix: "Acme.Gen"},
-		{Files: "**", Option: "php_namespace"},
-		{Files: "**", Option: "php_metadata_namespace", Suffix: "Meta"},
-		{Files: "**", Option: "ruby_package", Suffix: "Rpc"},
-		{Files: "**", Option: "java_outer_classname"},
-		{Files: "**", Option: "objc_class_prefix"},
-		{Files: "**", Option: "optimize_for", Value: "CODE_SIZE", HasValue: true},
-		{Files: "**", Option: "cc_enable_arenas", Value: "true", HasValue: true},
+		{
+			Files:  "**",
+			Except: []string{"github.com/acme/depmod"},
+			Option: "go_package",
+			CEL:    `'github.com/acme/gen/go/' + dir(file)`,
+		},
+		{
+			Files:  "**",
+			Option: "java_package",
+			CEL:    `file.package == "" ? optional.none() : optional.of("com.acme." + file.package + ".pb")`,
+		},
+		{
+			Files:  "**",
+			Option: "csharp_namespace",
+			CEL:    `file.package == "" ? optional.none() : optional.of("Acme.Gen." + file.package.split(".").map(p, case(p, "pascal")).join("."))`,
+		},
+		{
+			Files:  "**",
+			Option: "ruby_package",
+			CEL:    `file.package == "" ? optional.none() : optional.of(file.package.split(".").map(p, case(p, "pascal")).join("::") + "::Rpc")`,
+		},
+		{
+			Files:  "**",
+			Option: "java_outer_classname",
+			CEL:    `cel.bind(idx, file.name.lastIndexOf("/"), case((idx < 0 ? file.name : file.name.substring(idx + 1)).replace(".proto", ""), "pascal"))`,
+		},
+		{
+			Files:  "google/**",
+			Option: "objc_class_prefix",
+			CEL:    `size(messages(file)) == 1 ? "GPX" : "BAD"`,
+		},
+		{
+			// Verify `cel` observes the pre-override `file.options.go_package` ("authored.example/keepme;keepme")
+			// even AFTER `go_package` was overridden above!
+			Files:  "billing_service/**",
+			Option: "php_namespace",
+			CEL:    `file.options.go_package == "authored.example/keepme;keepme" ? "Acme\\Billing\\V2beta1" : "WRONG"`,
+		},
+		{Files: "google/**", Option: "optimize_for", CEL: "google.protobuf.FileOptions.OptimizeMode.SPEED"},
+		{Files: "billing_service/**", Option: "optimize_for", CEL: "'CODE_SIZE'"},
+		{Files: "**", Option: "cc_enable_arenas", CEL: "syntax(file) == 'editions'"},
 		{Files: "**", Module: "github.com/acme/mainmod", Option: "(dep.v1.file_tag)", Value: "overridden-tag", HasValue: true},
 		{Files: "**", Module: "github.com/acme/mainmod", Option: "(dep.v1.custom_meta).owner", Value: "platform-team", HasValue: true},
-		{Files: "**", Module: "github.com/acme/mainmod", Option: "(dep.v1.custom_meta).tier", Value: "3", HasValue: true},
+		{Files: "**", Module: "github.com/acme/mainmod", Option: "(dep.v1.custom_meta).tier", CEL: "size(messages(file)) + 2"},
+		// Verify `proto.getExt` custom extension access in `cel` and `preserve: true` on `legacy/msgset.proto` (`message_set_wire_format = true`)!
+		{
+			Files:  "preserved/**",
+			Option: "ruby_package",
+			CEL:    `proto.hasExt(file.options, dep.v1.file_tag) ? proto.getExt(file.options, dep.v1.file_tag) : "MISSING"`,
+		},
 		// Narrower `preserve: true` restores `.proto`-authored values (or clears unset ones)!
 		{Files: "preserved/**", Option: "go_package", Preserve: true},
 		{Files: "preserved/**", Option: "(dep.v1.file_tag)", Preserve: true},
 		{Files: "preserved/**", Option: "(dep.v1.custom_meta).tier", Preserve: true},
 		{Files: "preserved/**", Option: "(dep.v1.custom_meta).owner", Preserve: true},
-		{Files: "bare/no_pkg.proto", Option: "optimize_for", Preserve: true},
+		{Files: "bare/no_pkg.proto", Option: "cc_enable_arenas", Preserve: true},
+		{Files: "bare/no_pkg.proto", Option: "go_package", Preserve: true},
+		{Files: "bare/no_pkg.proto", Option: "java_outer_classname", Preserve: true},
+		{Files: "bare/no_pkg.proto", Option: "(dep.v1.file_tag)", Preserve: true},
+		{Files: "bare/no_pkg.proto", Option: "(dep.v1.custom_meta).owner", Preserve: true},
+		{Files: "bare/no_pkg.proto", Option: "(dep.v1.custom_meta).tier", Preserve: true},
 	}
+	if vErrs := ValidateOverridesCEL(inputs, overrides); len(vErrs) != 0 {
+		t.Fatalf("ValidateOverridesCEL(inputs, valid overrides) reported unexpected errors: %v", vErrs)
+	}
+	// Verify `ValidateOverridesCEL(nil, ...)` catches CEL syntax errors and built-in subfield type errors
+	// while suppressing uncompiled custom extension symbol errors!
+	nilModeErrs := ValidateOverridesCEL(nil, []config.OverrideSpec{
+		{Files: "**", Option: "(dep.v1.file_tag)", CEL: `proto.getExt(file.options, dep.v1.file_tag)`},
+		{Files: "**", Option: "features.field_presence", CEL: `true`},
+		{Files: "**", Option: "go_package", CEL: `1 +`},
+	})
+	if _, hasFalsePos := nilModeErrs[0]; hasFalsePos {
+		t.Fatalf("ValidateOverridesCEL(nil) reported false-positive error on custom extension: %v", nilModeErrs[0])
+	}
+	if nilModeErrs[1] == nil || nilModeErrs[2] == nil {
+		t.Fatalf("ValidateOverridesCEL(nil) missed subfield type mismatch or syntax error: %v", nilModeErrs)
+	}
+
 	if err := ApplyOverrides(inputs, overrides); err != nil {
 		t.Fatalf("ApplyOverrides failed: %v", err)
 	}
 
-	// Verify derived options on `billing_service/namespace/v2beta1/invoice-api.proto`:
-	// Note `namespace` is a PHP reserved word -> `Namespace_`!
+	// Verify `legacy/msgset.proto` (`message_set_wire_format = true`) received `cel` overrides cleanly!
+	msgSetOpts := inputs.Protos["legacy/msgset.proto"].GetOptions()
+	if got, want := msgSetOpts.GetGoPackage(), "github.com/acme/gen/go/legacy"; got != want {
+		t.Errorf("msgset.proto go_package = %q, want %q", got, want)
+	}
+	if got, want := msgSetOpts.GetJavaOuterClassname(), "Msgset"; got != want {
+		t.Errorf("msgset.proto java_outer_classname = %q, want %q", got, want)
+	}
+
+	// Verify CEL-computed options on `billing_service/namespace/v2beta1/invoice-api.proto`:
 	inv := inputs.Protos["billing_service/namespace/v2beta1/invoice-api.proto"].GetOptions()
-	if got, want := inv.GetGoPackage(), "github.com/acme/gen/go/billing_service/namespace/v2beta1;namespacev2beta1"; got != want {
+	if got, want := inv.GetGoPackage(), "github.com/acme/gen/go/billing_service/namespace/v2beta1"; got != want {
 		t.Errorf("go_package = %q, want %q", got, want)
 	}
 	if got, want := inv.GetJavaPackage(), "com.acme.billing_service.namespace.v2beta1.pb"; got != want {
@@ -702,29 +799,31 @@ message BareNoPkg {}
 	if got, want := inv.GetCsharpNamespace(), "Acme.Gen.BillingService.Namespace.V2beta1"; got != want {
 		t.Errorf("csharp_namespace = %q, want %q", got, want)
 	}
-	if got, want := inv.GetPhpNamespace(), `BillingService\Namespace_\V2beta1`; got != want {
+	if got, want := inv.GetPhpNamespace(), `Acme\Billing\V2beta1`; got != want {
 		t.Errorf("php_namespace = %q, want %q", got, want)
-	}
-	if got, want := inv.GetPhpMetadataNamespace(), `BillingService\Namespace_\V2beta1\Meta`; got != want {
-		t.Errorf("php_metadata_namespace = %q, want %q", got, want)
 	}
 	if got, want := inv.GetRubyPackage(), "BillingService::Namespace::V2beta1::Rpc"; got != want {
 		t.Errorf("ruby_package = %q, want %q", got, want)
 	}
-	if got, want := inv.GetJavaOuterClassname(), "InvoiceApiProto"; got != want {
+	if got, want := inv.GetJavaOuterClassname(), "InvoiceApi"; got != want {
 		t.Errorf("java_outer_classname = %q, want %q", got, want)
-	}
-	if got, want := inv.GetObjcClassPrefix(), "BNX"; got != want {
-		t.Errorf("objc_class_prefix = %q, want %q", got, want)
 	}
 	if inv.GetOptimizeFor() != descriptorpb.FileOptions_CODE_SIZE || !inv.GetCcEnableArenas() {
 		t.Errorf("expected optimize_for=CODE_SIZE and cc_enable_arenas=true")
 	}
 
-	// Verify `GPB` -> `GPX` mapping on `google.protobuf_like.baz.v1`:
+	// Verify `google/protobuf_like/baz/v1/gpb_case.proto` got `GPX` and `SPEED`:
 	gpbOpts := inputs.Protos["google/protobuf_like/baz/v1/gpb_case.proto"].GetOptions()
 	if got, want := gpbOpts.GetObjcClassPrefix(), "GPX"; got != want {
 		t.Errorf("GPB objc_class_prefix = %q, want %q", got, want)
+	}
+	if gpbOpts.GetOptimizeFor() != descriptorpb.FileOptions_SPEED {
+		t.Errorf("expected optimize_for=SPEED on gpb_case.proto, got %v", gpbOpts.GetOptimizeFor())
+	}
+
+	// Verify `optional.none()` + `preserve: true` left `bare/no_pkg.proto` with `Options == nil`!
+	if inputs.Protos["bare/no_pkg.proto"].Options != nil {
+		t.Errorf("expected bare/no_pkg.proto Options to remain nil after optional.none() and preserve: true, got %+v", inputs.Protos["bare/no_pkg.proto"].Options)
 	}
 
 	// Verify `except: [github.com/acme/depmod]` preserved `dep/v1/ext.proto` `go_package`!
@@ -734,10 +833,13 @@ message BareNoPkg {}
 	}
 
 	// Verify `preserve: true` restored `preserved/v1/keep.proto`'s authored `go_package` and `(dep.v1.file_tag)`,
-	// and cleared `(dep.v1.custom_meta)` (which was unset in `keep.proto`)!
+	// cleared `(dep.v1.custom_meta)` (which was unset in `keep.proto`), and `proto.getExt` read pre-override `keep-authored-ext`!
 	keepOpts := inputs.Protos["preserved/v1/keep.proto"].GetOptions()
 	if got, want := keepOpts.GetGoPackage(), "authored.example/preserved/v1;preservedv1"; got != want {
 		t.Errorf("preserve: true failed on go_package: got %q, want %q", got, want)
+	}
+	if got, want := keepOpts.GetRubyPackage(), "keep-authored-ext"; got != want {
+		t.Errorf("proto.getExt cel override on keep.proto ruby_package = %q, want %q", got, want)
 	}
 	rawKeep, _ := proto.Marshal(keepOpts)
 	if !bytes.Contains(rawKeep, []byte("keep-authored-ext")) || bytes.Contains(rawKeep, []byte("overridden-tag")) || bytes.Contains(rawKeep, []byte("platform-team")) {
@@ -1597,16 +1699,7 @@ func TestMixedProtoDescriptorInputsPHPReservedAndWorkspaceGuards(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 
-	// 1. PHP snake_case built-in class escaping (`parse_error` -> `ParseError_`, `division_by_zero_error` -> `DivisionByZeroError_`)!
-	phpNS, ok, err := DeriveFileOption(config.OverrideSpec{Option: "php_namespace"}, "acme/v1/err.proto", "acme.parse_error.division_by_zero_error.class.v1")
-	if err != nil || !ok {
-		t.Fatalf("DeriveFileOption(php_namespace) failed: ok=%v, err=%v", ok, err)
-	}
-	if want := `Acme\ParseError_\DivisionByZeroError_\Class_\V1`; phpNS != want {
-		t.Fatalf("php_namespace = %q, want %q", phpNS, want)
-	}
-
-	// 2. Mixed `.proto` + `.binpb` `descriptor_set` inputs:
+	// 1. Mixed `.proto` + `.binpb` `descriptor_set` inputs:
 	//    - `.proto` file imports message defined ONLY in `.binpb`
 	//    - `.binpb` bundles a tampered `google/protobuf/timestamp.proto` (altered `go_package` + stripped `SourceCodeInfo`)
 	//    - second `.binpb` bundles `google/protobuf/timestamp.proto` with differing `SourceCodeInfo`

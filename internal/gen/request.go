@@ -12,16 +12,13 @@ import (
 	"fmt"
 	"io/fs"
 	"maps"
+	"math"
 	"os"
-	"path"
 	"path/filepath"
-	"regexp"
 	"slices"
 	"sort"
 	"strconv"
 	"strings"
-	"unicode"
-	"unicode/utf8"
 
 	"github.com/bufbuild/protocompile"
 	"github.com/bufbuild/protocompile/ast"
@@ -38,6 +35,7 @@ import (
 	"google.golang.org/protobuf/types/dynamicpb"
 	"google.golang.org/protobuf/types/pluginpb"
 
+	"github.com/greatliontech/pb/internal/check"
 	"github.com/greatliontech/pb/internal/config"
 	"github.com/greatliontech/pb/internal/mod"
 	"github.com/greatliontech/pb/internal/schema"
@@ -1229,197 +1227,19 @@ func narrowTargetsByCLI(
 	return out, matchedCLI, nil
 }
 
-// --- Declarative & Derived File-Option Overrides (`REQ-codegen-overrides`) ---
-
-var packageVersionRegexp = regexp.MustCompile(`^v(0*[1-9][0-9]*)(?:test.*|(?:p(0*[1-9][0-9]*))?(?:alpha|beta)(0*[1-9][0-9]*)?)?$`)
-
-var phpReservedWords = func() map[string]bool {
-	m := make(map[string]bool, 76)
-	for _, w := range strings.Fields(`directory exception errorexception closure generator arithmeticerror
-		assertionerror divisionbyzeroerror error throwable parseerror typeerror abstract and array as
-		break callable case catch class clone const continue declare default die do echo else elseif
-		empty enddeclare endfor endforeach endif endswitch endwhile eval exit extends final finally fn
-		for foreach function global goto if implements include include_once instanceof insteadof
-		interface isset list match namespace new or print private protected public require
-		require_once return static switch throw trait try unset use var while xor yield int float
-		bool string true false null void iterable`) {
-		m[w] = true
-	}
-	return m
-}()
-
-func isBufPackageVersion(seg string) bool {
-	m := packageVersionRegexp.FindStringSubmatch(seg)
-	if m == nil {
-		return false
-	}
-	for _, grp := range m[1:] {
-		if grp == "" {
-			continue
-		}
-		if _, err := strconv.ParseInt(grp, 10, 32); err != nil {
-			return false
-		}
-	}
-	return true
-}
-
-func pascalWords(text, separators string) string {
-	var b strings.Builder
-	for _, word := range strings.FieldsFunc(text, func(r rune) bool { return strings.ContainsRune(separators, r) }) {
-		first, width := utf8.DecodeRuneInString(word)
-		b.WriteRune(unicode.ToUpper(first))
-		b.WriteString(word[width:])
-	}
-	return b.String()
-}
-
-func pascalPackageParts(pkg string, escapePHP bool) []string {
-	parts := strings.Split(pkg, ".")
-	for i, part := range parts {
-		parts[i] = pascalWords(part, "_")
-		if escapePHP && phpReservedWords[strings.ToLower(parts[i])] {
-			parts[i] += "_"
-		}
-	}
-	return parts
-}
-
-// DeriveFileOption computes the deterministic derived file option value for one
-// `.proto` file (`REQ-codegen-overrides`). Returns `(val, true, nil)` when a
-// value applies, `("", false, nil)` when the rule requires a non-empty proto
-// package and `pkg` is empty, or an error if `ov` is structurally invalid.
-func DeriveFileOption(ov config.OverrideSpec, filePath, pkg string) (string, bool, error) {
-	switch ov.Option {
-	case "go_package":
-		if ov.Prefix == "" || ov.Suffix != "" {
-			return "", false, fmt.Errorf("%w: derived go_package requires non-empty prefix and no suffix", ErrOverride)
-		}
-		val := path.Join(ov.Prefix, path.Dir(filePath))
-		if pkg != "" {
-			parts := strings.Split(pkg, ".")
-			if n := len(parts); n >= 2 && isBufPackageVersion(parts[n-1]) {
-				val += ";" + parts[n-2] + parts[n-1]
-			}
-		}
-		return val, true, nil
-
-	case "java_package":
-		if ov.Prefix == "" && ov.Suffix == "" {
-			return "", false, fmt.Errorf("%w: derived java_package requires prefix and/or suffix", ErrOverride)
-		}
-		if pkg == "" {
-			return "", false, nil
-		}
-		val := pkg
-		if ov.Prefix != "" {
-			val = ov.Prefix + "." + val
-		}
-		if ov.Suffix != "" {
-			val = val + "." + ov.Suffix
-		}
-		return val, true, nil
-
-	case "csharp_namespace":
-		if ov.Suffix != "" {
-			return "", false, fmt.Errorf("%w: derived csharp_namespace does not accept suffix", ErrOverride)
-		}
-		if pkg == "" {
-			return "", false, nil
-		}
-		val := strings.Join(pascalPackageParts(pkg, false), ".")
-		if ov.Prefix != "" {
-			val = ov.Prefix + "." + val
-		}
-		return val, true, nil
-
-	case "php_namespace":
-		if ov.Prefix != "" || ov.Suffix != "" {
-			return "", false, fmt.Errorf("%w: derived php_namespace accepts neither prefix nor suffix", ErrOverride)
-		}
-		if pkg == "" {
-			return "", false, nil
-		}
-		return strings.Join(pascalPackageParts(pkg, true), `\`), true, nil
-
-	case "php_metadata_namespace":
-		if ov.Prefix != "" {
-			return "", false, fmt.Errorf("%w: derived php_metadata_namespace does not accept prefix", ErrOverride)
-		}
-		if pkg == "" {
-			return "", false, nil
-		}
-		ns := strings.Join(pascalPackageParts(pkg, true), `\`)
-		sfx := ov.Suffix
-		if sfx == "" {
-			sfx = "GPBMetadata"
-		}
-		return ns + `\` + sfx, true, nil
-
-	case "ruby_package":
-		if ov.Prefix != "" {
-			return "", false, fmt.Errorf("%w: derived ruby_package does not accept prefix", ErrOverride)
-		}
-		if pkg == "" {
-			return "", false, nil
-		}
-		val := strings.Join(pascalPackageParts(pkg, false), "::")
-		if ov.Suffix != "" {
-			val += "::" + ov.Suffix
-		}
-		return val, true, nil
-
-	case "java_outer_classname":
-		if ov.Prefix != "" || ov.Suffix != "" {
-			return "", false, fmt.Errorf("%w: derived java_outer_classname accepts neither prefix nor suffix", ErrOverride)
-		}
-		return pascalWords(path.Base(filePath), ".-_ "), true, nil
-
-	case "objc_class_prefix":
-		if ov.Prefix != "" || ov.Suffix != "" {
-			return "", false, fmt.Errorf("%w: derived objc_class_prefix accepts neither prefix nor suffix", ErrOverride)
-		}
-		if pkg == "" {
-			return "", false, nil
-		}
-		parts := strings.Split(pkg, ".")
-		if n := len(parts); n >= 2 && isBufPackageVersion(parts[n-1]) {
-			parts = parts[:n-1]
-		}
-		var initials []rune
-		for _, part := range parts {
-			if part != "" {
-				first, _ := utf8.DecodeRuneInString(part)
-				initials = append(initials, unicode.ToUpper(first))
-			}
-		}
-		if len(initials) == 0 {
-			return "", false, nil
-		}
-		for len(initials) < 3 {
-			initials = append(initials, 'X')
-		}
-		out := string(initials)
-		if out == "GPB" {
-			return "GPX", true, nil
-		}
-		return out, true, nil
-
-	default:
-		return "", false, fmt.Errorf("%w: option %q has no derivation rule", ErrOverride, ov.Option)
-	}
-}
+// --- Declarative & CEL File-Option Overrides (`REQ-codegen-overrides`) ---
 
 // ApplyOverrides validates and applies `overrides` in declaration order (later
 // entries winning) over non-WKT files in `inputs`, supporting `preserve: true`,
-// exact `value` scalar/extension assignments, and all 8 derived option rules
-// (`REQ-codegen-overrides`).
+// exact `value` scalar/enum/extension assignments, and bounded-cost `celEnv: 1`
+// `cel` expressions over each file's pre-override descriptor (`REQ-codegen-overrides`).
 func ApplyOverrides(inputs *CompiledInputs, overrides []config.OverrideSpec) error {
 	if inputs == nil || len(overrides) == 0 {
 		return nil
 	}
 
-	// Validate module/except scopes up front before mutating any descriptors (`REQ-codegen-overrides`).
+	// Validate module/except scopes and mode exclusivity up front before mutating any descriptors (`REQ-codegen-overrides`).
+	needsCELEnv := false
 	for i, ov := range overrides {
 		if ov.Module != "" && len(ov.Except) > 0 {
 			return fmt.Errorf("%w: overrides[%d] cannot specify both module and except", ErrOverride, i)
@@ -1432,23 +1252,66 @@ func ApplyOverrides(inputs *CompiledInputs, overrides []config.OverrideSpec) err
 				return fmt.Errorf("%w: overrides[%d] excepts module %q, which is absent from the build", ErrOverride, i, ex)
 			}
 		}
+		modes := 0
+		if ov.Preserve {
+			modes++
+		}
+		if ov.HasValue {
+			modes++
+		}
+		if strings.TrimSpace(ov.CEL) != "" {
+			modes++
+			needsCELEnv = true
+		} else if ov.CEL != "" {
+			return fmt.Errorf("%w: overrides[%d].cel must be non-empty CEL text", ErrOverride, i)
+		}
+		if modes != 1 {
+			return fmt.Errorf("%w: overrides[%d] must specify exactly one of preserve: true, value, or cel", ErrOverride, i)
+		}
 	}
 
 	extLookup := buildFileExtensionLookup(inputs.FilesReg)
 
 	// Snapshot each non-WKT file's authored FileOptions so `preserve: true` restores
-	// the exact `.proto`-authored value over narrower paths (`REQ-codegen-overrides`).
+	// the exact `.proto`-authored value over narrower paths (`REQ-codegen-overrides`),
+	// and stage mutations in `workingOpts` so a failed `ApplyOverrides` call leaves
+	// `inputs.Protos` completely unmutated.
 	origOptions := make(map[string]*descriptorpb.FileOptions, len(inputs.Order))
+	workingOpts := make(map[string]*descriptorpb.FileOptions, len(inputs.Order))
 	hadNilOptions := make(map[string]bool, len(inputs.Order))
+	nonWKTPaths := make([]string, 0, len(inputs.Order))
 	for _, p := range inputs.Order {
 		if schema.IsWellKnownImport(p) {
 			continue
 		}
+		nonWKTPaths = append(nonWKTPaths, p)
 		fdp := inputs.Protos[p]
 		if fdp.Options == nil {
 			hadNilOptions[p] = true
 		} else {
 			origOptions[p] = proto.Clone(fdp.Options).(*descriptorpb.FileOptions)
+			workingOpts[p] = proto.Clone(fdp.Options).(*descriptorpb.FileOptions)
+		}
+	}
+
+	var celEnv *check.Env
+	var actByPath map[string]check.EntityActivation
+	if needsCELEnv {
+		set, err := check.NewSetFromFilesRegistry(inputs.Order, inputs.FilesReg, inputs.Protos)
+		if err != nil {
+			return fmt.Errorf("%w: constructing celEnv: 1 schema set: %v", ErrOverride, err)
+		}
+		celEnv, err = check.NewEnv(set, nil)
+		if err != nil {
+			return fmt.Errorf("%w: constructing celEnv: 1 environment: %v", ErrOverride, err)
+		}
+		acts, err := celEnv.Population(check.TargetFile, nonWKTPaths)
+		if err != nil {
+			return fmt.Errorf("%w: building celEnv: 1 file activations: %v", ErrOverride, err)
+		}
+		actByPath = make(map[string]check.EntityActivation, len(acts))
+		for _, act := range acts {
+			actByPath[act.Path] = act
 		}
 	}
 
@@ -1463,6 +1326,17 @@ func ApplyOverrides(inputs *CompiledInputs, overrides []config.OverrideSpec) err
 			return fmt.Errorf("%w: overrides[%d].option %q: %v", ErrOverride, i, ov.Option, err)
 		}
 
+		var compiledCEL *check.CompiledFileExpr
+		if ov.CEL != "" {
+			compiledCEL, err = celEnv.CompileFileExpr(ov.CEL)
+			if err != nil {
+				return fmt.Errorf("%w: overrides[%d].cel: %v", ErrOverride, i, err)
+			}
+			if err := compiledCEL.CheckOptionKind(targetOpt.leafField().Kind()); err != nil {
+				return fmt.Errorf("%w: overrides[%d].cel (%s): %v", ErrOverride, i, ov.Option, err)
+			}
+		}
+
 		for _, p := range inputs.Order {
 			if schema.IsWellKnownImport(p) || !pat.Match(p) {
 				continue
@@ -1475,37 +1349,139 @@ func ApplyOverrides(inputs *CompiledInputs, overrides []config.OverrideSpec) err
 				continue
 			}
 
-			fdp := inputs.Protos[p]
 			switch {
 			case ov.Preserve:
-				restoreAuthoredOption(fdp, origOptions[p], hadNilOptions[p], targetOpt)
+				workingOpts[p] = restoreAuthoredOptionValue(workingOpts[p], origOptions[p], hadNilOptions[p], targetOpt)
 
 			case ov.HasValue:
-				if fdp.Options == nil {
-					fdp.Options = new(descriptorpb.FileOptions)
+				v, vErr := parseOptionScalar(targetOpt.leafField(), ov.Value)
+				if vErr != nil {
+					return fmt.Errorf("%w: overrides[%d] (%s on %s): %v", ErrOverride, i, ov.Option, p, vErr)
 				}
-				if err := assignOptionValue(fdp.Options, targetOpt, ov.Value); err != nil {
-					return fmt.Errorf("%w: overrides[%d] (%s on %s): %v", ErrOverride, i, ov.Option, p, err)
+				if workingOpts[p] == nil {
+					workingOpts[p] = new(descriptorpb.FileOptions)
 				}
+				setOptionProtoreflectValue(workingOpts[p], targetOpt, v)
 
 			default:
-				val, ok, dErr := DeriveFileOption(ov, p, fdp.GetPackage())
-				if dErr != nil {
-					return fmt.Errorf("%w: overrides[%d]: %v", ErrOverride, i, dErr)
-				}
+				act, ok := actByPath[p]
 				if !ok {
+					return fmt.Errorf("%w: overrides[%d].cel: missing file activation for %s", ErrOverride, i, p)
+				}
+				val, hasVal, evalErr := compiledCEL.Eval(act)
+				if evalErr != nil {
+					return fmt.Errorf("%w: overrides[%d].cel (%s on %s): %v", ErrOverride, i, ov.Option, p, evalErr)
+				}
+				if !hasVal {
 					continue
 				}
-				if fdp.Options == nil {
-					fdp.Options = new(descriptorpb.FileOptions)
+				v, vErr := celValueToOptionScalar(targetOpt.leafField(), val)
+				if vErr != nil {
+					return fmt.Errorf("%w: overrides[%d].cel (%s on %s): %v", ErrOverride, i, ov.Option, p, vErr)
 				}
-				if err := assignOptionValue(fdp.Options, targetOpt, val); err != nil {
-					return fmt.Errorf("%w: overrides[%d] (%s on %s): %v", ErrOverride, i, ov.Option, p, err)
+				if workingOpts[p] == nil {
+					workingOpts[p] = new(descriptorpb.FileOptions)
 				}
+				setOptionProtoreflectValue(workingOpts[p], targetOpt, v)
 			}
 		}
 	}
+
+	for _, p := range nonWKTPaths {
+		inputs.Protos[p].Options = workingOpts[p]
+	}
 	return nil
+}
+
+// ValidateOverridesCEL performs read-only `celEnv: 1` compilation and static option-type validation
+// of `cel` entries in `overrides` (without mutating `inputs`), returning a map from override index
+// to its error. When `inputs` is nil (for example in `pb lsp` while `.proto` files fail compilation
+// or lack `pb.lock` pins), pure CEL syntax and built-in `FileOptions` scalar/subfield return-type
+// mismatches are still reported while suppressing unresolved proto symbol/extension errors that
+// depend on uncompiled `.proto` files.
+func ValidateOverridesCEL(inputs *CompiledInputs, overrides []config.OverrideSpec) map[int]error {
+	if len(overrides) == 0 {
+		return nil
+	}
+	var out map[int]error
+	record := func(idx int, err error) {
+		if out == nil {
+			out = make(map[int]error)
+		}
+		out[idx] = err
+	}
+
+	if inputs != nil {
+		extLookup := buildFileExtensionLookup(inputs.FilesReg)
+		var celEnv *check.Env
+		for i, ov := range overrides {
+			if ov.CEL == "" {
+				continue
+			}
+			if celEnv == nil {
+				set, sErr := check.NewSetFromFilesRegistry(inputs.Order, inputs.FilesReg, inputs.Protos)
+				if sErr != nil {
+					return out
+				}
+				var eErr error
+				celEnv, eErr = check.NewEnv(set, nil)
+				if eErr != nil {
+					return out
+				}
+			}
+			cf, cErr := celEnv.CompileFileExpr(ov.CEL)
+			if cErr != nil {
+				record(i, cErr)
+				continue
+			}
+			if targetOpt, tErr := resolveOptionTarget(ov.Option, extLookup); tErr == nil {
+				if kErr := cf.CheckOptionKind(targetOpt.leafField().Kind()); kErr != nil {
+					record(i, kErr)
+				}
+			}
+		}
+		return out
+	}
+
+	var baseEnv *check.Env
+	for i, ov := range overrides {
+		if ov.CEL == "" {
+			continue
+		}
+		var targetOpt resolvedOptionTarget
+		hasBuiltInTarget := false
+		if !strings.HasPrefix(strings.TrimSpace(ov.Option), "(") {
+			if t, tErr := resolveOptionTarget(ov.Option, nil); tErr == nil {
+				targetOpt = t
+				hasBuiltInTarget = true
+			}
+		}
+		if baseEnv == nil {
+			var eErr error
+			baseEnv, eErr = check.NewEnv(nil, nil)
+			if eErr != nil {
+				return out
+			}
+		}
+		if pErr := baseEnv.ParseFileExpr(ov.CEL); pErr != nil {
+			record(i, pErr)
+			continue
+		}
+		cf, cErr := baseEnv.CompileFileExpr(ov.CEL)
+		if cErr != nil {
+			msg := cErr.Error()
+			if !strings.Contains(msg, "undeclared reference") && !strings.Contains(msg, "undefined field") {
+				record(i, cErr)
+			}
+			continue
+		}
+		if hasBuiltInTarget {
+			if kErr := cf.CheckOptionKind(targetOpt.leafField().Kind()); kErr != nil {
+				record(i, kErr)
+			}
+		}
+	}
+	return out
 }
 
 type resolvedOptionTarget struct {
@@ -1514,6 +1490,13 @@ type resolvedOptionTarget struct {
 	rootField protoreflect.FieldDescriptor
 	// subfields holds zero or more message subfield descriptors under rootField.
 	subfields []protoreflect.FieldDescriptor
+}
+
+func (t resolvedOptionTarget) leafField() protoreflect.FieldDescriptor {
+	if len(t.subfields) == 0 {
+		return t.rootField
+	}
+	return t.subfields[len(t.subfields)-1]
 }
 
 func buildFileExtensionLookup(filesReg *protoregistry.Files) map[protoreflect.FullName]protoreflect.ExtensionDescriptor {
@@ -1631,42 +1614,147 @@ func resolveSubfieldChain(root protoreflect.FieldDescriptor, subNames []string) 
 	return resolvedOptionTarget{rootField: root, subfields: subs}, nil
 }
 
-func assignOptionValue(opts *descriptorpb.FileOptions, target resolvedOptionTarget, rawVal string) error {
+func setOptionProtoreflectValue(opts *descriptorpb.FileOptions, target resolvedOptionTarget, v protoreflect.Value) {
 	m := opts.ProtoReflect()
 	if len(target.subfields) == 0 {
-		v, err := parseOptionScalar(target.rootField, rawVal)
-		if err != nil {
-			return err
-		}
 		m.Set(target.rootField, v)
-		return nil
-	}
-	leaf := target.subfields[len(target.subfields)-1]
-	v, err := parseOptionScalar(leaf, rawVal)
-	if err != nil {
-		return err
+		return
 	}
 	cur := m.Mutable(target.rootField).Message()
 	for i := 0; i < len(target.subfields)-1; i++ {
 		cur = cur.Mutable(target.subfields[i]).Message()
 	}
-	cur.Set(leaf, v)
-	return nil
+	cur.Set(target.subfields[len(target.subfields)-1], v)
 }
 
-func restoreAuthoredOption(
-	fdp *descriptorpb.FileDescriptorProto,
+func celValueToOptionScalar(fd protoreflect.FieldDescriptor, val any) (protoreflect.Value, error) {
+	switch fd.Kind() {
+	case protoreflect.StringKind:
+		s, ok := val.(string)
+		if !ok {
+			return protoreflect.Value{}, fmt.Errorf("expected string, got %T", val)
+		}
+		return protoreflect.ValueOfString(s), nil
+
+	case protoreflect.BytesKind:
+		switch b := val.(type) {
+		case []byte:
+			return protoreflect.ValueOfBytes(slices.Clone(b)), nil
+		case string:
+			return protoreflect.ValueOfBytes([]byte(b)), nil
+		default:
+			return protoreflect.Value{}, fmt.Errorf("expected bytes or string, got %T", val)
+		}
+
+	case protoreflect.BoolKind:
+		b, ok := val.(bool)
+		if !ok {
+			return protoreflect.Value{}, fmt.Errorf("expected bool, got %T", val)
+		}
+		return protoreflect.ValueOfBool(b), nil
+
+	case protoreflect.EnumKind:
+		switch v := val.(type) {
+		case string:
+			ev := fd.Enum().Values().ByName(protoreflect.Name(v))
+			if ev == nil {
+				return protoreflect.Value{}, fmt.Errorf("%q is not a value of enum %s", v, fd.Enum().FullName())
+			}
+			return protoreflect.ValueOfEnum(ev.Number()), nil
+		case int64:
+			if v < math.MinInt32 || v > math.MaxInt32 {
+				return protoreflect.Value{}, fmt.Errorf("%d overflows enum %s", v, fd.Enum().FullName())
+			}
+			ev := fd.Enum().Values().ByNumber(protoreflect.EnumNumber(v))
+			if ev == nil {
+				return protoreflect.Value{}, fmt.Errorf("%d is not a value of enum %s", v, fd.Enum().FullName())
+			}
+			return protoreflect.ValueOfEnum(ev.Number()), nil
+		default:
+			return protoreflect.Value{}, fmt.Errorf("expected enum name or number, got %T", val)
+		}
+
+	case protoreflect.Int32Kind, protoreflect.Sint32Kind, protoreflect.Sfixed32Kind:
+		n, ok := val.(int64)
+		if !ok {
+			return protoreflect.Value{}, fmt.Errorf("expected int, got %T", val)
+		}
+		if n < math.MinInt32 || n > math.MaxInt32 {
+			return protoreflect.Value{}, fmt.Errorf("%d overflows int32", n)
+		}
+		return protoreflect.ValueOfInt32(int32(n)), nil
+
+	case protoreflect.Int64Kind, protoreflect.Sint64Kind, protoreflect.Sfixed64Kind:
+		n, ok := val.(int64)
+		if !ok {
+			return protoreflect.Value{}, fmt.Errorf("expected int, got %T", val)
+		}
+		return protoreflect.ValueOfInt64(n), nil
+
+	case protoreflect.Uint32Kind, protoreflect.Fixed32Kind:
+		switch n := val.(type) {
+		case uint64:
+			if n > math.MaxUint32 {
+				return protoreflect.Value{}, fmt.Errorf("%d overflows uint32", n)
+			}
+			return protoreflect.ValueOfUint32(uint32(n)), nil
+		case int64:
+			if n < 0 || n > math.MaxUint32 {
+				return protoreflect.Value{}, fmt.Errorf("%d out of uint32 range", n)
+			}
+			return protoreflect.ValueOfUint32(uint32(n)), nil
+		default:
+			return protoreflect.Value{}, fmt.Errorf("expected uint, got %T", val)
+		}
+
+	case protoreflect.Uint64Kind, protoreflect.Fixed64Kind:
+		switch n := val.(type) {
+		case uint64:
+			return protoreflect.ValueOfUint64(n), nil
+		case int64:
+			if n < 0 {
+				return protoreflect.Value{}, fmt.Errorf("%d out of uint64 range", n)
+			}
+			return protoreflect.ValueOfUint64(uint64(n)), nil
+		default:
+			return protoreflect.Value{}, fmt.Errorf("expected uint, got %T", val)
+		}
+
+	case protoreflect.FloatKind:
+		f, ok := val.(float64)
+		if !ok {
+			return protoreflect.Value{}, fmt.Errorf("expected double, got %T", val)
+		}
+		if !math.IsInf(f, 0) && !math.IsNaN(f) && math.Abs(f) > math.MaxFloat32 {
+			return protoreflect.Value{}, fmt.Errorf("%g overflows float32", f)
+		}
+		return protoreflect.ValueOfFloat32(float32(f)), nil
+
+	case protoreflect.DoubleKind:
+		f, ok := val.(float64)
+		if !ok {
+			return protoreflect.Value{}, fmt.Errorf("expected double, got %T", val)
+		}
+		return protoreflect.ValueOfFloat64(f), nil
+
+	default:
+		return protoreflect.Value{}, fmt.Errorf("%s options are not scalar", fd.Kind())
+	}
+}
+
+func restoreAuthoredOptionValue(
+	cur *descriptorpb.FileOptions,
 	orig *descriptorpb.FileOptions,
 	origWasNil bool,
 	target resolvedOptionTarget,
-) {
-	if fdp.Options == nil {
+) *descriptorpb.FileOptions {
+	if cur == nil {
 		if orig == nil {
-			return
+			return nil
 		}
-		fdp.Options = new(descriptorpb.FileOptions)
+		cur = new(descriptorpb.FileOptions)
 	}
-	curM := fdp.Options.ProtoReflect()
+	curM := cur.ProtoReflect()
 
 	if len(target.subfields) == 0 {
 		if orig != nil && orig.ProtoReflect().Has(target.rootField) {
@@ -1702,8 +1790,9 @@ func restoreAuthoredOption(
 	}
 
 	if origWasNil && isReflectMessageEmpty(curM) {
-		fdp.Options = nil
+		return nil
 	}
+	return cur
 }
 
 func clearSubfieldAndPruneEmpty(

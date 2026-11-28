@@ -111,7 +111,7 @@ type PluginSpec struct {
 	Clean          bool
 }
 
-// OverrideSpec configures one declarative or derived file-option override.
+// OverrideSpec configures one declarative or CEL file-option override.
 type OverrideSpec struct {
 	Files    string
 	Module   string
@@ -120,8 +120,7 @@ type OverrideSpec struct {
 	Preserve bool
 	Value    string
 	HasValue bool
-	Prefix   string
-	Suffix   string
+	CEL      string
 }
 
 // GenerateJob configures either the default `generate` block or a named job under `generate.jobs.<name>`.
@@ -1056,7 +1055,10 @@ func parseOverrideSpecs(n ast.Node, where string) ([]OverrideSpec, error) {
 				if err != nil {
 					return err
 				}
-				ov.Preserve = b
+				if !b {
+					return fmt.Errorf("%w: %s.preserve must be true when set", ErrInvalidSchema, iw)
+				}
+				ov.Preserve = true
 				return nil
 			}},
 			Field{Name: "value", Read: func(v ast.Node) error {
@@ -1067,20 +1069,12 @@ func parseOverrideSpecs(n ast.Node, where string) ([]OverrideSpec, error) {
 				ov.Value, ov.HasValue = s, true
 				return nil
 			}},
-			Field{Name: "prefix", Read: func(v ast.Node) error {
-				s, err := SingleLine(v, iw+".prefix")
-				if err != nil {
-					return err
+			Field{Name: "cel", Read: func(v ast.Node) error {
+				s, ok := TextScalar(v, false)
+				if !ok || strings.TrimSpace(s) == "" {
+					return fmt.Errorf("%w: %s.cel must be non-empty CEL text", ErrInvalidSchema, iw)
 				}
-				ov.Prefix = s
-				return nil
-			}},
-			Field{Name: "suffix", Read: func(v ast.Node) error {
-				s, err := SingleLine(v, iw+".suffix")
-				if err != nil {
-					return err
-				}
-				ov.Suffix = s
+				ov.CEL = s
 				return nil
 			}},
 		)
@@ -1099,7 +1093,6 @@ func parseOverrideSpecs(n ast.Node, where string) ([]OverrideSpec, error) {
 }
 
 func validateOverrideMode(ov OverrideSpec, where string) error {
-	hasDerived := ov.Prefix != "" || ov.Suffix != ""
 	modes := 0
 	if ov.Preserve {
 		modes++
@@ -1107,36 +1100,13 @@ func validateOverrideMode(ov OverrideSpec, where string) error {
 	if ov.HasValue {
 		modes++
 	}
-	if hasDerived {
+	if strings.TrimSpace(ov.CEL) != "" {
 		modes++
+	} else if ov.CEL != "" {
+		return fmt.Errorf("%w: %s.cel must be non-empty CEL text", ErrInvalidSchema, where)
 	}
-	if modes > 1 {
-		return fmt.Errorf("%w: %s cannot combine preserve, value, and prefix/suffix", ErrInvalidSchema, where)
-	}
-	if modes == 0 {
-		// File-alone derived overrides (`REQ-codegen-overrides`).
-		switch ov.Option {
-		case "csharp_namespace", "php_namespace", "php_metadata_namespace", "ruby_package", "java_outer_classname", "objc_class_prefix":
-			return nil
-		default:
-			return fmt.Errorf("%w: %s: option %q requires value, preserve: true, or valid prefix/suffix", ErrInvalidSchema, where, ov.Option)
-		}
-	}
-	if hasDerived {
-		switch ov.Option {
-		case "go_package", "csharp_namespace":
-			if ov.Prefix == "" || ov.Suffix != "" {
-				return fmt.Errorf("%w: %s: derived %s accepts prefix only", ErrInvalidSchema, where, ov.Option)
-			}
-		case "java_package":
-			// accepts prefix and/or suffix
-		case "php_metadata_namespace", "ruby_package":
-			if ov.Suffix == "" || ov.Prefix != "" {
-				return fmt.Errorf("%w: %s: derived %s accepts suffix only", ErrInvalidSchema, where, ov.Option)
-			}
-		default:
-			return fmt.Errorf("%w: %s: option %q does not support prefix/suffix derivation", ErrInvalidSchema, where, ov.Option)
-		}
+	if modes != 1 {
+		return fmt.Errorf("%w: %s must specify exactly one of preserve: true, value, or cel", ErrInvalidSchema, where)
 	}
 	return nil
 }
@@ -1588,11 +1558,8 @@ func writeGenerateJob(w *Writer, job *GenerateJob) {
 			if ov.HasValue {
 				w.Scalar("value", ov.Value)
 			}
-			if ov.Prefix != "" {
-				w.Scalar("prefix", ov.Prefix)
-			}
-			if ov.Suffix != "" {
-				w.Scalar("suffix", ov.Suffix)
+			if ov.CEL != "" {
+				w.Scalar("cel", ov.CEL)
 			}
 		})
 	}

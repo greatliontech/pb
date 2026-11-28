@@ -8,7 +8,7 @@ Canonical contracts live in [docs/specs/](docs/specs/):
 - [modules.md](docs/specs/modules.md) — module identity, `root`, `replace`, origin discovery, pure MVS, `h1:` archives, and stateless proxy
 - [provenance.md](docs/specs/provenance.md) — offline Sigstore/SSH/OpenPGP/PKIX verification, Merkle tree-skeleton binding, and `trust` policy
 - [schema.md](docs/specs/schema.md) — `-I` / module / workspace / overlay source graph, closure compilation, `build`, `export`, `convert`, and `ls-files`
-- [generation.md](docs/specs/generation.md) — unified `inputs`, declarative/derived `overrides`, `sandbox` execution, and daemonless `pb plugin`
+- [generation.md](docs/specs/generation.md) — unified `inputs`, declarative/CEL `overrides`, `sandbox` execution, and daemonless `pb plugin`
 - [checking.md](docs/specs/checking.md) — `celEnv: 1` engine, typed rule `params`, quick-fixes, `breaking` baselines, suppressions, and `pb test`
 - [formatting.md](docs/specs/formatting.md) — zero-config AST formatter (`pb fmt`)
 - [migrate.md](docs/specs/migrate.md) — one-shot `buf` to `pb` migration (`pb migrate`)
@@ -57,7 +57,7 @@ generate:
   overrides:
     - files: "**"
       option: go_package
-      prefix: github.com/acme/weather/gen/go
+      cel: "'github.com/acme/weather/gen/go/' + dir(file)"
   plugins:
     - ref: ghcr.io/greatliontech/pb-plugins/protocolbuffers/go:v1.36.12
       out: gen/go
