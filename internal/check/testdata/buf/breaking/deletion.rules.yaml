@@ -78,10 +78,12 @@ functions:
     cel: new != null || resolve(fullName(parent(old))) == null
   - name: oneofNoDelete
     params:
+      - name: old
+        type: google.protobuf.OneofDescriptorProto
       - name: new
         type: google.protobuf.OneofDescriptorProto
     returns: bool
-    cel: new != null
+    cel: new != null || resolve(fullName(parent(old))) == null
   - name: enumValueNoDelete
     params:
       - name: old
@@ -299,7 +301,7 @@ rules:
       - name: ignore_unstable_packages
         type: bool
         default: false
-    cel: skipUnstableFile(params.ignore_unstable_packages, oldFile, newFile) || (oneofNoDelete(new))
+    cel: skipUnstableFile(params.ignore_unstable_packages, oldFile, newFile) || (oneofNoDelete(old, new))
     message: a oneof was deleted
   - id: ENUM_VALUE_NO_DELETE
     kind: breaking

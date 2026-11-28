@@ -65,13 +65,13 @@ rules:
     severity: error
     tags:
       - STANDARD
-    cel: "file.package.substring(file.package.lastIndexOf('.') + 1)\n  .matches('^v[1-9][0-9]*(test.*|(alpha|beta)[0-9]*|p[1-9][0-9]*(alpha|beta)[0-9]*)?$')"
+    cel: file.package.matches('\\.v0*[1-9][0-9]*(test[^.]*|(p0*[1-9][0-9]*)?(alpha|beta)(0*[1-9][0-9]*)?)?$')
     message: the package's last component is a version suffix
   - id: STABLE_PACKAGE_NO_IMPORT_UNSTABLE
     kind: lint
     target: file
     severity: error
-    cel: "!file.package.substring(file.package.lastIndexOf('.') + 1).matches('^v[1-9][0-9]*$') || imports(file).all(i,\n     !i.package.substring(i.package.lastIndexOf('.') + 1)\n       .matches('^v[1-9][0-9]*(test.*|(alpha|beta)[0-9]*|p[1-9][0-9]*(alpha|beta)[0-9]*)$'))"
+    cel: "!file.package.matches('\\\\.v0*[1-9][0-9]*$') || imports(file).all(i, !i.package.matches('\\\\.v0*[1-9][0-9]*(test[^.]*|(p0*[1-9][0-9]*)?(alpha|beta)(0*[1-9][0-9]*)?)$'))"
     message: a stable package imports no unstable package
   - id: PACKAGE_SAME_CSHARP_NAMESPACE
     kind: lint
