@@ -20,6 +20,7 @@ import (
 	"github.com/greatliontech/lsp/jsonrpc2"
 	"github.com/greatliontech/lsp/protocol"
 	"github.com/greatliontech/lsp/uri"
+	"google.golang.org/protobuf/proto"
 	"pgregory.net/rapid"
 
 	"github.com/greatliontech/pb/internal/check"
@@ -27,6 +28,7 @@ import (
 	"github.com/greatliontech/pb/internal/fetch"
 	"github.com/greatliontech/pb/internal/lsp"
 	"github.com/greatliontech/pb/internal/mod"
+	"github.com/greatliontech/pb/internal/schema"
 )
 
 type testClient struct {
@@ -1283,6 +1285,36 @@ rules:
 	if err != nil || len(docSyms.(protocol.DocumentSymbolSlice)) == 0 {
 		t.Fatalf("DocumentSymbol fallback failed: %#v err=%v", docSyms, err)
 	}
+
+	// Restore `neighbor.proto`, then wipe `order.proto` mid-edit (`message `) so `Order` disappears from
+	// `cs.current`, and verify unmodified `neighbor.proto` STILL resolves `Hover` on `Order` via `lastCompiling`!
+	_ = sess.peer.DidClose(sess.ctx, &protocol.DidCloseTextDocumentParams{
+		TextDocument: protocol.TextDocumentIdentifier{URI: neighborURI},
+	})
+	sess.waitEval(t)
+	_ = sess.peer.DidOpen(sess.ctx, &protocol.DidOpenTextDocumentParams{
+		TextDocument: protocol.TextDocumentItem{
+			URI:     orderURI,
+			Version: 1,
+			Text:    "edition = \"2023\";\npackage shop.v1;\nmessage \n",
+		},
+	})
+	sess.waitEval(t)
+	neighborBytes := []byte(neighborProto)
+	orderRefIdx := bytes.Index(neighborBytes, []byte("Order orders"))
+	if orderRefIdx < 0 {
+		t.Fatal("missing 'Order orders' in neighborProto")
+	}
+	orderRefPos := protocol.ByteOffsetToPosition(neighborBytes, orderRefIdx+1, protocol.PositionEncodingKindUTF16)
+	fallbackHov, err := sess.peer.Hover(sess.ctx, &protocol.HoverParams{
+		TextDocumentPositionParams: protocol.TextDocumentPositionParams{
+			TextDocument: protocol.TextDocumentIdentifier{URI: neighborURI},
+			Position:     orderRefPos,
+		},
+	})
+	if err != nil || fallbackHov == nil || !strings.Contains(fallbackHov.Contents.(*protocol.MarkupContent).Value, "Order tracks a customer purchase.") {
+		t.Fatalf("expected lastCompiling Hover fallback on unmodified neighbor.proto when order.proto is broken, got %#v (err=%v)", fallbackHov, err)
+	}
 }
 
 // TestRefactoringCodeActionsAndCodeLens verifies `REQ-editor-refactoring-and-actions`:
@@ -1954,6 +1986,25 @@ message ForbiddenMsg {}
 		return protocol.ByteOffsetToPosition(cleanBytes, idx+1, protocol.PositionEncodingKindUTF16)
 	}
 
+	// Verify renaming `rep.v1.Tag` from inside owned `order.proto` ALSO fails closed while `extRepDir` is an unowned `replace` target!
+	if _, err := sess.peer.PrepareRename(sess.ctx, &protocol.PrepareRenameParams{
+		TextDocumentPositionParams: protocol.TextDocumentPositionParams{
+			TextDocument: protocol.TextDocumentIdentifier{URI: orderURI},
+			Position:     posInOrder("Tag tag = 2"),
+		},
+	}); err == nil {
+		t.Fatal("PrepareRename on unowned replace symbol from owned consumer must fail closed")
+	}
+	if _, err := sess.peer.Rename(sess.ctx, &protocol.RenameParams{
+		TextDocumentPositionParams: protocol.TextDocumentPositionParams{
+			TextDocument: protocol.TextDocumentIdentifier{URI: orderURI},
+			Position:     posInOrder("Tag tag = 2"),
+		},
+		NewName: "RenamedTag",
+	}); err == nil {
+		t.Fatal("Rename on unowned replace symbol from owned consumer must fail closed")
+	}
+
 	// 4. `[default = STATUS_OPEN]` is indexed and updated when `STATUS_OPEN` is renamed!
 	enumEdit, err := sess.peer.Rename(sess.ctx, &protocol.RenameParams{
 		TextDocumentPositionParams: protocol.TextDocumentPositionParams{
@@ -2019,6 +2070,16 @@ message ForbiddenMsg {}
 	}
 	if len(multiRootEdit.Changes[repURI]) == 0 || len(multiRootEdit.Changes[orderURI]) == 0 {
 		t.Fatalf("expected edits in both repURI and orderURI, got %+v", multiRootEdit.Changes)
+	}
+	impRefs, err := sess.peer.References(sess.ctx, &protocol.ReferenceParams{
+		TextDocumentPositionParams: protocol.TextDocumentPositionParams{
+			TextDocument: protocol.TextDocumentIdentifier{URI: orderURI},
+			Position:     posInOrder("rep/v1/tag.proto"),
+		},
+		Context: protocol.ReferenceContext{IncludeDeclaration: true},
+	})
+	if err != nil || len(impRefs) < 2 {
+		t.Fatalf("expected cross-context import References to include declaration + importer, got %+v (err=%v)", impRefs, err)
 	}
 
 	// 7. Break `app/order.proto` with a syntax error and verify healthy `sibling/sib.proto` KEEPS its `NO_FORBIDDEN_MSG` lint diagnostic!
@@ -2582,4 +2643,694 @@ message ServiceRecordUpperLit {
 	if len(appDiags) == 0 || appDiags[0].Source != protocol.NewOptional("pb compile") {
 		t.Fatalf("expected Stage-2 aggregate syntax diagnostic from pb compile, got %+v", appDiags)
 	}
+}
+
+func TestDescriptorSetInputsDiagnosticsHoverCompletionAndRenameRefusal(t *testing.T) {
+	vendorSrcDir := t.TempDir()
+	sharedMoneyProto := `syntax = "proto3";
+package shared.v1;
+
+message SharedMoney {
+  int64 units = 1;
+}
+`
+	sharedIsoProto := `syntax = "proto3";
+package shared.v1;
+
+message IsoMeta {
+  string country = 1;
+}
+`
+	sharedCurrencyProto := `syntax = "proto3";
+package shared.v1;
+
+import "shared/v1/iso.proto";
+import "shared/v1/money.proto";
+
+message SharedCurrency {
+  string code = 1;
+  IsoMeta meta = 2;
+  SharedMoney unit = 3;
+}
+`
+	writeFiles(t, vendorSrcDir, map[string]string{
+		"pb.yaml":                  "module: github.com/acme/vendor\n",
+		"shared/v1/money.proto":    sharedMoneyProto,
+		"shared/v1/iso.proto":      sharedIsoProto,
+		"shared/v1/currency.proto": sharedCurrencyProto,
+		"ext/v1/vendor.proto": `syntax = "proto3";
+package ext.v1;
+
+import "google/protobuf/descriptor.proto";
+import "shared/v1/money.proto";
+
+extend google.protobuf.FieldOptions {
+  string vendor_tag = 50099;
+}
+
+// VendorRecord from prebuilt descriptor set.
+message VendorRecord {
+  string vendor_id = 1;
+  shared.v1.SharedMoney amount = 2;
+}
+`,
+		"ext/v1/slim.proto": `syntax = "proto3";
+package ext.v1;
+
+import "google/protobuf/descriptor.proto";
+import "shared/v1/currency.proto";
+
+extend google.protobuf.MessageOptions {
+  SlimRecord slim_opt = 50100;
+}
+
+message SlimRecord {
+  shared.v1.SharedCurrency currency = 1;
+}
+`,
+	})
+	vendorWorld, err := schema.LoadWorld(t.Context(), schema.WorldOptions{WorkingDir: vendorSrcDir})
+	if err != nil {
+		t.Fatalf("schema.LoadWorld(vendor): %v", err)
+	}
+	// Build `ext.binpb` WITH transitive `shared/v1/money.proto` included (overlapping consumer `providers`),
+	// AND `slim.binpb` with `ExcludeImports: true` (requiring fallback to consumer `providers`!).
+	fullRes, err := vendorWorld.CompileEntries(t.Context(), []string{"ext/v1/vendor.proto"})
+	if err != nil {
+		t.Fatalf("CompileEntries(vendor): %v", err)
+	}
+	vendorBytes, err := proto.Marshal(fullRes.DescriptorSet(schema.DescriptorSetOptions{}))
+	if err != nil {
+		t.Fatalf("proto.Marshal(vendor): %v", err)
+	}
+	slimRes, err := vendorWorld.CompileEntries(t.Context(), []string{"ext/v1/slim.proto"})
+	if err != nil {
+		t.Fatalf("CompileEntries(slim): %v", err)
+	}
+	slimBytes, err := proto.Marshal(slimRes.DescriptorSet(schema.DescriptorSetOptions{ExcludeImports: true}))
+	if err != nil {
+		t.Fatalf("proto.Marshal(slim): %v", err)
+	}
+
+	tmp := t.TempDir()
+	if err := os.WriteFile(filepath.Join(tmp, "ext.binpb"), vendorBytes, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(tmp, "slim.binpb"), slimBytes, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	appProto := `syntax = "proto3";
+package app.v1;
+
+import "ext/v1/vendor.proto";
+import "ext/v1/slim.proto";
+import "shared/v1/money.proto";
+import "google/protobuf/duration.proto";
+
+message Consumer {
+  ext.v1.VendorRecord record = 1 [(ext.v1.vendor_tag) = "v1"];
+  ext.v1.SlimRecord slim = 2;
+  shared.v1.SharedMoney balance = 3;
+}
+`
+	writeFiles(t, tmp, map[string]string{
+		"pb.yaml": `module: github.com/acme/consumer
+lint:
+  inputs:
+    - path: .
+    - descriptor_set: ext.binpb
+    - descriptor_set: slim.binpb
+`,
+		"shared/v1/money.proto":    sharedMoneyProto,
+		"shared/v1/iso.proto":      sharedIsoProto,
+		"shared/v1/currency.proto": sharedCurrencyProto,
+		"app/v1/app.proto":         appProto,
+	})
+
+	sess := startSession(t, lsp.Options{})
+	defer sess.cleanShutdown(t)
+
+	prepareSupport := true
+	if _, err := sess.peer.Initialize(sess.ctx, &protocol.InitializeParams{
+		WorkspaceFoldersInitializeParams: protocol.WorkspaceFoldersInitializeParams{
+			WorkspaceFolders: protocol.NewNullable([]protocol.WorkspaceFolder{{URI: fileURI(tmp), Name: "consumer"}}),
+		},
+		Capabilities: protocol.ClientCapabilities{
+			TextDocument: &protocol.TextDocumentClientCapabilities{
+				Rename: &protocol.RenameClientCapabilities{PrepareSupport: &prepareSupport},
+			},
+		},
+	}); err != nil {
+		t.Fatalf("Initialize: %v", err)
+	}
+	_ = sess.peer.Initialized(sess.ctx, &protocol.InitializedParams{})
+	sess.waitEval(t)
+
+	appPath := filepath.Join(tmp, "app/v1/app.proto")
+	appURI := fileURI(appPath)
+	appRaw := []byte(appProto)
+	if mDiags := sess.client.diagsFor(fileURI(filepath.Join(tmp, "pb.yaml"))); len(mDiags) != 0 {
+		t.Fatalf("unexpected pb.yaml diagnostics: %+v", mDiags)
+	}
+	if diags := sess.client.diagsFor(appURI); len(diags) != 0 {
+		t.Fatalf("expected 0 diagnostics when importing from descriptor_set ext.binpb, got %+v", diags)
+	}
+
+	posInApp := func(needle string) protocol.Position {
+		idx := bytes.Index(appRaw, []byte(needle))
+		if idx < 0 {
+			t.Fatalf("missing %q in app.proto", needle)
+		}
+		return protocol.ByteOffsetToPosition(appRaw, idx+1, protocol.PositionEncodingKindUTF16)
+	}
+
+	// 1. Hover on `VendorRecord` resolves documentation and signature from prebuilt `ext.binpb`.
+	hov, err := sess.peer.Hover(sess.ctx, &protocol.HoverParams{
+		TextDocumentPositionParams: protocol.TextDocumentPositionParams{
+			TextDocument: protocol.TextDocumentIdentifier{URI: appURI},
+			Position:     posInApp("VendorRecord record"),
+		},
+	})
+	if err != nil || hov == nil {
+		t.Fatalf("Hover(VendorRecord): %#v err=%v", hov, err)
+	}
+	hovMD := hov.Contents.(*protocol.MarkupContent).Value
+	for _, want := range []string{"VendorRecord", "VendorRecord from prebuilt descriptor set."} {
+		if !strings.Contains(hovMD, want) {
+			t.Fatalf("Hover(VendorRecord) missing %q:\n%s", want, hovMD)
+		}
+	}
+
+	// 2. Option completions inside `[...]` include `(ext.v1.vendor_tag)` from `ext.binpb`.
+	comp, err := sess.peer.Completion(sess.ctx, &protocol.CompletionParams{
+		TextDocumentPositionParams: protocol.TextDocumentPositionParams{
+			TextDocument: protocol.TextDocumentIdentifier{URI: appURI},
+			Position:     posInApp("(ext.v1.vendor_tag)"),
+		},
+	})
+	if err != nil {
+		t.Fatalf("Completion(options): %v", err)
+	}
+	sawVendorTag := false
+	for _, it := range comp.(protocol.CompletionItemSlice) {
+		if it.Label == "(ext.v1.vendor_tag)" {
+			sawVendorTag = true
+		}
+	}
+	if !sawVendorTag {
+		t.Fatalf("expected (ext.v1.vendor_tag) from ext.binpb in option completions")
+	}
+
+	// 3. Unused-import CodeAction removes unused `duration.proto` while keeping used `ext/v1/vendor.proto`.
+	cas, err := sess.peer.CodeAction(sess.ctx, &protocol.CodeActionParams{
+		TextDocument: protocol.TextDocumentIdentifier{URI: appURI},
+		Range:        protocol.Range{Start: posInApp("duration.proto"), End: posInApp("duration.proto")},
+	})
+	if err != nil {
+		t.Fatalf("CodeAction(unused import): %v", err)
+	}
+	keptVendor := false
+	for _, item := range cas {
+		if ca, ok := item.(*protocol.CodeAction); ok && ca.Title == "Remove unused imports" && ca.Edit != nil {
+			patched, pErr := protocol.ApplyTextEdits(appRaw, ca.Edit.Changes[appURI], protocol.PositionEncodingKindUTF16)
+			if pErr == nil && !bytes.Contains(patched, []byte("duration.proto")) && bytes.Contains(patched, []byte("ext/v1/vendor.proto")) {
+				keptVendor = true
+			}
+		}
+	}
+	if !keptVendor {
+		t.Fatalf("expected Remove unused imports to keep ext/v1/vendor.proto and remove duration.proto, got %#v", cas)
+	}
+
+	// 4. PrepareRename and Rename on `VendorRecord` (defined in read-only `ext.binpb`) MUST fail closed!
+	if _, err := sess.peer.PrepareRename(sess.ctx, &protocol.PrepareRenameParams{
+		TextDocumentPositionParams: protocol.TextDocumentPositionParams{
+			TextDocument: protocol.TextDocumentIdentifier{URI: appURI},
+			Position:     posInApp("VendorRecord record"),
+		},
+	}); err == nil {
+		t.Fatal("expected PrepareRename on symbol from ext.binpb to fail closed")
+	}
+	if _, err := sess.peer.Rename(sess.ctx, &protocol.RenameParams{
+		TextDocumentPositionParams: protocol.TextDocumentPositionParams{
+			TextDocument: protocol.TextDocumentIdentifier{URI: appURI},
+			Position:     posInApp("VendorRecord record"),
+		},
+		NewName: "RenamedVendorRecord",
+	}); err == nil {
+		t.Fatal("expected Rename on symbol from ext.binpb to fail closed")
+	}
+
+	// 5. Transitive `--exclude-imports` `extSourceDeps` invalidation:
+	//    Break transitive `shared/v1/iso.proto` (`SlimRecord -> SharedCurrency -> IsoMeta`) so `slim.binpb`
+	//    cannot materialize in `prev.ws`, then fix `iso.proto` (without touching `currency.proto` or `slim.binpb`)
+	//    and verify `descSig` invalidates `prev.ws` so `app.proto` recovers to 0 diagnostics!
+	isoURI := fileURI(filepath.Join(tmp, "shared/v1/iso.proto"))
+	_ = sess.peer.DidOpen(sess.ctx, &protocol.DidOpenTextDocumentParams{
+		TextDocument: protocol.TextDocumentItem{
+			URI:     isoURI,
+			Version: 1,
+			Text:    "syntax = \"proto3\";\npackage shared.v1;\nmessage IsoMeta {\n",
+		},
+	})
+	sess.waitEval(t)
+	if diags := sess.client.diagsFor(appURI); len(diags) == 0 {
+		t.Fatal("expected diagnostics when transitive iso.proto is broken")
+	}
+
+	_ = sess.peer.DidChange(sess.ctx, &protocol.DidChangeTextDocumentParams{
+		TextDocument: protocol.VersionedTextDocumentIdentifier{
+			TextDocumentIdentifier: protocol.TextDocumentIdentifier{URI: isoURI},
+			Version:                2,
+		},
+		ContentChanges: []protocol.TextDocumentContentChangeEvent{
+			&protocol.TextDocumentContentChangeWholeDocument{Text: sharedIsoProto},
+		},
+	})
+	sess.waitEval(t)
+	if diags := sess.client.diagsFor(appURI); len(diags) != 0 {
+		t.Fatalf("expected 0 diagnostics on app.proto after fixing transitive iso.proto, got %+v", diags)
+	}
+
+	// Also verify recovery when `iso.proto` starts broken at `Initialize` (so Turn 1 `descSet == nil`)
+	// and is fixed on Turn 2 without touching `currency.proto` or `slim.binpb`!
+	tmpInitBroken := t.TempDir()
+	if err := os.WriteFile(filepath.Join(tmpInitBroken, "ext.binpb"), vendorBytes, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(tmpInitBroken, "slim.binpb"), slimBytes, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	writeFiles(t, tmpInitBroken, map[string]string{
+		"pb.yaml": `module: github.com/acme/consumer2
+lint:
+  inputs:
+    - path: .
+    - descriptor_set: ext.binpb
+    - descriptor_set: slim.binpb
+`,
+		"shared/v1/money.proto":    sharedMoneyProto,
+		"shared/v1/iso.proto":      "syntax = \"proto3\";\npackage shared.v1;\nmessage IsoMeta {\n",
+		"shared/v1/currency.proto": sharedCurrencyProto,
+		"app/v1/app.proto":         appProto,
+	})
+	sess2 := startSession(t, lsp.Options{})
+	defer sess2.cleanShutdown(t)
+	if _, err := sess2.peer.Initialize(sess2.ctx, &protocol.InitializeParams{
+		WorkspaceFoldersInitializeParams: protocol.WorkspaceFoldersInitializeParams{
+			WorkspaceFolders: protocol.NewNullable([]protocol.WorkspaceFolder{{URI: fileURI(tmpInitBroken), Name: "c2"}}),
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	_ = sess2.peer.Initialized(sess2.ctx, &protocol.InitializedParams{})
+	sess2.waitEval(t)
+
+	app2URI := fileURI(filepath.Join(tmpInitBroken, "app/v1/app.proto"))
+	iso2URI := fileURI(filepath.Join(tmpInitBroken, "shared/v1/iso.proto"))
+	if diags := sess2.client.diagsFor(app2URI); len(diags) == 0 {
+		t.Fatal("expected initial app2 diagnostics while transitive iso.proto is broken")
+	}
+	_ = sess2.peer.DidOpen(sess2.ctx, &protocol.DidOpenTextDocumentParams{
+		TextDocument: protocol.TextDocumentItem{URI: iso2URI, Version: 1, Text: sharedIsoProto},
+	})
+	sess2.waitEval(t)
+	if diags := sess2.client.diagsFor(app2URI); len(diags) != 0 {
+		t.Fatalf("expected 0 diagnostics on app2.proto after fixing transitive iso.proto from broken initial state, got %+v", diags)
+	}
+
+	// 6. Valid-to-valid edit on `shared/v1/money.proto` (`byPath["shared/v1/money.proto"] != nil` from `ext.binpb`,
+	//    while `slim.binpb` resolves `currency.proto -> money.proto` via `worldDescriptorFallback`):
+	//    `app.proto` omits `import "shared/v1/money.proto";` and sets `option (ext.v1.slim_opt).currency.unit.nanos = 5;`.
+	//    Turn A (`SharedMoney` lacks `nanos`, `descSet != nil` is 1) -> compile error;
+	//    Turn B (`money.proto` adds `int32 nanos = 2;`, `descSet != nil` stays 1) -> 0 diagnostics!
+	appWithNanos := `syntax = "proto3";
+package app.v1;
+
+import "ext/v1/slim.proto";
+
+message Consumer {
+  option (ext.v1.slim_opt).currency.unit.nanos = 5;
+  ext.v1.SlimRecord slim = 1;
+}
+`
+	_ = sess.peer.DidOpen(sess.ctx, &protocol.DidOpenTextDocumentParams{
+		TextDocument: protocol.TextDocumentItem{URI: appURI, Version: 1, Text: appWithNanos},
+	})
+	sess.waitEval(t)
+	if diags := sess.client.diagsFor(appURI); len(diags) == 0 {
+		t.Fatal("expected unknown option field diagnostic before adding nanos to money.proto")
+	}
+	moneyURI := fileURI(filepath.Join(tmp, "shared/v1/money.proto"))
+	_ = sess.peer.DidOpen(sess.ctx, &protocol.DidOpenTextDocumentParams{
+		TextDocument: protocol.TextDocumentItem{
+			URI:     moneyURI,
+			Version: 1,
+			Text: `syntax = "proto3";
+package shared.v1;
+
+message SharedMoney {
+  int64 units = 1;
+  int32 nanos = 2;
+}
+`,
+		},
+	})
+	sess.waitEval(t)
+	if diags := sess.client.diagsFor(appURI); len(diags) != 0 {
+		t.Fatalf("expected 0 diagnostics after adding nanos to money.proto, got %+v", diags)
+	}
+}
+
+func TestLiveBufferOverlayWKTSymbolsStylePrepareRenameAndCrossContextScoping(t *testing.T) {
+	baseTmp := t.TempDir()
+	cacheDir := filepath.Join(baseTmp, "cache")
+	modCache, err := fetch.NewCache(cacheDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Pin cached `github.com/acme/lib@v1.0.0` declaring `package acme.lib.v1;` for `consumer` (without `replace`),
+	// while sibling folder `lib` develops `package acme.lib.v1;` locally!
+	libPin := storeCachedModule(t, modCache, "github.com/acme/lib", "v1.0.0", map[string]string{
+		"pb.yaml": "module: github.com/acme/lib\n",
+		"lib/v1/item.proto": `syntax = "proto3";
+package acme.lib.v1;
+
+message Item {
+  string id = 1;
+}
+`,
+	})
+	lockBytes, err := config.FormatLock(&config.LockFile{
+		Version: 1,
+		Modules: []config.ModulePin{libPin},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	libDir := filepath.Join(baseTmp, "lib")
+	consumerDir := filepath.Join(baseTmp, "consumer")
+	unrelatedDir := filepath.Join(baseTmp, "unrelated")
+
+	libProto := `edition = "2024";
+package acme.lib.v1;
+
+import "google/protobuf/timestamp.proto";
+
+option features.enforce_naming_style = STYLE2024;
+
+enum ItemState {
+  ITEM_STATE_UNSPECIFIED = 0;
+  ITEM_STATE_READY = 1;
+}
+
+message Item {
+  string item_id = 1;
+  google.protobuf.Timestamp updated_at = 2;
+}
+
+service ItemService {
+  rpc GetItem(Item) returns (Item);
+}
+`
+	libUseProto := `edition = "2024";
+package acme.lib.v1;
+
+import "lib/v1/item.proto";
+
+message Basket {
+  Item primary = 1;
+}
+`
+	writeFiles(t, libDir, map[string]string{
+		"pb.yaml":             "module: github.com/acme/lib\n",
+		"lib/v1/item.proto":   libProto,
+		"lib/v1/basket.proto": libUseProto,
+	})
+	writeFiles(t, consumerDir, map[string]string{
+		"pb.yaml": "module: github.com/acme/consumer\ndeps:\n  github.com/acme/lib: v1.0.0\ntrust:\n  posture: allow-unsigned\n",
+		"pb.lock": string(lockBytes),
+		"consumer/v1/use.proto": `syntax = "proto3";
+package consumer.v1;
+
+import "lib/v1/item.proto";
+
+message UseItem {
+  acme.lib.v1.Item item = 1;
+}
+`,
+	})
+	writeFiles(t, unrelatedDir, map[string]string{
+		"pb.yaml": "module: github.com/acme/unrelated\n",
+		"other/v1/secret.proto": `syntax = "proto3";
+package acme.lib.v1;
+
+message UnrelatedSecret {}
+`,
+	})
+
+	var holdMu sync.Mutex
+	var holdCh chan struct{}
+	sess := startSession(t, lsp.Options{
+		Cache: modCache,
+		HoldBeforePublish: func(_ uint64) {
+			holdMu.Lock()
+			ch := holdCh
+			holdMu.Unlock()
+			if ch != nil {
+				<-ch
+			}
+		},
+	})
+	defer sess.cleanShutdown(t)
+
+	prepareSupport := true
+	if _, err := sess.peer.Initialize(sess.ctx, &protocol.InitializeParams{
+		WorkspaceFoldersInitializeParams: protocol.WorkspaceFoldersInitializeParams{
+			WorkspaceFolders: protocol.NewNullable([]protocol.WorkspaceFolder{
+				{URI: fileURI(libDir), Name: "lib"},
+				{URI: fileURI(consumerDir), Name: "consumer"},
+				{URI: fileURI(unrelatedDir), Name: "unrelated"},
+			}),
+		},
+		Capabilities: protocol.ClientCapabilities{
+			TextDocument: &protocol.TextDocumentClientCapabilities{
+				Rename: &protocol.RenameClientCapabilities{PrepareSupport: &prepareSupport},
+			},
+		},
+	}); err != nil {
+		t.Fatalf("Initialize: %v", err)
+	}
+	_ = sess.peer.Initialized(sess.ctx, &protocol.InitializedParams{})
+	sess.waitEval(t)
+
+	// 1. `workspace/symbol` MUST resolve embedded WKT `Timestamp` (`REQ-editor-navigation`).
+	wsSyms, err := sess.peer.Symbols(sess.ctx, &protocol.WorkspaceSymbolParams{Query: "Timestamp"})
+	if err != nil {
+		t.Fatalf("Symbols(Timestamp): %v", err)
+	}
+	sawWKTTimestamp := false
+	switch list := wsSyms.(type) {
+	case protocol.SymbolInformationSlice:
+		for _, s := range list {
+			if s.Name == "Timestamp" && s.ContainerName != nil && *s.ContainerName == "google.protobuf" {
+				sawWKTTimestamp = true
+			}
+		}
+	case protocol.WorkspaceSymbolSlice:
+		for _, s := range list {
+			if s.Name == "Timestamp" && s.ContainerName != nil && *s.ContainerName == "google.protobuf" {
+				sawWKTTimestamp = true
+			}
+		}
+	}
+	if !sawWKTTimestamp {
+		t.Fatalf("expected google.protobuf.Timestamp in workspace/symbol, got %#v", wsSyms)
+	}
+
+	libItemPath := filepath.Join(libDir, "lib/v1/item.proto")
+	libItemURI := fileURI(libItemPath)
+	libItemRaw := []byte(libProto)
+	libBasketPath := filepath.Join(libDir, "lib/v1/basket.proto")
+	libBasketURI := fileURI(libBasketPath)
+	unrelatedURI := fileURI(filepath.Join(unrelatedDir, "other/v1/secret.proto"))
+
+	posIn := func(raw []byte, needle string) protocol.Position {
+		idx := bytes.Index(raw, []byte(needle))
+		if idx < 0 {
+			t.Fatalf("missing %q", needle)
+		}
+		return protocol.ByteOffsetToPosition(raw, idx+1, protocol.PositionEncodingKindUTF16)
+	}
+
+	// 2. `PrepareRename` MUST succeed under `STYLE2024` across package, enum, enum value, message, field, service, and method!
+	for _, needle := range []string{
+		"acme.lib.v1;",
+		"ItemState {",
+		"ITEM_STATE_READY =",
+		"Item {",
+		"item_id = 1",
+		"ItemService {",
+		"GetItem(",
+	} {
+		prep, pErr := sess.peer.PrepareRename(sess.ctx, &protocol.PrepareRenameParams{
+			TextDocumentPositionParams: protocol.TextDocumentPositionParams{
+				TextDocument: protocol.TextDocumentIdentifier{URI: libItemURI},
+				Position:     posIn(libItemRaw, needle),
+			},
+		})
+		if pErr != nil || prep == nil {
+			t.Fatalf("PrepareRename(%q) failed under STYLE2024: res=%#v err=%v", needle, prep, pErr)
+		}
+	}
+
+	// 3. Package rename of `acme.lib.v1` in `lib` MUST succeed without colliding with `consumer`'s cached pin
+	//    AND without rewriting `unrelated`'s independent `package acme.lib.v1;`!
+	pkgRen, err := sess.peer.Rename(sess.ctx, &protocol.RenameParams{
+		TextDocumentPositionParams: protocol.TextDocumentPositionParams{
+			TextDocument: protocol.TextDocumentIdentifier{URI: libItemURI},
+			Position:     posIn(libItemRaw, "acme.lib.v1;"),
+		},
+		NewName: "acme.lib.v2",
+	})
+	if err != nil || pkgRen == nil {
+		t.Fatalf("Rename(package acme.lib.v1 -> acme.lib.v2): %#v err=%v", pkgRen, err)
+	}
+	if len(pkgRen.Changes[libItemURI]) == 0 || len(pkgRen.Changes[libBasketURI]) == 0 {
+		t.Fatalf("expected edits in lib/item.proto and lib/basket.proto, got %+v", pkgRen.Changes)
+	}
+	if len(pkgRen.Changes[unrelatedURI]) != 0 {
+		t.Fatalf("package rename leaked into independent unrelated module: %+v", pkgRen.Changes[unrelatedURI])
+	}
+
+	// 4. Live-buffer race + Completion TextEdit accuracy BEFORE async `runEvaluation` commits:
+	//    Pause `runEvaluation` via `holdCh`, send `DidOpen` on `basket.proto` with `acme.lib.v1.` and `import "google/protobuf/dur"`,
+	//    and verify `Completion` resolves `acme.lib.v1.Item` with a `TextEdit` that replaces `acme.lib.v1.` cleanly (no duplicate prefix!),
+	//    AND `Definition` from `basket.proto` into live-edited `item.proto` resolves shifted line positions!
+	unblock := make(chan struct{})
+	holdMu.Lock()
+	holdCh = unblock
+	holdMu.Unlock()
+
+	liveItemText := "// Leading header line 1\n// Leading header line 2\n" + libProto
+	liveBasketText := `edition = "2024";
+package acme.lib.v1;
+
+import "lib/v1/item.proto";
+import "google/protobuf/dur";
+
+message Basket {
+  acme.lib.v1.
+  Item primary = 1;
+}
+`
+	_ = sess.peer.DidOpen(sess.ctx, &protocol.DidOpenTextDocumentParams{
+		TextDocument: protocol.TextDocumentItem{URI: libItemURI, Version: 1, Text: liveItemText},
+	})
+	_ = sess.peer.DidOpen(sess.ctx, &protocol.DidOpenTextDocumentParams{
+		TextDocument: protocol.TextDocumentItem{URI: libBasketURI, Version: 1, Text: liveBasketText},
+	})
+
+	liveBasketBytes := []byte(liveBasketText)
+	dotEndIdx := bytes.Index(liveBasketBytes, []byte("acme.lib.v1.")) + len("acme.lib.v1.")
+	dotPos := protocol.ByteOffsetToPosition(liveBasketBytes, dotEndIdx, protocol.PositionEncodingKindUTF16)
+
+	liveComp, err := sess.peer.Completion(sess.ctx, &protocol.CompletionParams{
+		TextDocumentPositionParams: protocol.TextDocumentPositionParams{
+			TextDocument: protocol.TextDocumentIdentifier{URI: libBasketURI},
+			Position:     dotPos,
+		},
+	})
+	if err != nil {
+		close(unblock)
+		t.Fatalf("live Completion before runEvaluation commit failed: %v", err)
+	}
+	var itemEdit *protocol.TextEdit
+	for _, it := range liveComp.(protocol.CompletionItemSlice) {
+		if strings.HasSuffix(it.Label, "Item") {
+			if te, ok := it.TextEdit.(*protocol.TextEdit); ok {
+				itemEdit = te
+				break
+			}
+		}
+	}
+	if itemEdit == nil {
+		close(unblock)
+		t.Fatalf("expected live cross-file Item completion with non-nil *protocol.TextEdit while runEvaluation is in flight, got %#v", liveComp)
+	}
+	appliedBasket, err := protocol.ApplyTextEdits(liveBasketBytes, []protocol.TextEdit{*itemEdit}, protocol.PositionEncodingKindUTF16)
+	if err != nil || bytes.Contains(appliedBasket, []byte("acme.lib.v1.acme.lib.v1.")) || !bytes.Contains(appliedBasket, []byte("acme.lib.v1.Item")) {
+		close(unblock)
+		t.Fatalf("CompletionItem.TextEdit corrupted qualified prefix:\n%s (err=%v)", string(appliedBasket), err)
+	}
+
+	// Verify `import "google/protobuf/dur"` completion `TextEdit` replaces from after opening quote AND does NOT leak `other/v1/secret.proto`!
+	impCursorIdx := bytes.Index(liveBasketBytes, []byte(`"google/protobuf/dur"`)) + len(`"google/protobuf/dur`)
+	impCursorPos := protocol.ByteOffsetToPosition(liveBasketBytes, impCursorIdx, protocol.PositionEncodingKindUTF16)
+	impComp, err := sess.peer.Completion(sess.ctx, &protocol.CompletionParams{
+		TextDocumentPositionParams: protocol.TextDocumentPositionParams{
+			TextDocument: protocol.TextDocumentIdentifier{URI: libBasketURI},
+			Position:     impCursorPos,
+		},
+	})
+	if err != nil {
+		close(unblock)
+		t.Fatalf("live import Completion failed: %v", err)
+	}
+	var durEdit *protocol.TextEdit
+	for _, it := range impComp.(protocol.CompletionItemSlice) {
+		if it.Label == "other/v1/secret.proto" {
+			close(unblock)
+			t.Fatalf("import completion leaked cross-context path other/v1/secret.proto")
+		}
+		if it.Label == "google/protobuf/duration.proto" {
+			if te, ok := it.TextEdit.(*protocol.TextEdit); ok {
+				durEdit = te
+			}
+		}
+	}
+	if durEdit == nil {
+		close(unblock)
+		t.Fatalf("expected google/protobuf/duration.proto with *protocol.TextEdit")
+	}
+	appliedImp, err := protocol.ApplyTextEdits(liveBasketBytes, []protocol.TextEdit{*durEdit}, protocol.PositionEncodingKindUTF16)
+	if err != nil || !bytes.Contains(appliedImp, []byte(`import "google/protobuf/duration.proto";`)) {
+		close(unblock)
+		t.Fatalf("import CompletionItem.TextEdit produced bad line:\n%s (err=%v)", string(appliedImp), err)
+	}
+
+	// Verify `Definition` on `import "lib/v1/item.proto";` AND on `Item primary = 1` succeeds even while `item.proto` has unsaved shifted lines!
+	impDef, err := sess.peer.Definition(sess.ctx, &protocol.DefinitionParams{
+		TextDocumentPositionParams: protocol.TextDocumentPositionParams{
+			TextDocument: protocol.TextDocumentIdentifier{URI: libBasketURI},
+			Position:     posIn(liveBasketBytes, "lib/v1/item.proto"),
+		},
+	})
+	if err != nil || impDef == nil || impDef.(*protocol.Location).URI != libItemURI {
+		close(unblock)
+		t.Fatalf("Definition on import of modified item.proto failed: %#v err=%v", impDef, err)
+	}
+	symDef, err := sess.peer.Definition(sess.ctx, &protocol.DefinitionParams{
+		TextDocumentPositionParams: protocol.TextDocumentPositionParams{
+			TextDocument: protocol.TextDocumentIdentifier{URI: libBasketURI},
+			Position:     posIn(liveBasketBytes, "Item primary"),
+		},
+	})
+	if err != nil || symDef == nil {
+		close(unblock)
+		t.Fatalf("Definition on Item in modified item.proto failed: %#v err=%v", symDef, err)
+	}
+	wantShiftedPos := posIn([]byte(liveItemText), "Item {")
+	if gotLine := symDef.(*protocol.Location).Range.Start.Line; gotLine != wantShiftedPos.Line {
+		close(unblock)
+		t.Fatalf("Definition line = %d, want shifted line %d in live item.proto", gotLine, wantShiftedPos.Line)
+	}
+
+	holdMu.Lock()
+	holdCh = nil
+	holdMu.Unlock()
+	close(unblock)
+	sess.waitEval(t)
 }

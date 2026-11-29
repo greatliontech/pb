@@ -102,6 +102,7 @@ type Server struct {
 	ms          *config.MachineSettings
 	trustedRoot *provenance.TrustedRoot
 	wkt         *wktBundle
+	wktWS       *workspace.Workspace
 	logger      *slog.Logger
 	getenv      func(string) string
 
@@ -135,8 +136,9 @@ type contextState struct {
 	ws            *workspace.Workspace
 	wsSnap        *workspace.Snapshot
 	readOnlySig   [32]byte
-	latest        *semanticIndex // non-nil only if the latest turn compiled
-	lastCompiling *semanticIndex // retained across broken compiles (`REQ-editor-navigation`)
+	current       *protoContext // active turn's URI/mapper view over wsSnap (even when broken)
+	latest        *protoContext // non-nil only if the latest turn compiled cleanly
+	lastCompiling *protoContext // retained across broken compiles (`REQ-editor-navigation`)
 	disallowCmt   map[string]bool
 }
 
@@ -167,6 +169,13 @@ func New(opts Options) (*Server, error) {
 	if err != nil {
 		return nil, err
 	}
+	wktWS, err := workspace.New(workspace.Options{
+		ReadOnlyFiles:          schema.WellKnownPaths(),
+		IncludeStandardImports: true,
+	})
+	if err != nil {
+		return nil, err
+	}
 
 	return &Server{
 		opts:        opts,
@@ -175,6 +184,7 @@ func New(opts Options) (*Server, error) {
 		ms:          ms,
 		trustedRoot: tr,
 		wkt:         wkt,
+		wktWS:       wktWS,
 		logger:      logger,
 		getenv:      getenv,
 		enc:         protocol.PositionEncodingKindUTF16,

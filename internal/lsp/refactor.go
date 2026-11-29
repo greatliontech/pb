@@ -16,71 +16,52 @@ import (
 	"github.com/greatliontech/lsp/jsonrpc2"
 	"github.com/greatliontech/lsp/protocol"
 	"github.com/greatliontech/lsp/uri"
+	"github.com/greatliontech/protoc-go/compile"
 	"github.com/greatliontech/protoc-go/cst"
 	"github.com/greatliontech/protoc-go/diag"
 	"github.com/greatliontech/protoc-go/span"
 	"github.com/greatliontech/protoc-go/syntax"
 	"github.com/greatliontech/protoc-go/token"
-	"google.golang.org/protobuf/reflect/protoreflect"
+	"github.com/greatliontech/protoc-go/workspace"
 
 	"github.com/greatliontech/pb/internal/check"
 	"github.com/greatliontech/pb/internal/config"
 	"github.com/greatliontech/pb/internal/schema"
 )
 
-var protoReservedTypeNames = map[string]bool{
-	"syntax": true, "edition": true, "import": true, "weak": true, "public": true,
-	"package": true, "option": true, "inf": true, "max": true, "to": true,
-	"message": true, "enum": true, "service": true, "rpc": true, "returns": true,
-	"stream": true, "oneof": true, "map": true, "extensions": true, "extend": true,
-	"reserved": true, "optional": true, "repeated": true, "required": true,
-	"group": true, "export": true, "local": true,
+var untaggedFieldRe = regexp.MustCompile(`^(\s*(?:(?:optional|repeated|required)\s+)?(?:map\s*<\s*[A-Za-z0-9_]+\s*,\s*\.*[A-Za-z0-9_.]+\s*>|\.*[A-Za-z_][A-Za-z0-9_.]*)\s+[A-Za-z_][A-Za-z0-9_]*)(\s*=\s*(?:0\s*)?)?(;)?\s*$`)
+
+func parseProtoLenient(name string, raw []byte) *syntax.Tree {
+	return syntax.Parse(raw, syntax.Options{
+		File: name,
+	})
 }
 
-var (
-	protoIdentRe    = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
-	untaggedFieldRe = regexp.MustCompile(`^(\s*(?:(?:optional|repeated|required)\s+)?(?:map\s*<\s*[A-Za-z0-9_]+\s*,\s*\.*[A-Za-z0-9_.]+\s*>|\.*[A-Za-z_][A-Za-z0-9_.]*)\s+[A-Za-z_][A-Za-z0-9_]*)(\s*=\s*(?:0\s*)?)?(;)?\s*$`)
-)
-
-func isValidProtoIdent(s string) bool {
-	return protoIdentRe.MatchString(s)
-}
-
-func isValidProtoPackage(s string) bool {
-	if s == "" {
-		return false
-	}
-	for seg := range strings.SplitSeq(s, ".") {
-		if !isValidProtoIdent(seg) {
-			return false
-		}
-	}
-	return true
-}
-
-func (s *Server) resolveCompilingFileForRefactor(snap *Snapshot, docURI uri.URI) (*semanticIndex, *indexedFile, error) {
+func (s *Server) resolveCompilingFileForRefactor(snap *Snapshot, docURI uri.URI) (*protoContext, *protoFile, error) {
 	cu := uri.Canonicalize(string(docURI))
 	if s.isReadOnlyURI(cu) || !s.isOwnedAcrossWorkspace(cu) {
+		if s.isReadOnlyURI(cu) {
+			return nil, nil, jsonrpc2.NewError(jsonrpc2.InvalidParams, "cannot rename symbols in read-only external dependencies, replacements, or well-known types")
+		}
 		for _, cs := range s.snapshotContexts() {
-			idx := cs.latest
-			if idx == nil {
-				idx = cs.lastCompiling
+			pctx := cs.latest
+			if pctx == nil {
+				pctx = cs.current
 			}
-			if idx != nil {
-				if f := idx.byURI[cu]; f != nil && (!f.owned || f.isWKT) {
+			if pctx == nil {
+				pctx = cs.lastCompiling
+			}
+			if pctx != nil {
+				if f := pctx.byURI[cu]; f != nil && (!f.editable || f.isWKT) {
 					return nil, nil, jsonrpc2.NewError(jsonrpc2.InvalidParams, "cannot rename symbols in read-only external dependencies, replacements, or well-known types")
 				}
 			}
 		}
-		if s.isReadOnlyURI(cu) {
-			return nil, nil, jsonrpc2.NewError(jsonrpc2.InvalidParams, "cannot rename symbols in read-only external dependencies, replacements, or well-known types")
-		}
 	}
 
-	ctxStates := s.snapshotContexts()
-	for _, cs := range ctxStates {
+	for _, cs := range s.snapshotContexts() {
 		if cs.latest != nil {
-			if f := cs.latest.byURI[cu]; f != nil && f.owned && !f.isWKT && s.isUnmodifiedInSnapshot(snap, f) {
+			if f := cs.latest.byURI[cu]; f != nil && f.owned && f.editable && !f.isWKT && s.isUnmodifiedInSnapshot(snap, f) {
 				return cs.latest, f, nil
 			}
 		}
@@ -102,43 +83,40 @@ func (s *Server) isOwnedAcrossWorkspace(u uri.URI) bool {
 	if s.isReadOnlyURI(u) {
 		return false
 	}
+	ctxStates := s.snapshotContexts()
+	for _, cs := range ctxStates {
+		pctx := cs.latest
+		if pctx == nil {
+			pctx = cs.current
+		}
+		if pctx != nil {
+			if f := pctx.byURI[u]; f != nil {
+				return f.editable && !f.isWKT
+			}
+		}
+	}
+	for _, cs := range ctxStates {
+		if cs.lastCompiling != nil {
+			if f := cs.lastCompiling.byURI[u]; f != nil {
+				return f.editable && !f.isWKT
+			}
+		}
+	}
+	return false
+}
 
+func (s *Server) allCompilingContexts() ([]*protoContext, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-
-	explicitRoots := make(map[string]bool, len(s.workspaceFolders))
-	for _, wf := range s.workspaceFolders {
-		if cf := canonicalDirPath(wf); cf != "" {
-			explicitRoots[cf] = true
+	var out []*protoContext
+	for _, k := range slices.Sorted(maps.Keys(s.contexts)) {
+		cs := s.contexts[k]
+		if cs.latest == nil || cs.latest.wsSnap == nil {
+			return nil, jsonrpc2.NewError(jsonrpc2.InvalidRequest, "cannot perform cross-file rename while a workspace context has compilation errors")
 		}
+		out = append(out, cs.latest)
 	}
-
-	anyOwned := false
-	anyUnowned := false
-	ownedByExplicitRoot := false
-	for _, cs := range s.contexts {
-		idx := cs.latest
-		if idx == nil {
-			idx = cs.lastCompiling
-		}
-		if idx == nil {
-			continue
-		}
-		if f := idx.byURI[u]; f != nil {
-			if f.isWKT {
-				return false
-			}
-			if f.owned {
-				anyOwned = true
-				if explicitRoots[canonicalDirPath(cs.spec.rootDir)] {
-					ownedByExplicitRoot = true
-				}
-			} else {
-				anyUnowned = true
-			}
-		}
-	}
-	return anyOwned && (!anyUnowned || ownedByExplicitRoot)
+	return out, nil
 }
 
 // PrepareRename validates whether the symbol or package at `params.Position` can be safely renamed
@@ -148,37 +126,98 @@ func (s *Server) PrepareRename(_ context.Context, params *protocol.PrepareRename
 		return nil, nil
 	}
 	snap := s.takeSnapshot()
-	idx, f, err := s.resolveCompilingFileForRefactor(snap, params.TextDocument.URI)
+	pctx, f, err := s.resolveCompilingFileForRefactor(snap, params.TextDocument.URI)
 	if err != nil {
 		return nil, err
 	}
 	offset := f.mapper.PositionOffset(params.Position)
-	sb, ok := f.spanAtOffset(offset)
-	if !ok {
+	loc, err := pctx.wsSnap.Locate(f.importPath, offset)
+	if err != nil || loc == nil || loc.Kind == workspace.TargetNone {
 		return nil, jsonrpc2.NewError(jsonrpc2.InvalidParams, "no renameable symbol at cursor")
 	}
-	decl := idx.decls[sb.targetKey]
-	if decl == nil || decl.kind == declFile {
+	if loc.Kind == workspace.TargetImport {
 		return nil, jsonrpc2.NewError(jsonrpc2.InvalidParams, "imports cannot be renamed as symbols")
 	}
 
-	if decl.kind == declPackage {
-		if err := s.verifyPackageOwnedForRename(decl.fullName); err != nil {
-			return nil, err
+	contexts, err := s.allCompilingContexts()
+	if err != nil {
+		return nil, err
+	}
+	if !slices.Contains(contexts, pctx) {
+		contexts = append([]*protoContext{pctx}, contexts...)
+	}
+
+	if loc.Kind == workspace.TargetPackage {
+		probePkg := prepareRenameProbeName(loc, nil, pctx)
+		if _, pErr := s.planCrossContextRename(snap, contexts, pctx, f, loc, offset, probePkg); pErr != nil {
+			return nil, pErr
 		}
 		return &protocol.PrepareRenamePlaceholder{
-			Range:       sb.rng,
-			Placeholder: decl.fullName,
+			Range:       f.mapper.OffsetRange(loc.RefSpan.Start, loc.RefSpan.End),
+			Placeholder: string(loc.PackageName),
 		}, nil
 	}
 
-	if !s.isOwnedAcrossWorkspace(decl.uri) || decl.isWKT {
+	if loc.Symbol == nil || loc.Symbol.IsWKT || loc.Symbol.IsReadOnly {
 		return nil, jsonrpc2.NewError(jsonrpc2.InvalidParams, "cannot rename symbol declared in read-only external dependency or well-known type")
 	}
+	defF := pctx.byImport[loc.Symbol.File]
+	if defF == nil || defF.isWKT || !s.isOwnedAcrossWorkspace(defF.uri) {
+		return nil, jsonrpc2.NewError(jsonrpc2.InvalidParams, "cannot rename symbol declared in read-only external dependency or well-known type")
+	}
+	probeSym := prepareRenameProbeName(loc, defF, pctx)
+	if _, pErr := s.planCrossContextRename(snap, contexts, pctx, f, loc, offset, probeSym); pErr != nil {
+		return nil, pErr
+	}
+
+	placeholder := loc.Symbol.Name
+	if ns := loc.Symbol.NameSpan; ns.Start >= 0 && ns.End > ns.Start && ns.End <= len(defF.text) {
+		placeholder = string(defF.text[ns.Start:ns.End])
+	}
 	return &protocol.PrepareRenamePlaceholder{
-		Range:       sb.rng,
-		Placeholder: decl.name,
+		Range:       f.mapper.OffsetRange(loc.TokenSpan.Start, loc.TokenSpan.End),
+		Placeholder: placeholder,
 	}, nil
+}
+
+func prepareRenameProbeName(loc *workspace.CursorTarget, defF *protoFile, pctx *protoContext) string {
+	if loc.Kind == workspace.TargetPackage {
+		probePkg := string(loc.PackageName) + ".pb_prepare_rename_probe"
+		if loc.PackageName == "" || len(probePkg) > 500 {
+			probePkg = "pb_prepare_rename_probe"
+		}
+		return probePkg
+	}
+	if loc.Symbol == nil {
+		return "PbPrepareRenameProbe"
+	}
+	if isProto2GroupSymbol(loc.Symbol, defF, pctx) {
+		return "PbPrepareRenameProbe"
+	}
+	switch loc.Symbol.Kind {
+	case compile.SymbolMessage, compile.SymbolEnum, compile.SymbolService, compile.SymbolMethod:
+		return "PbPrepareRenameProbe"
+	case compile.SymbolEnumValue:
+		return "PB_PREPARE_RENAME_PROBE"
+	default:
+		return "pb_prepare_rename_probe"
+	}
+}
+
+func isProto2GroupSymbol(sym *workspace.SymbolInfo, defF *protoFile, pctx *protoContext) bool {
+	if sym == nil || defF == nil || pctx == nil || pctx.wsSnap == nil {
+		return false
+	}
+	t, err := pctx.wsSnap.Tree(defF.importPath)
+	if err != nil || t == nil {
+		return false
+	}
+	tok, ok := t.Root().TokenAtOffset(sym.NameSpan.Start)
+	if !ok || tok.Span() != sym.NameSpan {
+		return false
+	}
+	parent, ok := tok.Parent()
+	return ok && parent.Kind() == cst.KindGroupDecl
 }
 
 // Rename performs safe cross-file symbol and package renames across owned workspace modules,
@@ -189,517 +228,163 @@ func (s *Server) Rename(_ context.Context, params *protocol.RenameParams) (*prot
 		return nil, nil
 	}
 	snap := s.takeSnapshot()
-	idx, f, err := s.resolveCompilingFileForRefactor(snap, params.TextDocument.URI)
+	pctx, f, err := s.resolveCompilingFileForRefactor(snap, params.TextDocument.URI)
 	if err != nil {
 		return nil, err
 	}
 	offset := f.mapper.PositionOffset(params.Position)
-	sb, ok := f.spanAtOffset(offset)
-	if !ok {
+	loc, err := pctx.wsSnap.Locate(f.importPath, offset)
+	if err != nil || loc == nil || loc.Kind == workspace.TargetNone {
 		return nil, jsonrpc2.NewError(jsonrpc2.InvalidParams, "no renameable symbol at cursor")
 	}
-	decl := idx.decls[sb.targetKey]
-	if decl == nil || decl.kind == declFile {
+	if loc.Kind == workspace.TargetImport {
 		return nil, jsonrpc2.NewError(jsonrpc2.InvalidParams, "symbol at cursor cannot be renamed")
+	}
+	if loc.Kind == workspace.TargetSymbolDecl || loc.Kind == workspace.TargetSymbolRef {
+		if loc.Symbol == nil || loc.Symbol.IsWKT || loc.Symbol.IsReadOnly {
+			return nil, jsonrpc2.NewError(jsonrpc2.InvalidParams, "cannot rename symbol declared in read-only external dependency or well-known type")
+		}
+		defF := pctx.byImport[loc.Symbol.File]
+		if defF == nil || defF.isWKT || !s.isOwnedAcrossWorkspace(defF.uri) {
+			return nil, jsonrpc2.NewError(jsonrpc2.InvalidParams, "cannot rename symbol declared in read-only external dependency or well-known type")
+		}
+	}
+
+	contexts, err := s.allCompilingContexts()
+	if err != nil {
+		return nil, err
+	}
+	if !slices.Contains(contexts, pctx) {
+		contexts = append([]*protoContext{pctx}, contexts...)
 	}
 
 	newName := strings.TrimSpace(params.NewName)
-	if decl.kind == declPackage {
-		return s.renamePackage(snap, decl.fullName, newName)
-	}
-	return s.renameSymbol(snap, idx, decl, newName)
-}
-
-func (s *Server) allCompilingIndexes() ([]*semanticIndex, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	var out []*semanticIndex
-	for _, k := range slices.Sorted(maps.Keys(s.contexts)) {
-		cs := s.contexts[k]
-		if cs.latest == nil {
-			return nil, jsonrpc2.NewError(jsonrpc2.InvalidRequest, "cannot perform cross-file rename while a workspace context has compilation errors")
-		}
-		out = append(out, cs.latest)
-	}
-	return out, nil
-}
-
-func (s *Server) verifyPackageOwnedForRename(pkgName string) error {
-	indexes, err := s.allCompilingIndexes()
-	if err != nil {
-		return err
-	}
-	foundAny := false
-	for _, idx := range indexes {
-		for _, pd := range idx.pkgDecls[pkgName] {
-			foundAny = true
-			if !s.isOwnedAcrossWorkspace(pd.uri) || pd.isWKT {
-				return jsonrpc2.NewError(jsonrpc2.InvalidParams, fmt.Sprintf("cannot rename package %q declared in read-only external dependency or well-known type", pkgName))
-			}
-		}
-		for _, cr := range idx.allComps {
-			if cr.target != nil && cr.target.pkg == pkgName && !s.isOwnedAcrossWorkspace(cr.uri) {
-				return jsonrpc2.NewError(jsonrpc2.InvalidParams, fmt.Sprintf("cannot rename package %q referenced by read-only external dependency %s", pkgName, cr.uri))
-			}
-		}
-	}
-	if !foundAny {
-		return jsonrpc2.NewError(jsonrpc2.InvalidParams, fmt.Sprintf("package %q has no editable declarations", pkgName))
-	}
-	return nil
-}
-
-func (s *Server) renameSymbol(snap *Snapshot, primaryIdx *semanticIndex, decl *declSymbol, newName string) (*protocol.WorkspaceEdit, error) {
-	if !isValidProtoIdent(newName) {
-		return nil, jsonrpc2.NewError(jsonrpc2.InvalidParams, fmt.Sprintf("invalid Protobuf identifier %q", newName))
-	}
-	if protoScalarTypes[newName] {
-		return nil, jsonrpc2.NewError(jsonrpc2.InvalidParams, fmt.Sprintf("identifier %q collides with a built-in scalar type", newName))
-	}
-	if (decl.kind == declMessage || decl.kind == declEnum || decl.kind == declService) && protoReservedTypeNames[newName] {
-		return nil, jsonrpc2.NewError(jsonrpc2.InvalidParams, fmt.Sprintf("identifier %q collides with a Protobuf keyword", newName))
-	}
-	if !s.isOwnedAcrossWorkspace(decl.uri) || decl.isWKT {
-		return nil, jsonrpc2.NewError(jsonrpc2.InvalidParams, "cannot rename symbol declared in read-only external dependency or well-known type")
-	}
-	if newName == decl.name {
-		return &protocol.WorkspaceEdit{Changes: map[uri.URI][]protocol.TextEdit{}}, nil
-	}
-
-	indexes, err := s.allCompilingIndexes()
+	changes, err := s.planCrossContextRename(snap, contexts, pctx, f, loc, offset, newName)
 	if err != nil {
 		return nil, err
 	}
-	if !slices.Contains(indexes, primaryIdx) {
-		indexes = append([]*semanticIndex{primaryIdx}, indexes...)
-	}
-
-	// Check for declaration collisions across all active indexes (`REQ-editor-refactoring-and-actions`).
-	_, _, _, isGroup := isProto2GroupDecl(decl)
-	lowerName := strings.ToLower(newName)
-	newFullName := newName
-	lowerFullName := lowerName
-	if dot := strings.LastIndexByte(decl.fullName, '.'); dot >= 0 {
-		newFullName = decl.fullName[:dot+1] + newName
-		lowerFullName = decl.fullName[:dot+1] + lowerName
-	}
-	if err := checkSymbolRenameCollision(indexes, decl, newName, newFullName); err != nil {
+	if err := validateWorkspaceEdits(snap, changes); err != nil {
 		return nil, err
 	}
+	return &protocol.WorkspaceEdit{Changes: changes}, nil
+}
 
+func (s *Server) planCrossContextRename(
+	snap *Snapshot,
+	contexts []*protoContext,
+	primaryCtx *protoContext,
+	originFile *protoFile,
+	loc *workspace.CursorTarget,
+	offset int,
+	newName string,
+) (map[uri.URI][]protocol.TextEdit, error) {
 	type editKey struct {
 		u  uri.URI
 		sb int
 		eb int
 	}
-	seen := make(map[editKey]bool)
+	seen := make(map[editKey]string)
 	changes := make(map[uri.URI][]protocol.TextEdit)
 
-	for _, idx := range indexes {
-		candDecl := idx.decls[decl.key]
-		if candDecl == nil || candDecl.uri != decl.uri {
+	mergePlan := func(cctx *protoContext, plan *workspace.RenamePlan) error {
+		if plan == nil {
+			return nil
+		}
+		for _, impPath := range slices.Sorted(maps.Keys(plan.Changes)) {
+			edits := plan.Changes[impPath]
+			if len(edits) == 0 {
+				continue
+			}
+			tf := cctx.byImport[impPath]
+			if tf == nil || tf.isWKT || !s.isOwnedAcrossWorkspace(tf.uri) {
+				return jsonrpc2.NewError(jsonrpc2.InvalidParams, fmt.Sprintf("cannot rename because read-only dependency %s references it", impPath))
+			}
+			if !s.isUnmodifiedInSnapshot(snap, tf) {
+				return jsonrpc2.NewError(jsonrpc2.InvalidRequest, "cannot rename while workspace files have unsaved concurrent edits")
+			}
+			for _, ed := range edits {
+				ek := editKey{u: tf.uri, sb: ed.Span.Start, eb: ed.Span.End}
+				if prevText, exists := seen[ek]; exists {
+					if prevText != ed.NewText {
+						return jsonrpc2.NewError(jsonrpc2.InvalidParams, fmt.Sprintf("conflicting cross-context rename edits in %s", tf.uri))
+					}
+					continue
+				}
+				seen[ek] = ed.NewText
+				changes[tf.uri] = append(changes[tf.uri], protocol.TextEdit{
+					Range:   tf.mapper.OffsetRange(ed.Span.Start, ed.Span.End),
+					NewText: ed.NewText,
+				})
+			}
+		}
+		return nil
+	}
+
+	primaryPlan, err := primaryCtx.wsSnap.Rename(originFile.importPath, offset, newName)
+	if err != nil {
+		return nil, mapWorkspaceRenameError(err)
+	}
+	if err := mergePlan(primaryCtx, primaryPlan); err != nil {
+		return nil, err
+	}
+
+	var defFile *protoFile
+	var defOffset int
+	if (loc.Kind == workspace.TargetSymbolDecl || loc.Kind == workspace.TargetSymbolRef) && loc.Symbol != nil {
+		defFile = primaryCtx.byImport[loc.Symbol.File]
+		defOffset = loc.Symbol.NameSpan.Start
+	}
+
+	for _, candCtx := range contexts {
+		if candCtx == nil || candCtx == primaryCtx || candCtx.wsSnap == nil {
 			continue
 		}
-		for _, occ := range idx.refs[decl.key] {
-			if !s.isOwnedAcrossWorkspace(occ.uri) || occ.isWKT {
-				return nil, jsonrpc2.NewError(jsonrpc2.InvalidParams, fmt.Sprintf("cannot rename symbol %q because read-only dependency %s references it", decl.fullName, occ.uri))
-			}
-			ek := editKey{occ.uri, occ.startByte, occ.endByte}
-			if seen[ek] {
+		switch loc.Kind {
+		case workspace.TargetPackage:
+			if candOrigin := candCtx.byURI[originFile.uri]; candOrigin != nil && candOrigin.sha256 == originFile.sha256 {
+				candPlan, cErr := candCtx.wsSnap.Rename(candOrigin.importPath, offset, newName)
+				if cErr != nil {
+					return nil, mapWorkspaceRenameError(cErr)
+				}
+				if mErr := mergePlan(candCtx, candPlan); mErr != nil {
+					return nil, mErr
+				}
 				continue
 			}
-			seen[ek] = true
-
-			editRng := occ.rng
-			repText := newName
-			repFullName := newFullName
-			if isGroup && !occ.isDecl {
-				if f := idx.byURI[occ.uri]; f != nil && occ.startByte >= 0 && occ.endByte <= len(f.text) {
-					if string(f.text[occ.startByte:occ.endByte]) == strings.ToLower(decl.name) {
-						repText = lowerName
-						repFullName = lowerFullName
-					}
+			if pkgFile, pkgOff, ok := sharesPackageDeclWithContext(primaryCtx, candCtx, loc.PackageName); ok {
+				candPlan, cErr := candCtx.wsSnap.Rename(pkgFile, pkgOff, newName)
+				if cErr != nil {
+					return nil, mapWorkspaceRenameError(cErr)
+				}
+				if mErr := mergePlan(candCtx, candPlan); mErr != nil {
+					return nil, mErr
 				}
 			}
 
-			// If this is an unqualified type reference that would become shadowed by an enclosing nested declaration
-			// named `repText`, qualify the reference automatically so semantics are preserved.
-			if !occ.isDecl && occ.compound != nil && !occ.compound.hasLeadingDot && !strings.Contains(occ.compound.rawText, ".") {
-				if wouldShadowUnqualifiedRef(idx, occ.compound.enclosingScope, occ.compound.filePkg, repText, repFullName) {
-					editRng = occ.compound.rng
-					repText = "." + repFullName
+		case workspace.TargetSymbolDecl, workspace.TargetSymbolRef:
+			if defFile == nil {
+				continue
+			}
+			if candDef := candCtx.byURI[defFile.uri]; candDef != nil && candDef.sha256 == defFile.sha256 {
+				candPlan, cErr := candCtx.wsSnap.Rename(candDef.importPath, defOffset, newName)
+				if cErr != nil {
+					return nil, mapWorkspaceRenameError(cErr)
+				}
+				if mErr := mergePlan(candCtx, candPlan); mErr != nil {
+					return nil, mErr
 				}
 			}
-
-			changes[occ.uri] = append(changes[occ.uri], protocol.TextEdit{
-				Range:   editRng,
-				NewText: repText,
-			})
 		}
 	}
 
-	if err := validateWorkspaceEdits(snap, changes); err != nil {
-		return nil, err
-	}
-	return &protocol.WorkspaceEdit{Changes: changes}, nil
+	return changes, nil
 }
 
-func isProto2GroupDecl(decl *declSymbol) (protoreflect.MessageDescriptor, protoreflect.FileDescriptor, bool, bool) {
-	if decl == nil || decl.desc == nil {
-		return nil, nil, false, false
+func mapWorkspaceRenameError(err error) error {
+	if err == nil {
+		return nil
 	}
-	if xd, ok := decl.desc.(protoreflect.ExtensionDescriptor); ok && xd.Kind() == protoreflect.GroupKind {
-		switch p := xd.Parent().(type) {
-		case protoreflect.MessageDescriptor:
-			return p, nil, true, true
-		case protoreflect.FileDescriptor:
-			return nil, p, true, true
-		default:
-			return nil, nil, true, true
-		}
-	}
-	md, ok := decl.desc.(protoreflect.MessageDescriptor)
-	if !ok {
-		return nil, nil, false, false
-	}
-	switch p := md.Parent().(type) {
-	case protoreflect.MessageDescriptor:
-		for i := 0; i < p.Fields().Len(); i++ {
-			fld := p.Fields().Get(i)
-			if fld.Kind() == protoreflect.GroupKind && fld.Message() != nil && fld.Message().FullName() == md.FullName() {
-				return p, nil, false, true
-			}
-		}
-		for i := 0; i < p.Extensions().Len(); i++ {
-			xd := p.Extensions().Get(i)
-			if xd.Kind() == protoreflect.GroupKind && xd.Message() != nil && xd.Message().FullName() == md.FullName() {
-				return p, nil, true, true
-			}
-		}
-	case protoreflect.FileDescriptor:
-		for i := 0; i < p.Extensions().Len(); i++ {
-			xd := p.Extensions().Get(i)
-			if xd.Kind() == protoreflect.GroupKind && xd.Message() != nil && xd.Message().FullName() == md.FullName() {
-				return nil, p, true, true
-			}
-		}
-	}
-	return nil, nil, false, false
-}
-
-func checkSymbolRenameCollision(indexes []*semanticIndex, decl *declSymbol, newName, newFullName string) error {
-	if parentMD, parentFD, isExtGroup, isGroup := isProto2GroupDecl(decl); isGroup {
-		if len(newName) == 0 || newName[0] < 'A' || newName[0] > 'Z' {
-			return jsonrpc2.NewError(jsonrpc2.InvalidParams, fmt.Sprintf("proto2 group name %q must start with an uppercase ASCII letter", newName))
-		}
-		lowerField := strings.ToLower(newName)
-		oldLower := strings.ToLower(decl.name)
-		lowerFullName := lowerField
-		if dot := strings.LastIndexByte(decl.fullName, '.'); dot >= 0 {
-			lowerFullName = decl.fullName[:dot+1] + lowerField
-		}
-		if parentMD != nil {
-			if !isExtGroup && parentMD.ReservedNames().Has(protoreflect.Name(lowerField)) {
-				return jsonrpc2.NewError(jsonrpc2.InvalidParams, fmt.Sprintf("group field name %q is reserved in %s", lowerField, parentMD.FullName()))
-			}
-			if existingFld := parentMD.Fields().ByName(protoreflect.Name(lowerField)); existingFld != nil && (isExtGroup || string(existingFld.Name()) != oldLower) {
-				return jsonrpc2.NewError(jsonrpc2.InvalidParams, fmt.Sprintf("group field name %q collides with field %s", lowerField, existingFld.FullName()))
-			}
-			if existingExt := parentMD.Extensions().ByName(protoreflect.Name(lowerField)); existingExt != nil && (!isExtGroup || string(existingExt.Name()) != oldLower) {
-				return jsonrpc2.NewError(jsonrpc2.InvalidParams, fmt.Sprintf("group extension name %q collides with extension %s", lowerField, existingExt.FullName()))
-			}
-			for i := 0; i < parentMD.Enums().Len(); i++ {
-				if ev := parentMD.Enums().Get(i).Values().ByName(protoreflect.Name(lowerField)); ev != nil {
-					return jsonrpc2.NewError(jsonrpc2.InvalidParams, fmt.Sprintf("group field name %q collides with enum value %s", lowerField, ev.FullName()))
-				}
-			}
-		}
-		for _, idx := range indexes {
-			if existing := idx.lookupOccupiedSymbol("sym:" + lowerFullName); existing != nil && existing.key != decl.key {
-				return jsonrpc2.NewError(jsonrpc2.InvalidParams, fmt.Sprintf("group field name %q collides with %s in %s", lowerFullName, existing.fullName, existing.importPath))
-			}
-			if parentFD != nil {
-				for _, f := range idx.byImport {
-					if f.fd.Package() == parentFD.Package() {
-						if existingExt := f.fd.Extensions().ByName(protoreflect.Name(lowerField)); existingExt != nil && string(existingExt.Name()) != oldLower {
-							return jsonrpc2.NewError(jsonrpc2.InvalidParams, fmt.Sprintf("group extension name %q collides with extension %s", lowerField, existingExt.FullName()))
-						}
-						for i := 0; i < f.fd.Enums().Len(); i++ {
-							if ev := f.fd.Enums().Get(i).Values().ByName(protoreflect.Name(lowerField)); ev != nil {
-								return jsonrpc2.NewError(jsonrpc2.InvalidParams, fmt.Sprintf("group extension name %q collides with package-scoped enum value %s", lowerField, ev.FullName()))
-							}
-						}
-					}
-				}
-			}
-		}
-	}
-
-	// Check reserved names on parent message/enum when applicable.
-	if decl.desc != nil {
-		switch p := decl.desc.Parent().(type) {
-		case protoreflect.MessageDescriptor:
-			if p.ReservedNames().Has(protoreflect.Name(newName)) {
-				return jsonrpc2.NewError(jsonrpc2.InvalidParams, fmt.Sprintf("name %q is reserved in message %s", newName, p.FullName()))
-			}
-		case protoreflect.EnumDescriptor:
-			if p.ReservedNames().Has(protoreflect.Name(newName)) {
-				return jsonrpc2.NewError(jsonrpc2.InvalidParams, fmt.Sprintf("name %q is reserved in enum %s", newName, p.FullName()))
-			}
-			// Enum values use C++ scoping: their name lives in the enum's parent scope (`p.Parent()`)!
-			if p.Values().ByName(protoreflect.Name(newName)) != nil {
-				return jsonrpc2.NewError(jsonrpc2.InvalidParams, fmt.Sprintf("enum value %q already exists in %s", newName, p.FullName()))
-			}
-			siblingFull := newName
-			if p.Parent() != nil && p.Parent().FullName() != "" {
-				siblingFull = string(p.Parent().FullName()) + "." + newName
-			}
-			for _, idx := range indexes {
-				if existing := idx.lookupOccupiedSymbol("sym:" + siblingFull); existing != nil && existing.key != decl.key {
-					return jsonrpc2.NewError(jsonrpc2.InvalidParams, fmt.Sprintf("enum value %q collides with %s in enclosing scope", newName, existing.fullName))
-				}
-			}
-		}
-	}
-
-	for _, idx := range indexes {
-		if existing := idx.lookupOccupiedSymbol("sym:" + newFullName); existing != nil && existing.key != decl.key {
-			return jsonrpc2.NewError(jsonrpc2.InvalidParams, fmt.Sprintf("declaration collision: %q already exists in %s", newFullName, existing.importPath))
-		}
-		// Also check if renaming an enum/message/field collides with a sibling enum value in C++ scope!
-		if decl.desc != nil {
-			switch p := decl.desc.Parent().(type) {
-			case protoreflect.MessageDescriptor:
-				for i := 0; i < p.Enums().Len(); i++ {
-					if ev := p.Enums().Get(i).Values().ByName(protoreflect.Name(newName)); ev != nil {
-						return jsonrpc2.NewError(jsonrpc2.InvalidParams, fmt.Sprintf("identifier %q collides with enum value %s in %s", newName, ev.FullName(), p.FullName()))
-					}
-				}
-			case protoreflect.FileDescriptor:
-				for _, f := range idx.byImport {
-					if f.fd.Package() == p.Package() {
-						for i := 0; i < f.fd.Enums().Len(); i++ {
-							if ev := f.fd.Enums().Get(i).Values().ByName(protoreflect.Name(newName)); ev != nil {
-								return jsonrpc2.NewError(jsonrpc2.InvalidParams, fmt.Sprintf("identifier %q collides with package-scoped enum value %s", newName, ev.FullName()))
-							}
-						}
-					}
-				}
-			}
-		}
-	}
-	return nil
-}
-
-func wouldShadowUnqualifiedRef(idx *semanticIndex, enclosingScope, filePkg, newName, wantFullName string) bool {
-	cur := enclosingScope
-	for cur != "" && cur != filePkg {
-		cand := cur + "." + newName
-		if existing := idx.lookupOccupiedSymbol("sym:" + cand); existing != nil && existing.fullName != wantFullName &&
-			(existing.kind == declMessage || existing.kind == declEnum) {
-			return true
-		}
-		if dot := strings.LastIndexByte(cur, '.'); dot >= 0 {
-			cur = cur[:dot]
-		} else {
-			cur = ""
-		}
-	}
-	return false
-}
-
-func (s *Server) renamePackage(snap *Snapshot, oldPkg, newPkg string) (*protocol.WorkspaceEdit, error) {
-	if !isValidProtoPackage(newPkg) {
-		return nil, jsonrpc2.NewError(jsonrpc2.InvalidParams, fmt.Sprintf("invalid Protobuf package name %q", newPkg))
-	}
-	if err := s.verifyPackageOwnedForRename(oldPkg); err != nil {
-		return nil, err
-	}
-	if oldPkg == newPkg {
-		return &protocol.WorkspaceEdit{Changes: map[uri.URI][]protocol.TextEdit{}}, nil
-	}
-
-	indexes, err := s.allCompilingIndexes()
-	if err != nil {
-		return nil, err
-	}
-
-	// Check for symbol collisions when moving declarations from `oldPkg` into `newPkg`.
-	for _, idx := range indexes {
-		for _, d := range idx.decls {
-			if d.kind == declFile || d.kind == declPackage || d.pkg != oldPkg {
-				continue
-			}
-			rel := d.fullName
-			if oldPkg != "" {
-				rel = strings.TrimPrefix(d.fullName, oldPkg+".")
-			}
-			movedFull := rel
-			if newPkg != "" {
-				movedFull = newPkg + "." + rel
-			}
-			if existing := idx.lookupOccupiedSymbol("sym:" + movedFull); existing != nil {
-				return nil, jsonrpc2.NewError(jsonrpc2.InvalidParams,
-					fmt.Sprintf("package rename collision: %q already exists in %s", movedFull, existing.importPath))
-			}
-			if _, _, _, isGrp := isProto2GroupDecl(d); isGrp {
-				lowerRel := strings.ToLower(d.name)
-				if dot := strings.LastIndexByte(rel, '.'); dot >= 0 {
-					lowerRel = rel[:dot+1] + lowerRel
-				}
-				movedLower := lowerRel
-				if newPkg != "" {
-					movedLower = newPkg + "." + lowerRel
-				}
-				if existing := idx.lookupOccupiedSymbol("sym:" + movedLower); existing != nil {
-					return nil, jsonrpc2.NewError(jsonrpc2.InvalidParams,
-						fmt.Sprintf("package rename collision: %q already exists in %s", movedLower, existing.importPath))
-				}
-			}
-		}
-	}
-
-	type editKey struct {
-		u  uri.URI
-		sb int
-		eb int
-	}
-	seen := make(map[editKey]bool)
-	changes := make(map[uri.URI][]protocol.TextEdit)
-
-	addEdit := func(u uri.URI, sb, eb int, rng protocol.Range, newText string) {
-		ek := editKey{u, sb, eb}
-		if seen[ek] {
-			return
-		}
-		seen[ek] = true
-		changes[u] = append(changes[u], protocol.TextEdit{
-			Range:   rng,
-			NewText: newText,
-		})
-	}
-
-	for _, idx := range indexes {
-		// 1. Update all `package <oldPkg>;` declarations.
-		for _, pd := range idx.pkgDecls[oldPkg] {
-			addEdit(pd.uri, pd.nameStartByte, pd.nameEndByte, pd.nameRange, newPkg)
-		}
-
-		// 2. Update qualified/unqualified type & extension references affected by `oldPkg -> newPkg`.
-		for _, cr := range idx.allComps {
-			if cr.target == nil {
-				continue
-			}
-			comp := cr.compound
-			targetInMovedPkg := cr.target.pkg == oldPkg
-			fileInMovedPkg := !comp.isAnyURL && comp.filePkg == oldPkg
-
-			if !targetInMovedPkg && !fileInMovedPkg {
-				continue
-			}
-			if !s.isOwnedAcrossWorkspace(cr.uri) || cr.isWKT {
-				return nil, jsonrpc2.NewError(jsonrpc2.InvalidParams, fmt.Sprintf("cannot rename package %q referenced by read-only file %s", oldPkg, cr.uri))
-			}
-
-			targetFull := cr.target.fullName
-			rawLeaf := strings.TrimPrefix(comp.rawText, ".")
-			if dot := strings.LastIndexByte(rawLeaf, '.'); dot >= 0 {
-				rawLeaf = rawLeaf[dot+1:]
-			}
-			if rawLeaf == strings.ToLower(cr.target.name) && cr.target.name != rawLeaf {
-				if dot := strings.LastIndexByte(targetFull, '.'); dot >= 0 {
-					targetFull = targetFull[:dot+1] + rawLeaf
-				} else {
-					targetFull = rawLeaf
-				}
-			}
-
-			relToTargetPkg := targetFull
-			if cr.target.pkg != "" {
-				relToTargetPkg = strings.TrimPrefix(targetFull, cr.target.pkg+".")
-			}
-
-			if comp.isAnyURL {
-				if targetInMovedPkg {
-					raw := comp.rawText
-					switch {
-					case strings.HasPrefix(raw, "."+oldPkg+"."):
-						suffix := strings.TrimPrefix(raw, "."+oldPkg+".")
-						addEdit(cr.uri, comp.startByte, comp.endByte, comp.rng, "."+newPkg+"."+suffix)
-					case strings.HasPrefix(raw, oldPkg+"."):
-						suffix := strings.TrimPrefix(raw, oldPkg+".")
-						addEdit(cr.uri, comp.startByte, comp.endByte, comp.rng, newPkg+"."+suffix)
-					}
-				}
-				continue
-			}
-
-			if targetInMovedPkg {
-				movedFull := targetFull
-				if oldPkg != "" {
-					movedFull = newPkg + "." + strings.TrimPrefix(targetFull, oldPkg+".")
-				}
-				topIdent := relToTargetPkg
-				if dot := strings.IndexByte(topIdent, '.'); dot >= 0 {
-					topIdent = topIdent[:dot]
-				}
-				raw := comp.rawText
-				switch {
-				case strings.HasPrefix(raw, "."+oldPkg+"."):
-					suffix := strings.TrimPrefix(raw, "."+oldPkg+".")
-					addEdit(cr.uri, comp.startByte, comp.endByte, comp.rng, "."+newPkg+"."+suffix)
-				case strings.HasPrefix(raw, oldPkg+"."):
-					suffix := strings.TrimPrefix(raw, oldPkg+".")
-					if !fileInMovedPkg && comp.filePkg == newPkg {
-						suffixTop := suffix
-						if dot := strings.IndexByte(suffixTop, '.'); dot >= 0 {
-							suffixTop = suffixTop[:dot]
-						}
-						if wouldShadowUnqualifiedRef(idx, comp.enclosingScope, newPkg, suffixTop, movedFull) {
-							addEdit(cr.uri, comp.startByte, comp.endByte, comp.rng, "."+newPkg+"."+suffix)
-						} else {
-							addEdit(cr.uri, comp.startByte, comp.endByte, comp.rng, suffix)
-						}
-					} else {
-						addEdit(cr.uri, comp.startByte, comp.endByte, comp.rng, newPkg+"."+suffix)
-					}
-				case fileInMovedPkg && !comp.hasLeadingDot && raw != relToTargetPkg && !strings.HasSuffix(relToTargetPkg, "."+raw):
-					// Intra-package reference using a partial package suffix (e.g. `v1.Account` inside `package acme.v1;`).
-					if wouldShadowUnqualifiedRef(idx, comp.enclosingScope, newPkg, topIdent, movedFull) {
-						addEdit(cr.uri, comp.startByte, comp.endByte, comp.rng, "."+newPkg+"."+relToTargetPkg)
-					} else {
-						addEdit(cr.uri, comp.startByte, comp.endByte, comp.rng, relToTargetPkg)
-					}
-				case !fileInMovedPkg:
-					// Reference from another package that used partial parent-package suffix (e.g. `v1.Foo` inside `acme.v2` referencing `acme.v1.Foo`).
-					if comp.filePkg == newPkg {
-						if wouldShadowUnqualifiedRef(idx, comp.enclosingScope, newPkg, topIdent, movedFull) {
-							addEdit(cr.uri, comp.startByte, comp.endByte, comp.rng, "."+newPkg+"."+relToTargetPkg)
-						} else {
-							addEdit(cr.uri, comp.startByte, comp.endByte, comp.rng, relToTargetPkg)
-						}
-					} else {
-						addEdit(cr.uri, comp.startByte, comp.endByte, comp.rng, newPkg+"."+relToTargetPkg)
-					}
-				}
-			} else if fileInMovedPkg && !comp.hasLeadingDot {
-				// File moved from `oldPkg` to `newPkg`, referencing an external symbol in `cr.target.pkg`.
-				// If it relied on a shared package prefix with `oldPkg` (e.g. `v2.Bar` from `acme.v1` -> `acme.v2.Bar`), qualify it fully if `newPkg` breaks that prefix!
-				if !strings.HasPrefix(comp.rawText, cr.target.pkg+".") && cr.target.pkg != "" {
-					if cr.target.pkg == newPkg {
-						addEdit(cr.uri, comp.startByte, comp.endByte, comp.rng, relToTargetPkg)
-					} else {
-						addEdit(cr.uri, comp.startByte, comp.endByte, comp.rng, targetFull)
-					}
-				}
-			}
-		}
-	}
-
-	if err := validateWorkspaceEdits(snap, changes); err != nil {
-		return nil, err
-	}
-	return &protocol.WorkspaceEdit{Changes: changes}, nil
+	return jsonrpc2.NewError(jsonrpc2.InvalidParams, err.Error())
 }
 
 func mustLSPAny(v any) protocol.LSPAny {
@@ -958,31 +643,30 @@ type unusedImportEdit struct {
 }
 
 func (s *Server) findUnusedImportEdits(snap *Snapshot, cu uri.URI, raw []byte, mapper *protocol.Mapper) ([]protocol.TextEdit, []unusedImportEdit) {
-	_, f := s.resolveFileIndex(snap, cu)
-	if f == nil || f.tree == nil || len(f.unusedImports) == 0 || !s.isUnmodifiedInSnapshot(snap, f) {
+	pctx, f := s.resolveFileContext(snap, cu)
+	if pctx == nil || pctx.wsSnap == nil || f == nil || !s.isUnmodifiedInSnapshot(snap, f) {
+		return nil, nil
+	}
+	unused, err := pctx.wsSnap.UnusedImports(f.importPath)
+	if err != nil || len(unused) == 0 {
 		return nil, nil
 	}
 
 	var allDeletes []protocol.TextEdit
 	var perImport []unusedImportEdit
-	for impDecl := range f.tree.View().Imports() {
-		impPath, ok := impDecl.UnquotedPath()
-		if !ok || !f.unusedImports[impPath] {
+	for _, u := range unused {
+		if u.Span.End <= u.Span.Start {
 			continue
 		}
-		sp := impDecl.Node().Span()
-		if sp.End <= sp.Start {
-			continue
-		}
-		sB, eB := fullLineDeleteBounds(raw, sp.Start, sp.End)
+		sB, eB := fullLineDeleteBounds(raw, u.Span.Start, u.Span.End)
 		delEdit := protocol.TextEdit{
 			Range:   mapper.OffsetRange(sB, eB),
 			NewText: "",
 		}
-		stmtRng := mapper.OffsetRange(sp.Start, sp.End)
+		stmtRng := mapper.OffsetRange(u.Span.Start, u.Span.End)
 		allDeletes = append(allDeletes, delEdit)
 		perImport = append(perImport, unusedImportEdit{
-			importPath: impPath,
+			importPath: u.ImportPath,
 			stmtRange:  stmtRng,
 			deleteEdit: delEdit,
 		})

@@ -12,11 +12,8 @@ import (
 
 	"github.com/greatliontech/lsp/protocol"
 	"github.com/greatliontech/lsp/uri"
-	"github.com/greatliontech/protoc-go/cst"
-	"github.com/greatliontech/protoc-go/edition"
-	"github.com/greatliontech/protoc-go/syntax"
-	"github.com/greatliontech/protoc-go/token"
-	"google.golang.org/protobuf/proto"
+	"github.com/greatliontech/protoc-go/compile"
+	"github.com/greatliontech/protoc-go/workspace"
 	"google.golang.org/protobuf/reflect/protoreflect"
 	"google.golang.org/protobuf/types/descriptorpb"
 
@@ -33,25 +30,20 @@ func (s *Server) Hover(_ context.Context, params *protocol.HoverParams) (*protoc
 		return nil, nil
 	}
 	snap := s.takeSnapshot()
-	idx, f := s.resolveFileIndex(snap, params.TextDocument.URI)
-	if idx == nil || f == nil {
+	pctx, f := s.resolveFileContext(snap, params.TextDocument.URI)
+	if pctx == nil || pctx.wsSnap == nil || f == nil {
 		return nil, nil
 	}
 	offset := f.mapper.PositionOffset(params.Position)
-	sb, ok := f.spanAtOffset(offset)
-	if !ok {
+	hov, err := pctx.wsSnap.Hover(f.importPath, offset)
+	if err != nil || hov == nil {
 		return nil, nil
 	}
-	decl := idx.decls[sb.targetKey]
-	if decl == nil {
-		return nil, nil
-	}
-
-	md := renderHoverMarkdown(decl)
+	md := renderHoverMarkdown(hov)
 	if md == "" {
 		return nil, nil
 	}
-	rng := sb.rng
+	rng := f.mapper.OffsetRange(hov.Span.Start, hov.Span.End)
 	return &protocol.Hover{
 		Contents: &protocol.MarkupContent{
 			Kind:  protocol.MarkupKindMarkdown,
@@ -61,131 +53,38 @@ func (s *Server) Hover(_ context.Context, params *protocol.HoverParams) (*protoc
 	}, nil
 }
 
-func renderHoverMarkdown(decl *declSymbol) string {
+func renderHoverMarkdown(hov *workspace.HoverInfo) string {
 	var b strings.Builder
-	sig := formatDeclarationSignature(decl)
-	if sig != "" {
+	if hov.Signature != "" {
 		b.WriteString("```protobuf\n")
-		b.WriteString(sig)
+		b.WriteString(hov.Signature)
 		b.WriteString("\n```\n")
 	}
-
-	if decl.deprecated {
+	if hov.Deprecated {
 		b.WriteString("\n*Deprecated*\n")
 	}
-
-	if wireLine := formatWireDetails(decl.desc); wireLine != "" {
-		b.WriteString("\n")
-		b.WriteString(wireLine)
-		b.WriteString("\n")
+	if fld, ok := hov.Descriptor.(protoreflect.FieldDescriptor); ok {
+		if wireLine := formatWireDetails(fld); wireLine != "" {
+			b.WriteString("\n")
+			b.WriteString(wireLine)
+			b.WriteString("\n")
+		}
 	}
-
-	if featLine := formatResolvedEditionsFeatures(decl.desc, decl.kind); featLine != "" {
+	if featLine := formatHoverFeatures(hov.Features, hov.Kind, hov.Descriptor); featLine != "" {
 		b.WriteString("\n")
 		b.WriteString(featLine)
 		b.WriteString("\n")
 	}
-
-	doc := decl.leadingComment
-	if doc == "" && decl.desc != nil && decl.desc.ParentFile() != nil {
-		loc := decl.desc.ParentFile().SourceLocations().ByDescriptor(decl.desc)
-		if loc.LeadingComments != "" {
-			var lines []string
-			for l := range strings.SplitSeq(strings.ReplaceAll(loc.LeadingComments, "\r\n", "\n"), "\n") {
-				lines = append(lines, strings.TrimPrefix(l, " "))
-			}
-			doc = strings.TrimSpace(strings.Join(lines, "\n"))
-		}
-	}
-	if doc != "" {
+	if doc := strings.TrimSpace(hov.Documentation); doc != "" {
 		b.WriteString("\n---\n\n")
 		b.WriteString(doc)
 		b.WriteString("\n")
 	}
-
 	return strings.TrimSpace(b.String())
 }
 
-func formatDeclarationSignature(decl *declSymbol) string {
-	switch decl.kind {
-	case declPackage:
-		return fmt.Sprintf("package %s;", decl.fullName)
-	case declFile:
-		if decl.pkg != "" {
-			return fmt.Sprintf("import %q; // package %s", decl.importPath, decl.pkg)
-		}
-		return fmt.Sprintf("import %q;", decl.importPath)
-	case declMessage:
-		return fmt.Sprintf("message %s", decl.fullName)
-	case declEnum:
-		return fmt.Sprintf("enum %s", decl.fullName)
-	case declEnumValue:
-		if evd, ok := decl.desc.(protoreflect.EnumValueDescriptor); ok {
-			return fmt.Sprintf("%s = %d;", evd.Name(), evd.Number())
-		}
-		return decl.fullName
-	case declOneof:
-		return fmt.Sprintf("oneof %s", decl.name)
-	case declService:
-		return fmt.Sprintf("service %s", decl.fullName)
-	case declMethod:
-		if mtd, ok := decl.desc.(protoreflect.MethodDescriptor); ok {
-			inStream, outStream := "", ""
-			if mtd.IsStreamingClient() {
-				inStream = "stream "
-			}
-			if mtd.IsStreamingServer() {
-				outStream = "stream "
-			}
-			return fmt.Sprintf("rpc %s(%s%s) returns (%s%s);",
-				mtd.Name(), inStream, mtd.Input().FullName(), outStream, mtd.Output().FullName())
-		}
-		return fmt.Sprintf("rpc %s", decl.name)
-	case declField, declExtension:
-		if fld, ok := decl.desc.(protoreflect.FieldDescriptor); ok {
-			if fld.IsMap() {
-				return fmt.Sprintf("map<%s, %s> %s = %d;",
-					fieldTypeLabel(fld.MapKey()), fieldTypeLabel(fld.MapValue()), fld.Name(), fld.Number())
-			}
-			prefix := ""
-			switch {
-			case fld.Cardinality() == protoreflect.Repeated:
-				prefix = "repeated "
-			case fld.Cardinality() == protoreflect.Required:
-				prefix = "required "
-			case fld.HasOptionalKeyword():
-				prefix = "optional "
-			}
-			sig := fmt.Sprintf("%s%s %s = %d;", prefix, fieldTypeLabel(fld), fld.Name(), fld.Number())
-			if fld.IsExtension() {
-				return fmt.Sprintf("extend %s {\n  %s\n}", fld.ContainingMessage().FullName(), sig)
-			}
-			return sig
-		}
-	}
-	return decl.fullName
-}
-
-func fieldTypeLabel(fld protoreflect.FieldDescriptor) string {
+func formatWireDetails(fld protoreflect.FieldDescriptor) string {
 	if fld == nil {
-		return ""
-	}
-	switch fld.Kind() {
-	case protoreflect.MessageKind, protoreflect.GroupKind:
-		if fld.Message() != nil {
-			return string(fld.Message().FullName())
-		}
-	case protoreflect.EnumKind:
-		if fld.Enum() != nil {
-			return string(fld.Enum().FullName())
-		}
-	}
-	return fld.Kind().String()
-}
-
-func formatWireDetails(desc protoreflect.Descriptor) string {
-	fld, ok := desc.(protoreflect.FieldDescriptor)
-	if !ok {
 		return ""
 	}
 	wireType := protoWireTypeName(fld.Kind())
@@ -215,8 +114,8 @@ func protoWireTypeName(k protoreflect.Kind) string {
 	}
 }
 
-func formatResolvedEditionsFeatures(desc protoreflect.Descriptor, kind declKind) string {
-	if desc == nil || kind == declPackage {
+func formatHoverFeatures(fs *descriptorpb.FeatureSet, kind compile.SymbolKind, desc protoreflect.Descriptor) string {
+	if fs == nil || kind.IsPackage() {
 		return ""
 	}
 	featMsg := descriptorpb.File_google_protobuf_descriptor_proto.Messages().ByName("FeatureSet")
@@ -225,24 +124,21 @@ func formatResolvedEditionsFeatures(desc protoreflect.Descriptor, kind declKind)
 	}
 	var wanted []string
 	switch kind {
-	case declField, declExtension:
+	case compile.SymbolField, compile.SymbolExtension:
 		wanted = []string{"field_presence", "repeated_field_encoding", "utf8_validation", "message_encoding"}
-	case declEnum:
+	case compile.SymbolEnum:
 		wanted = []string{"enum_type"}
-	case declMessage:
+	case compile.SymbolMessage:
 		wanted = []string{"message_encoding", "json_format"}
-	case declFile:
-		wanted = []string{"field_presence", "enum_type", "repeated_field_encoding", "utf8_validation", "message_encoding", "json_format"}
 	default:
-		return ""
+		if _, isFile := desc.(protoreflect.FileDescriptor); isFile {
+			wanted = []string{"field_presence", "enum_type", "repeated_field_encoding", "utf8_validation", "message_encoding", "json_format"}
+		} else {
+			return ""
+		}
 	}
 
-	fs := resolveHoverFeatureSet(desc)
-	if fs == nil {
-		return ""
-	}
 	fsm := fs.ProtoReflect()
-
 	var pairs []string
 	for _, fname := range wanted {
 		ff := featMsg.Fields().ByName(protoreflect.Name(fname))
@@ -265,61 +161,6 @@ func formatResolvedEditionsFeatures(desc protoreflect.Descriptor, kind declKind)
 		return ""
 	}
 	return "**Features:** " + strings.Join(pairs, ", ")
-}
-
-func resolveHoverFeatureSet(desc protoreflect.Descriptor) *descriptorpb.FeatureSet {
-	var fs *descriptorpb.FeatureSet
-	if hasRF, ok := desc.(interface {
-		ResolvedFeatures() *descriptorpb.FeatureSet
-	}); ok {
-		if rf := hasRF.ResolvedFeatures(); rf != nil {
-			fs = proto.Clone(rf).(*descriptorpb.FeatureSet)
-		}
-	}
-	if fs == nil {
-		ed := edition.Proto2
-		if pf := desc.ParentFile(); pf != nil {
-			switch pf.Syntax() {
-			case protoreflect.Proto3:
-				ed = edition.Proto3
-			case protoreflect.Editions:
-				if hasEd, ok := pf.(interface{ EditionValue() edition.Edition }); ok {
-					ed = hasEd.EditionValue()
-				} else {
-					ed = edition.Edition2023
-				}
-			}
-		}
-		if res, err := edition.NewDefaultResolver(ed); err == nil && res != nil {
-			fs = res.Baseline()
-		}
-	}
-	if fs == nil {
-		return nil
-	}
-	if fld, ok := desc.(protoreflect.FieldDescriptor); ok {
-		switch {
-		case fld.Cardinality() == protoreflect.Required:
-			fs.FieldPresence = descriptorpb.FeatureSet_LEGACY_REQUIRED.Enum()
-		case fld.Syntax() == protoreflect.Proto3 && (fld.HasOptionalKeyword() || (fld.ContainingOneof() != nil && !fld.ContainingOneof().IsSynthetic())):
-			fs.FieldPresence = descriptorpb.FeatureSet_EXPLICIT.Enum()
-		}
-		if fld.Kind() == protoreflect.GroupKind {
-			fs.MessageEncoding = descriptorpb.FeatureSet_DELIMITED.Enum()
-		}
-		if fld.IsList() && !fld.IsMap() {
-			switch fld.Kind() {
-			case protoreflect.MessageKind, protoreflect.GroupKind, protoreflect.StringKind, protoreflect.BytesKind:
-			default:
-				if fld.IsPacked() {
-					fs.RepeatedFieldEncoding = descriptorpb.FeatureSet_PACKED.Enum()
-				} else {
-					fs.RepeatedFieldEncoding = descriptorpb.FeatureSet_EXPANDED.Enum()
-				}
-			}
-		}
-	}
-	return fs
 }
 
 // Completion serves context-aware completions across `.proto`, `pb.yaml`, `pb.work`,
@@ -349,7 +190,7 @@ func (s *Server) Completion(_ context.Context, params *protocol.CompletionParams
 	case strings.HasSuffix(base, ".rules.yaml"):
 		return protocol.CompletionItemSlice(completeRulesYAML(raw, offset, linePrefix)), nil
 	case strings.HasSuffix(base, ".proto") || strings.HasSuffix(string(cu), ".proto"):
-		return protocol.CompletionItemSlice(s.completeProto(snap, cu, raw, offset, linePrefix)), nil
+		return protocol.CompletionItemSlice(s.completeProto(snap, cu, raw, mapper, offset, linePrefix)), nil
 	default:
 		return protocol.CompletionItemSlice{}, nil
 	}
@@ -665,113 +506,171 @@ func isInsideCELBlock(raw []byte, offset int, linePrefix string) bool {
 	return false
 }
 
-func (s *Server) completeProto(snap *Snapshot, cu uri.URI, raw []byte, offset int, linePrefix string) []protocol.CompletionItem {
-	trimmed := strings.TrimSpace(linePrefix)
-
-	// 1. Import path completion inside `import "..."` (`REQ-editor-intelligence`).
-	if strings.HasPrefix(trimmed, "import ") && strings.Contains(trimmed, `"`) {
-		return s.completeImportPaths(cu)
-	}
-
-	idx, f := s.resolveFileIndex(snap, cu)
-
-	// 2. Built-in and custom extension option completion inside `option ...` or `[...]` (`REQ-editor-intelligence`).
-	if strings.HasPrefix(trimmed, "option ") || isInsideOptionBrackets(linePrefix) {
-		return s.completeOptions(idx, f)
-	}
-
-	// 3. Visible message/enum/service types, scalar types, and Protobuf keywords (`REQ-editor-intelligence`).
-	var items []protocol.CompletionItem
-	seen := make(map[string]bool)
-	addItem := func(it protocol.CompletionItem) {
-		if !seen[it.Label] {
-			seen[it.Label] = true
-			items = append(items, it)
-		}
-	}
-
-	filePkg := ""
-	if f != nil && f.fd != nil {
-		filePkg = string(f.fd.Package())
-		for _, visFD := range collectVisibleFiles(f.fd) {
-			collectTypeCompletionsFromFD(visFD, filePkg, addItem)
-		}
+func (s *Server) completeProto(snap *Snapshot, cu uri.URI, raw []byte, mapper *protocol.Mapper, offset int, linePrefix string) []protocol.CompletionItem {
+	var wsSnap *workspace.Snapshot
+	var impPath string
+	hasWorkspaceCtx := false
+	if pctx, f := s.resolveFileContext(snap, cu); pctx != nil && pctx.wsSnap != nil && f != nil {
+		wsSnap = pctx.wsSnap
+		impPath = f.importPath
+		hasWorkspaceCtx = true
 	} else {
-		for _, activeIdx := range s.allActiveIndexes() {
-			for _, d := range activeIdx.decls {
-				if d.kind == declMessage || d.kind == declEnum || d.kind == declService {
-					kind := protocol.CompletionItemKindClass
-					switch d.kind {
-					case declEnum:
-						kind = protocol.CompletionItemKindEnum
-					case declService:
-						kind = protocol.CompletionItemKindInterface
-					}
-					addItem(protocol.CompletionItem{
-						Label:  d.fullName,
-						Kind:   kind,
-						Detail: protocol.NewOptional(d.importPath),
-					})
+		wsSnap, impPath = ephemeralSingleFileSnapshot(raw)
+	}
+	if wsSnap == nil {
+		return nil
+	}
+
+	lineStart, lineEnd := lineBoundsAtOffset(raw, offset)
+
+	var out []protocol.CompletionItem
+	seen := make(map[string]bool)
+	addWSItems := func(list []workspace.CompletionItem, fromOuterParen bool) {
+		for _, wi := range list {
+			if seen[wi.Label] {
+				continue
+			}
+			seen[wi.Label] = true
+			newText := wi.Label
+			if wi.InsertText != "" {
+				newText = wi.InsertText
+			}
+			item := protocol.CompletionItem{
+				Label: wi.Label,
+				Kind:  workspaceCompletionKindToLSP(wi.Kind),
+			}
+			if wi.Detail != "" {
+				item.Detail = protocol.NewOptional(wi.Detail)
+			}
+			if newText != wi.Label {
+				item.InsertText = protocol.NewOptional(newText)
+			}
+			if mapper != nil {
+				minStart := offset
+				if fromOuterParen && offset > 0 {
+					minStart = offset - 1
 				}
+				repStart := max(lineStart, min(wi.ReplaceSpan.Start, minStart))
+				repEnd := min(lineEnd, max(offset, wi.ReplaceSpan.End))
+				if repEnd < repStart {
+					repEnd = repStart
+				}
+				item.TextEdit = &protocol.TextEdit{
+					Range:   mapper.OffsetRange(repStart, repEnd),
+					NewText: newText,
+				}
+			}
+			out = append(out, item)
+		}
+	}
+
+	if wsItems, err := wsSnap.Completions(impPath, offset); err == nil {
+		addWSItems(wsItems, false)
+	}
+	// When the cursor sits immediately after `(` inside an option list (`[(|pkg.opt)`),
+	// also include enclosing option-context items (built-in options and parenthesized extensions).
+	if offset > 0 && offset <= len(raw) && raw[offset-1] == '(' {
+		if outerItems, err := wsSnap.Completions(impPath, offset-1); err == nil {
+			addWSItems(outerItems, true)
+		}
+	}
+
+	trimmed := strings.TrimSpace(linePrefix)
+	if !hasWorkspaceCtx && strings.HasPrefix(trimmed, "import ") && strings.Contains(trimmed, `"`) {
+		for _, extra := range s.completeImportPaths(cu, raw, mapper, offset, lineStart, lineEnd) {
+			if !seen[extra.Label] {
+				seen[extra.Label] = true
+				out = append(out, extra)
 			}
 		}
 	}
 
-	for scalar := range maps.Keys(protoScalarTypes) {
-		addItem(protocol.CompletionItem{
-			Label: scalar,
-			Kind:  protocol.CompletionItemKindKeyword,
-		})
-	}
-	for _, kw := range []string{
-		"edition", "syntax", "package", "import", "public", "weak", "option",
-		"export", "local", "message", "enum", "service", "rpc", "returns", "stream",
-		"oneof", "repeated", "optional", "required", "map",
-		"reserved", "extensions", "extend", "max", "to",
-	} {
-		addItem(protocol.CompletionItem{
-			Label: kw,
-			Kind:  protocol.CompletionItemKindKeyword,
-		})
-	}
-
-	_ = offset
-	_ = raw
-	slices.SortFunc(items, func(a, b protocol.CompletionItem) int {
+	slices.SortFunc(out, func(a, b protocol.CompletionItem) int {
 		return strings.Compare(a.Label, b.Label)
 	})
-	return items
+	return out
 }
 
-func isInsideOptionBrackets(linePrefix string) bool {
-	openSq := strings.LastIndexByte(linePrefix, '[')
-	closeSq := strings.LastIndexByte(linePrefix, ']')
-	if openSq >= 0 && openSq > closeSq {
-		// Ensure we are after `=` of a field/enum-value declaration (`int32 x = 1 [|`).
-		return strings.Contains(linePrefix[:openSq], "=")
+func lineBoundsAtOffset(raw []byte, offset int) (int, int) {
+	offset = min(max(0, offset), len(raw))
+	start := offset
+	for start > 0 && raw[start-1] != '\n' && raw[start-1] != '\r' {
+		start--
 	}
-	return false
+	end := offset
+	for end < len(raw) && raw[end] != '\n' && raw[end] != '\r' {
+		end++
+	}
+	return start, end
 }
 
-func (s *Server) completeImportPaths(cu uri.URI) []protocol.CompletionItem {
+func workspaceCompletionKindToLSP(k workspace.CompletionKind) protocol.CompletionItemKind {
+	switch k {
+	case workspace.CompletionImportPath:
+		return protocol.CompletionItemKindFile
+	case workspace.CompletionMessageType:
+		return protocol.CompletionItemKindClass
+	case workspace.CompletionEnumType:
+		return protocol.CompletionItemKindEnum
+	case workspace.CompletionEnumValue:
+		return protocol.CompletionItemKindEnumMember
+	case workspace.CompletionOption, workspace.CompletionFeature:
+		return protocol.CompletionItemKindProperty
+	case workspace.CompletionFieldNumber:
+		return protocol.CompletionItemKindValue
+	default:
+		return protocol.CompletionItemKindKeyword
+	}
+}
+
+func (s *Server) completeImportPaths(cu uri.URI, raw []byte, mapper *protocol.Mapper, offset, lineStart, lineEnd int) []protocol.CompletionItem {
+	// Find enclosing `"..."` string bounds on the current line for prefix filtering and TextEdit replacement.
+	repStart, repEnd := offset, offset
+	typedPrefix := ""
+	if openQ := bytes.LastIndexByte(raw[lineStart:offset], '"'); openQ >= 0 {
+		repStart = lineStart + openQ + 1
+		typedPrefix = string(raw[repStart:offset])
+		repEnd = offset
+		if closeQ := bytes.IndexByte(raw[offset:lineEnd], '"'); closeQ >= 0 {
+			repEnd = offset + closeQ
+		}
+	}
+
 	seen := make(map[string]string) // importPath -> provider label
 	for _, p := range schema.WellKnownPaths() {
-		seen[p] = "embedded well-known type"
+		if strings.HasPrefix(p, typedPrefix) {
+			seen[p] = "embedded well-known type"
+		}
+	}
+
+	selfPath, _ := uriToFilePath(cu)
+	selfDir := ""
+	if selfPath != "" {
+		selfDir = canonicalDirPath(filepath.Dir(selfPath))
 	}
 
 	s.mu.Lock()
-	worlds := make([]*schema.World, 0, len(s.contexts))
+	var worlds []*schema.World
 	for _, cs := range s.contexts {
-		if cs.world != nil {
-			worlds = append(worlds, cs.world)
+		if cs.world == nil {
+			continue
 		}
+		if selfDir != "" && cs.spec.rootDir != "" {
+			rel, err := filepath.Rel(cs.spec.rootDir, selfDir)
+			if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+				continue
+			}
+		}
+		worlds = append(worlds, cs.world)
 	}
 	s.mu.Unlock()
 
-	selfPath, _ := uriToFilePath(cu)
 	for _, w := range worlds {
 		for _, src := range w.Sources {
 			for imp, hp := range src.ProtoHostPath {
+				if !strings.HasPrefix(imp, typedPrefix) {
+					continue
+				}
 				if clean, err := canonicalFilePath(hp); err == nil && clean == selfPath {
 					continue
 				}
@@ -784,148 +683,20 @@ func (s *Server) completeImportPaths(cu uri.URI) []protocol.CompletionItem {
 
 	var out []protocol.CompletionItem
 	for _, imp := range slices.Sorted(maps.Keys(seen)) {
-		out = append(out, protocol.CompletionItem{
+		item := protocol.CompletionItem{
 			Label:  imp,
 			Kind:   protocol.CompletionItemKindFile,
 			Detail: protocol.NewOptional(seen[imp]),
-		})
+		}
+		if mapper != nil {
+			item.TextEdit = &protocol.TextEdit{
+				Range:   mapper.OffsetRange(repStart, repEnd),
+				NewText: imp,
+			}
+		}
+		out = append(out, item)
 	}
 	return out
-}
-
-func (s *Server) completeOptions(idx *semanticIndex, f *indexedFile) []protocol.CompletionItem {
-	seen := make(map[string]bool)
-	var out []protocol.CompletionItem
-	add := func(label, detail string, kind protocol.CompletionItemKind) {
-		if !seen[label] {
-			seen[label] = true
-			out = append(out, protocol.CompletionItem{
-				Label:  label,
-				Kind:   kind,
-				Detail: protocol.NewOptional(detail),
-			})
-		}
-	}
-
-	// Standard built-in options from `google/protobuf/descriptor.proto`.
-	for _, msgName := range []string{
-		"FileOptions", "MessageOptions", "FieldOptions",
-		"OneofOptions", "EnumOptions", "EnumValueOptions",
-		"ServiceOptions", "MethodOptions",
-	} {
-		md := descriptorpb.File_google_protobuf_descriptor_proto.Messages().ByName(protoreflect.Name(msgName))
-		if md == nil {
-			continue
-		}
-		for i := 0; i < md.Fields().Len(); i++ {
-			fld := md.Fields().Get(i)
-			if fld.Name() == "uninterpreted_option" {
-				continue
-			}
-			add(string(fld.Name()), fmt.Sprintf("google.protobuf.%s (%s)", msgName, fieldTypeLabel(fld)), protocol.CompletionItemKindProperty)
-		}
-	}
-
-	// Visible custom extension options `(pkg.my_opt)`.
-	if f != nil && f.fd != nil {
-		filePkg := string(f.fd.Package())
-		var byImp map[string]*indexedFile
-		if idx != nil {
-			byImp = idx.byImport
-		}
-		for _, visFD := range collectOptionVisibleFiles(f.fd, byImp) {
-			collectCustomOptionCompletions(visFD, filePkg, add)
-		}
-	} else if idx != nil {
-		for _, exts := range idx.extsByMsg {
-			for _, xd := range exts {
-				if strings.HasPrefix(string(xd.ContainingMessage().FullName()), "google.protobuf.") &&
-					strings.HasSuffix(string(xd.ContainingMessage().FullName()), "Options") {
-					add("("+string(xd.FullName())+")", fmt.Sprintf("custom %s (%s)", xd.ContainingMessage().Name(), fieldTypeLabel(xd)), protocol.CompletionItemKindProperty)
-				}
-			}
-		}
-	}
-
-	slices.SortFunc(out, func(a, b protocol.CompletionItem) int {
-		return strings.Compare(a.Label, b.Label)
-	})
-	return out
-}
-
-func collectCustomOptionCompletions(
-	fd protoreflect.FileDescriptor,
-	currentPkg string,
-	add func(string, string, protocol.CompletionItemKind),
-) {
-	visitExts := func(exts protoreflect.ExtensionDescriptors) {
-		for i := 0; i < exts.Len(); i++ {
-			xd := exts.Get(i)
-			extee := string(xd.ContainingMessage().FullName())
-			if !strings.HasPrefix(extee, "google.protobuf.") || !strings.HasSuffix(extee, "Options") {
-				continue
-			}
-			full := string(xd.FullName())
-			lbl := "(" + full + ")"
-			if currentPkg != "" && strings.HasPrefix(full, currentPkg+".") {
-				short := strings.TrimPrefix(full, currentPkg+".")
-				add("("+short+")", fmt.Sprintf("custom %s (%s)", xd.ContainingMessage().Name(), fieldTypeLabel(xd)), protocol.CompletionItemKindProperty)
-			}
-			add(lbl, fmt.Sprintf("custom %s (%s)", xd.ContainingMessage().Name(), fieldTypeLabel(xd)), protocol.CompletionItemKindProperty)
-		}
-	}
-	visitExts(fd.Extensions())
-	var walkMsgs func(ms protoreflect.MessageDescriptors)
-	walkMsgs = func(ms protoreflect.MessageDescriptors) {
-		for i := 0; i < ms.Len(); i++ {
-			md := ms.Get(i)
-			visitExts(md.Extensions())
-			walkMsgs(md.Messages())
-		}
-	}
-	walkMsgs(fd.Messages())
-}
-
-func collectTypeCompletionsFromFD(
-	fd protoreflect.FileDescriptor,
-	currentPkg string,
-	add func(protocol.CompletionItem),
-) {
-	emit := func(full string, kind protocol.CompletionItemKind) {
-		if currentPkg != "" && strings.HasPrefix(full, currentPkg+".") {
-			rel := strings.TrimPrefix(full, currentPkg+".")
-			add(protocol.CompletionItem{
-				Label:  rel,
-				Kind:   kind,
-				Detail: protocol.NewOptional(full),
-			})
-		}
-		add(protocol.CompletionItem{
-			Label:  full,
-			Kind:   kind,
-			Detail: protocol.NewOptional(fd.Path()),
-		})
-	}
-	var walkMsgs func(ms protoreflect.MessageDescriptors)
-	walkMsgs = func(ms protoreflect.MessageDescriptors) {
-		for i := 0; i < ms.Len(); i++ {
-			md := ms.Get(i)
-			if !md.IsMapEntry() {
-				emit(string(md.FullName()), protocol.CompletionItemKindClass)
-				for j := 0; j < md.Enums().Len(); j++ {
-					emit(string(md.Enums().Get(j).FullName()), protocol.CompletionItemKindEnum)
-				}
-				walkMsgs(md.Messages())
-			}
-		}
-	}
-	walkMsgs(fd.Messages())
-	for i := 0; i < fd.Enums().Len(); i++ {
-		emit(string(fd.Enums().Get(i).FullName()), protocol.CompletionItemKindEnum)
-	}
-	for i := 0; i < fd.Services().Len(); i++ {
-		emit(string(fd.Services().Get(i).FullName()), protocol.CompletionItemKindInterface)
-	}
 }
 
 type rawSemToken struct {
@@ -944,32 +715,35 @@ func (s *Server) SemanticTokensFull(_ context.Context, params *protocol.Semantic
 	snap := s.takeSnapshot()
 	cu := uri.Canonicalize(string(params.TextDocument.URI))
 	raw, ok := s.currentBytesForURI(snap, cu)
-	if !ok {
+	if !ok || !strings.HasSuffix(string(cu), ".proto") {
 		return &protocol.SemanticTokens{Data: []uint32{}}, nil
 	}
 
-	idx, f := s.resolveFileIndex(snap, cu)
-	var tree *syntax.Tree
+	var wsSnap *workspace.Snapshot
+	var impPath string
 	var mapper *protocol.Mapper
-	if f != nil && s.isUnmodifiedInSnapshot(snap, f) {
-		tree = f.tree
+	if pctx, f := s.resolveFileContext(snap, cu); pctx != nil && pctx.wsSnap != nil && f != nil && s.isUnmodifiedInSnapshot(snap, f) {
+		wsSnap = pctx.wsSnap
+		impPath = f.importPath
 		mapper = f.mapper
-	} else if strings.HasSuffix(string(cu), ".proto") {
-		tree = parseProtoLenient(string(cu), raw)
+	} else {
+		wsSnap, impPath = ephemeralSingleFileSnapshot(raw)
 		mapper = protocol.NewMapper(raw, snap.enc)
 	}
-	if tree == nil || mapper == nil {
+	if wsSnap == nil || mapper == nil {
 		return &protocol.SemanticTokens{Data: []uint32{}}, nil
 	}
 
-	var tokens []rawSemToken
-	occupied := make(map[int]bool) // startByte -> already classified by semantic index
+	semToks, err := wsSnap.SemanticTokens(impPath)
+	if err != nil || len(semToks) == 0 {
+		return &protocol.SemanticTokens{Data: []uint32{}}, nil
+	}
 
+	tokens := make([]rawSemToken, 0, len(semToks))
 	emitByteSpan := func(startB, endB int, tokType, tokMods uint32) {
 		if endB <= startB || startB < 0 || endB > len(raw) {
 			return
 		}
-		// Split multi-line spans (e.g. block comments or multi-line strings) per line as required by LSP SemanticTokens.
 		cur := startB
 		for cur < endB {
 			lineEnd := cur
@@ -998,97 +772,14 @@ func (s *Server) SemanticTokensFull(_ context.Context, params *protocol.Semantic
 		}
 	}
 
-	// Pass 1: emit rich semantic symbol spans from `indexedFile` when linked.
-	if idx != nil && f != nil && s.isUnmodifiedInSnapshot(snap, f) {
-		for _, sb := range f.spans {
-			decl := idx.decls[sb.targetKey]
-			if decl == nil || decl.kind == declFile {
-				continue
-			}
-			var tt uint32
-			var mods uint32
-			if sb.isDecl {
-				mods |= modDeclaration
-			}
-			if decl.deprecated {
-				mods |= modDeprecated
-			}
-			if !decl.owned {
-				mods |= modReadonly
-			}
-			if decl.isWKT {
-				mods |= modDefaultLib
-			}
-			switch decl.kind {
-			case declPackage:
-				tt = tokNamespace
-			case declMessage:
-				tt = tokType
-			case declEnum:
-				tt = tokEnum
-			case declEnumValue:
-				tt = tokEnumMember
-			case declOneof:
-				tt = tokStruct
-			case declService:
-				tt = tokInterface
-			case declMethod:
-				tt = tokMethod
-			case declExtension:
-				if !sb.isDecl {
-					tt = tokDecorator
-				} else {
-					tt = tokProperty
-				}
-			default:
-				tt = tokProperty
-			}
-			occupied[sb.startByte] = true
-			emitByteSpan(sb.startByte, sb.endByte, tt, mods)
+	for _, st := range semToks {
+		tt, okT := workspaceSemanticKindToLSP(st.Kind)
+		if !okT {
+			continue
 		}
+		emitByteSpan(st.Span.Start, st.Span.End, tt, workspaceSemanticModsToLSP(st.Modifiers))
 	}
 
-	// Pass 2: walk CST tokens and trivia for comments, keywords, literals, numbers, and scalar types.
-	emitTrivia := func(tr cst.Trivia) {
-		switch tr.Kind() {
-		case token.TriviaLineComment, token.TriviaBlockComment:
-			sp := tr.Span()
-			emitByteSpan(sp.Start, sp.End, tokComment, 0)
-		}
-	}
-	for tok := range tree.Root().Tokens() {
-		for tr := range tok.Leading() {
-			emitTrivia(tr)
-		}
-		if tok.Kind() != token.KindEOF {
-			sp := tok.Span()
-			if !occupied[sp.Start] && sp.End > sp.Start {
-				switch tok.Kind() {
-				case token.KindString:
-					emitByteSpan(sp.Start, sp.End, tokString, 0)
-				case token.KindInt, token.KindFloat:
-					emitByteSpan(sp.Start, sp.End, tokNumber, 0)
-				case token.KindIdent:
-					if tt, mods, okK := classifyProtoIdentToken(tok, tree.Mode()); okK {
-						emitByteSpan(sp.Start, sp.End, tt, mods)
-					}
-				}
-			}
-		}
-		for tr := range tok.Trailing() {
-			emitTrivia(tr)
-		}
-	}
-
-	slices.SortFunc(tokens, func(a, b rawSemToken) int {
-		return cmp.Or(
-			cmp.Compare(a.line, b.line),
-			cmp.Compare(a.startChar, b.startChar),
-			cmp.Compare(a.length, b.length),
-		)
-	})
-
-	// Deduplicate overlapping tokens (keeping the first at each `(line, startChar)`).
 	data := make([]uint32, 0, len(tokens)*5)
 	var prevLine, prevStart uint32
 	var lastEndLine, lastEndChar uint32
@@ -1113,127 +804,52 @@ func (s *Server) SemanticTokensFull(_ context.Context, params *protocol.Semantic
 	return &protocol.SemanticTokens{Data: data}, nil
 }
 
-func classifyProtoIdentToken(tok cst.Token, mode syntax.SyntaxMode) (uint32, uint32, bool) {
-	parent, hasParent := tok.Parent()
-	if !hasParent {
-		return 0, 0, false
+func workspaceSemanticKindToLSP(k workspace.SemanticTokenKind) (uint32, bool) {
+	switch k {
+	case workspace.SemNamespace:
+		return tokNamespace, true
+	case workspace.SemType:
+		return tokType, true
+	case workspace.SemEnum:
+		return tokEnum, true
+	case workspace.SemEnumMember:
+		return tokEnumMember, true
+	case workspace.SemService:
+		return tokInterface, true
+	case workspace.SemMethod:
+		return tokMethod, true
+	case workspace.SemProperty:
+		return tokProperty, true
+	case workspace.SemKeyword, workspace.SemModifier:
+		return tokKeyword, true
+	case workspace.SemString:
+		return tokString, true
+	case workspace.SemNumber:
+		return tokNumber, true
+	case workspace.SemComment:
+		return tokComment, true
+	case workspace.SemDecorator:
+		return tokDecorator, true
+	default:
+		return 0, false
 	}
-	txt := tok.Text()
-	isFirstIdent := func(n cst.Node) bool {
-		for ch := range n.ChildTokens() {
-			if ch.Kind() == token.KindIdent {
-				return ch.Span() == tok.Span()
-			}
-		}
-		return false
+}
+
+func workspaceSemanticModsToLSP(m workspace.SemanticTokenModifiers) uint32 {
+	var out uint32
+	if m&workspace.SemModDeclaration != 0 {
+		out |= modDeclaration
 	}
-	switch parent.Kind() {
-	case cst.KindTypeRef:
-		if protoScalarTypes[txt] {
-			return tokType, modDefaultLib, true
-		}
-	case cst.KindSyntaxDecl:
-		if txt == "syntax" && isFirstIdent(parent) {
-			return tokKeyword, 0, true
-		}
-	case cst.KindEditionDecl:
-		if txt == "edition" && isFirstIdent(parent) {
-			return tokKeyword, 0, true
-		}
-	case cst.KindPackageDecl:
-		if txt == "package" && isFirstIdent(parent) {
-			return tokKeyword, 0, true
-		}
-	case cst.KindImportDecl:
-		switch txt {
-		case "import":
-			if isFirstIdent(parent) {
-				return tokKeyword, 0, true
-			}
-		case "public", "weak", "option":
-			return tokKeyword, 0, true
-		}
-	case cst.KindOptionDecl:
-		if txt == "option" && isFirstIdent(parent) {
-			return tokKeyword, 0, true
-		}
-		if txt == "true" || txt == "false" {
-			return tokKeyword, 0, true
-		}
-	case cst.KindOptionAssign:
-		if txt == "true" || txt == "false" {
-			return tokKeyword, 0, true
-		}
-	case cst.KindMessageDecl:
-		md, _ := syntax.CastMessageDecl(parent)
-		if vTok, ok := md.VisibilityToken(); ok && vTok.Span() == tok.Span() {
-			return tokKeyword, 0, true
-		}
-		if kTok, ok := md.Keyword(); ok && kTok.Span() == tok.Span() {
-			return tokKeyword, 0, true
-		}
-	case cst.KindEnumDecl:
-		ed, _ := syntax.CastEnumDecl(parent)
-		if vTok, ok := ed.VisibilityToken(); ok && vTok.Span() == tok.Span() {
-			return tokKeyword, 0, true
-		}
-		if kTok, ok := ed.Keyword(); ok && kTok.Span() == tok.Span() {
-			return tokKeyword, 0, true
-		}
-	case cst.KindServiceDecl:
-		if txt == "service" && isFirstIdent(parent) {
-			return tokKeyword, 0, true
-		}
-	case cst.KindExtendDecl:
-		if txt == "extend" && isFirstIdent(parent) {
-			return tokKeyword, 0, true
-		}
-	case cst.KindOneofDecl:
-		if txt == "oneof" && isFirstIdent(parent) {
-			return tokKeyword, 0, true
-		}
-	case cst.KindMethodDecl:
-		if (txt == "rpc" && isFirstIdent(parent)) || txt == "returns" {
-			return tokKeyword, 0, true
-		}
-	case cst.KindMethodType:
-		if txt == "stream" && isFirstIdent(parent) {
-			return tokKeyword, 0, true
-		}
-	case cst.KindFieldDecl:
-		switch txt {
-		case "optional", "repeated", "required":
-			if isFirstIdent(parent) && (txt != "required" || !mode.IsEdition()) {
-				return tokKeyword, 0, true
-			}
-		}
-	case cst.KindGroupDecl:
-		switch txt {
-		case "optional", "repeated", "required":
-			if isFirstIdent(parent) {
-				return tokKeyword, 0, true
-			}
-		case "group":
-			return tokKeyword, 0, true
-		}
-	case cst.KindMapType:
-		if txt == "map" && isFirstIdent(parent) {
-			return tokKeyword, 0, true
-		}
-	case cst.KindReservedDecl:
-		if txt == "reserved" && isFirstIdent(parent) {
-			return tokKeyword, 0, true
-		}
-	case cst.KindExtensionsDecl:
-		if txt == "extensions" && isFirstIdent(parent) {
-			return tokKeyword, 0, true
-		}
-	case cst.KindReservedRange, cst.KindExtensionRange:
-		if txt == "to" || txt == "max" {
-			return tokKeyword, 0, true
-		}
+	if m&workspace.SemModReadOnly != 0 {
+		out |= modReadonly
 	}
-	return 0, 0, false
+	if m&workspace.SemModDeprecated != 0 {
+		out |= modDeprecated
+	}
+	if m&workspace.SemModDefaultLibrary != 0 {
+		out |= modDefaultLib
+	}
+	return out
 }
 
 // FoldingRanges computes folding ranges for `.proto` and YAML files (`REQ-editor-intelligence`).
@@ -1248,133 +864,49 @@ func (s *Server) FoldingRanges(_ context.Context, params *protocol.FoldingRangeP
 		return []protocol.FoldingRange{}, nil
 	}
 	if strings.HasSuffix(string(cu), ".proto") {
-		return computeProtoFoldingRanges(string(cu), raw, snap.enc), nil
+		return s.computeProtoFoldingRanges(snap, cu, raw), nil
 	}
 	return computeYAMLFoldingRanges(raw), nil
 }
 
-func computeProtoFoldingRanges(name string, raw []byte, enc protocol.PositionEncodingKind) []protocol.FoldingRange {
-	tree := parseProtoLenient(name, raw)
-	if tree == nil {
+func (s *Server) computeProtoFoldingRanges(snap *Snapshot, cu uri.URI, raw []byte) []protocol.FoldingRange {
+	var wsSnap *workspace.Snapshot
+	var impPath string
+	var mapper *protocol.Mapper
+	if pctx, f := s.resolveFileContext(snap, cu); pctx != nil && pctx.wsSnap != nil && f != nil && s.isUnmodifiedInSnapshot(snap, f) {
+		wsSnap = pctx.wsSnap
+		impPath = f.importPath
+		mapper = f.mapper
+	} else {
+		wsSnap, impPath = ephemeralSingleFileSnapshot(raw)
+		mapper = protocol.NewMapper(raw, snap.enc)
+	}
+	if wsSnap == nil || mapper == nil {
 		return []protocol.FoldingRange{}
 	}
-	m := protocol.NewMapper(raw, enc)
-	var out []protocol.FoldingRange
-
-	addNodeFold := func(n cst.Node, kind protocol.FoldingRangeKind) {
-		_, _, rng, ok := spanRange(m, n.Span())
-		if ok && rng.End.Line > rng.Start.Line {
-			out = append(out, protocol.FoldingRange{
-				StartLine: rng.Start.Line,
-				EndLine:   rng.End.Line,
-				Kind:      kind,
-			})
-		}
+	folds, err := wsSnap.FoldingRanges(impPath)
+	if err != nil || len(folds) == 0 {
+		return []protocol.FoldingRange{}
 	}
-
-	// Fold contiguous top-level `import` blocks.
-	impStart := -1
-	impEnd := -1
-	flushImports := func() {
-		if impStart >= 0 && impEnd > impStart {
-			out = append(out, protocol.FoldingRange{
-				StartLine: uint32(impStart),
-				EndLine:   uint32(impEnd),
-				Kind:      protocol.FoldingRangeKindImports,
-			})
-		}
-		impStart, impEnd = -1, -1
-	}
-
-	var walkDecls func(n cst.Node)
-	walkDecls = func(n cst.Node) {
-		switch n.Kind() {
-		case cst.KindMessageDecl, cst.KindGroupDecl, cst.KindServiceDecl:
-			addNodeFold(n, protocol.FoldingRangeKindRegion)
-			for sub := range n.ChildNodes() {
-				walkDecls(sub)
-			}
-		case cst.KindEnumDecl, cst.KindOneofDecl, cst.KindExtendDecl, cst.KindMethodDecl, cst.KindOptionDecl:
-			addNodeFold(n, protocol.FoldingRangeKindRegion)
-		}
-	}
-
-	for top := range tree.Root().ChildNodes() {
-		if top.Kind() == cst.KindImportDecl {
-			if _, _, rng, okR := spanRange(m, top.Span()); okR {
-				if impStart < 0 {
-					impStart = int(rng.Start.Line)
-				}
-				impEnd = int(rng.End.Line)
-				continue
-			}
-		}
-		if top.Kind() == cst.KindEmptyDecl {
+	out := make([]protocol.FoldingRange, 0, len(folds))
+	for _, fr := range folds {
+		rng := mapper.OffsetRange(fr.Span.Start, fr.Span.End)
+		if rng.End.Line <= rng.Start.Line {
 			continue
 		}
-		flushImports()
-		walkDecls(top)
-	}
-	flushImports()
-
-	// Fold multi-line `/* ... */` comments and contiguous `//` comment blocks.
-	lines := strings.Split(strings.ReplaceAll(string(raw), "\r\n", "\n"), "\n")
-	cmtStart := -1
-	inBlock := false
-	blockStart := -1
-	for i, line := range lines {
-		t := strings.TrimSpace(line)
-		if inBlock {
-			if strings.Contains(t, "*/") {
-				if i > blockStart {
-					out = append(out, protocol.FoldingRange{
-						StartLine: uint32(blockStart),
-						EndLine:   uint32(i),
-						Kind:      protocol.FoldingRangeKindComment,
-					})
-				}
-				inBlock = false
-			}
-			continue
+		kind := protocol.FoldingRangeKindRegion
+		switch fr.Kind {
+		case workspace.FoldImports:
+			kind = protocol.FoldingRangeKindImports
+		case workspace.FoldComment:
+			kind = protocol.FoldingRangeKindComment
 		}
-		if strings.HasPrefix(t, "/*") {
-			if cmtStart >= 0 && i-1 > cmtStart {
-				out = append(out, protocol.FoldingRange{
-					StartLine: uint32(cmtStart),
-					EndLine:   uint32(i - 1),
-					Kind:      protocol.FoldingRangeKindComment,
-				})
-			}
-			cmtStart = -1
-			if !strings.Contains(t, "*/") {
-				inBlock = true
-				blockStart = i
-			}
-			continue
-		}
-		if strings.HasPrefix(t, "//") {
-			if cmtStart < 0 {
-				cmtStart = i
-			}
-			continue
-		}
-		if cmtStart >= 0 && i-1 > cmtStart {
-			out = append(out, protocol.FoldingRange{
-				StartLine: uint32(cmtStart),
-				EndLine:   uint32(i - 1),
-				Kind:      protocol.FoldingRangeKindComment,
-			})
-		}
-		cmtStart = -1
-	}
-	if cmtStart >= 0 && len(lines)-1 > cmtStart {
 		out = append(out, protocol.FoldingRange{
-			StartLine: uint32(cmtStart),
-			EndLine:   uint32(len(lines) - 1),
-			Kind:      protocol.FoldingRangeKindComment,
+			StartLine: rng.Start.Line,
+			EndLine:   rng.End.Line,
+			Kind:      kind,
 		})
 	}
-
 	slices.SortFunc(out, func(a, b protocol.FoldingRange) int {
 		return cmp.Or(cmp.Compare(a.StartLine, b.StartLine), cmp.Compare(a.EndLine, b.EndLine))
 	})
