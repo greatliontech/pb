@@ -106,9 +106,39 @@ bindings {
   content_hash: "6c5208952a06852748ff2b35eb753d6d14c04f9e6355ebff908f760b73eeba7f"
   source_hash: "5f052ea3621f31d3aa848d5bef2da8ec792512b131c8e2231e7d7aaccd45f2e1"
   backend: "go"
-  symbol: "github.com/greatliontech/pb/internal/migrate.TidyProject"
+  symbol: "github.com/greatliontech/pb/internal/dep.TidyProject"
   role: BINDING_ROLE_IMPLEMENTS
-  shape_hash: "2629e3d5ec644b0a88eb8c88a5d3d873bf44acaba30e2062bd4780ed2e72627c"
+  shape_hash: "0a048c8859c20d8bde4e91ec731f7181352240a3f0702a42855868c632be40a8"
+}
+
+bindings {
+  requirement_id: "REQ-mod-minimal-deps"
+  content_hash: "6c5208952a06852748ff2b35eb753d6d14c04f9e6355ebff908f760b73eeba7f"
+  source_hash: "5f052ea3621f31d3aa848d5bef2da8ec792512b131c8e2231e7d7aaccd45f2e1"
+  backend: "go"
+  symbol: "github.com/greatliontech/pb/internal/dep.Get"
+  role: BINDING_ROLE_IMPLEMENTS
+  shape_hash: "e56b36e3d92c47ac699175600191d8835e339a3004cba54806d95bd0498f8e93"
+}
+
+bindings {
+  requirement_id: "REQ-mod-minimal-deps"
+  content_hash: "6c5208952a06852748ff2b35eb753d6d14c04f9e6355ebff908f760b73eeba7f"
+  source_hash: "5f052ea3621f31d3aa848d5bef2da8ec792512b131c8e2231e7d7aaccd45f2e1"
+  backend: "go"
+  symbol: "github.com/greatliontech/pb/internal/dep.Update"
+  role: BINDING_ROLE_IMPLEMENTS
+  shape_hash: "5720dd0983981b79d441ea7e64d516f5e38f5975ba3103dd931cb5cdbd052471"
+}
+
+bindings {
+  requirement_id: "REQ-mod-minimal-deps"
+  content_hash: "6c5208952a06852748ff2b35eb753d6d14c04f9e6355ebff908f760b73eeba7f"
+  source_hash: "5f052ea3621f31d3aa848d5bef2da8ec792512b131c8e2231e7d7aaccd45f2e1"
+  backend: "go"
+  symbol: "github.com/greatliontech/pb/internal/dep.Verify"
+  role: BINDING_ROLE_IMPLEMENTS
+  shape_hash: "9dad46913268a569805ebd7869b0fc1e45b664d15853341afc735389b759ac95"
 }
 
 bindings {
@@ -126,9 +156,19 @@ bindings {
   content_hash: "6c5208952a06852748ff2b35eb753d6d14c04f9e6355ebff908f760b73eeba7f"
   source_hash: "5f052ea3621f31d3aa848d5bef2da8ec792512b131c8e2231e7d7aaccd45f2e1"
   backend: "go"
-  symbol: "github.com/greatliontech/pb/internal/migrate.TestTidyProjectReplacementsAndTransitiveRulesets"
+  symbol: "github.com/greatliontech/pb/internal/dep.TestTidyProjectReplacementsAndTransitiveRulesets"
   role: BINDING_ROLE_TESTS
-  shape_hash: "6baa0dfd6f5120e5b47fabdb56ba3e1026d7d76d821b928cf8b5ce47be95c3e4"
+  shape_hash: "0f8d0ebdb5b090b7cec67e348a258b024ae26975181571011265e9c7609763df"
+}
+
+bindings {
+  requirement_id: "REQ-mod-minimal-deps"
+  content_hash: "6c5208952a06852748ff2b35eb753d6d14c04f9e6355ebff908f760b73eeba7f"
+  source_hash: "5f052ea3621f31d3aa848d5bef2da8ec792512b131c8e2231e7d7aaccd45f2e1"
+  backend: "go"
+  symbol: "github.com/greatliontech/pb/internal/dep.TestGetAndTidyNestedManifestBoundaries"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "b69e98c6991c027de2fc74ca8867dafa7855782a09dee21220c6bb70b8d5259b"
 }
 
 bindings {

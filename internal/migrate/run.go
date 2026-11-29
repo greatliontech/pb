@@ -19,6 +19,7 @@ import (
 	"github.com/greatliontech/provenance"
 
 	"github.com/greatliontech/pb/internal/config"
+	"github.com/greatliontech/pb/internal/dep"
 	"github.com/greatliontech/pb/internal/fetch"
 )
 
@@ -825,7 +826,7 @@ func Run(ctx context.Context, opts Options) error {
 	runTidy := opts.Tidy
 	if runTidy == nil {
 		runTidy = func(tCtx context.Context) error {
-			_, tErr := TidyProject(tCtx, TidyOptions{
+			_, tErr := dep.TidyProject(tCtx, dep.TidyOptions{
 				WorkingDir:                rootDir,
 				CacheDir:                  cacheDir,
 				Cache:                     opts.Cache,

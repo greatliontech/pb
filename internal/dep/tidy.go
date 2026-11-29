@@ -1,4 +1,7 @@
-package migrate
+// Package dep implements pb's module, ruleset, and OCI plugin dependency
+// lifecycle (`pb dep {get, update, tidy, download, verify, graph, why}` and
+// post-migration lockfile resolution; docs/specs/modules.md).
+package dep
 
 import (
 	"context"
@@ -22,7 +25,8 @@ import (
 	"github.com/greatliontech/pb/internal/schema"
 )
 
-// TidyOptions configures `TidyProject` (`pb dep tidy` and the final step of `pb migrate`).
+// TidyOptions configures `TidyProject` (`pb dep tidy`, `pb dep download`,
+// post-`get`/`update` lock reconciliation, and the final step of `pb migrate`).
 type TidyOptions struct {
 	WorkingDir                string
 	CacheDir                  string
@@ -153,138 +157,21 @@ func TidyProject(ctx context.Context, opts TidyOptions) (*config.LockFile, error
 			continue
 		}
 		ownedModules[u.manifest.Module] = true
-		incDir := u.manifestDir
-		if u.manifest.Root != "" && u.manifest.Root != "." {
-			incDir = filepath.Join(u.manifestDir, filepath.FromSlash(u.manifest.Root))
+		protos, _, sErr := scanModuleDir(u.manifestDir, u.manifest.Root, true, true, false)
+		if sErr != nil {
+			return nil, fmt.Errorf("%s: %w", u.manifest.Module, sErr)
 		}
-		if _, stErr := os.Stat(incDir); errors.Is(stErr, fs.ErrNotExist) {
-			continue
-		}
-		err := filepath.WalkDir(incDir, func(p string, d fs.DirEntry, wErr error) error {
-			if wErr != nil {
-				return wErr
-			}
-			if d.IsDir() {
-				if d.Name() == ".git" || d.Name() == "@v" {
-					return filepath.SkipDir
-				}
-				if p != incDir {
-					if _, subErr := os.Lstat(filepath.Join(p, config.ManifestFileName)); subErr == nil {
-						return fmt.Errorf("%w: nested %s inside %s", mod.ErrNestedManifest, config.ManifestFileName, incDir)
-					}
-				}
-				return nil
-			}
-			if !d.Type().IsRegular() || !strings.HasSuffix(d.Name(), ".proto") || len(d.Name()) <= len(".proto") {
-				return nil
-			}
-			relOS, rErr := filepath.Rel(incDir, p)
-			if rErr != nil {
-				return rErr
-			}
-			imp := filepath.ToSlash(relOS)
-			if schema.IsWellKnownImport(imp) {
-				return nil
-			}
-			raw, readErr := os.ReadFile(p)
-			if readErr != nil {
-				return readErr
-			}
-			parsedImps, pErr := schema.ParseProtoImports(imp, raw)
-			if pErr != nil {
-				return fmt.Errorf("%s (%s): %w", u.manifest.Module, imp, pErr)
-			}
-			unitProtos[idx][imp] = parsedImps
+		for _, imp := range slices.Sorted(maps.Keys(protos)) {
+			unitProtos[idx][imp] = protos[imp]
 			if prevOwner, dup := ownedProtoByImport[imp]; dup && prevOwner != u.manifest.Module {
-				return fmt.Errorf("duplicate owned .proto import path %q in %s and %s", imp, prevOwner, u.manifest.Module)
+				return nil, fmt.Errorf("duplicate owned .proto import path %q in %s and %s", imp, prevOwner, u.manifest.Module)
 			}
 			ownedProtoByImport[imp] = u.manifest.Module
-			return nil
-		})
-		if err != nil {
-			return nil, err
 		}
 	}
 
-	extCache := make(map[string]*cachedExtMod)
-
-	loadExtDetails := func(modPath string, ver mod.Version) (*cachedExtMod, error) {
-		cacheKey := modPath + "@" + ver.String()
-		if hit, ok := extCache[cacheKey]; ok {
-			return hit, nil
-		}
-		if rr, replaced := replacements[modPath]; replaced && rr.IsDir() {
-			ext, rErr := readLocalDirModuleForTidy(rr.AbsDir)
-			if rErr != nil {
-				return nil, fmt.Errorf("replace %s => %s: %w", modPath, rr.RawDir, rErr)
-			}
-			extCache[cacheKey] = ext
-			return ext, nil
-		}
-
-		fetchModPath := modPath
-		fetchVer := ver
-		origModPath := ""
-		if rr, replaced := replacements[modPath]; replaced && !rr.IsDir() {
-			fetchModPath = rr.Module
-			fetchVer = rr.Version
-			origModPath = modPath
-		}
-		pinKey := fetchModPath + "@" + fetchVer.String()
-		var existingPin *config.ModulePin
-		if ep, ok := existingModPins[pinKey]; ok {
-			cp := ep
-			existingPin = &cp
-		} else if ep, ok := existingRulePins[pinKey]; ok {
-			cp := ep
-			existingPin = &cp
-		}
-		if client == nil {
-			return nil, fmt.Errorf("cannot fetch %s@%s: no fetch client configured", fetchModPath, fetchVer)
-		}
-		allowModUpdate := opts.RefreshModules["*"] || opts.RefreshModules[modPath] || opts.RefreshModules[fetchModPath]
-		art, extractedDir, pin, fErr := client.Fetch(ctx, fetch.FetchRequest{
-			ModulePath:         fetchModPath,
-			OriginalModulePath: origModPath,
-			Version:            fetchVer,
-			ExistingPin:        existingPin,
-			AllowPinUpdate:     allowModUpdate,
-		})
-		if fErr != nil {
-			return nil, fErr
-		}
-		var reqs []mod.Requirement
-		for depPath, depVerStr := range art.Deps {
-			dv, vErr := mod.ParseVersion(depVerStr)
-			if vErr != nil {
-				return nil, fmt.Errorf("%s@%s deps.%s: %w", fetchModPath, fetchVer, depPath, vErr)
-			}
-			reqs = append(reqs, mod.Requirement{Path: depPath, Version: dv})
-		}
-		slices.SortFunc(reqs, func(a, b mod.Requirement) int { return strings.Compare(a.Path, b.Path) })
-
-		protos, rules, sErr := scanMaterializedModuleDir(extractedDir, art.Root, true)
-		if sErr != nil {
-			return nil, fmt.Errorf("%s@%s: %w", fetchModPath, fetchVer, sErr)
-		}
-		pinCopy := pin
-		res := &cachedExtMod{
-			reqs:   reqs,
-			protos: protos,
-			rules:  rules,
-			pin:    &pinCopy,
-		}
-		extCache[cacheKey] = res
-		return res, nil
-	}
-
-	mvsLoad := func(modPath string, ver mod.Version) ([]mod.Requirement, error) {
-		det, lErr := loadExtDetails(modPath, ver)
-		if lErr != nil {
-			return nil, lErr
-		}
-		return det.reqs, nil
-	}
+	loader := newModuleLoader(ctx, client, replacements, existingModPins, existingRulePins, opts.RefreshModules, true)
+	mvsLoad := loader.mvsLoad
 
 	buildRootModules := func() ([]mod.RootModule, error) {
 		roots := make([]mod.RootModule, 0, len(units))
@@ -321,7 +208,7 @@ func TidyProject(ctx context.Context, opts TidyOptions) (*config.LockFile, error
 
 	for _, req := range initialBuildList {
 		selectedVer[req.Path] = req.Version
-		det, lErr := loadExtDetails(req.Path, req.Version)
+		det, lErr := loader.load(req.Path, req.Version)
 		if lErr != nil {
 			return nil, lErr
 		}
@@ -361,7 +248,7 @@ func TidyProject(ctx context.Context, opts TidyOptions) (*config.LockFile, error
 	if !opts.DownloadOnly {
 		for idx, u := range units {
 			ownerName := u.manifest.Module
-			if ownerName == "" {
+			if name := ownerName; name == "" {
 				ownerName = u.useDir
 			}
 
@@ -516,7 +403,7 @@ func TidyProject(ctx context.Context, opts TidyOptions) (*config.LockFile, error
 	activeBuildMods := maps.Clone(ownedModules)
 	for _, req := range finalBuildList {
 		activeBuildMods[req.Path] = true
-		det, lErr := loadExtDetails(req.Path, req.Version)
+		det, lErr := loader.load(req.Path, req.Version)
 		if lErr != nil {
 			return nil, lErr
 		}
@@ -556,13 +443,26 @@ func TidyProject(ctx context.Context, opts TidyOptions) (*config.LockFile, error
 	var rsQueue []rsNode
 	visitedRS := make(map[string]bool)
 	enqueueRS := func(imp config.RulesetImport, baseDir string) {
+		if baseDir != "" {
+			if eval, eErr := config.EvalExistingPath(baseDir); eErr == nil {
+				baseDir = eval
+			}
+		}
 		key := imp.Path + "@" + imp.Version
 		if config.IsLocalOrAbsPath(imp.Path) {
-			abs := imp.Path
-			if !filepath.IsAbs(abs) {
-				abs = filepath.Join(baseDir, filepath.FromSlash(imp.Path))
+			if baseDir == "" {
+				key = "local-from-external:" + imp.Path
+			} else {
+				abs := imp.Path
+				if !filepath.IsAbs(abs) {
+					abs = filepath.Join(baseDir, filepath.FromSlash(imp.Path))
+				}
+				clean := filepath.Clean(abs)
+				if eval, eErr := config.EvalExistingPath(clean); eErr == nil {
+					clean = eval
+				}
+				key = "local:" + clean
 			}
-			key = "local:" + filepath.Clean(abs)
 		}
 		if !visitedRS[key] {
 			visitedRS[key] = true
@@ -571,17 +471,35 @@ func TidyProject(ctx context.Context, opts TidyOptions) (*config.LockFile, error
 	}
 
 	for _, u := range units {
+		coveredLocalDirs := make(map[string]bool)
+		noteLocalDir := func(imp config.RulesetImport) {
+			if !config.IsLocalOrAbsPath(imp.Path) {
+				return
+			}
+			absDir := imp.Path
+			if !filepath.IsAbs(absDir) {
+				absDir = filepath.Join(u.manifestDir, filepath.FromSlash(imp.Path))
+			}
+			clean := filepath.Clean(absDir)
+			if eval, eErr := config.EvalExistingPath(clean); eErr == nil {
+				clean = eval
+			}
+			coveredLocalDirs[clean] = true
+		}
 		if u.manifest.Lint != nil {
 			for _, rs := range u.manifest.Lint.Rulesets {
+				noteLocalDir(rs)
 				enqueueRS(rs, u.manifestDir)
 			}
 		}
 		if u.manifest.Breaking != nil {
 			for _, rs := range u.manifest.Breaking.Rulesets {
+				noteLocalDir(rs)
 				enqueueRS(rs, u.manifestDir)
 			}
 		}
-		// Also scan owned `*.rules.yaml` files inside declared modules (`REQ-mod-minimal-deps`).
+		// Also scan owned `*.rules.yaml` files inside `<manifestDir>/<root>` and standalone
+		// `*.rules.yaml` files in `manifestDir` outside `<root>` (`REQ-mod-minimal-deps`, parity with `check`).
 		ownRules, rErr := scanLocalRulesFiles(u.manifestDir, u.manifest.Root)
 		if rErr != nil {
 			return nil, rErr
@@ -589,6 +507,17 @@ func TidyProject(ctx context.Context, opts TidyOptions) (*config.LockFile, error
 		for _, rf := range ownRules {
 			for _, imp := range rf.Imports {
 				enqueueRS(imp, u.manifestDir)
+			}
+		}
+		if u.manifest.Root != "" && u.manifest.Root != "." {
+			extraRules, eErr := scanExtraModuleDirRulesFiles(u.manifestDir, u.manifest.Root, coveredLocalDirs)
+			if eErr != nil {
+				return nil, eErr
+			}
+			for _, er := range extraRules {
+				for _, imp := range er.rf.Imports {
+					enqueueRS(imp, er.dir)
+				}
 			}
 		}
 	}
@@ -600,17 +529,20 @@ func TidyProject(ctx context.Context, opts TidyOptions) (*config.LockFile, error
 		rsQueue = rsQueue[1:]
 
 		if config.IsLocalOrAbsPath(cur.path) {
+			if cur.baseDir == "" {
+				return nil, fmt.Errorf("external ruleset cannot import local filesystem path %q", cur.path)
+			}
 			dir := cur.path
 			if !filepath.IsAbs(dir) {
 				dir = filepath.Join(cur.baseDir, filepath.FromSlash(cur.path))
 			}
-			rfs, lErr := scanLocalRulesFiles(dir, ".")
+			rfs, resolvedDir, lErr := readLocalRulesetDir(dir)
 			if lErr != nil {
 				return nil, fmt.Errorf("ruleset %s: %w", cur.path, lErr)
 			}
 			for _, rf := range rfs {
 				for _, imp := range rf.Imports {
-					enqueueRS(imp, dir)
+					enqueueRS(imp, resolvedDir)
 				}
 			}
 			continue
@@ -634,13 +566,13 @@ func TidyProject(ctx context.Context, opts TidyOptions) (*config.LockFile, error
 		}
 
 		if rr, replaced := replacements[cur.path]; replaced && rr.IsDir() {
-			det, lErr := readLocalDirModuleForTidy(rr.AbsDir)
+			det, lErr := readLocalDirModule(rr.AbsDir, true)
 			if lErr != nil {
 				return nil, fmt.Errorf("ruleset %s (replaced by %s): %w", cur.path, rr.RawDir, lErr)
 			}
 			for _, rf := range det.rules {
 				for _, imp := range rf.Imports {
-					enqueueRS(imp, rr.AbsDir)
+					enqueueRS(imp, det.resolvedDir)
 				}
 			}
 			continue
@@ -660,7 +592,7 @@ func TidyProject(ctx context.Context, opts TidyOptions) (*config.LockFile, error
 			}
 		}
 
-		det, lErr := loadExtDetails(cur.path, ver)
+		det, lErr := loader.load(cur.path, ver)
 		if lErr != nil {
 			return nil, fmt.Errorf("ruleset %s@%s: %w", cur.path, ver, lErr)
 		}
@@ -790,6 +722,469 @@ func TidyProject(ctx context.Context, opts TidyOptions) (*config.LockFile, error
 	return lf, nil
 }
 
+type cachedExtMod struct {
+	reqs        []mod.Requirement
+	protos      map[string][]string // importPath -> parsed imports
+	rules       map[string]*config.RuleFile
+	pin         *config.ModulePin
+	resolvedDir string
+	isLocal     bool
+}
+
+type moduleLoader struct {
+	ctx            context.Context
+	client         *fetch.Client
+	replacements   map[string]mod.ResolvedReplace
+	existingMod    map[string]config.ModulePin
+	existingRule   map[string]config.ModulePin
+	refreshModules map[string]bool
+	parseRules     bool
+	cache          map[string]*cachedExtMod
+}
+
+func newModuleLoader(
+	ctx context.Context,
+	client *fetch.Client,
+	replacements map[string]mod.ResolvedReplace,
+	existingMod map[string]config.ModulePin,
+	existingRule map[string]config.ModulePin,
+	refreshModules map[string]bool,
+	parseRules bool,
+) *moduleLoader {
+	return &moduleLoader{
+		ctx:            ctx,
+		client:         client,
+		replacements:   replacements,
+		existingMod:    existingMod,
+		existingRule:   existingRule,
+		refreshModules: refreshModules,
+		parseRules:     parseRules,
+		cache:          make(map[string]*cachedExtMod),
+	}
+}
+
+func (l *moduleLoader) load(modPath string, ver mod.Version) (*cachedExtMod, error) {
+	cacheKey := modPath + "@" + ver.String()
+	if hit, ok := l.cache[cacheKey]; ok {
+		return hit, nil
+	}
+	if rr, replaced := l.replacements[modPath]; replaced && rr.IsDir() {
+		ext, rErr := readLocalDirModule(rr.AbsDir, l.parseRules)
+		if rErr != nil {
+			return nil, fmt.Errorf("replace %s => %s: %w", modPath, rr.RawDir, rErr)
+		}
+		l.cache[cacheKey] = ext
+		return ext, nil
+	}
+
+	fetchModPath := modPath
+	fetchVer := ver
+	origModPath := ""
+	if rr, replaced := l.replacements[modPath]; replaced && !rr.IsDir() {
+		fetchModPath = rr.Module
+		fetchVer = rr.Version
+		origModPath = modPath
+	}
+	pinKey := fetchModPath + "@" + fetchVer.String()
+	var existingPin *config.ModulePin
+	if ep, ok := l.existingMod[pinKey]; ok {
+		cp := ep
+		existingPin = &cp
+	} else if ep, ok := l.existingRule[pinKey]; ok {
+		cp := ep
+		existingPin = &cp
+	}
+	if l.client == nil {
+		return nil, fmt.Errorf("cannot fetch %s@%s: no fetch client configured", fetchModPath, fetchVer)
+	}
+	allowModUpdate := l.refreshModules["*"] || l.refreshModules[modPath] || l.refreshModules[fetchModPath]
+	art, extractedDir, pin, fErr := l.client.Fetch(l.ctx, fetch.FetchRequest{
+		ModulePath:         fetchModPath,
+		OriginalModulePath: origModPath,
+		Version:            fetchVer,
+		ExistingPin:        existingPin,
+		AllowPinUpdate:     allowModUpdate,
+	})
+	if fErr != nil {
+		return nil, fErr
+	}
+	var reqs []mod.Requirement
+	for depPath, depVerStr := range art.Deps {
+		dv, vErr := mod.ParseVersion(depVerStr)
+		if vErr != nil {
+			return nil, fmt.Errorf("%s@%s deps.%s: %w", fetchModPath, fetchVer, depPath, vErr)
+		}
+		reqs = append(reqs, mod.Requirement{Path: depPath, Version: dv})
+	}
+	slices.SortFunc(reqs, func(a, b mod.Requirement) int { return strings.Compare(a.Path, b.Path) })
+
+	protos, rules, sErr := scanModuleDir(extractedDir, art.Root, art.HasModfile, false, l.parseRules)
+	if sErr != nil {
+		return nil, fmt.Errorf("%s@%s: %w", fetchModPath, fetchVer, sErr)
+	}
+	pinCopy := pin
+	res := &cachedExtMod{
+		reqs:   reqs,
+		protos: protos,
+		rules:  rules,
+		pin:    &pinCopy,
+	}
+	l.cache[cacheKey] = res
+	return res, nil
+}
+
+func (l *moduleLoader) mvsLoad(modPath string, ver mod.Version) ([]mod.Requirement, error) {
+	det, err := l.load(modPath, ver)
+	if err != nil {
+		return nil, err
+	}
+	return det.reqs, nil
+}
+
+func readLocalDirModule(absDir string, parseRules bool) (*cachedExtMod, error) {
+	resolvedDir, err := config.EvalExistingPath(absDir)
+	if err != nil {
+		return nil, err
+	}
+	dirInfo, err := os.Stat(resolvedDir)
+	if err != nil {
+		return nil, err
+	}
+	if !dirInfo.IsDir() {
+		return nil, fmt.Errorf("%s is not a directory", resolvedDir)
+	}
+
+	normRoot := "."
+	hasManifest := false
+	var reqs []mod.Requirement
+	manifestPath := filepath.Join(resolvedDir, config.ManifestFileName)
+	if st, stErr := os.Lstat(manifestPath); stErr == nil {
+		if st.Mode()&fs.ModeSymlink != 0 {
+			return nil, fmt.Errorf("%w: %s", config.ErrSymlinkTarget, manifestPath)
+		}
+		if !st.Mode().IsRegular() {
+			return nil, fmt.Errorf("%w: %s", config.ErrNotRegularFile, manifestPath)
+		}
+		mb, err := os.ReadFile(manifestPath)
+		if err != nil {
+			return nil, err
+		}
+		hasManifest = true
+		ext, pErr := config.ParseExternalManifest(mb)
+		if pErr != nil {
+			return nil, pErr
+		}
+		normRoot = ext.Root
+		for depPath, depVer := range ext.Deps {
+			v, vErr := mod.ParseVersion(depVer)
+			if vErr != nil {
+				return nil, vErr
+			}
+			reqs = append(reqs, mod.Requirement{Path: depPath, Version: v})
+		}
+		slices.SortFunc(reqs, func(a, b mod.Requirement) int { return strings.Compare(a.Path, b.Path) })
+	} else if !errors.Is(stErr, fs.ErrNotExist) {
+		return nil, stErr
+	}
+	protos, rules, err := scanModuleDir(resolvedDir, normRoot, hasManifest, false, parseRules)
+	if err != nil {
+		return nil, err
+	}
+	return &cachedExtMod{
+		reqs:        reqs,
+		protos:      protos,
+		rules:       rules,
+		resolvedDir: resolvedDir,
+		isLocal:     true,
+	}, nil
+}
+
+func readLocalRulesetDir(absDir string) (map[string]*config.RuleFile, string, error) {
+	resolvedDir, err := config.EvalExistingPath(absDir)
+	if err != nil {
+		return nil, "", err
+	}
+	st, err := os.Stat(resolvedDir)
+	if err != nil {
+		return nil, "", err
+	}
+	if !st.IsDir() {
+		return nil, "", fmt.Errorf("%s is not a directory", resolvedDir)
+	}
+	normRoot := "."
+	manifestPath := filepath.Join(resolvedDir, config.ManifestFileName)
+	if mst, mErr := os.Lstat(manifestPath); mErr == nil {
+		if mst.Mode()&fs.ModeSymlink != 0 {
+			return nil, "", fmt.Errorf("%w: %s", config.ErrSymlinkTarget, manifestPath)
+		}
+		if !mst.Mode().IsRegular() {
+			return nil, "", fmt.Errorf("%w: %s", config.ErrNotRegularFile, manifestPath)
+		}
+		mb, rErr := os.ReadFile(manifestPath)
+		if rErr != nil {
+			return nil, "", rErr
+		}
+		ext, pErr := config.ParseExternalManifest(mb)
+		if pErr != nil {
+			return nil, "", pErr
+		}
+		normRoot = ext.Root
+	} else if !errors.Is(mErr, fs.ErrNotExist) {
+		return nil, "", mErr
+	}
+	rules, err := scanLocalRulesFiles(resolvedDir, normRoot)
+	if err != nil {
+		return nil, "", err
+	}
+	return rules, resolvedDir, nil
+}
+
+// scanModuleDir walks `<baseDir>/<rootSubdir>` respecting `.git`, `@v`, and nested
+// `pb.yaml` module boundaries (`REQ-mod-include-root`): when `declaredManifest` is
+// true, any nested `pb.yaml` strictly below `<baseDir>/<rootSubdir>` fails with
+// `mod.ErrNestedManifest`; when `declaredManifest` is false (synthesized include
+// roots without a root `pb.yaml`), nested `pb.yaml` subdirectories are skipped.
+func scanModuleDir(
+	baseDir, rootSubdir string,
+	declaredManifest, strictProtoParse, parseRules bool,
+) (map[string][]string, map[string]*config.RuleFile, error) {
+	scanDir := baseDir
+	normRoot := rootSubdir
+	if normRoot == "" {
+		normRoot = "."
+	}
+	if normRoot != "." {
+		scanDir = filepath.Join(baseDir, filepath.FromSlash(normRoot))
+	}
+	protos := make(map[string][]string)
+	rules := make(map[string]*config.RuleFile)
+	resolvedScan, err := config.EvalExistingPath(scanDir)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return protos, rules, nil
+		}
+		return nil, nil, err
+	}
+	st, err := os.Stat(resolvedScan)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return protos, rules, nil
+		}
+		return nil, nil, err
+	}
+	if !st.IsDir() {
+		return nil, nil, fmt.Errorf("%s is not a directory", resolvedScan)
+	}
+	err = filepath.WalkDir(resolvedScan, func(p string, d fs.DirEntry, wErr error) error {
+		if wErr != nil {
+			return wErr
+		}
+		if d.IsDir() {
+			base := d.Name()
+			if base == ".git" || base == "@v" {
+				return filepath.SkipDir
+			}
+			if p != resolvedScan {
+				if strings.EqualFold(base, config.ManifestFileName) {
+					if declaredManifest {
+						return fmt.Errorf("%w: directory %q inside %s collides with %s", mod.ErrNestedManifest, base, resolvedScan, config.ManifestFileName)
+					}
+					return filepath.SkipDir
+				}
+				if _, subErr := os.Lstat(filepath.Join(p, config.ManifestFileName)); subErr == nil {
+					if declaredManifest {
+						return fmt.Errorf("%w: nested %s inside %s", mod.ErrNestedManifest, config.ManifestFileName, resolvedScan)
+					}
+					return filepath.SkipDir
+				}
+			}
+			return nil
+		}
+		relOS, rErr := filepath.Rel(resolvedScan, p)
+		if rErr != nil {
+			return rErr
+		}
+		rel := filepath.ToSlash(relOS)
+		if strings.EqualFold(d.Name(), config.ManifestFileName) {
+			if !strings.Contains(rel, "/") && normRoot == "." {
+				if declaredManifest && d.Name() != config.ManifestFileName {
+					return fmt.Errorf("%w: manifest must be lowercase %s, got %q", mod.ErrArchiveEntry, config.ManifestFileName, d.Name())
+				}
+				return nil
+			}
+			if declaredManifest {
+				return fmt.Errorf("%w: nested %q inside %s", mod.ErrNestedManifest, rel, resolvedScan)
+			}
+			return nil
+		}
+		if !d.Type().IsRegular() {
+			return nil
+		}
+		switch {
+		case strings.HasSuffix(d.Name(), ".proto") && len(d.Name()) > len(".proto"):
+			if schema.IsWellKnownImport(rel) {
+				return nil
+			}
+			raw, readErr := os.ReadFile(p)
+			if readErr != nil {
+				return readErr
+			}
+			imps, pErr := schema.ParseProtoImports(rel, raw)
+			if pErr != nil {
+				if strictProtoParse {
+					return fmt.Errorf("(%s): %w", rel, pErr)
+				}
+				// External unimported broken `.proto` files must not fail MVS/tidy (`REQ-schema-closure-compile`).
+				protos[rel] = nil
+				return nil
+			}
+			protos[rel] = imps
+		case parseRules && strings.HasSuffix(d.Name(), ".rules.yaml") && len(d.Name()) > len(".rules.yaml"):
+			raw, readErr := os.ReadFile(p)
+			if readErr != nil {
+				return readErr
+			}
+			rf, pErr := config.ParseRuleFile(raw)
+			if pErr != nil {
+				return fmt.Errorf("%s: %w", rel, pErr)
+			}
+			rules[rel] = rf
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+	return protos, rules, nil
+}
+
+func scanLocalRulesFiles(baseDir, rootSubdir string) (map[string]*config.RuleFile, error) {
+	scanDir := baseDir
+	if rootSubdir != "" && rootSubdir != "." {
+		scanDir = filepath.Join(baseDir, filepath.FromSlash(rootSubdir))
+	}
+	rules := make(map[string]*config.RuleFile)
+	resolvedScan, err := config.EvalExistingPath(scanDir)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return rules, nil
+		}
+		return nil, err
+	}
+	st, err := os.Stat(resolvedScan)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return rules, nil
+		}
+		return nil, err
+	}
+	if !st.IsDir() {
+		return nil, fmt.Errorf("%s is not a directory", resolvedScan)
+	}
+	err = filepath.WalkDir(resolvedScan, func(p string, d fs.DirEntry, wErr error) error {
+		if wErr != nil {
+			return wErr
+		}
+		if d.IsDir() {
+			if d.Name() == ".git" || d.Name() == "@v" {
+				return filepath.SkipDir
+			}
+			if p != resolvedScan {
+				if _, subErr := os.Lstat(filepath.Join(p, config.ManifestFileName)); subErr == nil {
+					return filepath.SkipDir
+				}
+			}
+			return nil
+		}
+		if !d.Type().IsRegular() || !strings.HasSuffix(d.Name(), ".rules.yaml") || len(d.Name()) <= len(".rules.yaml") {
+			return nil
+		}
+		relOS, rErr := filepath.Rel(resolvedScan, p)
+		if rErr != nil {
+			return rErr
+		}
+		rel := filepath.ToSlash(relOS)
+		raw, readErr := os.ReadFile(p)
+		if readErr != nil {
+			return readErr
+		}
+		rf, pErr := config.ParseRuleFile(raw)
+		if pErr != nil {
+			return fmt.Errorf("%s: %w", rel, pErr)
+		}
+		rules[rel] = rf
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return rules, nil
+}
+
+type extraRuleEntry struct {
+	dir string
+	rf  *config.RuleFile
+}
+
+func scanExtraModuleDirRulesFiles(manifestDir, rootSubdir string, coveredLocalDirs map[string]bool) ([]extraRuleEntry, error) {
+	resolvedManifestDir, err := config.EvalExistingPath(manifestDir)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	incClean := filepath.Clean(filepath.Join(resolvedManifestDir, filepath.FromSlash(rootSubdir)))
+	if eval, eErr := config.EvalExistingPath(incClean); eErr == nil {
+		incClean = eval
+	}
+	var out []extraRuleEntry
+	err = filepath.WalkDir(resolvedManifestDir, func(p string, d fs.DirEntry, wErr error) error {
+		if wErr != nil {
+			return wErr
+		}
+		if d.IsDir() {
+			if d.Name() == ".git" || d.Name() == "@v" {
+				return filepath.SkipDir
+			}
+			if p != resolvedManifestDir {
+				subClean := filepath.Clean(p)
+				if eval, eErr := config.EvalExistingPath(subClean); eErr == nil {
+					subClean = eval
+				}
+				if subClean == incClean || coveredLocalDirs[subClean] {
+					return filepath.SkipDir
+				}
+				if _, subErr := os.Lstat(filepath.Join(p, config.ManifestFileName)); subErr == nil {
+					return filepath.SkipDir
+				}
+			}
+			return nil
+		}
+		if !d.Type().IsRegular() || !strings.HasSuffix(d.Name(), ".rules.yaml") || len(d.Name()) <= len(".rules.yaml") {
+			return nil
+		}
+		relOS, rErr := filepath.Rel(resolvedManifestDir, p)
+		if rErr != nil {
+			return rErr
+		}
+		raw, readErr := os.ReadFile(p)
+		if readErr != nil {
+			return readErr
+		}
+		rf, pErr := config.ParseRuleFile(raw)
+		if pErr != nil {
+			return fmt.Errorf("%s: %w", filepath.ToSlash(relOS), pErr)
+		}
+		out = append(out, extraRuleEntry{dir: filepath.Dir(p), rf: rf})
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 func pruneOverrideSlice(in []config.OverrideSpec, active map[string]bool) ([]config.OverrideSpec, bool) {
 	if len(in) == 0 {
 		return nil, false
@@ -862,154 +1257,4 @@ func collectExplicitInputModules(m *config.Manifest) []string {
 		}
 	}
 	return out
-}
-
-type cachedExtMod struct {
-	reqs    []mod.Requirement
-	protos  map[string][]string // importPath -> parsed imports
-	rules   map[string]*config.RuleFile
-	pin     *config.ModulePin
-	isLocal bool
-}
-
-func readLocalDirModuleForTidy(absDir string) (*cachedExtMod, error) {
-	normRoot := "."
-	var reqs []mod.Requirement
-	manifestPath := filepath.Join(absDir, config.ManifestFileName)
-	if mb, err := os.ReadFile(manifestPath); err == nil {
-		ext, pErr := config.ParseExternalManifest(mb)
-		if pErr != nil {
-			return nil, pErr
-		}
-		normRoot = ext.Root
-		for depPath, depVer := range ext.Deps {
-			v, vErr := mod.ParseVersion(depVer)
-			if vErr != nil {
-				return nil, vErr
-			}
-			reqs = append(reqs, mod.Requirement{Path: depPath, Version: v})
-		}
-		slices.SortFunc(reqs, func(a, b mod.Requirement) int { return strings.Compare(a.Path, b.Path) })
-	} else if !errors.Is(err, fs.ErrNotExist) {
-		return nil, err
-	}
-	protos, rules, err := scanMaterializedModuleDir(absDir, normRoot, true)
-	if err != nil {
-		return nil, err
-	}
-	return &cachedExtMod{
-		reqs:    reqs,
-		protos:  protos,
-		rules:   rules,
-		isLocal: true,
-	}, nil
-}
-
-func scanMaterializedModuleDir(baseDir, rootSubdir string, parseRules bool) (map[string][]string, map[string]*config.RuleFile, error) {
-	scanDir := baseDir
-	if rootSubdir != "" && rootSubdir != "." {
-		scanDir = filepath.Join(baseDir, filepath.FromSlash(rootSubdir))
-	}
-	protos := make(map[string][]string)
-	rules := make(map[string]*config.RuleFile)
-	if _, err := os.Stat(scanDir); errors.Is(err, fs.ErrNotExist) {
-		return protos, rules, nil
-	}
-	err := filepath.WalkDir(scanDir, func(p string, d fs.DirEntry, wErr error) error {
-		if wErr != nil {
-			return wErr
-		}
-		if d.IsDir() {
-			if d.Name() == ".git" || d.Name() == "@v" {
-				return filepath.SkipDir
-			}
-			return nil
-		}
-		if !d.Type().IsRegular() {
-			return nil
-		}
-		relOS, rErr := filepath.Rel(scanDir, p)
-		if rErr != nil {
-			return rErr
-		}
-		rel := filepath.ToSlash(relOS)
-		switch {
-		case strings.HasSuffix(d.Name(), ".proto") && len(d.Name()) > len(".proto"):
-			if schema.IsWellKnownImport(rel) {
-				return nil
-			}
-			raw, readErr := os.ReadFile(p)
-			if readErr != nil {
-				return readErr
-			}
-			imps, pErr := schema.ParseProtoImports(rel, raw)
-			if pErr != nil {
-				// External unimported broken `.proto` files must not fail MVS/tidy (`REQ-schema-closure-compile`).
-				protos[rel] = nil
-				return nil
-			}
-			protos[rel] = imps
-		case parseRules && strings.HasSuffix(d.Name(), ".rules.yaml") && len(d.Name()) > len(".rules.yaml"):
-			raw, readErr := os.ReadFile(p)
-			if readErr != nil {
-				return readErr
-			}
-			rf, pErr := config.ParseRuleFile(raw)
-			if pErr != nil {
-				return fmt.Errorf("%s: %w", rel, pErr)
-			}
-			rules[rel] = rf
-		}
-		return nil
-	})
-	return protos, rules, err
-}
-
-func scanLocalRulesFiles(baseDir, rootSubdir string) (map[string]*config.RuleFile, error) {
-	scanDir := baseDir
-	if rootSubdir != "" && rootSubdir != "." {
-		scanDir = filepath.Join(baseDir, filepath.FromSlash(rootSubdir))
-	}
-	rules := make(map[string]*config.RuleFile)
-	if _, err := os.Stat(scanDir); errors.Is(err, fs.ErrNotExist) {
-		return rules, nil
-	}
-	err := filepath.WalkDir(scanDir, func(p string, d fs.DirEntry, wErr error) error {
-		if wErr != nil {
-			return wErr
-		}
-		if d.IsDir() {
-			if d.Name() == ".git" || d.Name() == "@v" {
-				return filepath.SkipDir
-			}
-			if p != scanDir {
-				if _, subErr := os.Lstat(filepath.Join(p, config.ManifestFileName)); subErr == nil {
-					return filepath.SkipDir
-				}
-			}
-			return nil
-		}
-		if !d.Type().IsRegular() || !strings.HasSuffix(d.Name(), ".rules.yaml") || len(d.Name()) <= len(".rules.yaml") {
-			return nil
-		}
-		relOS, rErr := filepath.Rel(scanDir, p)
-		if rErr != nil {
-			return rErr
-		}
-		rel := filepath.ToSlash(relOS)
-		raw, readErr := os.ReadFile(p)
-		if readErr != nil {
-			return readErr
-		}
-		rf, pErr := config.ParseRuleFile(raw)
-		if pErr != nil {
-			return fmt.Errorf("%s: %w", rel, pErr)
-		}
-		rules[rel] = rf
-		return nil
-	})
-	if err != nil {
-		return nil, err
-	}
-	return rules, nil
 }
