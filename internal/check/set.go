@@ -1361,7 +1361,7 @@ func (s *indexedSide) population(t Target, checked []string) ([]EntityActivation
 		return out, nil
 	}
 
-	bindVar := EntityBinding(t)
+	bindVar := entityBinding(t)
 	var out []EntityActivation
 	for _, f := range files {
 		emit := func(d protoreflect.Descriptor) {
@@ -1520,7 +1520,7 @@ func alignPairs(t Target, oldSide, newSide *indexedSide, oldChecked, newChecked 
 	}
 	orderedSlots = append(orderedSlots, deletedSlots...)
 
-	bindVar := EntityBinding(t)
+	bindVar := entityBinding(t)
 	fromVar := func(b *EntityActivation, name string) any {
 		if b == nil {
 			return nil

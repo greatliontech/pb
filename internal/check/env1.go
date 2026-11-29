@@ -63,13 +63,12 @@ var reservedBindingNames = func() map[string]bool {
 		BindParams:   true,
 	}
 	for _, t := range Targets() {
-		m[EntityBinding(t)] = true
+		m[entityBinding(t)] = true
 	}
 	return m
 }()
 
-// IsReservedAlias reports whether `alias` collides with a `celEnv: 1` binding name.
-func IsReservedAlias(alias string) bool {
+func isReservedAlias(alias string) bool {
 	return reservedBindingNames[alias]
 }
 
@@ -222,7 +221,7 @@ func (e *Env) CompileRule(r *ResolvedRule) (*CompiledRule, error) {
 	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	if !ProvidesEnvironment(r.CELEnv) {
+	if !providesEnvironment(r.CELEnv) {
 		return nil, fmt.Errorf("%w: %s: unsupported celEnv %d", ErrCompile, r.QualifiedID(), r.CELEnv)
 	}
 	if r.Kind == KindBreaking && e.oldSide == nil {
@@ -564,7 +563,7 @@ func targetBindingOptions(kind Kind, target Target) ([]cel.EnvOption, error) {
 			if et == nil {
 				return nil, fmt.Errorf("unknown target %q", target)
 			}
-			return []cel.EnvOption{cel.Variable(EntityBinding(target), et), cel.Variable(BindFile, fileCELType)}, nil
+			return []cel.EnvOption{cel.Variable(entityBinding(target), et), cel.Variable(BindFile, fileCELType)}, nil
 		}
 	case KindBreaking:
 		switch target {
@@ -621,7 +620,7 @@ func (e *Env) compileScopeOnce(sc *RulesetScope) ([]cel.EnvOption, error) {
 func (e *Env) compileScopeImpl(sc *RulesetScope) ([]cel.EnvOption, error) {
 	aliases := make([]string, 0, len(sc.Imported))
 	for a := range sc.Imported {
-		if IsReservedAlias(a) {
+		if isReservedAlias(a) {
 			return nil, fmt.Errorf("%w: %s: import alias %q is a reserved celEnv: 1 binding name", ErrCompile, sc.Label, a)
 		}
 		aliases = append(aliases, a)

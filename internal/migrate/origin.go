@@ -16,6 +16,7 @@ import (
 	"github.com/greatliontech/git-go/object"
 
 	"github.com/greatliontech/pb/internal/config"
+	"github.com/greatliontech/pb/internal/fetch"
 )
 
 // Sentinel errors returned by `pb migrate` (`REQ-mig-invocation`).
@@ -45,15 +46,10 @@ func OriginPath(ctx context.Context, dir string, getenv func(string) string) (st
 		return "", fmt.Errorf("%w: %v", ErrNoModulePath, err)
 	}
 
-	canonCeil, litCeil := parseGitCeilingDirs(getenv("GIT_CEILING_DIRECTORIES"))
-	acrossFS := false
-	if v := strings.ToLower(strings.TrimSpace(getenv("GIT_DISCOVERY_ACROSS_FILESYSTEM"))); v == "1" || v == "true" {
-		acrossFS = true
+	discOpts, err := fetch.ResolveGitDiscoveryOptions(ctx, getenv)
+	if err != nil {
+		return "", fmt.Errorf("%w: %v", ErrNoModulePath, err)
 	}
-	discOpts := git.DefaultDiscoverOptions()
-	discOpts.CeilingDirs = canonCeil
-	discOpts.LiteralCeilingDirs = litCeil
-	discOpts.AcrossFilesystem = acrossFS
 
 	layout, err := git.Discover(ctx, absDir, discOpts)
 	if err != nil {
@@ -80,11 +76,17 @@ func OriginPath(ctx context.Context, dir string, getenv func(string) string) (st
 		CommonDir: layout.CommonDir,
 		GitDir:    layout.GitDir,
 	})
-	_, fetchURLs, _, _, _, err := store.ListRemotes(ctx, object.SHA1)
+	remotes, err := store.ListRemotes(ctx, object.SHA1)
 	if err != nil {
 		return "", fmt.Errorf("%w: reading Git remotes: %v", ErrNoModulePath, err)
 	}
-	urls := fetchURLs["origin"]
+	var urls []string
+	for _, r := range remotes {
+		if r.Name == "origin" {
+			urls = r.FetchURLs
+			break
+		}
+	}
 	if len(urls) == 0 {
 		rawURLs, rErr := store.ReadRawRemoteURLs(ctx, "origin", false)
 		if rErr != nil {
@@ -144,29 +146,4 @@ func SpellOrigin(raw string) (string, error) {
 		return "", fmt.Errorf("origin %s: %v", raw, err)
 	}
 	return mp, nil
-}
-
-func parseGitCeilingDirs(raw string) (canonical []string, literal []string) {
-	if raw == "" {
-		return nil, nil
-	}
-	parts := strings.Split(raw, string(os.PathListSeparator))
-	literalMode := false
-	for _, p := range parts {
-		if p == "" {
-			literalMode = true
-			continue
-		}
-		if !filepath.IsAbs(p) {
-			continue
-		}
-		if literalMode {
-			literal = append(literal, filepath.Clean(p))
-		} else if eval, err := config.EvalExistingPath(p); err == nil {
-			canonical = append(canonical, eval)
-		} else {
-			canonical = append(canonical, filepath.Clean(p))
-		}
-	}
-	return canonical, literal
 }

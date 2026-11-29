@@ -248,9 +248,9 @@ func (s *httpsOnlyCredSource) ReportOutcome(ctx context.Context, outcome credent
 	return s.inner.ReportOutcome(ctx, outcome)
 }
 
-// BuildKnownHostsVerifier constructs a `git-go` `tssh.HostKeyVerifier` backed by OpenSSH `known_hosts`
+// buildKnownHostsVerifier constructs a `git-go` `tssh.HostKeyVerifier` backed by OpenSSH `known_hosts`
 // (`SSH_KNOWN_HOSTS` when non-empty, else user `~/.ssh/known_hosts` and system `/etc/ssh/ssh_known_hosts`; `REQ-mod-private-transport`).
-func BuildKnownHostsVerifier(sshKnownHostsEnv, homeDir string) (tssh.HostKeyVerifier, error) {
+func buildKnownHostsVerifier(sshKnownHostsEnv, homeDir string) (tssh.HostKeyVerifier, error) {
 	var files []string
 	if strings.TrimSpace(sshKnownHostsEnv) != "" {
 		for p := range strings.SplitSeq(sshKnownHostsEnv, string(os.PathListSeparator)) {
@@ -303,8 +303,8 @@ func BuildKnownHostsVerifier(sshKnownHostsEnv, homeDir string) (tssh.HostKeyVeri
 	}), nil
 }
 
-// NewEnvSSHAgentDialer connects to `SSH_AUTH_SOCK` via Unix domain socket (`REQ-mod-private-transport`).
-func NewEnvSSHAgentDialer(sshAuthSock string) tssh.AgentDialer {
+// newEnvSSHAgentDialer connects to `SSH_AUTH_SOCK` via Unix domain socket (`REQ-mod-private-transport`).
+func newEnvSSHAgentDialer(sshAuthSock string) tssh.AgentDialer {
 	if strings.TrimSpace(sshAuthSock) == "" {
 		return nil
 	}
@@ -509,7 +509,7 @@ func parsePBImportHead(modulePath string, htmlBytes []byte) (Origin, bool, error
 				return Origin{}, false, fmt.Errorf("conflicting pb-import meta tags for prefix %q (%s vs %s)", prefix, prev.canonicalURL, entry.canonicalURL)
 			}
 			byPrefix[prefix] = entry
-			if score, ok := MatchSegmentPrefix(prefix, modulePath); ok && score > bestScore {
+			if score, ok := matchSegmentPrefix(prefix, modulePath); ok && score > bestScore {
 				cp := entry
 				best = &cp
 				bestScore = score

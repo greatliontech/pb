@@ -3,13 +3,12 @@ package mod
 import (
 	"archive/zip"
 	"bytes"
-	"crypto/sha1" //nolint:gosec // Git SHA-1 object hashing for tree-binding verification
+	"context"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"hash"
 	"io"
 	"io/fs"
 	"os"
@@ -20,6 +19,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/greatliontech/git-go/object"
 	"github.com/greatliontech/pb/internal/config"
 )
 
@@ -618,99 +618,25 @@ const (
 	ObjectSHA256 ObjectFormat = "sha256"
 )
 
+// GitFormat maps ObjectFormat onto git-go's object.Format.
+func (f ObjectFormat) GitFormat() (object.Format, error) {
+	switch f {
+	case ObjectSHA1:
+		return object.SHA1, nil
+	case ObjectSHA256:
+		return object.SHA256, nil
+	default:
+		return object.FormatUnset, fmt.Errorf("%w: unsupported Git object format %q", ErrTreeMismatch, f)
+	}
+}
+
 // Size returns the raw digest byte length (20 for SHA-1, 32 for SHA-256).
 func (f ObjectFormat) Size() (int, error) {
-	switch f {
-	case ObjectSHA1:
-		return 20, nil
-	case ObjectSHA256:
-		return 32, nil
-	default:
-		return 0, fmt.Errorf("%w: unsupported Git object format %q", ErrTreeMismatch, f)
-	}
-}
-
-func (f ObjectFormat) newHash() (hash.Hash, error) {
-	switch f {
-	case ObjectSHA1:
-		return sha1.New(), nil //nolint:gosec // Git object format
-	case ObjectSHA256:
-		return sha256.New(), nil
-	default:
-		return nil, fmt.Errorf("%w: unsupported Git object format %q", ErrTreeMismatch, f)
-	}
-}
-
-// GitObjectHash computes `H("<kind> <len>\x00" + rawBody)`.
-func GitObjectHash(format ObjectFormat, kind string, rawBody []byte) ([]byte, error) {
-	h, err := format.newHash()
+	gf, err := f.GitFormat()
 	if err != nil {
-		return nil, err
+		return 0, err
 	}
-	fmt.Fprintf(h, "%s %d\x00", kind, len(rawBody))
-	h.Write(rawBody)
-	return h.Sum(nil), nil
-}
-
-// TreeEntry represents one entry for Git tree-hash recomputation.
-type TreeEntry struct {
-	Path string
-	Kind EntryKind
-	Exec bool
-	OID  []byte // raw 20-byte or 32-byte Git blob/commit OID
-}
-
-// RecomputeGitTree computes the Git tree OID over relative `entries` (`REQ-mod-tree-binding`).
-func RecomputeGitTree(format ObjectFormat, entries []TreeEntry) ([]byte, error) {
-	oidSize, err := format.Size()
-	if err != nil {
-		return nil, err
-	}
-	for _, e := range entries {
-		if len(e.OID) != oidSize {
-			return nil, fmt.Errorf("%w: entry %q OID length %d != %d", ErrTreeMismatch, e.Path, len(e.OID), oidSize)
-		}
-	}
-	return computeDirTreeHash(format, entries)
-}
-
-func computeDirTreeHash(format ObjectFormat, entries []TreeEntry) ([]byte, error) {
-	type dirItem struct {
-		name    string
-		sortKey string
-		mode    string
-		oid     []byte
-	}
-	var items []dirItem
-	subdirs := make(map[string][]TreeEntry)
-	for _, e := range entries {
-		head, rest, nested := strings.Cut(e.Path, "/")
-		if nested {
-			subdirs[head] = append(subdirs[head], TreeEntry{Path: rest, Kind: e.Kind, Exec: e.Exec, OID: e.OID})
-			continue
-		}
-		mode := (FileInfo{Kind: e.Kind, Exec: e.Exec}).Mode()
-		items = append(items, dirItem{name: head, sortKey: head, mode: mode, oid: e.OID})
-	}
-	for name, sub := range subdirs {
-		subOID, err := computeDirTreeHash(format, sub)
-		if err != nil {
-			return nil, err
-		}
-		// Git sorts tree directory entries as `name + "/"`, and encodes mode as `"40000"`.
-		items = append(items, dirItem{name: name, sortKey: name + "/", mode: "40000", oid: subOID})
-	}
-	slices.SortFunc(items, func(a, b dirItem) int { return strings.Compare(a.sortKey, b.sortKey) })
-
-	var buf bytes.Buffer
-	for _, it := range items {
-		buf.WriteString(it.mode)
-		buf.WriteByte(' ')
-		buf.WriteString(it.name)
-		buf.WriteByte(0)
-		buf.Write(it.oid)
-	}
-	return GitObjectHash(format, "tree", buf.Bytes())
+	return gf.RawSize(), nil
 }
 
 // AncestorSegments returns the repository-relative path segments from `<repo_root>`
@@ -743,7 +669,8 @@ func AncestorSegments(moduleSubpath, root string) ([]string, error) {
 // VerifyTreeBinding verifies end-to-end Merkle tree-skeleton binding (`REQ-mod-tree-binding` & `REQ-trust-merkle-skeleton`)
 // across `root == "."`, `root != "."`, `<subpath>/pb.yaml`, and synthesized modules in both `sha1` and `sha256`.
 func VerifyTreeBinding(format ObjectFormat, commitRaw []byte, moduleSubpath, root string, treePath [][]byte, zipReader io.ReaderAt, zipSize int64) error {
-	oidSize, err := format.Size()
+	ctx := context.Background()
+	gitFmt, err := format.GitFormat()
 	if err != nil {
 		return err
 	}
@@ -761,11 +688,33 @@ func VerifyTreeBinding(format ObjectFormat, commitRaw []byte, moduleSubpath, roo
 
 	// Recompute Git blob/submodule OIDs from the archive itself and enforce full file-set invariants.
 	var infos []FileInfo
-	var rootEntries []TreeEntry
+	var pathEntries []object.PathEntry
 	var modBytes []byte
-	var modFileOID []byte
-	var modFileMode string
+	var modFileID object.ID
+	var modFileMode object.Mode
 	var total int64
+
+	addPathEntry := func(relPath string, kind EntryKind, exec bool, blobObj object.Blob, subID object.ID) error {
+		var pe object.PathEntry
+		var pErr error
+		switch kind {
+		case KindSubmodule:
+			pe, pErr = object.NewGitlinkPathEntry(gitFmt, relPath, subID)
+		case KindSymlink:
+			pe, pErr = object.NewPathEntry(relPath, object.ModeSymlink, blobObj)
+		default:
+			m := object.ModeRegular
+			if exec {
+				m = object.ModeExecutable
+			}
+			pe, pErr = object.NewPathEntry(relPath, m, blobObj)
+		}
+		if pErr != nil {
+			return fmt.Errorf("%w: %v", ErrTreeMismatch, pErr)
+		}
+		pathEntries = append(pathEntries, pe)
+		return nil
+	}
 
 	err = walkZipMembers(zipReader, zipSize, func(m *zip.File, kind EntryKind, exec bool) error {
 		data, err := readBoundedMember(m, MaxArchiveSize-total)
@@ -773,22 +722,23 @@ func VerifyTreeBinding(format ObjectFormat, commitRaw []byte, moduleSubpath, roo
 			return err
 		}
 		total += int64(len(data))
-		var oid []byte
+		var blobObj object.Blob
+		var subID object.ID
 		if kind == KindSubmodule {
 			oidStr := string(data)
 			if !isValidSubmoduleOID(oidStr) {
 				return fmt.Errorf("%w: submodule %q must carry lowercase 40- or 64-hex OID", ErrTreeMismatch, m.Name)
 			}
-			rawOID, err := hex.DecodeString(oidStr)
-			if err != nil || len(rawOID) != oidSize {
-				return fmt.Errorf("%w: submodule %q OID %q does not match %s (%d bytes)", ErrTreeMismatch, m.Name, oidStr, format, oidSize)
+			parsedID, pErr := object.ParseID(gitFmt, oidStr)
+			if pErr != nil || parsedID.String() != oidStr {
+				return fmt.Errorf("%w: submodule %q OID %q does not match %s", ErrTreeMismatch, m.Name, oidStr, format)
 			}
-			oid = rawOID
+			subID = parsedID
 			infos = append(infos, FileInfo{Path: m.Name, Kind: KindSubmodule, Size: int64(len(data)), SubmoduleOID: oidStr})
 		} else {
-			oid, err = GitObjectHash(format, "blob", data)
+			blobObj, err = object.NewBlob(ctx, gitFmt, object.NewBytesContent(data))
 			if err != nil {
-				return err
+				return fmt.Errorf("%w: %v", ErrTreeMismatch, err)
 			}
 			infos = append(infos, FileInfo{Path: m.Name, Kind: kind, Exec: exec, Size: int64(len(data)), SHA256: sha256.Sum256(data)})
 		}
@@ -798,24 +748,25 @@ func VerifyTreeBinding(format ObjectFormat, commitRaw []byte, moduleSubpath, roo
 				return fmt.Errorf("%w: %s in archive is not a regular file", ErrTreeMismatch, config.ManifestFileName)
 			}
 			modBytes = data
-			modFileOID = oid
-			modFileMode = (FileInfo{Kind: KindFile, Exec: exec}).Mode()
+			modFileID = blobObj.ID()
+			modFileMode = object.ModeRegular
+			if exec {
+				modFileMode = object.ModeExecutable
+			}
 			if normRoot == "." {
-				rootEntries = append(rootEntries, TreeEntry{Path: m.Name, Kind: kind, Exec: exec, OID: oid})
+				return addPathEntry(m.Name, kind, exec, blobObj, subID)
 			}
 			return nil
 		}
 
 		if normRoot == "." {
-			rootEntries = append(rootEntries, TreeEntry{Path: m.Name, Kind: kind, Exec: exec, OID: oid})
-			return nil
+			return addPathEntry(m.Name, kind, exec, blobObj, subID)
 		}
 		rel, ok := strings.CutPrefix(m.Name, normRoot+"/")
 		if !ok || rel == "" {
 			return fmt.Errorf("%w: archive member %q lies outside root %q", ErrTreeMismatch, m.Name, normRoot)
 		}
-		rootEntries = append(rootEntries, TreeEntry{Path: rel, Kind: kind, Exec: exec, OID: oid})
-		return nil
+		return addPathEntry(rel, kind, exec, blobObj, subID)
 	})
 	if err != nil {
 		return err
@@ -835,12 +786,17 @@ func VerifyTreeBinding(format ObjectFormat, commitRaw []byte, moduleSubpath, roo
 		return fmt.Errorf("%w: archive with root %q is missing %s", ErrTreeMismatch, normRoot, config.ManifestFileName)
 	}
 
-	recomputedSubtreeOID, err := RecomputeGitTree(format, rootEntries)
+	var recomputedTree object.Tree
+	if len(pathEntries) == 0 {
+		recomputedTree, err = object.NewTree(ctx, gitFmt, nil)
+	} else {
+		recomputedTree, err = object.PutPaths(ctx, gitFmt, nil, pathEntries...)
+	}
 	if err != nil {
-		return err
+		return fmt.Errorf("%w: %v", ErrTreeMismatch, err)
 	}
 
-	wantTreeOID, err := extractCommitTreeOID(format, commitRaw)
+	wantTreeID, err := parseCanonicalCommitTreeID(ctx, gitFmt, commitRaw)
 	if err != nil {
 		return err
 	}
@@ -851,19 +807,19 @@ func VerifyTreeBinding(format ObjectFormat, commitRaw []byte, moduleSubpath, roo
 	}
 
 	for i, seg := range segs {
-		gotTreeOID, err := GitObjectHash(format, "tree", treePath[i])
+		gotTreeID, err := object.ComputeID(ctx, gitFmt, object.KindTree, object.NewBytesContent(treePath[i]))
 		if err != nil {
-			return err
+			return fmt.Errorf("%w: %v", ErrTreeMismatch, err)
 		}
-		if !bytes.Equal(gotTreeOID, wantTreeOID) {
-			return fmt.Errorf("%w: treePath[%d] hashes to %x, expected %x", ErrTreeMismatch, i, gotTreeOID, wantTreeOID)
+		if gotTreeID != wantTreeID {
+			return fmt.Errorf("%w: treePath[%d] hashes to %s, expected %s", ErrTreeMismatch, i, gotTreeID, wantTreeID)
 		}
-		parsedEntries, err := parseRawGitTree(format, treePath[i])
+		parsedEntries, err := parseCanonicalGitTree(gitFmt, treePath[i])
 		if err != nil {
 			return err
 		}
 		// When `normRoot != "."`, `treePath[modDirSegCount]` IS `<module_dir>`'s Git tree!
-		// Verify `pb.yaml` in `<module_dir>`'s tree is a regular file matching `modFileMode` and `modFileOID`!
+		// Verify `pb.yaml` in `<module_dir>`'s tree is a regular file matching `modFileMode` and `modFileID`!
 		if normRoot != "." && i == modDirSegCount {
 			pbEntry, found := parsedEntries[config.ManifestFileName]
 			if !found {
@@ -872,85 +828,68 @@ func VerifyTreeBinding(format ObjectFormat, commitRaw []byte, moduleSubpath, roo
 			if pbEntry.mode != modFileMode {
 				return fmt.Errorf("%w: %s Git tree mode is %s (archive has %s)", ErrTreeMismatch, config.ManifestFileName, pbEntry.mode, modFileMode)
 			}
-			if !bytes.Equal(pbEntry.oid, modFileOID) {
-				return fmt.Errorf("%w: %s Git blob hash %x does not match module tree entry %x", ErrTreeMismatch, config.ManifestFileName, modFileOID, pbEntry.oid)
+			if pbEntry.id != modFileID {
+				return fmt.Errorf("%w: %s Git blob hash %s does not match module tree entry %s", ErrTreeMismatch, config.ManifestFileName, modFileID, pbEntry.id)
 			}
 		}
 
 		child, found := parsedEntries[seg]
-		if !found || child.mode != "40000" {
+		if !found || child.mode != object.ModeDir {
 			return fmt.Errorf("%w: directory segment %q (mode 040000) not found in treePath[%d]", ErrTreeMismatch, seg, i)
 		}
-		wantTreeOID = child.oid
+		wantTreeID = child.id
 	}
 
-	if !bytes.Equal(recomputedSubtreeOID, wantTreeOID) {
-		return fmt.Errorf("%w: recomputed archive tree %x does not match commit subtree %x", ErrTreeMismatch, recomputedSubtreeOID, wantTreeOID)
+	if recomputedTree.ID() != wantTreeID {
+		return fmt.Errorf("%w: recomputed archive tree %s does not match commit subtree %s", ErrTreeMismatch, recomputedTree.ID(), wantTreeID)
 	}
 	return nil
 }
 
-type rawGitTreeEntry struct {
-	mode string
-	oid  []byte
+type parsedTreeEntry struct {
+	mode object.Mode
+	id   object.ID
 }
 
-func parseRawGitTree(format ObjectFormat, raw []byte) (map[string]rawGitTreeEntry, error) {
-	oidSize, err := format.Size()
-	if err != nil {
-		return nil, err
-	}
-	out := make(map[string]rawGitTreeEntry)
-	rest := raw
-	for len(rest) > 0 {
-		sp := bytes.IndexByte(rest, ' ')
-		if sp <= 0 {
-			return nil, fmt.Errorf("%w: malformed Git tree entry mode", ErrTreeMismatch)
+func parseCanonicalGitTree(gitFmt object.Format, raw []byte) (map[string]parsedTreeEntry, error) {
+	out := make(map[string]parsedTreeEntry)
+	cur := object.NewTreeCursor(gitFmt, raw)
+	for cur.Next() {
+		mode, nonCanonical, err := cur.Mode()
+		if err != nil || nonCanonical {
+			return nil, fmt.Errorf("%w: non-canonical or invalid Git tree mode %q", ErrTreeMismatch, string(cur.RawMode()))
 		}
-		modeStr := string(rest[:sp])
-		if modeStr[0] == '0' {
-			return nil, fmt.Errorf("%w: non-canonical leading zero in Git tree mode %q", ErrTreeMismatch, modeStr)
-		}
-		for i := 0; i < len(modeStr); i++ {
-			if modeStr[i] < '0' || modeStr[i] > '7' {
-				return nil, fmt.Errorf("%w: non-octal Git tree mode %q", ErrTreeMismatch, modeStr)
-			}
-		}
-		rest = rest[sp+1:]
-		nul := bytes.IndexByte(rest, 0)
-		if nul <= 0 {
-			return nil, fmt.Errorf("%w: malformed Git tree entry name", ErrTreeMismatch)
-		}
-		name := string(rest[:nul])
+		name := cur.Name()
 		if name == "." || name == ".." || strings.ContainsRune(name, '/') {
 			return nil, fmt.Errorf("%w: illegal Git tree entry name %q", ErrTreeMismatch, name)
-		}
-		rest = rest[nul+1:]
-		if len(rest) < oidSize {
-			return nil, fmt.Errorf("%w: truncated Git tree entry hash", ErrTreeMismatch)
 		}
 		if _, dup := out[name]; dup {
 			return nil, fmt.Errorf("%w: duplicate entry %q in raw Git tree", ErrTreeMismatch, name)
 		}
-		out[name] = rawGitTreeEntry{mode: modeStr, oid: slices.Clone(rest[:oidSize])}
-		rest = rest[oidSize:]
+		out[name] = parsedTreeEntry{mode: mode, id: cur.ID()}
+	}
+	if err := cur.Err(); err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrTreeMismatch, err)
 	}
 	return out, nil
 }
 
-func extractCommitTreeOID(format ObjectFormat, commitRaw []byte) ([]byte, error) {
-	oidSize, err := format.Size()
+func parseCanonicalCommitTreeID(ctx context.Context, gitFmt object.Format, commitRaw []byte) (object.ID, error) {
+	if !bytes.HasPrefix(commitRaw, []byte("tree ")) || bytes.IndexByte(commitRaw, '\n') != 5+gitFmt.HexSize() {
+		return object.ID{}, fmt.Errorf("%w: raw commit does not open with canonical %d-hex-char tree header", ErrTreeMismatch, gitFmt.HexSize())
+	}
+	commitContent := object.NewBytesContent(commitRaw)
+	commitID, err := object.ComputeID(ctx, gitFmt, object.KindCommit, commitContent)
 	if err != nil {
-		return nil, err
+		return object.ID{}, fmt.Errorf("%w: %v", ErrTreeMismatch, err)
 	}
-	hexLen := oidSize * 2
-	firstLine, _, hasNL := bytes.Cut(commitRaw, []byte("\n"))
-	if !hasNL {
-		return nil, fmt.Errorf("%w: raw commit is missing newline after tree header", ErrTreeMismatch)
+	lazyObj, err := object.NewLazyObject(commitID, object.KindCommit, commitContent, nil)
+	if err != nil {
+		return object.ID{}, fmt.Errorf("%w: %v", ErrTreeMismatch, err)
 	}
-	hexBytes, ok := bytes.CutPrefix(firstLine, []byte("tree "))
-	if !ok || len(hexBytes) != hexLen || !isLowerHexStr(string(hexBytes)) {
-		return nil, fmt.Errorf("%w: raw commit does not open with canonical %d-hex-char tree header", ErrTreeMismatch, hexLen)
+	tr, err := lazyObj.(object.Commit).Tree(ctx)
+	if err != nil {
+		return object.ID{}, fmt.Errorf("%w: %v", ErrTreeMismatch, err)
 	}
-	return hex.DecodeString(string(hexBytes))
+	return tr.ID(), nil
 }

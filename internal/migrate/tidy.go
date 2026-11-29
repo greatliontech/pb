@@ -9,7 +9,6 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
-	"runtime"
 	"slices"
 	"strings"
 
@@ -44,42 +43,6 @@ type TidyOptions struct {
 	Getenv                    func(string) string
 }
 
-// AtomicWriteFile writes `data` to `destPath` via a sibling temporary file in `filepath.Dir(destPath)`
-// so readers never observe partial files and Windows same-volume rename atomicity holds.
-func AtomicWriteFile(destPath string, data []byte) error {
-	parent := filepath.Dir(destPath)
-	if err := os.MkdirAll(parent, 0o755); err != nil {
-		return err
-	}
-	tmp, err := os.CreateTemp(parent, ".pb-tmp-*")
-	if err != nil {
-		return err
-	}
-	tmpName := tmp.Name()
-	cleanup := true
-	defer func() {
-		if cleanup {
-			_ = os.Remove(tmpName)
-		}
-	}()
-	if _, err := tmp.Write(data); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if err := tmp.Chmod(0o644); err != nil && runtime.GOOS != "windows" {
-		_ = tmp.Close()
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		return err
-	}
-	if err := os.Rename(tmpName, destPath); err != nil {
-		return err
-	}
-	cleanup = false
-	return nil
-}
-
 // TidyProject reconciles owned `.proto` imports and `inputs` module references across a standalone
 // `pb.yaml` or `pb.work` workspace, minimizes `pb.yaml` `deps` via pure MVS (`mod.MinimalDeps`),
 // resolves and verifies all reachable external `modules`, transitive `rulesets`, and OCI `plugins`,
@@ -103,52 +66,20 @@ func TidyProject(ctx context.Context, opts TidyOptions) (*config.LockFile, error
 		return nil, err
 	}
 
-	ms := opts.MachineSettings
-	if ms == nil {
-		ms, err = config.LoadMachineSettingsWithEnv(runtime.GOOS, getenv)
-		if err != nil {
-			return nil, err
-		}
+	env, err := fetch.BootstrapEnv(fetch.BootstrapOptions{
+		MachineSettings: opts.MachineSettings,
+		TrustedRoot:     opts.TrustedRoot,
+		Cache:           opts.Cache,
+		CacheDir:        opts.CacheDir,
+		Getenv:          getenv,
+	})
+	if err != nil {
+		return nil, err
 	}
-
-	tr := opts.TrustedRoot
-	if tr == nil {
-		trRes, tErr := ms.Resolve(config.KeyTrustedRoot, "", false)
-		if tErr != nil {
-			return nil, tErr
-		}
-		tr, err = fetch.LoadTrustedRoot(trRes.Value)
-		if err != nil {
-			return nil, err
-		}
-	}
-
-	cacheDir := opts.CacheDir
-	if cacheDir == "" && opts.Cache != nil {
-		cacheDir = opts.Cache.Root()
-	}
-	if cacheDir == "" {
-		cRes, cErr := ms.Resolve(config.KeyCache, "", false)
-		if cErr != nil {
-			return nil, cErr
-		}
-		if cRes.Value != "" {
-			cacheDir = cRes.Value
-		} else {
-			cacheDir, err = config.DefaultCacheDir(runtime.GOOS, getenv)
-			if err != nil {
-				return nil, err
-			}
-		}
-	}
-
-	modCache := opts.Cache
-	if modCache == nil {
-		modCache, err = fetch.NewCache(cacheDir)
-		if err != nil {
-			return nil, err
-		}
-	}
+	ms := env.MachineSettings
+	tr := env.TrustedRoot
+	cacheDir := env.CacheDir
+	modCache := env.Cache
 
 	// Collect owned units and compose replacements.
 	type tidyUnit struct {
@@ -188,7 +119,7 @@ func TidyProject(ctx context.Context, opts TidyOptions) (*config.LockFile, error
 
 	client := opts.Client
 	if client == nil {
-		client, err = BuildFetchClient(ms, modCache, tr, layout.EffectiveTrust, replacements, opts.ClientOptions, getenv)
+		client, err = fetch.NewClientFromSettings(ms, modCache, tr, layout.EffectiveTrust, replacements, opts.ClientOptions, getenv)
 		if err != nil {
 			return nil, err
 		}
@@ -198,11 +129,9 @@ func TidyProject(ctx context.Context, opts TidyOptions) (*config.LockFile, error
 	existingModPins := make(map[string]config.ModulePin)
 	existingRulePins := make(map[string]config.ModulePin)
 	existingPluginPins := make(map[string]config.PluginPin)
-	if lockBytes, rErr := os.ReadFile(layout.LockPath); rErr == nil {
-		prevLock, pErr := config.ParseLock(lockBytes)
-		if pErr != nil {
-			return nil, pErr
-		}
+	if prevLock, hasLock, lErr := config.ReadOptionalLockFile(layout.LockPath); lErr != nil {
+		return nil, lErr
+	} else if hasLock {
 		for _, mp := range prevLock.Modules {
 			existingModPins[mp.Path+"@"+mp.Version] = mp
 		}
@@ -212,8 +141,6 @@ func TidyProject(ctx context.Context, opts TidyOptions) (*config.LockFile, error
 		for _, pp := range prevLock.Plugins {
 			existingPluginPins[pp.Ref] = pp
 		}
-	} else if !errors.Is(rErr, fs.ErrNotExist) {
-		return nil, rErr
 	}
 
 	ownedModules := make(map[string]bool)
@@ -263,7 +190,7 @@ func TidyProject(ctx context.Context, opts TidyOptions) (*config.LockFile, error
 			if readErr != nil {
 				return readErr
 			}
-			parsedImps, pErr := parseProtoImports(imp, raw)
+			parsedImps, pErr := schema.ParseProtoImports(imp, raw)
 			if pErr != nil {
 				return fmt.Errorf("%s (%s): %w", u.manifest.Module, imp, pErr)
 			}
@@ -469,7 +396,7 @@ func TidyProject(ctx context.Context, opts TidyOptions) (*config.LockFile, error
 			}
 
 			// 1. Owned `.proto` imports.
-			for _, ownFile := range sortedKeys(unitProtos[idx]) {
+			for _, ownFile := range slices.Sorted(maps.Keys(unitProtos[idx])) {
 				for _, imp := range unitProtos[idx][ownFile] {
 					if _, selfHas := unitProtos[idx][imp]; selfHas || schema.IsWellKnownImport(imp) {
 						continue
@@ -567,7 +494,7 @@ func TidyProject(ctx context.Context, opts TidyOptions) (*config.LockFile, error
 				if fErr != nil {
 					return nil, fErr
 				}
-				if wErr := AtomicWriteFile(u.manifestPath, formatted); wErr != nil {
+				if wErr := config.WriteAtomicRegularFileMkdir(u.manifestPath, formatted, 0o644); wErr != nil {
 					return nil, wErr
 				}
 			}
@@ -613,7 +540,7 @@ func TidyProject(ctx context.Context, opts TidyOptions) (*config.LockFile, error
 				if fErr != nil {
 					return nil, fErr
 				}
-				if wErr := AtomicWriteFile(u.manifestPath, formatted); wErr != nil {
+				if wErr := config.WriteAtomicRegularFileMkdir(u.manifestPath, formatted, 0o644); wErr != nil {
 					return nil, wErr
 				}
 			}
@@ -767,7 +694,7 @@ func TidyProject(ctx context.Context, opts TidyOptions) (*config.LockFile, error
 			continue
 		}
 		collectJobPlugins(u.manifest.Generate.GenerateJob)
-		for _, name := range sortedKeys(u.manifest.Generate.Jobs) {
+		for _, name := range slices.Sorted(maps.Keys(u.manifest.Generate.Jobs)) {
 			collectJobPlugins(u.manifest.Generate.Jobs[name])
 		}
 	}
@@ -832,8 +759,8 @@ func TidyProject(ctx context.Context, opts TidyOptions) (*config.LockFile, error
 		}
 	}
 
-	sortModulePins(modulePins)
-	sortModulePins(rulesetPins)
+	config.SortModulePins(modulePins)
+	config.SortModulePins(rulesetPins)
 	slices.SortFunc(pluginPins, func(a, b config.PluginPin) int {
 		if c := strings.Compare(a.Ref, b.Ref); c != 0 {
 			return c
@@ -847,56 +774,20 @@ func TidyProject(ctx context.Context, opts TidyOptions) (*config.LockFile, error
 		Rulesets: rulesetPins,
 		Plugins:  pluginPins,
 	}
+	if opts.Locked {
+		if err := fetch.CheckLockedFile(layout.LockPath, lf); err != nil {
+			return nil, err
+		}
+		return lf, nil
+	}
 	lockBytes, err := config.FormatLock(lf)
 	if err != nil {
 		return nil, err
 	}
-	if opts.Locked {
-		onDisk, rErr := os.ReadFile(layout.LockPath)
-		if rErr != nil {
-			return nil, fmt.Errorf("%w: %s does not exist (--locked requires an up-to-date lockfile)", fetch.ErrLockedDrift, layout.LockPath)
-		}
-		if string(onDisk) != string(lockBytes) {
-			return nil, fmt.Errorf("%w: %s is out of date (--locked forbids lockfile drift)", fetch.ErrLockedDrift, layout.LockPath)
-		}
-		return lf, nil
-	}
-	if err := AtomicWriteFile(layout.LockPath, lockBytes); err != nil {
+	if err := config.WriteAtomicRegularFileMkdir(layout.LockPath, lockBytes, 0o644); err != nil {
 		return nil, err
 	}
 	return lf, nil
-}
-
-// BuildFetchClient constructs a `*fetch.Client` from `MachineSettings` and optional caller overrides.
-func BuildFetchClient(
-	ms *config.MachineSettings,
-	modCache *fetch.Cache,
-	tr *provenance.TrustedRoot,
-	tc *config.TrustConfig,
-	replacements map[string]mod.ResolvedReplace,
-	base *fetch.ClientOptions,
-	getenv func(string) string,
-) (*fetch.Client, error) {
-	copts, err := fetch.ClientOptionsFromMachineSettings(ms, modCache, tr, base, getenv)
-	if err != nil {
-		return nil, err
-	}
-	if copts.TrustConfig == nil {
-		copts.TrustConfig = tc
-	}
-	if copts.Replacements == nil {
-		copts.Replacements = replacements
-	}
-	return fetch.NewClient(*copts)
-}
-
-func sortModulePins(pins []config.ModulePin) {
-	slices.SortFunc(pins, func(a, b config.ModulePin) int {
-		if c := strings.Compare(a.Path, b.Path); c != 0 {
-			return c
-		}
-		return strings.Compare(a.Version, b.Version)
-	})
 }
 
 func pruneOverrideSlice(in []config.OverrideSpec, active map[string]bool) ([]config.OverrideSpec, bool) {
@@ -935,7 +826,7 @@ func pruneGenerateOverrides(gc *config.GenerateConfig, active map[string]bool) b
 		gc.Overrides = next
 		changed = true
 	}
-	for _, jn := range sortedKeys(gc.Jobs) {
+	for _, jn := range slices.Sorted(maps.Keys(gc.Jobs)) {
 		job := gc.Jobs[jn]
 		if next, ch := pruneOverrideSlice(job.Overrides, active); ch {
 			job.Overrides = next
@@ -966,7 +857,7 @@ func collectExplicitInputModules(m *config.Manifest) []string {
 	}
 	if m.Generate != nil {
 		add(m.Generate.Inputs)
-		for _, jn := range sortedKeys(m.Generate.Jobs) {
+		for _, jn := range slices.Sorted(maps.Keys(m.Generate.Jobs)) {
 			add(m.Generate.Jobs[jn].Inputs)
 		}
 	}
@@ -1051,7 +942,7 @@ func scanMaterializedModuleDir(baseDir, rootSubdir string, parseRules bool) (map
 			if readErr != nil {
 				return readErr
 			}
-			imps, pErr := parseProtoImports(rel, raw)
+			imps, pErr := schema.ParseProtoImports(rel, raw)
 			if pErr != nil {
 				// External unimported broken `.proto` files must not fail MVS/tidy (`REQ-schema-closure-compile`).
 				protos[rel] = nil

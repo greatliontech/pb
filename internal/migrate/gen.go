@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"path"
 	"regexp"
@@ -20,8 +21,8 @@ import (
 	"github.com/greatliontech/pb/internal/config"
 )
 
-// CatalogRegistry is the OCI registry prefix hosting the `pb-plugins` catalog (`REQ-mig-generation`).
-const CatalogRegistry = "ghcr.io/greatliontech/pb-plugins"
+// catalogRegistry is the OCI registry prefix hosting the `pb-plugins` catalog (`REQ-mig-generation`).
+const catalogRegistry = "ghcr.io/greatliontech/pb-plugins"
 
 // Catalog lists the 71 canonical BSR plugin names mapped to `ghcr.io/greatliontech/pb-plugins/<owner>/<plugin>`
 // (`REQ-mig-generation`, verified by `TestPluginCatalogMatchesSpec`).
@@ -101,7 +102,7 @@ var Catalog = []string{
 
 // CatalogRepository maps `buf.build/<owner>/<plugin>` to `ghcr.io/greatliontech/pb-plugins/<owner>/<plugin>`.
 func CatalogRepository(bsrName string) string {
-	return CatalogRegistry + strings.TrimPrefix(bsrName, "buf.build")
+	return catalogRegistry + strings.TrimPrefix(bsrName, "buf.build")
 }
 
 func inPluginCatalog(bsrName string) bool {
@@ -266,7 +267,7 @@ func resolveGeneration(
 		units = append(units, genUnit{fileName: BufGenFileName, gen: gen})
 	}
 	for _, t := range templates {
-		jn, _ := GenTemplateJobName(t.Name)
+		jn, _ := genTemplateJobName(t.Name)
 		units = append(units, genUnit{fileName: t.Name, jobName: jn, gen: t.Gen})
 	}
 
@@ -282,7 +283,7 @@ func resolveGeneration(
 	if err := unusedReplacements("plugin", repl.Plugins, namedBSRPlugins, "no generation file names such a plugin"); err != nil {
 		return nil, err
 	}
-	for _, name := range sortedKeys(repl.Plugins) {
+	for _, name := range slices.Sorted(maps.Keys(repl.Plugins)) {
 		if err := config.ValidateOCIPluginRef(repl.Plugins[name]); err != nil {
 			return nil, fmt.Errorf("--plugin %s=%s: %v", name, repl.Plugins[name], err)
 		}
@@ -1023,7 +1024,7 @@ func translateManagedOverrides(fileName, targetPrefix string, m *BufManaged, l *
 				})
 			}
 		}
-		for _, modName := range sortedKeys(form.Override) {
+		for _, modName := range slices.Sorted(maps.Keys(form.Override)) {
 			k := key + ".override " + modName + "=" + form.Override[modName]
 			if p, ok := resolveOverrideMod(k, modName); ok {
 				rules = append(rules, managedRule{
@@ -1168,7 +1169,7 @@ func translateManagedOverrides(fileName, targetPrefix string, m *BufManaged, l *
 	out, fs := evalManagedRuleSequence(targetPrefix, genericRules, "")
 	facts = append(facts, fs...)
 
-	for _, modPath := range sortedKeys(byModule) {
+	for _, modPath := range slices.Sorted(maps.Keys(byModule)) {
 		ds := byModule[modPath]
 		allOpts := false
 		affected := make(map[string]bool)

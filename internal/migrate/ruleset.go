@@ -10,8 +10,8 @@ import (
 // Ruleset is the module path of the canonical CEL ruleset imported by migrated `pb.yaml` files (`REQ-mig-rules-and-comments`).
 const Ruleset = "github.com/greatliontech/buf-rules"
 
-// RulesetAlias is the alias under which `pb.yaml` imports `Ruleset` (`REQ-mig-rules-and-comments`).
-const RulesetAlias = "buf"
+// rulesetAlias is the alias under which `pb.yaml` imports `Ruleset` (`REQ-mig-rules-and-comments`).
+const rulesetAlias = "buf"
 
 // rulesetFactSource is the deterministic report source label for the imported `buf-rules` ruleset.
 const rulesetFactSource = "rulesets " + Ruleset

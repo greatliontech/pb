@@ -82,14 +82,9 @@ var (
 // Targets returns all valid rule targets in canonical order.
 func Targets() []Target { return slices.Clone(allTargets[:]) }
 
-// ParseKind parses `"lint"` or `"breaking"`.
-func ParseKind(s string) (Kind, bool) { return parseClosed(s, allKinds[:]) }
-
-// ParseSeverity parses `"error"` or `"warning"`.
-func ParseSeverity(s string) (Severity, bool) { return parseClosed(s, allSeverities[:]) }
-
-// ParseTarget parses a rule target name.
-func ParseTarget(s string) (Target, bool) { return parseClosed(s, allTargets[:]) }
+func parseKind(s string) (Kind, bool)         { return parseClosed(s, allKinds[:]) }
+func parseSeverity(s string) (Severity, bool) { return parseClosed(s, allSeverities[:]) }
+func parseTarget(s string) (Target, bool)     { return parseClosed(s, allTargets[:]) }
 
 func parseClosed[T ~string](s string, allowed []T) (T, bool) {
 	for _, v := range allowed {
@@ -100,16 +95,11 @@ func parseClosed[T ~string](s string, allowed []T) (T, bool) {
 	return "", false
 }
 
-// Environments returns the CEL environment versions supported by the engine.
-func Environments() []int { return slices.Clone(environments[:]) }
-
-// ProvidesEnvironment reports whether `v` is a supported `celEnv` version.
-func ProvidesEnvironment(v int) bool {
+func providesEnvironment(v int) bool {
 	return slices.Contains(environments[:], v)
 }
 
-// EntityBinding returns the CEL variable name bound for `t` on a `lint` rule.
-func EntityBinding(t Target) string {
+func entityBinding(t Target) string {
 	if t == TargetEnumValue {
 		return "enumValue"
 	}
@@ -547,8 +537,7 @@ func hasLowerAfterDigits(run []rune, idx int) bool {
 	return idx < len(run) && unicode.IsLower(run[idx])
 }
 
-// Acronym reports whether `word` has at least two letters and every letter is uppercase.
-func Acronym(word string) bool {
+func acronym(word string) bool {
 	letters := 0
 	for _, r := range word {
 		if !unicode.IsLetter(r) {
@@ -581,7 +570,7 @@ func Case(name, style string) (string, bool) {
 		switch {
 		case i == 0 && style == StyleCamel:
 			b.WriteString(strings.ToLower(w))
-		case Acronym(w):
+		case acronym(w):
 			b.WriteString(w)
 		default:
 			r := []rune(w)

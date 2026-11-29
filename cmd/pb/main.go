@@ -13,7 +13,6 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
-	"runtime"
 	"runtime/debug"
 	"strings"
 	"syscall"
@@ -167,43 +166,22 @@ func (e *cliEnv) loadMachineContext() (*machineContext, error) {
 		return nil, err
 	}
 	getenv := e.envFunc()
-	ms, err := config.LoadMachineSettingsWithEnv(runtime.GOOS, getenv)
+	boot, err := fetch.BootstrapEnv(fetch.BootstrapOptions{
+		Getenv: getenv,
+	})
 	if err != nil {
 		return nil, err
 	}
-	trRes, err := ms.Resolve(config.KeyTrustedRoot, "", false)
-	if err != nil {
-		return nil, err
-	}
-	tr, err := fetch.LoadTrustedRoot(trRes.Value)
-	if err != nil {
-		return nil, err
-	}
-	cRes, err := ms.Resolve(config.KeyCache, "", false)
-	if err != nil {
-		return nil, err
-	}
-	cacheDir := cRes.Value
-	if cacheDir == "" {
-		cacheDir, err = config.DefaultCacheDir(runtime.GOOS, getenv)
-		if err != nil {
-			return nil, err
-		}
-	}
-	modCache, err := fetch.NewCache(cacheDir)
-	if err != nil {
-		return nil, err
-	}
-	co, err := fetch.ClientOptionsFromMachineSettings(ms, modCache, tr, e.clientOpts, getenv)
+	co, err := fetch.ClientOptionsFromMachineSettings(boot.MachineSettings, boot.Cache, boot.TrustedRoot, e.clientOpts, getenv)
 	if err != nil {
 		return nil, err
 	}
 	return &machineContext{
 		workDir:     wd,
-		ms:          ms,
-		cacheDir:    modCache.Root(),
-		cache:       modCache,
-		trustedRoot: tr,
+		ms:          boot.MachineSettings,
+		cacheDir:    boot.CacheDir,
+		cache:       boot.Cache,
+		trustedRoot: boot.TrustedRoot,
 		clientOpts:  co,
 	}, nil
 }
@@ -276,7 +254,7 @@ func initCmd(env *cliEnv) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			if err := migrate.AtomicWriteFile(dest, formatted); err != nil {
+			if err := config.WriteAtomicRegularFileMkdir(dest, formatted, 0o644); err != nil {
 				return err
 			}
 			_, _ = fmt.Fprintf(c.OutOrStdout(), "initialized %s (%s)\n", config.ManifestFileName, modPath)

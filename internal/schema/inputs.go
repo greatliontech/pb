@@ -419,7 +419,7 @@ func collectMixedTopologicalOrder(
 
 		switch {
 		case IsWellKnownImport(p):
-			rawWKT, ok := WellKnownBytes(p)
+			rawWKT, ok := wellKnownBytes(p)
 			if !ok {
 				return wrapCombinedConfigErr(configErr, "missing embedded WKT %q", p)
 			}
@@ -499,13 +499,7 @@ func parseDeclaredProtoImports(filename string, src []byte, configErr error) ([]
 		}
 		return nil, wrapCombinedConfigErr(configErr, "parsing %s: syntax error", filename)
 	}
-	var out []string
-	for impDecl := range tree.View().Imports() {
-		if p, ok := impDecl.UnquotedPath(); ok {
-			out = append(out, p)
-		}
-	}
-	return out, nil
+	return ExtractDeclaredImports(tree), nil
 }
 
 func equalDescriptorSchema(a, b *descriptorpb.FileDescriptorProto) bool {

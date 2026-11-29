@@ -105,10 +105,10 @@ type MemberManifest struct {
 	Manifest *Manifest
 }
 
-// ResolveWorkspaceTrust resolves the effective TrustConfig across a workspace (`REQ-trust-policy-eval`):
+// resolveWorkspaceTrust resolves the effective TrustConfig across a workspace (`REQ-trust-policy-eval`):
 // `pb.work`'s `trust` overrides member `trust` blocks; when `pb.work` omits `trust`, identical
 // member `trust` blocks apply while conflicting member `trust` blocks fail closed naming the conflict.
-func ResolveWorkspaceTrust(wf *WorkFile, members []MemberManifest) (*TrustConfig, error) {
+func resolveWorkspaceTrust(wf *WorkFile, members []MemberManifest) (*TrustConfig, error) {
 	if wf != nil && wf.Trust != nil {
 		return wf.Trust, nil
 	}

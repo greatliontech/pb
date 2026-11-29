@@ -433,7 +433,7 @@ func FormatRuleFile(rf *RuleFile) ([]byte, error) {
 			return nil, fmt.Errorf("%w: rules[%d].message cannot specify both static text and cel", ErrInvalidSchema, i)
 		}
 		for j, rp := range r.Params {
-			if err := ValidateParamValue(rp.Default, fmt.Sprintf("rules[%d].params[%d].default", i, j)); err != nil {
+			if err := validateParamValue(rp.Default, fmt.Sprintf("rules[%d].params[%d].default", i, j)); err != nil {
 				return nil, err
 			}
 		}
@@ -663,11 +663,6 @@ func DefaultCacheDir(goos string, getenv func(string) string) (string, error) {
 		}
 		return filepath.Join(home, ".cache", "pb"), nil
 	}
-}
-
-// LoadMachineSettings loads `pb/config.yaml` from the platform user config dir (when present).
-func LoadMachineSettings() (*MachineSettings, error) {
-	return LoadMachineSettingsWithEnv(runtime.GOOS, os.Getenv)
 }
 
 // LoadMachineSettingsWithEnv loads machine settings using an explicit GOOS and environment reader.

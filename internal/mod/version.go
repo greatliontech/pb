@@ -111,9 +111,6 @@ func (v Version) String() string { return v.raw }
 // IsValid reports whether Version was constructed by ParseVersion / PseudoVersion.
 func (v Version) IsValid() bool { return v.raw != "" }
 
-// Major returns the canonical major version digits (`"0"`, `"1"`, ...).
-func (v Version) Major() string { return v.major }
-
 // Prerelease returns the prerelease suffix without leading `-` (empty for release tags).
 func (v Version) Prerelease() string { return v.prerelease }
 
@@ -146,14 +143,6 @@ func Compare(a, b Version) int {
 		return c
 	}
 	return cmpPrerelease(a.prerelease, b.prerelease)
-}
-
-// Max returns the higher of a and b under Compare.
-func Max(a, b Version) Version {
-	if Compare(a, b) >= 0 {
-		return a
-	}
-	return b
 }
 
 func cmpDigits(a, b string) int {

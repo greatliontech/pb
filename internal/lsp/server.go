@@ -5,7 +5,6 @@ import (
 	"io"
 	"log/slog"
 	"os"
-	"runtime"
 	"slices"
 	"sync"
 
@@ -151,50 +150,19 @@ func New(opts Options) (*Server, error) {
 	if logger == nil {
 		logger = slog.New(slog.DiscardHandler)
 	}
-	ms := opts.MachineSettings
-	var err error
-	if ms == nil {
-		ms, err = config.LoadMachineSettingsWithEnv(runtime.GOOS, getenv)
-		if err != nil {
-			return nil, err
-		}
+	env, err := fetch.BootstrapEnv(fetch.BootstrapOptions{
+		MachineSettings: opts.MachineSettings,
+		TrustedRoot:     opts.TrustedRoot,
+		Cache:           opts.Cache,
+		CacheDir:        opts.CacheDir,
+		Getenv:          getenv,
+	})
+	if err != nil {
+		return nil, err
 	}
-	tr := opts.TrustedRoot
-	if tr == nil {
-		trRes, tErr := ms.Resolve(config.KeyTrustedRoot, "", false)
-		if tErr != nil {
-			return nil, tErr
-		}
-		tr, err = fetch.LoadTrustedRoot(trRes.Value)
-		if err != nil {
-			return nil, err
-		}
-	}
-	cacheDir := opts.CacheDir
-	if cacheDir == "" && opts.Cache != nil {
-		cacheDir = opts.Cache.Root()
-	}
-	if cacheDir == "" {
-		cRes, cErr := ms.Resolve(config.KeyCache, "", false)
-		if cErr != nil {
-			return nil, cErr
-		}
-		if cRes.Value != "" {
-			cacheDir = cRes.Value
-		} else {
-			cacheDir, err = config.DefaultCacheDir(runtime.GOOS, getenv)
-			if err != nil {
-				return nil, err
-			}
-		}
-	}
-	modCache := opts.Cache
-	if modCache == nil {
-		modCache, err = fetch.NewCache(cacheDir)
-		if err != nil {
-			return nil, err
-		}
-	}
+	ms := env.MachineSettings
+	tr := env.TrustedRoot
+	modCache := env.Cache
 	wkt, err := materializeWKTs(modCache.Root())
 	if err != nil {
 		return nil, err

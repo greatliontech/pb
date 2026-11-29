@@ -265,7 +265,7 @@ func loadWorkspaceLayout(workRoot, startDir string, workBytes []byte, readFile R
 		}
 	}
 
-	trust, err := ResolveWorkspaceTrust(wf, members)
+	trust, err := resolveWorkspaceTrust(wf, members)
 	if err != nil {
 		return nil, err
 	}

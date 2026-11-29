@@ -5,9 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"maps"
 	"os"
-	"path/filepath"
-	"runtime"
 	"slices"
 	"sort"
 	"strings"
@@ -110,7 +109,7 @@ func compileSuppressor(
 			return nil, fmt.Errorf("%w: %s: unknown %s rule or tag %q", ErrConfig, where, kind, sel)
 		}
 		if len(byAlias) > 1 {
-			aliases := sortedMapKeys(byAlias)
+			aliases := slices.Sorted(maps.Keys(byAlias))
 			names := make([]string, len(aliases))
 			for i, a := range aliases {
 				names[i] = a + ":" + sel
@@ -696,7 +695,7 @@ func ComputeFixedFiles(findings []Finding, srcLookup SourceLookup) (map[string][
 	}
 
 	patched := make(map[string][]byte)
-	for _, p := range sortedMapKeys(byFile) {
+	for _, p := range slices.Sorted(maps.Keys(byFile)) {
 		orig, err := srcLookup(p)
 		if err != nil {
 			return nil, fmt.Errorf("reading %s for --fix: %w", p, err)
@@ -770,7 +769,7 @@ func ApplyFixesToDisk(patched map[string][]byte, hostByImport map[string]string)
 	if len(patched) == 0 {
 		return nil, nil
 	}
-	importPaths := sortedMapKeys(patched)
+	importPaths := slices.Sorted(maps.Keys(patched))
 	type pendingWrite struct {
 		hostPath string
 		perm     fs.FileMode
@@ -804,51 +803,11 @@ func ApplyFixesToDisk(patched map[string][]byte, hostByImport map[string]string)
 	// Phase 2: Atomic mode-preserving temp-file + rename in each destination parent directory.
 	modified := make([]string, 0, len(writes))
 	for _, w := range writes {
-		if err := writeAtomicFixFile(w.hostPath, w.perm, w.data); err != nil {
+		if err := config.WriteAtomicExistingRegularFile(w.hostPath, w.data, w.perm); err != nil {
 			return modified, err
 		}
 		modified = append(modified, w.hostPath)
 	}
 	sort.Strings(modified)
 	return modified, nil
-}
-
-func writeAtomicFixFile(destPath string, perm fs.FileMode, data []byte) error {
-	f, err := os.CreateTemp(filepath.Dir(destPath), ".pb-fix-*.tmp")
-	if err != nil {
-		return err
-	}
-	tmpName := f.Name()
-	_, wErr := f.Write(data)
-	cErr := f.Close()
-	if wErr != nil || cErr != nil {
-		_ = os.Remove(tmpName)
-		return errors.Join(wErr, cErr)
-	}
-	if runtime.GOOS != "windows" {
-		if err := os.Chmod(tmpName, perm); err != nil {
-			_ = os.Remove(tmpName)
-			return err
-		}
-	}
-	infoAfter, err := os.Lstat(destPath)
-	if err != nil {
-		_ = os.Remove(tmpName)
-		return err
-	}
-	if infoAfter.Mode()&fs.ModeSymlink != 0 {
-		_ = os.Remove(tmpName)
-		return fmt.Errorf("refusing to overwrite symbolic link %s", destPath)
-	}
-	if err := os.Rename(tmpName, destPath); err != nil {
-		if runtime.GOOS == "windows" {
-			_ = os.Remove(destPath)
-			if rErr := os.Rename(tmpName, destPath); rErr == nil {
-				return nil
-			}
-		}
-		_ = os.Remove(tmpName)
-		return err
-	}
-	return nil
 }

@@ -7,6 +7,8 @@ package schema
 
 import (
 	"fmt"
+	"maps"
+	"sync"
 
 	"github.com/greatliontech/protoc-go/compile"
 	"github.com/greatliontech/protoc-go/wkt"
@@ -25,9 +27,7 @@ func IsWellKnownImport(importPath string) bool {
 	return wkt.Contains(importPath)
 }
 
-// WellKnownBytes returns a fresh copy of the embedded `.proto` source for one
-// of the 20 standard well-known imports, or `(nil, false)` otherwise.
-func WellKnownBytes(importPath string) ([]byte, bool) {
+func wellKnownBytes(importPath string) ([]byte, bool) {
 	if !wkt.Contains(importPath) {
 		return nil, false
 	}
@@ -54,11 +54,7 @@ func WellKnownSet() (map[string][]byte, error) {
 	return out, nil
 }
 
-// CompileEmbeddedWellKnownFiles compiles and returns a fresh map of all 20
-// standard embedded `google/protobuf/*.proto` `FileDescriptor`s with full
-// `SourceCodeInfo` and `RETENTION_SOURCE` options (`REQ-schema-wkt-authority`,
-// `REQ-schema-registry-isolation`).
-func CompileEmbeddedWellKnownFiles() (map[string]protoreflect.FileDescriptor, error) {
+var compileEmbeddedWKTOnce = sync.OnceValues(func() (map[string]protoreflect.FileDescriptor, error) {
 	paths := wkt.Paths()
 	res, err := compile.Compile(paths, compile.Options{
 		IncludeStandardImports: true,
@@ -76,4 +72,15 @@ func CompileEmbeddedWellKnownFiles() (map[string]protoreflect.FileDescriptor, er
 		}
 	}
 	return out, nil
+})
+
+// CompileEmbeddedWellKnownFiles returns a fresh map of all 20 standard embedded
+// `google/protobuf/*.proto` `FileDescriptor`s with full `SourceCodeInfo` and
+// `RETENTION_SOURCE` options (`REQ-schema-wkt-authority`, `REQ-schema-registry-isolation`).
+func CompileEmbeddedWellKnownFiles() (map[string]protoreflect.FileDescriptor, error) {
+	cached, err := compileEmbeddedWKTOnce()
+	if err != nil {
+		return nil, err
+	}
+	return maps.Clone(cached), nil
 }

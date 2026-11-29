@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -13,7 +14,6 @@ import (
 	"strings"
 
 	"github.com/google/go-containerregistry/pkg/authn"
-	v1 "github.com/google/go-containerregistry/pkg/v1"
 	"github.com/greatliontech/provenance"
 	"github.com/greatliontech/sandbox"
 	"google.golang.org/protobuf/proto"
@@ -108,14 +108,19 @@ func Generate(ctx context.Context, opts GenerateOptions) (*GenerateReport, error
 		hostArch = runtime.GOARCH
 	}
 
-	ms := opts.MachineSettings
-	if ms == nil {
-		loadedMS, err := config.LoadMachineSettingsWithEnv(runtime.GOOS, getenv)
-		if err != nil {
-			return nil, err
-		}
-		ms = loadedMS
+	env, err := fetch.BootstrapEnv(fetch.BootstrapOptions{
+		MachineSettings: opts.MachineSettings,
+		TrustedRoot:     opts.TrustedRoot,
+		Cache:           opts.Cache,
+		CacheDir:        opts.CacheDir,
+		Getenv:          getenv,
+	})
+	if err != nil {
+		return nil, err
 	}
+	ms := env.MachineSettings
+	tr := env.TrustedRoot
+	cacheDir := env.CacheDir
 
 	runnerMode, err := ResolveRunnerMode(ms, opts.RunnerFlag, opts.RunnerFlagSet)
 	if err != nil {
@@ -130,52 +135,14 @@ func Generate(ctx context.Context, opts GenerateOptions) (*GenerateReport, error
 		return nil, err
 	}
 
-	tr := opts.TrustedRoot
-	if tr == nil {
-		trRes, tErr := ms.Resolve(config.KeyTrustedRoot, "", false)
-		if tErr != nil {
-			return nil, tErr
-		}
-		tr, err = fetch.LoadTrustedRoot(trRes.Value)
-		if err != nil {
-			return nil, err
-		}
-	}
-
-	cacheDir := opts.CacheDir
-	if cacheDir == "" && opts.Cache != nil {
-		cacheDir = opts.Cache.Root()
-	}
-	if cacheDir == "" {
-		cRes, cErr := ms.Resolve(config.KeyCache, "", false)
-		if cErr != nil {
-			return nil, cErr
-		}
-		if cRes.Value != "" {
-			cacheDir = cRes.Value
-		} else {
-			cacheDir, err = config.DefaultCacheDir(runtime.GOOS, getenv)
-			if err != nil {
-				return nil, err
-			}
-		}
-	}
-
 	world := opts.World
 	if world == nil {
-		modCache := opts.Cache
-		if modCache == nil {
-			modCache, err = fetch.NewCache(cacheDir)
-			if err != nil {
-				return nil, err
-			}
-		}
 		world, err = schema.LoadWorld(ctx, schema.WorldOptions{
 			WorkingDir:    opts.WorkingDir,
 			IncludeDirs:   opts.IncludeDirs,
 			Targets:       opts.Targets,
 			Overlay:       opts.Overlay,
-			Cache:         modCache,
+			Cache:         env.Cache,
 			Client:        opts.Client,
 			ClientOptions: opts.ClientOptions,
 			TrustedRoot:   tr,
@@ -208,7 +175,7 @@ func Generate(ctx context.Context, opts GenerateOptions) (*GenerateReport, error
 	if overrideBaseDir == "" && len(units) > 0 {
 		overrideBaseDir = units[0].baseDir
 	}
-	for _, ref := range sortedKeys(opts.PluginOverrides) {
+	for _, ref := range slices.Sorted(maps.Keys(opts.PluginOverrides)) {
 		lo, oErr := LoadPluginOverride(ctx, ref, opts.PluginOverrides[ref], overrideBaseDir)
 		if oErr != nil {
 			return nil, oErr
@@ -864,7 +831,7 @@ func syncGenerateLockfile(
 		byRef[p.Ref] = p
 	}
 	merged.Plugins = make([]config.PluginPin, 0, len(byRef))
-	for _, k := range sortedKeys(byRef) {
+	for _, k := range slices.Sorted(maps.Keys(byRef)) {
 		merged.Plugins = append(merged.Plugins, byRef[k])
 	}
 
@@ -873,48 +840,20 @@ func syncGenerateLockfile(
 		return nil
 	}
 
+	if locked {
+		return fetch.CheckLockedBytes(world.LockPath, onDiskRaw, hasDiskLock, merged)
+	}
+
 	wantBytes, err := config.FormatLock(merged)
 	if err != nil {
 		return err
 	}
 
-	if locked {
-		if !hasDiskLock || !bytes.Equal(onDiskRaw, wantBytes) {
-			return fmt.Errorf("%w: %s is missing or out of date (--locked forbids plugin lockfile drift)", fetch.ErrLockedDrift, world.LockPath)
-		}
-		return nil
-	}
-
 	if updateLock && (!hasDiskLock || !bytes.Equal(onDiskRaw, wantBytes)) {
-		if err := writeAtomicRegularFile(world.LockPath, wantBytes); err != nil {
+		if err := config.WriteAtomicRegularFile(world.LockPath, wantBytes, 0o644); err != nil {
 			return err
 		}
 	}
 	world.Lock = merged
 	return nil
 }
-
-// CollectManifestOCIRefs returns all sorted unique `oci` plugin references
-// declared across `m.Generate` (default recipe + all `generate.jobs.*` entries).
-func CollectManifestOCIRefs(m *config.Manifest) []string {
-	if m == nil || m.Generate == nil {
-		return nil
-	}
-	seen := make(map[string]bool)
-	for _, p := range m.Generate.Plugins {
-		if p.Ref != "" {
-			seen[p.Ref] = true
-		}
-	}
-	for _, jName := range sortedKeys(m.Generate.Jobs) {
-		for _, p := range m.Generate.Jobs[jName].Plugins {
-			if p.Ref != "" {
-				seen[p.Ref] = true
-			}
-		}
-	}
-	return sortedKeys(seen)
-}
-
-// Unused import guard for v1 if needed by callers inspecting ResolvedOCIPlugin.Platforms.
-var _ = v1.Platform{}

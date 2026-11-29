@@ -471,31 +471,6 @@ func sortRequirements(reqs []Requirement) []Requirement {
 	return out
 }
 
-// PruneLock removes module, ruleset, and OCI plugin pins from `lf` that are outside
-// the active reachable sets (`REQ-mod-minimal-deps`).
-func PruneLock(lf *config.LockFile, reachableModules map[string]map[string]bool, reachableRulesets map[string]map[string]bool, reachablePlugins map[string]bool) *config.LockFile {
-	if lf == nil {
-		return &config.LockFile{Version: 1}
-	}
-	out := &config.LockFile{Version: 1}
-	for _, m := range lf.Modules {
-		if vers := reachableModules[m.Path]; vers != nil && vers[m.Version] {
-			out.Modules = append(out.Modules, m)
-		}
-	}
-	for _, r := range lf.Rulesets {
-		if vers := reachableRulesets[r.Path]; vers != nil && vers[r.Version] {
-			out.Rulesets = append(out.Rulesets, r)
-		}
-	}
-	for _, p := range lf.Plugins {
-		if reachablePlugins[p.Ref] {
-			out.Plugins = append(out.Plugins, p)
-		}
-	}
-	return out
-}
-
 // GraphLines renders `pb dep graph` lines (`<requirer> <target>`) sorted lexically (`REQ-mod-minimal-deps`).
 func GraphLines(edges []Edge, ownedModules map[string]bool) []string {
 	lines := make([]string, 0, len(edges))

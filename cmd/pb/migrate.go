@@ -6,10 +6,6 @@ import (
 	"github.com/greatliontech/pb/internal/migrate"
 )
 
-func migrateCmd() *cobra.Command {
-	return migrateCmdWithEnv(defaultCLIEnv())
-}
-
 func migrateCmdWithEnv(env *cliEnv) *cobra.Command {
 	var modulePath, configDir string
 	var deps, plugins []string

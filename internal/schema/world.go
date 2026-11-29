@@ -68,15 +68,6 @@ func (s ModuleSource) IsOwned() bool {
 	return s.Kind == SourceOwned || s.Kind == SourceIncludeRoot
 }
 
-// IsReplaced reports whether `s` stands for a replaced dependency (`replace` directive).
-func (s ModuleSource) IsReplaced() bool {
-	if s.Kind == SourceLocalReplace {
-		return true
-	}
-	return s.Kind == SourceExternal && s.SourceModule != "" &&
-		(s.SourceModule != s.Module || s.SourceVersion != s.Version)
-}
-
 // World holds the resolved unified source graph (`REQ-schema-worlds`).
 type World struct {
 	Mode                   WorldMode
@@ -665,7 +656,7 @@ func loadProjectWorld(ctx context.Context, absWorkDir string, layout *config.Pro
 			expected.Plugins = existingLock.Plugins
 		}
 		if opts.Locked {
-			if err := checkLockedBytes(layout.LockPath, lockRaw, hasLock, expected); err != nil {
+			if err := fetch.CheckLockedBytes(layout.LockPath, lockRaw, hasLock, expected); err != nil {
 				return nil, err
 			}
 		}
@@ -686,7 +677,7 @@ func loadProjectWorld(ctx context.Context, absWorkDir string, layout *config.Pro
 		if cache != nil {
 			return cache, nil
 		}
-		defDir, dErr := fetch.DefaultCacheDir(runtime.GOOS, os.Getenv)
+		defDir, dErr := config.DefaultCacheDir(runtime.GOOS, os.Getenv)
 		if dErr != nil {
 			return nil, dErr
 		}
@@ -774,7 +765,7 @@ func loadProjectWorld(ctx context.Context, absWorkDir string, layout *config.Pro
 				if cErr != nil {
 					return cachedNode{}, cErr
 				}
-				art, dir, lErr := c.LoadVerified(ctx, modPath, *existingPin, layout.EffectiveTrust, tr, extraOriginalPaths(replacements, *existingPin)...)
+				art, dir, lErr := c.LoadVerified(ctx, modPath, *existingPin, layout.EffectiveTrust, tr, fetch.ReplacedOriginalPaths(replacements, *existingPin)...)
 				if errors.Is(lErr, os.ErrNotExist) {
 					if !unpinnedSeen[fetchKey] {
 						unpinnedSeen[fetchKey] = true
@@ -838,7 +829,7 @@ func loadProjectWorld(ctx context.Context, absWorkDir string, layout *config.Pro
 			if cErr != nil {
 				return cachedNode{}, cErr
 			}
-			art, dir, lErr := c.LoadVerified(ctx, "", *existingPin, layout.EffectiveTrust, tr, extraOriginalPaths(replacements, *existingPin)...)
+			art, dir, lErr := c.LoadVerified(ctx, "", *existingPin, layout.EffectiveTrust, tr, fetch.ReplacedOriginalPaths(replacements, *existingPin)...)
 			if errors.Is(lErr, os.ErrNotExist) {
 				if !unpinnedSeen[key] {
 					unpinnedSeen[key] = true
@@ -911,12 +902,7 @@ func loadProjectWorld(ctx context.Context, absWorkDir string, layout *config.Pro
 	for _, pin := range pinsByCoord {
 		sortedPins = append(sortedPins, pin)
 	}
-	slices.SortFunc(sortedPins, func(a, b config.ModulePin) int {
-		if c := strings.Compare(a.Path, b.Path); c != 0 {
-			return c
-		}
-		return strings.Compare(a.Version, b.Version)
-	})
+	config.SortModulePins(sortedPins)
 
 	expectedLock := &config.LockFile{
 		Version: 1,
@@ -927,37 +913,12 @@ func loadProjectWorld(ctx context.Context, absWorkDir string, layout *config.Pro
 		expectedLock.Plugins = existingLock.Plugins
 	}
 	if opts.Locked {
-		if err := checkLockedBytes(layout.LockPath, lockRaw, hasLock, expectedLock); err != nil {
+		if err := fetch.CheckLockedBytes(layout.LockPath, lockRaw, hasLock, expectedLock); err != nil {
 			return nil, err
 		}
 	}
 	w.Lock = expectedLock
 	return w, nil
-}
-
-func checkLockedBytes(lockPath string, lockRaw []byte, hasLock bool, expected *config.LockFile) error {
-	if !hasLock {
-		return fmt.Errorf("%w: %s does not exist (--locked requires an up-to-date lockfile)", fetch.ErrLockedDrift, lockPath)
-	}
-	wantBytes, err := config.FormatLock(expected)
-	if err != nil {
-		return err
-	}
-	if !bytes.Equal(lockRaw, wantBytes) {
-		return fmt.Errorf("%w: %s is out of date (--locked forbids lockfile drift)", fetch.ErrLockedDrift, lockPath)
-	}
-	return nil
-}
-
-func extraOriginalPaths(reps map[string]mod.ResolvedReplace, pin config.ModulePin) []string {
-	var out []string
-	for orig, rr := range reps {
-		if !rr.IsDir() && rr.Module == pin.Path && rr.Version.String() == pin.Version {
-			out = append(out, orig)
-		}
-	}
-	slices.Sort(out)
-	return out
 }
 
 func buildExternalModuleSource(

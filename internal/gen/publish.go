@@ -1,7 +1,6 @@
 package gen
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -402,46 +401,4 @@ func isRemoteRegistryNotFound(err error) bool {
 		}
 	}
 	return false
-}
-
-// LayoutsByteIdentical reports whether two OCI layout directories produced by
-// `BuildPlugin` have identical relative file sets and byte-for-bit contents.
-func LayoutsByteIdentical(dirA, dirB string) (bool, error) {
-	readTree := func(root string) (map[string][]byte, error) {
-		m := make(map[string][]byte)
-		err := filepath.WalkDir(root, func(p string, d fs.DirEntry, wErr error) error {
-			if wErr != nil || p == root || d.IsDir() {
-				return wErr
-			}
-			rel, rErr := filepath.Rel(root, p)
-			if rErr != nil {
-				return rErr
-			}
-			raw, rErr := os.ReadFile(p)
-			if rErr != nil {
-				return rErr
-			}
-			m[filepath.ToSlash(rel)] = raw
-			return nil
-		})
-		return m, err
-	}
-	a, err := readTree(dirA)
-	if err != nil {
-		return false, err
-	}
-	b, err := readTree(dirB)
-	if err != nil {
-		return false, err
-	}
-	if len(a) != len(b) {
-		return false, nil
-	}
-	for k, va := range a {
-		vb, ok := b[k]
-		if !ok || !bytes.Equal(va, vb) {
-			return false, nil
-		}
-	}
-	return true, nil
 }

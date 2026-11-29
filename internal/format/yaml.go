@@ -15,50 +15,50 @@ import (
 	"github.com/greatliontech/pb/internal/config"
 )
 
-// FileKind classifies a file supported by `pb fmt`.
-type FileKind uint8
+// fileKind classifies a file supported by `pb fmt`.
+type fileKind uint8
 
 const (
-	KindUnsupported FileKind = iota
-	KindProto
-	KindManifest // pb.yaml
-	KindWork     // pb.work
-	KindRuleFile // *.rules.yaml
+	kindUnsupported fileKind = iota
+	kindProto
+	kindManifest // pb.yaml
+	kindWork     // pb.work
+	kindRuleFile // *.rules.yaml
 )
 
-// ClassifyFile identifies whether `name` is a `.proto`, `pb.yaml`, `pb.work`, or `*.rules.yaml` file.
-func ClassifyFile(name string) FileKind {
+// classifyFile identifies whether `name` is a `.proto`, `pb.yaml`, `pb.work`, or `*.rules.yaml` file.
+func classifyFile(name string) fileKind {
 	base := filepath.Base(filepath.ToSlash(name))
 	switch {
 	case base == config.ManifestFileName:
-		return KindManifest
+		return kindManifest
 	case base == config.WorkFileName:
-		return KindWork
+		return kindWork
 	case strings.HasSuffix(base, ".rules.yaml") && len(base) > len(".rules.yaml"):
-		return KindRuleFile
+		return kindRuleFile
 	case strings.HasSuffix(base, ".proto") && len(base) > len(".proto"):
-		return KindProto
+		return kindProto
 	default:
-		return KindUnsupported
+		return kindUnsupported
 	}
 }
 
 // IsSupportedFile reports whether `name` is formatted by `pb fmt`.
 func IsSupportedFile(name string) bool {
-	return ClassifyFile(name) != KindUnsupported
+	return classifyFile(name) != kindUnsupported
 }
 
 // FormatFile formats a `.proto`, `pb.yaml`, `pb.work`, or `*.rules.yaml` source buffer
 // into its zero-configuration canonical comment-preserving form (`REQ-fmt-verb`).
 func FormatFile(name string, src []byte) ([]byte, error) {
-	switch ClassifyFile(name) {
-	case KindProto:
+	switch classifyFile(name) {
+	case kindProto:
 		return Format(name, src)
-	case KindManifest:
+	case kindManifest:
 		return formatManifestYAML(name, src)
-	case KindWork:
+	case kindWork:
 		return formatWorkYAML(name, src)
-	case KindRuleFile:
+	case kindRuleFile:
 		return formatRuleFileYAML(name, src)
 	default:
 		return nil, fmt.Errorf("%w: %s: unsupported file type (expected .proto, pb.yaml, pb.work, or *.rules.yaml)", ErrParse, name)

@@ -112,16 +112,12 @@ func depVerifyCmd(env *cliEnv) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			rawLock, err := os.ReadFile(layout.LockPath)
+			lf, hasLock, err := config.ReadOptionalLockFile(layout.LockPath)
 			if err != nil {
-				if errors.Is(err, fs.ErrNotExist) {
-					return fmt.Errorf("%s does not exist (run `pb dep tidy` or `pb dep download` first)", layout.LockPath)
-				}
 				return err
 			}
-			lf, err := config.ParseLock(rawLock)
-			if err != nil {
-				return err
+			if !hasLock {
+				return fmt.Errorf("%s does not exist (run `pb dep tidy` or `pb dep download` first)", layout.LockPath)
 			}
 
 			members := layout.Members
@@ -133,7 +129,7 @@ func depVerifyCmd(env *cliEnv) *cobra.Command {
 				return err
 			}
 
-			client, err := migrate.BuildFetchClient(
+			client, err := fetch.NewClientFromSettings(
 				mc.ms, mc.cache, mc.trustedRoot, layout.EffectiveTrust, replacements, mc.clientOpts, env.envFunc(),
 			)
 			if err != nil {
@@ -273,7 +269,7 @@ func depGetCmd(env *cliEnv) *cobra.Command {
 				}
 			}
 
-			client, err := migrate.BuildFetchClient(
+			client, err := fetch.NewClientFromSettings(
 				mc.ms, mc.cache, mc.trustedRoot, layout.EffectiveTrust, replacements, mc.clientOpts, env.envFunc(),
 			)
 			if err != nil {
@@ -281,11 +277,11 @@ func depGetCmd(env *cliEnv) *cobra.Command {
 			}
 
 			existingModPins := make(map[string]config.ModulePin)
-			if rawLock, rErr := os.ReadFile(layout.LockPath); rErr == nil {
-				if lf, pErr := config.ParseLock(rawLock); pErr == nil {
-					for _, mp := range lf.Modules {
-						existingModPins[mp.Path+"@"+mp.Version] = mp
-					}
+			if lf, hasLock, lErr := config.ReadOptionalLockFile(layout.LockPath); lErr != nil {
+				return lErr
+			} else if hasLock {
+				for _, mp := range lf.Modules {
+					existingModPins[mp.Path+"@"+mp.Version] = mp
 				}
 			}
 
@@ -380,7 +376,7 @@ func depGetCmd(env *cliEnv) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			if err := migrate.AtomicWriteFile(targetManifestPath, formatted); err != nil {
+			if err := config.WriteAtomicRegularFileMkdir(targetManifestPath, formatted, 0o644); err != nil {
 				return err
 			}
 
@@ -451,7 +447,7 @@ func depUpdateCmd(env *cliEnv) *cobra.Command {
 				}
 			}
 
-			client, err := migrate.BuildFetchClient(
+			client, err := fetch.NewClientFromSettings(
 				mc.ms, mc.cache, mc.trustedRoot, layout.EffectiveTrust, replacements, mc.clientOpts, env.envFunc(),
 			)
 			if err != nil {
@@ -459,10 +455,10 @@ func depUpdateCmd(env *cliEnv) *cobra.Command {
 			}
 
 			var existingLock *config.LockFile
-			if rawLock, rErr := os.ReadFile(layout.LockPath); rErr == nil {
-				if parsed, pErr := config.ParseLock(rawLock); pErr == nil {
-					existingLock = parsed
-				}
+			if parsed, hasLock, lErr := config.ReadOptionalLockFile(layout.LockPath); lErr != nil {
+				return lErr
+			} else if hasLock {
+				existingLock = parsed
 			}
 			declaredPlugins := make(map[string]bool)
 			noteJobPlugins := func(jc config.GenerateJob) {
@@ -550,7 +546,7 @@ func depUpdateCmd(env *cliEnv) *cobra.Command {
 						if fErr != nil {
 							return fErr
 						}
-						if wErr := migrate.AtomicWriteFile(u.manifestPath, formatted); wErr != nil {
+						if wErr := config.WriteAtomicRegularFileMkdir(u.manifestPath, formatted, 0o644); wErr != nil {
 							return wErr
 						}
 					}
@@ -669,7 +665,7 @@ func depUpdateCmd(env *cliEnv) *cobra.Command {
 							if fErr != nil {
 								return fErr
 							}
-							if wErr := migrate.AtomicWriteFile(u.manifestPath, formatted); wErr != nil {
+							if wErr := config.WriteAtomicRegularFileMkdir(u.manifestPath, formatted, 0o644); wErr != nil {
 								return wErr
 							}
 						}
@@ -863,7 +859,7 @@ func computeDirectUsedModules(
 		if rErr != nil {
 			return nil
 		}
-		ownProtos[relSlash] = extractProtoImports(relSlash, raw)
+		ownProtos[relSlash] = schema.ExtractDeclaredImports(syntax.Parse(raw, syntax.Options{File: relSlash}))
 		return nil
 	})
 	if len(ownProtos) == 0 {
@@ -970,16 +966,5 @@ func listDirProtos(dir string) map[string]bool {
 		}
 		return nil
 	})
-	return out
-}
-
-func extractProtoImports(name string, src []byte) []string {
-	tree := syntax.Parse(src, syntax.Options{File: name})
-	var out []string
-	for impDecl := range tree.View().Imports() {
-		if impPath, ok := impDecl.UnquotedPath(); ok {
-			out = append(out, impPath)
-		}
-	}
 	return out
 }

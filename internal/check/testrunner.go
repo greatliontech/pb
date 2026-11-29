@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -178,7 +179,7 @@ func RunTests(ctx context.Context, opts TestOptions) (*TestSummary, error) {
 		}
 
 		imported := []*ImportedRuleset{{Alias: "", Ruleset: ruleset}}
-		relPaths := sortedMapKeys(root.allFiles)
+		relPaths := slices.Sorted(maps.Keys(root.allFiles))
 
 		// Collect non-`*_test.proto` helper `.proto` files inside `root` so `*_test.proto` fixtures
 		// can import shared fixture types without mixing sibling `*_test.proto` files together.
@@ -797,7 +798,7 @@ func parseInlineWantSpec(spec, relPath string, targetLine, commentLine int) (exp
 	var sev Severity
 	ruleAndSpan := fields[0]
 	if len(fields) == 2 {
-		parsedSev, ok := ParseSeverity(fields[0])
+		parsedSev, ok := parseSeverity(fields[0])
 		if !ok {
 			return expectedDiag{}, fmt.Errorf("%w: %s:%d: invalid severity %q in `// want`",
 				ErrTestFailure, relPath, commentLine, fields[0])
@@ -1073,7 +1074,7 @@ func parseYAMLWantDiag(n ast.Node, where string) (expectedDiag, error) {
 			if err != nil {
 				return err
 			}
-			sev, ok := ParseSeverity(s)
+			sev, ok := parseSeverity(s)
 			if !ok {
 				return fmt.Errorf("%w: %s.severity: invalid severity %q", config.ErrInvalidSchema, where, s)
 			}
@@ -1476,7 +1477,7 @@ func runYAMLSuiteCases(
 				if fErr != nil {
 					failures = append(failures, fmt.Sprintf("--fix failed: %v", fErr))
 				} else {
-					for _, p := range sortedMapKeys(tc.WantFixed) {
+					for _, p := range slices.Sorted(maps.Keys(tc.WantFixed)) {
 						origBytes, lookErr := newSrcLookup(p)
 						if lookErr != nil {
 							failures = append(failures, fmt.Sprintf("want_fixed[%s]: file is not in test case files", p))
@@ -1492,7 +1493,7 @@ func runYAMLSuiteCases(
 								p, string(gotBytes), wantStr))
 						}
 					}
-					for _, p := range sortedMapKeys(patched) {
+					for _, p := range slices.Sorted(maps.Keys(patched)) {
 						if _, declared := tc.WantFixed[p]; !declared {
 							origBytes, _ := newSrcLookup(p)
 							if !bytes.Equal(patched[p], origBytes) {

@@ -466,31 +466,16 @@ func materializeWKTs(cacheRoot string) (*wktBundle, error) {
 	imByURI := make(map[uri.URI]string, len(wktMap))
 	for _, imp := range slices.Sorted(maps.Keys(wktMap)) {
 		dest := filepath.Join(wktDir, filepath.FromSlash(imp))
-		if _, sErr := os.Stat(dest); errors.Is(sErr, fs.ErrNotExist) {
-			if mkErr := os.MkdirAll(filepath.Dir(dest), 0o755); mkErr != nil {
-				return nil, mkErr
-			}
-			tmp, tErr := os.CreateTemp(filepath.Dir(dest), ".wkt-*")
-			if tErr != nil {
-				return nil, tErr
-			}
-			tmpName := tmp.Name()
-			if _, wErr := tmp.Write(wktMap[imp]); wErr != nil {
-				_ = tmp.Close()
-				_ = os.Remove(tmpName)
-				return nil, wErr
-			}
-			_ = tmp.Chmod(0o444)
-			if cErr := tmp.Close(); cErr != nil {
-				_ = os.Remove(tmpName)
-				return nil, cErr
-			}
-			if rErr := os.Rename(tmpName, dest); rErr != nil {
-				_ = os.Remove(tmpName)
-				if _, stErr := os.Stat(dest); stErr != nil {
-					return nil, rErr
+		if st, sErr := os.Lstat(dest); errors.Is(sErr, fs.ErrNotExist) {
+			if wErr := config.WriteAtomicRegularFileMkdir(dest, wktMap[imp], 0o444); wErr != nil {
+				if st2, stErr := os.Lstat(dest); stErr != nil || !st2.Mode().IsRegular() {
+					return nil, wErr
 				}
 			}
+		} else if sErr != nil {
+			return nil, sErr
+		} else if !st.Mode().IsRegular() {
+			return nil, fmt.Errorf("%w: %s", config.ErrNotRegularFile, dest)
 		}
 		u := filePathToURI(dest)
 		uriByIm[imp] = u

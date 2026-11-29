@@ -14,7 +14,7 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/greatliontech/protoc-go/compile"
+	"github.com/greatliontech/protoc-go/cst"
 	"github.com/greatliontech/protoc-go/diag"
 	"github.com/greatliontech/protoc-go/span"
 	"github.com/greatliontech/protoc-go/syntax"
@@ -226,41 +226,10 @@ func resolveExistingDirectory(parentDir, displayTarget string) (string, error) {
 }
 
 func writeAtomicRegularFile(destPath string, perm fs.FileMode, data []byte) error {
-	parentDir := filepath.Dir(destPath)
-	f, err := os.CreateTemp(parentDir, ".pb-out-*.tmp")
-	if err != nil {
-		return err
-	}
-	tmpName := f.Name()
-	_, wErr := f.Write(data)
-	cErr := f.Close()
-	if wErr != nil || cErr != nil {
-		_ = os.Remove(tmpName)
-		return errors.Join(wErr, cErr)
-	}
-	if runtime.GOOS != "windows" {
-		if err := os.Chmod(tmpName, perm); err != nil {
-			_ = os.Remove(tmpName)
-			return err
-		}
-	}
-	if st, err := os.Lstat(destPath); err == nil {
-		if st.Mode()&fs.ModeSymlink != 0 || st.IsDir() || !st.Mode().IsRegular() {
-			_ = os.Remove(tmpName)
+	if err := config.WriteAtomicRegularFile(destPath, data, perm); err != nil {
+		if errors.Is(err, config.ErrSymlinkTarget) || errors.Is(err, config.ErrNotRegularFile) {
 			return fmt.Errorf("%w: destination %s is not a regular file", ErrOutputTarget, destPath)
 		}
-	} else if !errors.Is(err, fs.ErrNotExist) {
-		_ = os.Remove(tmpName)
-		return err
-	}
-	if err := os.Rename(tmpName, destPath); err != nil {
-		if runtime.GOOS == "windows" {
-			_ = os.Remove(destPath)
-			if rErr := os.Rename(tmpName, destPath); rErr == nil {
-				return nil
-			}
-		}
-		_ = os.Remove(tmpName)
 		return err
 	}
 	return nil
@@ -769,7 +738,7 @@ func compileConvertClosure(ctx context.Context, w *World, targets []string, fqn 
 
 	if strings.HasPrefix(fqn, "google.protobuf.") {
 		for _, wp := range WellKnownPaths() {
-			if raw, ok := WellKnownBytes(wp); ok {
+			if raw, ok := wellKnownBytes(wp); ok {
 				if okDecl, _ := fileDeclaresMessage(wp, raw, fqn); okDecl {
 					addBase(wp)
 				}
@@ -878,7 +847,14 @@ func inspectProtoForConvert(filename string, raw []byte, wantFQN string) (declar
 		return false, false, errors.New(strings.Join(errMsgs, "; "))
 	}
 
-	summary := compile.ExtractSummary(tree)
+	fv := tree.View()
+	var pkg string
+	for pd := range fv.Packages() {
+		if q, ok := pd.Name(); ok {
+			pkg = q.Text()
+			break
+		}
+	}
 	joinName := func(prefix, name string) string {
 		if prefix == "" {
 			return name
@@ -886,25 +862,53 @@ func inspectProtoForConvert(filename string, raw []byte, wantFQN string) (declar
 		return prefix + "." + name
 	}
 
-	if len(summary.Extensions) > 0 {
-		hasMsgOrExtend = true
-	}
-
-	var walkMsgs func(prefix string, msgs []compile.MessageStub)
-	walkMsgs = func(prefix string, msgs []compile.MessageStub) {
-		for _, m := range msgs {
-			hasMsgOrExtend = true
-			full := joinName(prefix, m.Name)
-			if full == wantFQN {
-				declaresTarget = true
-			}
-			if len(m.NestedExtends) > 0 {
+	var walkContainer func(prefix string, container cst.Node)
+	walkContainer = func(prefix string, container cst.Node) {
+		for ch := range container.ChildNodes() {
+			switch ch.Kind() {
+			case cst.KindMessageDecl:
 				hasMsgOrExtend = true
+				md, _ := syntax.CastMessageDecl(ch)
+				if nm, ok := md.NameToken(); ok && nm.Text() != "" {
+					full := joinName(prefix, nm.Text())
+					if full == wantFQN {
+						declaresTarget = true
+					}
+					walkContainer(full, ch)
+				}
+			case cst.KindGroupDecl:
+				hasMsgOrExtend = true
+				gd, _ := syntax.CastGroupDecl(ch)
+				if nm, ok := gd.NameToken(); ok && nm.Text() != "" {
+					full := joinName(prefix, nm.Text())
+					if full == wantFQN {
+						declaresTarget = true
+					}
+					walkContainer(full, ch)
+				}
+			case cst.KindOneofDecl:
+				walkContainer(prefix, ch)
+			case cst.KindExtendDecl:
+				for ech := range ch.ChildNodes() {
+					switch ech.Kind() {
+					case cst.KindFieldDecl:
+						hasMsgOrExtend = true
+					case cst.KindGroupDecl:
+						hasMsgOrExtend = true
+						gd, _ := syntax.CastGroupDecl(ech)
+						if nm, ok := gd.NameToken(); ok && nm.Text() != "" {
+							full := joinName(prefix, nm.Text())
+							if full == wantFQN {
+								declaresTarget = true
+							}
+							walkContainer(full, ech)
+						}
+					}
+				}
 			}
-			walkMsgs(full, m.NestedMessages)
 		}
 	}
-	walkMsgs(summary.Package, summary.Messages)
+	walkContainer(pkg, fv.Node())
 	return declaresTarget, hasMsgOrExtend, nil
 }
 

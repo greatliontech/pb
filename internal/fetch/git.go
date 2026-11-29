@@ -8,13 +8,19 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"time"
 
+	"github.com/greatliontech/git-go"
 	"github.com/greatliontech/git-go/credential"
+	gitenv "github.com/greatliontech/git-go/host/env"
 	"github.com/greatliontech/git-go/object"
-	objmem "github.com/greatliontech/git-go/stores/object/mem"
+	"github.com/greatliontech/git-go/object/abbrev"
+	"github.com/greatliontech/git-go/object/signature"
+	"github.com/greatliontech/git-go/revision"
 	"github.com/greatliontech/git-go/transport"
 	tssh "github.com/greatliontech/git-go/transport/ssh"
 	"github.com/greatliontech/pb/internal/config"
@@ -241,11 +247,8 @@ func (s *DirectGitSource) ListVersions(ctx context.Context, modulePath string, o
 		return nil, fmt.Errorf("%w: %s", ErrOriginNotFound, origin.CanonicalRepoURL)
 	}
 
-	baseStore := objmem.NewStore(res.Format)
 	quar, err := transport.OpenFetchQuarantine(ctx, transport.OpenQuarantineOptions{
-		Format:    res.Format,
-		Objects:   baseStore,
-		Persister: baseStore,
+		Format: res.Format,
 	})
 	if err != nil {
 		return nil, err
@@ -283,11 +286,8 @@ func (s *DirectGitSource) Latest(ctx context.Context, modulePath string, origin 
 		return VersionInfo{}, fmt.Errorf("%w: %s", ErrOriginNotFound, origin.CanonicalRepoURL)
 	}
 
-	baseStore := objmem.NewStore(res.Format)
 	quar, err := transport.OpenFetchQuarantine(ctx, transport.OpenQuarantineOptions{
-		Format:    res.Format,
-		Objects:   baseStore,
-		Persister: baseStore,
+		Format: res.Format,
 	})
 	if err != nil {
 		return VersionInfo{}, err
@@ -386,11 +386,8 @@ func (s *DirectGitSource) ResolveRevision(ctx context.Context, modulePath string
 		return VersionInfo{}, fmt.Errorf("%w: %s", ErrOriginNotFound, origin.CanonicalRepoURL)
 	}
 
-	baseStore := objmem.NewStore(res.Format)
 	quar, err := transport.OpenFetchQuarantine(ctx, transport.OpenQuarantineOptions{
-		Format:    res.Format,
-		Objects:   baseStore,
-		Persister: baseStore,
+		Format: res.Format,
 	})
 	if err != nil {
 		return VersionInfo{}, err
@@ -416,15 +413,6 @@ func (s *DirectGitSource) ResolveRevision(ctx context.Context, modulePath string
 	if err := fetchSkeleton(ctx, peer, &res, quar, wants, false); err != nil {
 		return VersionInfo{}, err
 	}
-	for _, id := range quar.AdmittedIDs() {
-		obj, oErr := quar.UnionView().Object(ctx, id)
-		if oErr != nil {
-			return VersionInfo{}, oErr
-		}
-		if pErr := baseStore.Persist(ctx, obj); pErr != nil {
-			return VersionInfo{}, pErr
-		}
-	}
 
 	var commitObj object.Commit
 	if targetRefID.IsSet() {
@@ -433,7 +421,7 @@ func (s *DirectGitSource) ResolveRevision(ctx context.Context, modulePath string
 			return VersionInfo{}, err
 		}
 	} else {
-		resolvedID, rErr := baseStore.ResolvePrefix(ctx, strings.ToLower(rev))
+		resolvedID, rErr := abbrev.ResolveKind(ctx, quar.UnionView(), strings.ToLower(rev), object.KindCommit)
 		if rErr != nil {
 			return VersionInfo{}, fmt.Errorf("%w: revision %q not found in %s: %v", ErrVersionNotFound, rev, origin.CanonicalRepoURL, rErr)
 		}
@@ -457,21 +445,9 @@ func (s *DirectGitSource) ResolveRevision(ctx context.Context, modulePath string
 		}
 	}
 
-	ancestors := map[object.ID]bool{commitObj.ID(): true}
-	queue := []object.Commit{commitObj}
-	for len(queue) > 0 {
-		cur := queue[0]
-		queue = queue[1:]
-		parents, pErr := cur.Parents(ctx)
-		if pErr != nil {
-			return VersionInfo{}, pErr
-		}
-		for _, p := range parents {
-			if !ancestors[p.ID()] {
-				ancestors[p.ID()] = true
-				queue = append(queue, p)
-			}
-		}
+	ancestors, err := collectAncestorCommitIDs(ctx, quar.UnionView(), commitObj)
+	if err != nil {
+		return VersionInfo{}, err
 	}
 
 	byName := make(map[string]transport.ServedRef, len(res.Refs))
@@ -562,11 +538,8 @@ func (s *DirectGitSource) FetchModule(ctx context.Context, req DirectFetchReques
 		modFmt = mod.ObjectSHA256
 	}
 
-	baseStore := objmem.NewStore(listRes.Format)
 	quar, err := transport.OpenFetchQuarantine(ctx, transport.OpenQuarantineOptions{
-		Format:    listRes.Format,
-		Objects:   baseStore,
-		Persister: baseStore,
+		Format: listRes.Format,
 	})
 	if err != nil {
 		return nil, err
@@ -583,7 +556,7 @@ func (s *DirectGitSource) FetchModule(ctx context.Context, req DirectFetchReques
 			return nil, err
 		}
 	} else {
-		commitObj, err = resolvePseudoCommit(ctx, peer, &listRes, baseStore, quar, req.Origin, req.Version)
+		commitObj, err = resolvePseudoCommit(ctx, peer, &listRes, quar, req.Origin, req.Version)
 		if err != nil {
 			return nil, err
 		}
@@ -688,7 +661,7 @@ func (s *DirectGitSource) FetchModule(ctx context.Context, req DirectFetchReques
 		if tErr != nil {
 			return nil, tErr
 		}
-		if looksSignedTag(rawTagBytes) {
+		if hasCandidateTagSignature(rawTagBytes) {
 			evidence = append(evidence, GitEvidence{
 				Type:         EvidenceGitSignedTag,
 				ObjectFormat: modFmt,
@@ -698,7 +671,7 @@ func (s *DirectGitSource) FetchModule(ctx context.Context, req DirectFetchReques
 			})
 		}
 	}
-	if looksSignedCommit(rawCommitBytes, modFmt) {
+	if hasCandidateCommitSignature(listRes.Format, rawCommitBytes) {
 		evidence = append(evidence, GitEvidence{
 			Type:         EvidenceGitSignedCommit,
 			ObjectFormat: modFmt,
@@ -729,13 +702,13 @@ func (s *DirectGitSource) FetchModule(ctx context.Context, req DirectFetchReques
 					preErrs = append(preErrs, errors.New("git-signed-tag invalid for pseudo-version"))
 					continue
 				}
-				targetHex, targetType, tagName, tErr := parseRawGitTagHeaders(ev.Tag)
+				targetID, targetKind, tagName, tErr := parseVerifiedRawTagHeaders(ctx, listRes.Format, ev.Tag)
 				if tErr != nil {
 					preErrs = append(preErrs, tErr)
 					continue
 				}
-				if targetType != "commit" || tagName != expectedTag || targetHex != commitObj.ID().String() {
-					preErrs = append(preErrs, fmt.Errorf("signed tag header mismatch (%s %s -> %s)", targetType, tagName, targetHex))
+				if targetKind != object.KindCommit || tagName != expectedTag || targetID != commitObj.ID() {
+					preErrs = append(preErrs, fmt.Errorf("signed tag header mismatch (%s %s -> %s)", targetKind, tagName, targetID))
 					continue
 				}
 				obj = provenance.Object{Kind: provenance.Tag, Format: pFmt, Raw: ev.Tag}
@@ -925,8 +898,6 @@ func (s *DirectGitSource) FetchModule(ctx context.Context, req DirectFetchReques
 	}, nil
 }
 
-var errNotDirEntry = errors.New("git entry is not a directory")
-
 func inspectSubpathAtCommit(ctx context.Context, r object.Reader, c object.Commit, subpath string) (hasSubpath, hasManifest bool, err error) {
 	rootTree, err := c.Tree(ctx)
 	if err != nil {
@@ -934,7 +905,7 @@ func inspectSubpathAtCommit(ctx context.Context, r object.Reader, c object.Commi
 	}
 	subTree, err := lookupSubtree(ctx, r, rootTree, subpath)
 	if err != nil {
-		if errors.Is(err, object.ErrMissingField) || errors.Is(err, errNotDirEntry) {
+		if errors.Is(err, revision.ErrUnknownRevision) || errors.Is(err, object.ErrMissingField) {
 			return false, false, nil
 		}
 		return false, false, err
@@ -1073,7 +1044,6 @@ func resolvePseudoCommit(
 	ctx context.Context,
 	peer transport.Peer,
 	listRes *transport.ListResult,
-	baseStore *objmem.Store,
 	quar *transport.FetchQuarantine,
 	origin Origin,
 	ver mod.Version,
@@ -1100,18 +1070,7 @@ func resolvePseudoCommit(
 		return nil, err
 	}
 
-	// Copy staged skeleton objects into our ephemeral in-memory `baseStore` to run `ResolvePrefix`.
-	for _, id := range quar.AdmittedIDs() {
-		obj, err := quar.UnionView().Object(ctx, id)
-		if err != nil {
-			return nil, err
-		}
-		if err := baseStore.Persist(ctx, obj); err != nil {
-			return nil, err
-		}
-	}
-
-	resolvedID, err := baseStore.ResolvePrefix(ctx, hashPrefix12)
+	resolvedID, err := abbrev.ResolveKind(ctx, quar.UnionView(), hashPrefix12, object.KindCommit)
 	if err != nil {
 		return nil, fmt.Errorf("%w: resolving commit prefix %s in %s: %v", ErrVersionNotFound, hashPrefix12, origin.CanonicalRepoURL, err)
 	}
@@ -1139,22 +1098,9 @@ func resolvePseudoCommit(
 		}
 	}
 
-	// Collect all ancestor commit IDs reachable from `commitObj`.
-	ancestors := map[object.ID]bool{commitObj.ID(): true}
-	queue := []object.Commit{commitObj}
-	for len(queue) > 0 {
-		cur := queue[0]
-		queue = queue[1:]
-		parents, pErr := cur.Parents(ctx)
-		if pErr != nil {
-			return nil, pErr
-		}
-		for _, p := range parents {
-			if !ancestors[p.ID()] {
-				ancestors[p.ID()] = true
-				queue = append(queue, p)
-			}
-		}
+	ancestors, err := collectAncestorCommitIDs(ctx, quar.UnionView(), commitObj)
+	if err != nil {
+		return nil, err
 	}
 
 	byName := make(map[string]transport.ServedRef, len(listRes.Refs))
@@ -1244,6 +1190,25 @@ func fetchBlobs(
 	return err
 }
 
+func collectAncestorCommitIDs(ctx context.Context, r object.Reader, tip object.Commit) (map[object.ID]bool, error) {
+	boundTip, ok := object.BindReader(tip, r).(object.Commit)
+	if !ok {
+		return nil, fmt.Errorf("failed to bind reader to commit %s", tip.ID())
+	}
+	ancestors := make(map[object.ID]bool)
+	def := revision.WalkDefinition{
+		Starts:  []object.Commit{boundTip},
+		Options: revision.WalkOptions{Order: revision.OrderTopologyOnly},
+	}
+	for entry, err := range revision.WalkSeq(ctx, def, nil) {
+		if err != nil {
+			return nil, err
+		}
+		ancestors[entry.Commit.ID()] = true
+	}
+	return ancestors, nil
+}
+
 func peelToCommit(ctx context.Context, r object.Reader, id object.ID) (object.Commit, object.Tag, error) {
 	obj, err := r.Object(ctx, id)
 	if err != nil {
@@ -1252,68 +1217,179 @@ func peelToCommit(ctx context.Context, r object.Reader, id object.ID) (object.Co
 		}
 		return nil, nil, err
 	}
+	bound := object.BindReader(obj, r)
 	var firstTag object.Tag
-	if obj.Kind() == object.KindTag {
-		firstTag = obj.(object.Tag)
-		peeled, pErr := object.PeelTag(ctx, obj)
-		if pErr != nil {
-			return nil, nil, pErr
-		}
-		obj = peeled
+	if bound.Kind() == object.KindTag {
+		firstTag, _ = bound.(object.Tag)
 	}
-	commitObj, ok := obj.(object.Commit)
-	if !ok {
-		return nil, nil, fmt.Errorf("%w: object %s peeled to %s, want commit", ErrVersionNotFound, id, obj.Kind())
+	commitObj, err := revision.PeelToCommit(ctx, bound)
+	if err != nil {
+		var uErr *object.UnexpectedObjectTypeError
+		if errors.As(err, &uErr) {
+			return nil, nil, fmt.Errorf("%w: object %s peeled to %s, want commit", ErrVersionNotFound, id, uErr.Actual)
+		}
+		if errors.Is(err, object.ErrNotFound) {
+			return nil, nil, fmt.Errorf("%w: tag target %s not present as a commit/tag skeleton", ErrVersionNotFound, id)
+		}
+		return nil, nil, err
 	}
 	return commitObj, firstTag, nil
 }
 
 func lookupSubtree(ctx context.Context, r object.Reader, root object.Tree, subpath string) (object.Tree, error) {
-	cur := root
-	for seg := range strings.SplitSeq(subpath, "/") {
-		ent, err := cur.Entry(ctx, seg)
-		if err != nil {
-			return nil, err
-		}
-		if ent.Mode() != object.ModeDir {
-			return nil, fmt.Errorf("%w: %q is mode %s, want 040000 directory", errNotDirEntry, seg, ent.Mode().OctalText())
-		}
-		nextObj, err := r.Object(ctx, ent.TargetID())
-		if err != nil {
-			return nil, err
-		}
-		nextTree, ok := nextObj.(object.Tree)
-		if !ok {
-			return nil, fmt.Errorf("%q is not a tree", seg)
-		}
-		cur = nextTree
+	boundRoot, ok := object.BindReader(root, r).(object.Tree)
+	if !ok {
+		return nil, fmt.Errorf("failed to bind reader to tree %s", root.ID())
 	}
-	return cur, nil
+	res, err := revision.LookupTreePath(ctx, boundRoot, subpath+"/")
+	if err != nil {
+		return nil, err
+	}
+	tr, ok := res.Object.(object.Tree)
+	if !ok {
+		return nil, fmt.Errorf("%q is not a tree", subpath)
+	}
+	return tr, nil
 }
 
-func looksSignedTag(raw []byte) bool {
-	return bytes.Contains(raw, []byte("\n-----BEGIN "))
+// hasCandidateCommitSignature reports whether raw commit bytes carry at least
+// one unfolded signature header for format ("gpgsig" or "gpgsig-sha256")
+// containing a complete ASCII-armored block recognized by git-go/object/signature,
+// preserving existential evaluation across mixed-format or partially malformed
+// co-signatures (`REQ-trust-existential`).
+func hasCandidateCommitSignature(format object.Format, raw []byte) bool {
+	headers, _, hasSep, err := object.InspectHeaders(raw)
+	if err != nil || !hasSep {
+		return false
+	}
+	selectedName := signature.HeaderName(format)
+	for _, h := range headers {
+		if h.Name == selectedName && containsCompleteSignatureArmor(h.Value) {
+			return true
+		}
+	}
+	return false
 }
 
-func looksSignedCommit(raw []byte, format mod.ObjectFormat) bool {
-	hdr := []byte("\ngpgsig ")
-	hdrFirst := []byte("gpgsig ")
-	if format == mod.ObjectSHA256 {
-		hdr = []byte("\ngpgsig-sha256 ")
-		hdrFirst = []byte("gpgsig-sha256 ")
+// hasCandidateTagSignature reports whether raw tag bytes end their message body
+// with a complete ASCII-armored signature block recognized by
+// git-go/object/signature, ignoring unclosed prose markers earlier in the tag
+// message and refusing header-only gpgsig tags without a body signature.
+func hasCandidateTagSignature(raw []byte) bool {
+	_, body, hasSep, err := object.InspectHeaders(raw)
+	if err != nil || !hasSep {
+		return false
 	}
-	headerPart, _, _ := bytes.Cut(raw, []byte("\n\n"))
-	return bytes.HasPrefix(headerPart, hdrFirst) || bytes.Contains(headerPart, hdr)
+	bodyStr := string(body)
+	boundary, ok := signature.FindTagBoundary(bodyStr)
+	if !ok {
+		return false
+	}
+	return hasCompleteTrailingSignatureArmor(bodyStr[boundary:])
+}
+
+func defaultSignatureArmorBlocks() []signature.ArmorBlock {
+	var blocks []signature.ArmorBlock
+	for _, f := range signature.DefaultFormats() {
+		blocks = append(blocks, f.ArmorBlocks()...)
+	}
+	return blocks
+}
+
+func containsCompleteSignatureArmor(text string) bool {
+	blocks := defaultSignatureArmorBlocks()
+	inBlock := false
+	var closeMarker string
+	for line := range strings.SplitSeq(text, "\n") {
+		trimmed := strings.TrimSuffix(line, "\r")
+		if !inBlock {
+			for _, b := range blocks {
+				if strings.HasPrefix(trimmed, b.OpenMarker) {
+					inBlock = true
+					closeMarker = b.CloseMarker
+					break
+				}
+			}
+		} else if trimmed == closeMarker {
+			return true
+		}
+	}
+	return false
+}
+
+func hasCompleteTrailingSignatureArmor(tail string) bool {
+	firstLine, rest, hasNL := strings.Cut(tail, "\n")
+	if !hasNL {
+		return false
+	}
+	firstTrimmed := strings.TrimSuffix(firstLine, "\r")
+	var closeMarker string
+	for _, b := range defaultSignatureArmorBlocks() {
+		if strings.HasPrefix(firstTrimmed, b.OpenMarker) {
+			closeMarker = b.CloseMarker
+			break
+		}
+	}
+	if closeMarker == "" {
+		return false
+	}
+	closed := false
+	for line := range strings.SplitSeq(rest, "\n") {
+		trimmed := strings.TrimSuffix(line, "\r")
+		if !closed {
+			if trimmed == closeMarker {
+				closed = true
+			}
+		} else if strings.TrimSpace(trimmed) != "" {
+			return false
+		}
+	}
+	return closed
+}
+
+// ResolveGitDiscoveryOptions translates upward repository-discovery boundary
+// environment variables (`GIT_CEILING_DIRECTORIES` and
+// `GIT_DISCOVERY_ACROSS_FILESYSTEM`) via git-go/host/env into
+// git.DiscoverOptions without inheriting ambient `GIT_DIR` / `GIT_WORK_TREE`
+// hook overrides that would bypass upward worktree discovery.
+func ResolveGitDiscoveryOptions(ctx context.Context, getenv func(string) string) (git.DiscoverOptions, error) {
+	if getenv == nil {
+		getenv = os.Getenv
+	}
+	envMap := make(map[string]string)
+	for _, k := range []string{
+		"GIT_CEILING_DIRECTORIES",
+		"GIT_DISCOVERY_ACROSS_FILESYSTEM",
+	} {
+		if v := getenv(k); v != "" {
+			envMap[k] = v
+		}
+	}
+	hostEnv := gitenv.NewEnvironment(gitenv.EnvironmentOptions{
+		Env: envMap,
+		EvalSymlinks: func(_ context.Context, p string) (string, error) {
+			return filepath.EvalSymlinks(p)
+		},
+	})
+	de, err := gitenv.ResolveDiscoveryEnv(ctx, hostEnv)
+	if err != nil {
+		return git.DiscoverOptions{}, err
+	}
+	opts := git.DefaultDiscoverOptions()
+	opts.CeilingDirs = de.CeilingDirs
+	opts.LiteralCeilingDirs = de.LiteralCeilingDirs
+	opts.AcrossFilesystem = de.AcrossFilesystem
+	return opts, nil
 }
 
 // DefaultSSHCarrier constructs an in-process SSH `transport.Carrier` using the running
 // SSH agent (`SSH_AUTH_SOCK`) and `known_hosts` verification (`REQ-mod-private-transport`).
 func DefaultSSHCarrier(sshAuthSock, sshKnownHostsEnv, homeDir string) (transport.Carrier, error) {
-	verifier, err := BuildKnownHostsVerifier(sshKnownHostsEnv, homeDir)
+	verifier, err := buildKnownHostsVerifier(sshKnownHostsEnv, homeDir)
 	if err != nil {
 		return nil, err
 	}
-	agentDialer := NewEnvSSHAgentDialer(sshAuthSock)
+	agentDialer := newEnvSSHAgentDialer(sshAuthSock)
 	agentOpts := tssh.DefaultAgentAuthOptions()
 	agentOpts.Dialer = agentDialer
 

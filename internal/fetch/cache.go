@@ -23,12 +23,6 @@ import (
 	"github.com/greatliontech/provenance"
 )
 
-// DefaultCacheDir resolves `<UserCacheDir>/pb` across Linux, macOS, and Windows,
-// rejecting relative `$XDG_CACHE_HOME`, `$HOME`, or `%LocalAppData%` paths.
-func DefaultCacheDir(goos string, getenv func(string) string) (string, error) {
-	return config.DefaultCacheDir(goos, getenv)
-}
-
 // Cache manages content-addressed module artifacts at
 // `<cache>/<esc-path>/@v/<esc-ver>.<safe-digest>.<kind>` (`REQ-mod-proxy-protocol`).
 type Cache struct {
@@ -393,28 +387,7 @@ func writeAtomicFile(destPath string, data []byte) error {
 		}
 		_ = os.Chmod(destPath, 0o644)
 	}
-	f, err := os.CreateTemp(filepath.Dir(destPath), ".pb-tmp-*")
-	if err != nil {
-		return err
-	}
-	tmpName := f.Name()
-	_, werr := f.Write(data)
-	cerr := f.Close()
-	if werr != nil || cerr != nil {
-		_ = os.Remove(tmpName)
-		return errors.Join(werr, cerr)
-	}
-	_ = os.Chmod(tmpName, 0o444)
-	if err := os.Rename(tmpName, destPath); err != nil {
-		if runtime.GOOS == "windows" {
-			_ = os.Chmod(destPath, 0o644)
-			_ = os.Remove(destPath)
-			if rErr := os.Rename(tmpName, destPath); rErr == nil {
-				return nil
-			}
-		}
-		_ = os.Chmod(tmpName, 0o644)
-		_ = os.Remove(tmpName)
+	if err := config.WriteAtomicRegularFile(destPath, data, 0o444); err != nil {
 		if dstSt, sErr := os.Lstat(destPath); sErr == nil && dstSt.Mode().IsRegular() {
 			if existing, rErr := os.ReadFile(destPath); rErr == nil && bytes.Equal(existing, data) {
 				return nil
@@ -534,6 +507,114 @@ func ClientOptionsFromMachineSettings(
 		copts.SSHCarrier = sc
 	}
 	return &copts, nil
+}
+
+// BootstrapOptions configures BootstrapEnv for resolving machine settings,
+// trusted roots, and the content-addressed module cache directory.
+type BootstrapOptions struct {
+	MachineSettings *config.MachineSettings
+	TrustedRoot     *provenance.TrustedRoot
+	Cache           *Cache
+	CacheDir        string
+	Getenv          func(string) string
+}
+
+// BootstrappedEnv holds the resolved MachineSettings, TrustedRoot, CacheDir,
+// and *Cache for a command or subsystem invocation.
+type BootstrappedEnv struct {
+	MachineSettings *config.MachineSettings
+	TrustedRoot     *provenance.TrustedRoot
+	CacheDir        string
+	Cache           *Cache
+}
+
+// BootstrapEnv resolves MachineSettings, TrustedRoot, CacheDir, and *Cache
+// from opts and the active platform environment.
+func BootstrapEnv(opts BootstrapOptions) (*BootstrappedEnv, error) {
+	getenv := opts.Getenv
+	if getenv == nil {
+		getenv = os.Getenv
+	}
+	ms := opts.MachineSettings
+	var err error
+	if ms == nil {
+		ms, err = config.LoadMachineSettingsWithEnv(runtime.GOOS, getenv)
+		if err != nil {
+			return nil, err
+		}
+	}
+	tr := opts.TrustedRoot
+	if tr == nil {
+		trRes, tErr := ms.Resolve(config.KeyTrustedRoot, "", false)
+		if tErr != nil {
+			return nil, tErr
+		}
+		tr, err = LoadTrustedRoot(trRes.Value)
+		if err != nil {
+			return nil, err
+		}
+	}
+	cacheDir := opts.CacheDir
+	if cacheDir == "" && opts.Cache != nil {
+		cacheDir = opts.Cache.Root()
+	}
+	if cacheDir == "" {
+		cRes, cErr := ms.Resolve(config.KeyCache, "", false)
+		if cErr != nil {
+			return nil, cErr
+		}
+		if cRes.Value != "" {
+			cacheDir = cRes.Value
+		} else {
+			cacheDir, err = config.DefaultCacheDir(runtime.GOOS, getenv)
+			if err != nil {
+				return nil, err
+			}
+		}
+	}
+	modCache := opts.Cache
+	if modCache == nil {
+		modCache, err = NewCache(cacheDir)
+		if err != nil {
+			return nil, err
+		}
+		cacheDir = modCache.Root()
+	} else {
+		cacheDir, err = filepath.Abs(cacheDir)
+		if err != nil {
+			return nil, err
+		}
+	}
+	return &BootstrappedEnv{
+		MachineSettings: ms,
+		TrustedRoot:     tr,
+		CacheDir:        cacheDir,
+		Cache:           modCache,
+	}, nil
+}
+
+// NewClientFromSettings constructs a *Client from MachineSettings, Cache,
+// TrustedRoot, optional TrustConfig and Replacements, and optional base overrides.
+func NewClientFromSettings(
+	ms *config.MachineSettings,
+	modCache *Cache,
+	tr *provenance.TrustedRoot,
+	tc *config.TrustConfig,
+	replacements map[string]mod.ResolvedReplace,
+	base *ClientOptions,
+	getenv func(string) string,
+) (*Client, error) {
+	copts, err := ClientOptionsFromMachineSettings(ms, modCache, tr, base, getenv)
+	if err != nil {
+		return nil, err
+	}
+	if copts.TrustConfig == nil {
+		copts.TrustConfig = tc
+	}
+	if copts.Replacements == nil {
+		copts.Replacements = replacements
+	}
+	return NewClient(*copts)
 }
 
 // Client orchestrates module acquisition across the local content-addressed cache,
@@ -940,18 +1021,24 @@ func (c *Client) Fetch(ctx context.Context, req FetchRequest) (*FetchedArtifact,
 	return fetched, dirPath, pin, nil
 }
 
-func (c *Client) originalPathsForPin(pin config.ModulePin) []string {
-	if len(c.replacements) == 0 {
+// ReplacedOriginalPaths returns the sorted original module paths in `reps` that
+// redirect to `pin.Path@pin.Version` via a module@version replacement.
+func ReplacedOriginalPaths(reps map[string]mod.ResolvedReplace, pin config.ModulePin) []string {
+	if len(reps) == 0 {
 		return nil
 	}
 	var out []string
-	for origPath, rr := range c.replacements {
+	for origPath, rr := range reps {
 		if !rr.IsDir() && rr.Module == pin.Path && rr.Version.String() == pin.Version {
 			out = append(out, origPath)
 		}
 	}
 	slices.Sort(out)
 	return out
+}
+
+func (c *Client) originalPathsForPin(pin config.ModulePin) []string {
+	return ReplacedOriginalPaths(c.replacements, pin)
 }
 
 // VerifyLock verifies all cached module, ruleset, and plugin pins in `lf` offline against
@@ -978,22 +1065,43 @@ func (c *Client) VerifyLock(ctx context.Context, lf *config.LockFile) error {
 	return nil
 }
 
-// CheckLockedFile enforces `--locked` (`REQ-mod-proxy-protocol`): fails with `ErrLockedDrift`
-// if `lockPath` does not exist on disk or differs from the canonical serialization of `expected`.
-func CheckLockedFile(lockPath string, expected *config.LockFile) error {
-	diskBytes, err := os.ReadFile(lockPath)
-	if err != nil {
-		return fmt.Errorf("%w: reading %s: %v", ErrLockedDrift, lockPath, err)
+// CheckLockedBytes enforces `--locked` (`REQ-mod-proxy-protocol`) over pre-read
+// regular-file or overlay bytes: fails with `ErrLockedDrift` if `!exists`, if
+// `raw` is not valid `pb.lock` YAML, or if `raw` differs from the canonical
+// serialization of `expected`.
+func CheckLockedBytes(lockPath string, raw []byte, exists bool, expected *config.LockFile) error {
+	if !exists {
+		return fmt.Errorf("%w: %s does not exist (--locked requires an up-to-date lockfile)", ErrLockedDrift, lockPath)
 	}
-	if _, err := config.ParseLock(diskBytes); err != nil {
+	if _, err := config.ParseLock(raw); err != nil {
 		return fmt.Errorf("%w: invalid %s: %v", ErrLockedDrift, lockPath, err)
 	}
 	wantBytes, err := config.FormatLock(expected)
 	if err != nil {
 		return err
 	}
-	if !bytes.Equal(diskBytes, wantBytes) {
-		return fmt.Errorf("%w: %s would change (run `pb dep tidy` without --locked)", ErrLockedDrift, lockPath)
+	if !bytes.Equal(raw, wantBytes) {
+		return fmt.Errorf("%w: %s is out of date (run `pb dep tidy` without --locked)", ErrLockedDrift, lockPath)
 	}
 	return nil
+}
+
+// CheckLockedFile enforces `--locked` (`REQ-mod-proxy-protocol`): fails with `ErrLockedDrift`
+// if `lockPath` does not exist on disk as a regular file or differs from the canonical serialization of `expected`.
+func CheckLockedFile(lockPath string, expected *config.LockFile) error {
+	st, err := os.Lstat(lockPath)
+	if err != nil {
+		return fmt.Errorf("%w: reading %s: %v", ErrLockedDrift, lockPath, err)
+	}
+	if st.Mode()&fs.ModeSymlink != 0 {
+		return fmt.Errorf("%w: %s must be a regular file, not a symbolic link", ErrLockedDrift, lockPath)
+	}
+	if !st.Mode().IsRegular() {
+		return fmt.Errorf("%w: %s is not a regular file", ErrLockedDrift, lockPath)
+	}
+	diskBytes, err := os.ReadFile(lockPath)
+	if err != nil {
+		return fmt.Errorf("%w: reading %s: %v", ErrLockedDrift, lockPath, err)
+	}
+	return CheckLockedBytes(lockPath, diskBytes, true, expected)
 }

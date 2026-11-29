@@ -1624,7 +1624,7 @@ func TestDaemonlessPluginBuildAndPushReproducibility(t *testing.T) {
 	if builtA.Digest != builtB.Digest {
 		t.Fatalf("BuildPlugin is not reproducible across mtimes/permissions: %s != %s", builtA.Digest, builtB.Digest)
 	}
-	identical, err := LayoutsByteIdentical(outA, outB)
+	identical, err := layoutsByteIdentical(outA, outB)
 	if err != nil || !identical {
 		t.Fatalf("OCI layout directories are not byte-identical: identical=%v, err=%v", identical, err)
 	}
@@ -2251,4 +2251,44 @@ func (r *bufferedResponseRecorder) result() *http.Response {
 		Body:          io.NopCloser(bytes.NewReader(raw)),
 		ContentLength: int64(len(raw)),
 	}
+}
+
+func layoutsByteIdentical(dirA, dirB string) (bool, error) {
+	readTree := func(root string) (map[string][]byte, error) {
+		m := make(map[string][]byte)
+		err := filepath.WalkDir(root, func(p string, d fs.DirEntry, wErr error) error {
+			if wErr != nil || p == root || d.IsDir() {
+				return wErr
+			}
+			rel, rErr := filepath.Rel(root, p)
+			if rErr != nil {
+				return rErr
+			}
+			raw, rErr := os.ReadFile(p)
+			if rErr != nil {
+				return rErr
+			}
+			m[filepath.ToSlash(rel)] = raw
+			return nil
+		})
+		return m, err
+	}
+	a, err := readTree(dirA)
+	if err != nil {
+		return false, err
+	}
+	b, err := readTree(dirB)
+	if err != nil {
+		return false, err
+	}
+	if len(a) != len(b) {
+		return false, nil
+	}
+	for k, va := range a {
+		vb, ok := b[k]
+		if !ok || !bytes.Equal(va, vb) {
+			return false, nil
+		}
+	}
+	return true, nil
 }

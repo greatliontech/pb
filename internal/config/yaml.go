@@ -50,7 +50,7 @@ func Doc(data []byte) (*ast.MappingNode, error) {
 	if body == nil {
 		return nil, nil
 	}
-	if err := CheckNode(body); err != nil {
+	if err := checkNode(body); err != nil {
 		return nil, err
 	}
 	m, ok := body.(*ast.MappingNode)
@@ -60,9 +60,9 @@ func Doc(data []byte) (*ast.MappingNode, error) {
 	return m, nil
 }
 
-// CheckNode recursively rejects anchors, aliases, merge keys, explicit tags,
+// checkNode recursively rejects anchors, aliases, merge keys, explicit tags,
 // unquoted null tokens, non-string mapping keys, and duplicate mapping keys.
-func CheckNode(node ast.Node) error {
+func checkNode(node ast.Node) error {
 	switch n := node.(type) {
 	case nil:
 		return nil
@@ -79,7 +79,7 @@ func CheckNode(node ast.Node) error {
 	case *ast.MappingNode:
 		seen := make(map[string]struct{}, len(n.Values))
 		for _, kv := range n.Values {
-			if err := CheckNode(kv.Key); err != nil {
+			if err := checkNode(kv.Key); err != nil {
 				return err
 			}
 			if _, ok := kv.Key.(*ast.StringNode); !ok {
@@ -99,7 +99,7 @@ func CheckNode(node ast.Node) error {
 			if kv.Value == nil {
 				return fmt.Errorf("%w: key %q has an empty/null value", ErrForbiddenYAML, ks.Value)
 			}
-			if err := CheckNode(kv.Value); err != nil {
+			if err := checkNode(kv.Value); err != nil {
 				return err
 			}
 		}
@@ -108,7 +108,7 @@ func CheckNode(node ast.Node) error {
 			if item == nil {
 				return fmt.Errorf("%w: sequence contains an empty/null item", ErrForbiddenYAML)
 			}
-			if err := CheckNode(item); err != nil {
+			if err := checkNode(item); err != nil {
 				return err
 			}
 		}
@@ -514,8 +514,8 @@ func (w *Writer) Sequence(key string, n int, body func(i int)) {
 	w.depth -= 2
 }
 
-// ValidateParamValue rejects uninitialized ParamKind values and NaN/Inf floats.
-func ValidateParamValue(p ParamValue, where string) error {
+// validateParamValue rejects uninitialized ParamKind values and NaN/Inf floats.
+func validateParamValue(p ParamValue, where string) error {
 	switch p.Kind {
 	case ParamBool, ParamInt, ParamUint:
 		return nil
@@ -531,7 +531,7 @@ func ValidateParamValue(p ParamValue, where string) error {
 		return nil
 	case ParamList:
 		for i, elem := range p.List {
-			if err := ValidateParamValue(elem, fmt.Sprintf("%s[%d]", where, i)); err != nil {
+			if err := validateParamValue(elem, fmt.Sprintf("%s[%d]", where, i)); err != nil {
 				return err
 			}
 		}
@@ -541,7 +541,7 @@ func ValidateParamValue(p ParamValue, where string) error {
 			if strings.IndexByte(k, 0) >= 0 {
 				return fmt.Errorf("%w: %s: parameter map key contains NUL byte", ErrForbiddenYAML, where)
 			}
-			if err := ValidateParamValue(v, where+"."+k); err != nil {
+			if err := validateParamValue(v, where+"."+k); err != nil {
 				return err
 			}
 		}

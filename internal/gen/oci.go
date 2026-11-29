@@ -13,25 +13,23 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
-	"log"
+	"maps"
 	"net/http"
-	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/google/go-containerregistry/pkg/authn"
-	"github.com/google/go-containerregistry/pkg/name"
-	"github.com/google/go-containerregistry/pkg/registry"
 	v1 "github.com/google/go-containerregistry/pkg/v1"
 	"github.com/google/go-containerregistry/pkg/v1/empty"
 	"github.com/google/go-containerregistry/pkg/v1/layout"
 	"github.com/google/go-containerregistry/pkg/v1/mutate"
-	"github.com/google/go-containerregistry/pkg/v1/remote"
 	"github.com/google/go-containerregistry/pkg/v1/tarball"
 	"github.com/greatliontech/ocifs"
 	"github.com/greatliontech/provenance"
@@ -189,11 +187,7 @@ func (s *EvidenceStore) Save(digest string, carriers []ocifs.Carrier) error {
 	}
 	raw = append(raw, '\n')
 
-	parent := filepath.Dir(dest)
-	if err := os.MkdirAll(parent, 0o755); err != nil {
-		return err
-	}
-	return writeAtomicRegularFile(dest, raw)
+	return config.WriteAtomicRegularFileMkdir(dest, raw, 0o644)
 }
 
 // Load reads persisted OCI signature carriers for `digest` (`sha256:<hex>`).
@@ -404,7 +398,7 @@ func NewAcquirer(opts AcquirerOptions) (*Acquirer, error) {
 	if opts.Transport != nil {
 		ocifsOpts = append(ocifsOpts, ocifs.WithTransport(opts.Transport))
 	}
-	for _, pfx := range sortedKeys(opts.Auth) {
+	for _, pfx := range slices.Sorted(maps.Keys(opts.Auth)) {
 		ocifsOpts = append(ocifsOpts, ocifs.WithAuthSource(pfx, opts.Auth[pfx]))
 	}
 
@@ -966,26 +960,12 @@ func loadOCIOverride(ctx context.Context, ref, sourcePath string, isDir bool) (*
 		cleanupUnpack()
 		return nil, fmt.Errorf("%w: --plugin-override %s=%s: %v", ErrConfig, ref, sourcePath, err)
 	}
-	digest, err := idx.Digest()
+	rt, digest, err := newStaticIndexTransport(overrideStagingHost, "plugin", idx)
+	cleanupUnpack()
 	if err != nil {
-		cleanupUnpack()
-		return nil, err
-	}
-
-	regHandler := registry.New(registry.Logger(log.New(io.Discard, "", 0)))
-	rt := &inMemoryRegistryTransport{host: overrideStagingHost, handler: regHandler}
-
-	stageRepo := overrideStagingHost + "/plugin"
-	stageTag, err := name.NewTag(stageRepo+":override", name.StrictValidation)
-	if err != nil {
-		cleanupUnpack()
-		return nil, err
-	}
-	if err := remote.WriteIndex(stageTag, idx, remote.WithContext(ctx), remote.WithTransport(rt)); err != nil {
-		cleanupUnpack()
 		return nil, fmt.Errorf("%w: staging override %s: %v", ErrVerify, sourcePath, err)
 	}
-	cleanupUnpack()
+	stageRepo := overrideStagingHost + "/plugin"
 
 	storeDir, err := os.MkdirTemp("", "pb-override-ocifs-*")
 	if err != nil {
@@ -1207,65 +1187,215 @@ func extractSafeTarArchive(ctx context.Context, archivePath, dstDir string) erro
 	}
 }
 
-type inMemoryRegistryTransport struct {
-	host    string
-	handler http.Handler
+type staticManifestEntry struct {
+	mediaType string
+	digest    string
+	raw       []byte
 }
 
-func (t *inMemoryRegistryTransport) RoundTrip(req *http.Request) (*http.Response, error) {
-	if req.URL.Host != t.host {
-		if req.Body != nil {
-			_ = req.Body.Close()
+type staticIndexTransport struct {
+	host      string
+	repo      string
+	manifests map[string]staticManifestEntry
+	blobs     map[string][]byte
+}
+
+func newStaticIndexTransport(host, repo string, idx v1.ImageIndex) (*staticIndexTransport, v1.Hash, error) {
+	idxDigest, err := idx.Digest()
+	if err != nil {
+		return nil, v1.Hash{}, err
+	}
+	idxMT, err := idx.MediaType()
+	if err != nil {
+		return nil, v1.Hash{}, err
+	}
+	idxRaw, err := idx.RawManifest()
+	if err != nil {
+		return nil, v1.Hash{}, err
+	}
+	im, err := idx.IndexManifest()
+	if err != nil {
+		return nil, v1.Hash{}, err
+	}
+
+	manifests := map[string]staticManifestEntry{
+		idxDigest.String(): {mediaType: string(idxMT), digest: idxDigest.String(), raw: bytes.Clone(idxRaw)},
+	}
+	blobs := make(map[string][]byte)
+
+	for _, d := range im.Manifests {
+		img, err := idx.Image(d.Digest)
+		if err != nil {
+			return nil, v1.Hash{}, err
 		}
+		imgDigest, err := img.Digest()
+		if err != nil {
+			return nil, v1.Hash{}, err
+		}
+		imgMT, err := img.MediaType()
+		if err != nil {
+			return nil, v1.Hash{}, err
+		}
+		imgRaw, err := img.RawManifest()
+		if err != nil {
+			return nil, v1.Hash{}, err
+		}
+		entry := staticManifestEntry{mediaType: string(imgMT), digest: imgDigest.String(), raw: bytes.Clone(imgRaw)}
+		manifests[imgDigest.String()] = entry
+		manifests[d.Digest.String()] = entry
+
+		cfgName, err := img.ConfigName()
+		if err != nil {
+			return nil, v1.Hash{}, err
+		}
+		cfgRaw, err := img.RawConfigFile()
+		if err != nil {
+			return nil, v1.Hash{}, err
+		}
+		blobs[cfgName.String()] = bytes.Clone(cfgRaw)
+
+		layers, err := img.Layers()
+		if err != nil {
+			return nil, v1.Hash{}, err
+		}
+		for _, layer := range layers {
+			lDigest, err := layer.Digest()
+			if err != nil {
+				return nil, v1.Hash{}, err
+			}
+			rc, err := layer.Compressed()
+			if err != nil {
+				return nil, v1.Hash{}, err
+			}
+			lBytes, rErr := io.ReadAll(rc)
+			cErr := rc.Close()
+			if rErr != nil || cErr != nil {
+				return nil, v1.Hash{}, errors.Join(rErr, cErr)
+			}
+			blobs[lDigest.String()] = lBytes
+		}
+	}
+
+	return &staticIndexTransport{
+		host:      host,
+		repo:      repo,
+		manifests: manifests,
+		blobs:     blobs,
+	}, idxDigest, nil
+}
+
+func (t *staticIndexTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if req.Body != nil {
+		_ = req.Body.Close()
+	}
+	if req.URL.Host != t.host {
 		return nil, fmt.Errorf("unexpected outbound registry host %q", req.URL.Host)
 	}
-	cloned := req.Clone(req.Context())
-	if cloned.Body == nil {
-		cloned.Body = http.NoBody
-	} else {
-		bodyBytes, err := io.ReadAll(req.Body)
-		_ = req.Body.Close()
-		if err != nil {
-			return nil, err
-		}
-		cloned.Body = io.NopCloser(bytes.NewReader(bodyBytes))
-		cloned.ContentLength = int64(len(bodyBytes))
+	rec := &memoryResponseWriter{header: make(http.Header)}
+	rec.Header().Set("Docker-Distribution-Api-Version", "registry/2.0")
+
+	if req.Method != http.MethodGet && req.Method != http.MethodHead {
+		rec.WriteHeader(http.StatusMethodNotAllowed)
+		return rec.result(req), nil
 	}
-	rec := httptest.NewRecorder()
-	t.handler.ServeHTTP(rec, cloned)
-	resp := rec.Result()
-	resp.Request = req
-	return resp, nil
+
+	p := req.URL.Path
+	manifestPfx := "/v2/" + t.repo + "/manifests/"
+	blobPfx := "/v2/" + t.repo + "/blobs/"
+
+	switch {
+	case p == "/v2" || p == "/v2/":
+		rec.Header().Set("Content-Type", "application/json")
+		rec.Header().Set("Content-Length", "2")
+		rec.WriteHeader(http.StatusOK)
+		if req.Method == http.MethodGet {
+			_, _ = rec.Write([]byte("{}"))
+		}
+	case strings.HasPrefix(p, manifestPfx):
+		ref := strings.TrimPrefix(p, manifestPfx)
+		entry, ok := t.manifests[ref]
+		if !ok {
+			rec.Header().Set("Content-Type", "application/json")
+			rec.WriteHeader(http.StatusNotFound)
+			if req.Method == http.MethodGet {
+				_, _ = rec.Write([]byte(`{"errors":[{"code":"MANIFEST_UNKNOWN","message":"manifest unknown"}]}`))
+			}
+			break
+		}
+		rec.Header().Set("Content-Type", entry.mediaType)
+		rec.Header().Set("Docker-Content-Digest", entry.digest)
+		rec.Header().Set("Content-Length", strconv.Itoa(len(entry.raw)))
+		rec.WriteHeader(http.StatusOK)
+		if req.Method == http.MethodGet {
+			_, _ = rec.Write(entry.raw)
+		}
+	case strings.HasPrefix(p, blobPfx):
+		dgst := strings.TrimPrefix(p, blobPfx)
+		raw, ok := t.blobs[dgst]
+		if !ok {
+			rec.Header().Set("Content-Type", "application/json")
+			rec.WriteHeader(http.StatusNotFound)
+			if req.Method == http.MethodGet {
+				_, _ = rec.Write([]byte(`{"errors":[{"code":"BLOB_UNKNOWN","message":"blob unknown"}]}`))
+			}
+			break
+		}
+		rec.Header().Set("Docker-Content-Digest", dgst)
+		rec.Header().Set("Content-Type", "application/octet-stream")
+		http.ServeContent(rec, req, "", time.Time{}, bytes.NewReader(raw))
+	default:
+		rec.WriteHeader(http.StatusNotFound)
+	}
+	return rec.result(req), nil
 }
 
-func writeAtomicRegularFile(destPath string, raw []byte) error {
-	f, err := os.CreateTemp(filepath.Dir(destPath), ".pb-tmp-*")
-	if err != nil {
-		return err
+type memoryResponseWriter struct {
+	header      http.Header
+	status      int
+	wroteHeader bool
+	body        bytes.Buffer
+}
+
+func (w *memoryResponseWriter) Header() http.Header { return w.header }
+
+func (w *memoryResponseWriter) WriteHeader(code int) {
+	if w.wroteHeader {
+		return
 	}
-	tmpName := f.Name()
-	_, wErr := f.Write(raw)
-	cErr := f.Close()
-	if wErr != nil || cErr != nil {
-		_ = os.Remove(tmpName)
-		return errors.Join(wErr, cErr)
+	if code >= 100 && code <= 199 && code != http.StatusSwitchingProtocols {
+		return
 	}
-	if runtime.GOOS != "windows" {
-		_ = os.Chmod(tmpName, 0o644)
+	w.status = code
+	w.wroteHeader = true
+}
+
+func (w *memoryResponseWriter) Write(p []byte) (int, error) {
+	if !w.wroteHeader {
+		w.WriteHeader(http.StatusOK)
 	}
-	if st, lErr := os.Lstat(destPath); lErr == nil && st.Mode()&fs.ModeSymlink != 0 {
-		_ = os.Remove(tmpName)
-		return fmt.Errorf("refusing to overwrite symbolic link %s", destPath)
+	return w.body.Write(p)
+}
+
+func (w *memoryResponseWriter) result(req *http.Request) *http.Response {
+	status := w.status
+	if status == 0 {
+		status = http.StatusOK
 	}
-	if err := os.Rename(tmpName, destPath); err != nil {
-		if runtime.GOOS == "windows" {
-			_ = os.Remove(destPath)
-			if rErr := os.Rename(tmpName, destPath); rErr == nil {
-				return nil
-			}
+	contentLength := int64(-1)
+	if cl := strings.TrimSpace(w.header.Get("Content-Length")); cl != "" {
+		if n, err := strconv.ParseInt(cl, 10, 64); err == nil {
+			contentLength = n
 		}
-		_ = os.Remove(tmpName)
-		return err
 	}
-	return nil
+	return &http.Response{
+		Status:        fmt.Sprintf("%03d %s", status, http.StatusText(status)),
+		StatusCode:    status,
+		Proto:         "HTTP/1.1",
+		ProtoMajor:    1,
+		ProtoMinor:    1,
+		Header:        w.header.Clone(),
+		Body:          io.NopCloser(bytes.NewReader(w.body.Bytes())),
+		ContentLength: contentLength,
+		Request:       req,
+	}
 }

@@ -2,6 +2,7 @@ package config
 
 import (
 	"fmt"
+	"maps"
 	"reflect"
 	"slices"
 	"strings"
@@ -30,11 +31,11 @@ func (r ReplaceTarget) String() string {
 	return r.Module + "@" + r.Version
 }
 
-// ParseReplaceTarget parses a `replace` value as either a local directory path
+// parseReplaceTarget parses a `replace` value as either a local directory path
 // or `<module-path>@<version>`.
-func ParseReplaceTarget(raw, where string) (ReplaceTarget, error) {
+func parseReplaceTarget(raw, where string) (ReplaceTarget, error) {
 	if IsLocalOrAbsPath(raw) {
-		if err := ValidateLocalOrAbsDir(raw); err != nil {
+		if err := validateLocalOrAbsDir(raw); err != nil {
 			return ReplaceTarget{}, fmt.Errorf("%w: %s: %v", ErrInvalidSchema, where, err)
 		}
 		return ReplaceTarget{Dir: raw}, nil
@@ -380,7 +381,7 @@ func parseReplaceMap(n ast.Node, where string) (map[string]ReplaceTarget, error)
 		if err != nil {
 			return nil, err
 		}
-		target, err := ParseReplaceTarget(raw, where+"."+mod)
+		target, err := parseReplaceTarget(raw, where+"."+mod)
 		if err != nil {
 			return nil, err
 		}
@@ -505,7 +506,7 @@ func parseRulesetImports(n ast.Node, where string) ([]RulesetImport, error) {
 					return err
 				}
 				if IsLocalOrAbsPath(s) {
-					if err := ValidateLocalOrAbsDir(s); err != nil {
+					if err := validateLocalOrAbsDir(s); err != nil {
 						return fmt.Errorf("%w: %s.path: %v", ErrInvalidSchema, iw, err)
 					}
 				} else if err := ValidateModulePath(s); err != nil {
@@ -1328,7 +1329,7 @@ func validateManifestParams(m *Manifest) error {
 func validateParamsMapValues(params map[string]map[string]ParamValue, where string) error {
 	for sel, pm := range params {
 		for pk, pv := range pm {
-			if err := ValidateParamValue(pv, where+"."+sel+"."+pk); err != nil {
+			if err := validateParamValue(pv, where+"."+sel+"."+pk); err != nil {
 				return err
 			}
 		}
@@ -1357,7 +1358,7 @@ func formatManifestRaw(m *Manifest) ([]byte, error) {
 		w.Scalar("root", m.Root)
 	}
 	if len(m.Deps) > 0 {
-		keys := sortedMapKeys(m.Deps)
+		keys := slices.Sorted(maps.Keys(m.Deps))
 		w.Mapping("deps", func() {
 			for _, k := range keys {
 				w.Scalar(k, m.Deps[k])
@@ -1451,7 +1452,7 @@ func writeCheckBody(w *Writer, inputs []InputSpec, rs []RulesetImport, enable []
 		w.StringList("exclude", sorted)
 	}
 	if len(sev) > 0 {
-		keys := sortedMapKeys(sev)
+		keys := slices.Sorted(maps.Keys(sev))
 		w.Mapping("severity", func() {
 			for _, k := range keys {
 				w.Scalar(k, sev[k])
@@ -1621,13 +1622,4 @@ func writeTrustRules(w *Writer, key string, rules []TrustRule) {
 			w.StringList("keys", r.Keys)
 		}
 	})
-}
-
-func sortedMapKeys(m map[string]string) []string {
-	out := make([]string, 0, len(m))
-	for k := range m {
-		out = append(out, k)
-	}
-	slices.Sort(out)
-	return out
 }

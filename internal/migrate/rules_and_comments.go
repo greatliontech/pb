@@ -3,6 +3,7 @@ package migrate
 import (
 	"bytes"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 	"unicode"
@@ -54,10 +55,10 @@ func qualifiedRuleOrTag(kind check.Kind, raw string) (string, bool) {
 		s = "STANDARD"
 	}
 	if r, ok := rulesetRules[s]; ok && r.kind == kind {
-		return RulesetAlias + ":" + s, true
+		return rulesetAlias + ":" + s, true
 	}
 	if rulesetTags[kind][s] {
-		return RulesetAlias + ":" + s, true
+		return rulesetAlias + ":" + s, true
 	}
 	return "", false
 }
@@ -189,7 +190,7 @@ func sharedUnclaimedIgnoreFacts(top map[check.Kind]kindGovernance, decls []decla
 				facts = append(facts, unmapped(g.from+".ignore "+spelled, "lies outside all declared modules"))
 			}
 		}
-		for _, id := range sortedKeys(g.sec.IgnoreOnly) {
+		for _, id := range slices.Sorted(maps.Keys(g.sec.IgnoreOnly)) {
 			if _, ok := qualifiedRuleOrTag(kind, id); !ok {
 				for _, spelled := range g.sec.IgnoreOnly[id] {
 					facts = append(facts, unmapped(g.from+".ignore_only."+id+" "+spelled, "unknown "+string(kind)+" rule or category in "+Ruleset))
@@ -419,9 +420,9 @@ func translateIgnoresForModule(g kindGovernance, d declaredModule) (ignore []con
 	}
 
 	var byRulePaths map[string][]string
-	for _, id := range sortedKeys(g.sec.IgnoreOnly) {
+	for _, id := range slices.Sorted(maps.Keys(g.sec.IgnoreOnly)) {
 		qSel, ok := qualifiedRuleOrTag(g.kind, id)
-		bare := strings.TrimPrefix(qSel, RulesetAlias+":")
+		bare := strings.TrimPrefix(qSel, rulesetAlias+":")
 		isSingleRule := false
 		if ok {
 			_, isSingleRule = rulesetRules[bare]
@@ -452,7 +453,7 @@ func translateIgnoresForModule(g kindGovernance, d declaredModule) (ignore []con
 				if !isSingleRule {
 					for _, taggedID := range rulesetTagged[g.kind][bare] {
 						if targetSetRule(taggedID) {
-							extraExclude = append(extraExclude, RulesetAlias+":"+taggedID)
+							extraExclude = append(extraExclude, rulesetAlias+":"+taggedID)
 						}
 					}
 				}
@@ -475,7 +476,7 @@ func translateIgnoresForModule(g kindGovernance, d declaredModule) (ignore []con
 				var setRulesInTag []string
 				for _, taggedID := range rulesetTagged[g.kind][bare] {
 					if targetSetRule(taggedID) {
-						setRulesInTag = append(setRulesInTag, RulesetAlias+":"+taggedID)
+						setRulesInTag = append(setRulesInTag, rulesetAlias+":"+taggedID)
 					}
 				}
 				if len(setRulesInTag) > 0 {
@@ -495,7 +496,7 @@ func translateIgnoresForModule(g kindGovernance, d declaredModule) (ignore []con
 			facts = append(facts, mapped(key, string(g.kind)+".ignore: {paths: ["+pat+"], rules: ["+qSel+"]}"))
 		}
 	}
-	for _, qSel := range sortedKeys(byRulePaths) {
+	for _, qSel := range slices.Sorted(maps.Keys(byRulePaths)) {
 		paths := slices.Clone(byRulePaths[qSel])
 		slices.Sort(paths)
 		ignore = append(ignore, config.IgnoreEntry{
@@ -544,7 +545,7 @@ func resolveRules(src *Source, l *Layout) ([]Fact, error) {
 				if g.sec == nil {
 					continue
 				}
-				for _, id := range sortedKeys(g.sec.IgnoreOnly) {
+				for _, id := range slices.Sorted(maps.Keys(g.sec.IgnoreOnly)) {
 					if _, ok := qualifiedRuleOrTag(kind, id); !ok {
 						for _, spelled := range g.sec.IgnoreOnly[id] {
 							sharedFacts = append(sharedFacts, unmapped(g.from+".ignore_only."+id+" "+spelled, "unknown "+string(kind)+" rule or category in "+Ruleset))
@@ -565,7 +566,7 @@ func resolveRules(src *Source, l *Layout) ([]Fact, error) {
 	rsImport := []config.RulesetImport{{
 		Path:    Ruleset,
 		Version: l.RulesetVersion,
-		Alias:   RulesetAlias,
+		Alias:   rulesetAlias,
 	}}
 
 	for _, d := range decls {
@@ -791,7 +792,7 @@ func RewriteComments(src []byte) CommentRewrite {
 			hasDisplaced := false
 			for _, qID := range qIDs {
 				res.Rewritten++
-				bare := strings.TrimPrefix(qID, RulesetAlias+":")
+				bare := strings.TrimPrefix(qID, rulesetAlias+":")
 				displaced := continued
 				switch {
 				case positionless(bare):

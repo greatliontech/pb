@@ -19,8 +19,8 @@ import (
 	"github.com/greatliontech/git-go/credential"
 	"github.com/greatliontech/git-go/gitdir"
 	"github.com/greatliontech/git-go/object"
+	"github.com/greatliontech/git-go/object/abbrev"
 	"github.com/greatliontech/git-go/revision"
-	objmem "github.com/greatliontech/git-go/stores/object/mem"
 	"github.com/greatliontech/git-go/syntax/gitdate"
 	"github.com/greatliontech/git-go/syntax/revparse"
 	"github.com/greatliontech/git-go/transport"
@@ -1058,16 +1058,10 @@ func materializeLocalGitBaseline(ctx context.Context, rev, baseDir string, opts 
 		}
 	}
 
-	canonCeil, litCeil := parseGitCeilingDirs(getenv("GIT_CEILING_DIRECTORIES"))
-	acrossFS := false
-	if v := strings.ToLower(strings.TrimSpace(getenv("GIT_DISCOVERY_ACROSS_FILESYSTEM"))); v == "1" || v == "true" {
-		acrossFS = true
+	discOpts, err := fetch.ResolveGitDiscoveryOptions(ctx, getenv)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrBaseline, err)
 	}
-
-	discOpts := git.DefaultDiscoverOptions()
-	discOpts.CeilingDirs = canonCeil
-	discOpts.LiteralCeilingDirs = litCeil
-	discOpts.AcrossFilesystem = acrossFS
 
 	layout, err := git.Discover(ctx, discoverStart, discOpts)
 	if err != nil {
@@ -1092,20 +1086,7 @@ func materializeLocalGitBaseline(ctx context.Context, rev, baseDir string, opts 
 		}
 	}
 
-	dateParser := revparse.DateParserFunc(func(spec string) (int64, error) {
-		now := time.Now()
-		if rt, dErr := gitdate.ParseDate(spec, now); dErr == nil {
-			return rt.Seconds, nil
-		}
-		cutoff, dErr := gitdate.ParseExpiryDate(spec, now)
-		if dErr != nil {
-			return 0, dErr
-		}
-		if cutoff.Kind != gitdate.ExpiryInstant {
-			return 0, fmt.Errorf("invalid date selector %q", spec)
-		}
-		return cutoff.Unix, nil
-	})
+	dateParser := gitdate.NewDateParser(time.Now())
 
 	parseOpts := revparse.DefaultParseOptions()
 	parseOpts.DateParser = dateParser
@@ -1181,11 +1162,8 @@ func materializeRemoteGitBaseline(ctx context.Context, raw string, opts Baseline
 		return nil, fmt.Errorf("%w: remote Git repository %s not found", ErrBaseline, repoURL)
 	}
 
-	baseStore := objmem.NewStore(listing.Format)
 	quar, err := transport.OpenFetchQuarantine(ctx, transport.OpenQuarantineOptions{
-		Format:    listing.Format,
-		Objects:   baseStore,
-		Persister: baseStore,
+		Format: listing.Format,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrBaseline, err)
@@ -1384,12 +1362,11 @@ func resolveOrFetchRemoteSkeleton(
 	if id, err := object.ParseID(listing.Format, refSpec); err == nil {
 		return id, false, nil
 	}
-	if isHexOIDPrefix(refSpec, listing.Format) {
+	if normPrefix, pErr := object.AdmitResolvePrefix(ctx, listing.Format, abbrev.MinAbbrevLen, refSpec); pErr == nil {
 		var tipMatches []object.ID
 		seenTip := make(map[object.ID]bool)
-		lowerRef := strings.ToLower(refSpec)
 		for _, r := range listing.Refs {
-			if !r.Unborn && r.ID.IsSet() && !seenTip[r.ID] && object.MatchesPrefix(r.ID, lowerRef) {
+			if !r.Unborn && r.ID.IsSet() && !seenTip[r.ID] && object.MatchesPrefix(r.ID, normPrefix) {
 				seenTip[r.ID] = true
 				tipMatches = append(tipMatches, r.ID)
 			}
@@ -1403,7 +1380,7 @@ func resolveOrFetchRemoteSkeleton(
 		}
 		union := quar.UnionView()
 		if pr, ok := object.UnwrapAs[object.PrefixResolver](union); ok {
-			id, rErr := pr.ResolvePrefix(ctx, lowerRef)
+			id, rErr := pr.ResolvePrefix(ctx, normPrefix)
 			if rErr != nil {
 				return object.ID{}, false, rErr
 			}
@@ -1441,19 +1418,6 @@ func fetchAllTipsBlobNoneSkeleton(
 	fOpts.NoProgress = true
 	_, err := peer.Fetch(ctx, fOpts)
 	return err
-}
-
-func isHexOIDPrefix(s string, format object.Format) bool {
-	if len(s) < 4 || len(s) >= format.HexSize() {
-		return false
-	}
-	for i := 0; i < len(s); i++ {
-		c := s[i]
-		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
-			return false
-		}
-	}
-	return true
 }
 
 func collectSchemaBlobIDs(ctx context.Context, r object.Reader, tr object.Tree) ([]object.ID, error) {
@@ -1650,25 +1614,6 @@ func hasControlManifestUpTo(startDir, stopDir string) bool {
 		cur = parent
 	}
 	return false
-}
-
-func parseGitCeilingDirs(raw string) (canon, literal []string) {
-	if raw == "" {
-		return nil, nil
-	}
-	inLiteral := false
-	for part := range strings.SplitSeq(raw, string(filepath.ListSeparator)) {
-		if part == "" {
-			inLiteral = true
-			continue
-		}
-		if inLiteral {
-			literal = append(literal, part)
-		} else {
-			canon = append(canon, part)
-		}
-	}
-	return canon, literal
 }
 
 func singleActiveManifest(w *schema.World) *config.Manifest {

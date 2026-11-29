@@ -28,6 +28,10 @@ func TestPlatformPureGoAndForbiddenDependencies(t *testing.T) {
 		"cloud.google.com/...",
 		"github.com/aws/...",
 		"github.com/Azure/...",
+		"net/http/httptest",
+		"testing",
+		"testing/...",
+		"github.com/google/go-containerregistry/pkg/registry",
 	}
 
 	structural.NoImport(t, "github.com/greatliontech/pb/...", forbidden...)
@@ -66,6 +70,9 @@ func TestPlatformPureGoAndForbiddenDependencies(t *testing.T) {
 		"cloud.google.com/",
 		"github.com/aws/",
 		"github.com/Azure/",
+		"net/http/httptest",
+		"testing",
+		"github.com/google/go-containerregistry/pkg/registry",
 	}
 
 	for _, platform := range []string{

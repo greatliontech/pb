@@ -189,9 +189,9 @@ func IsLocalOrAbsPath(p string) bool {
 	return len(p) >= 3 && ((p[0] >= 'a' && p[0] <= 'z') || (p[0] >= 'A' && p[0] <= 'Z')) && p[1] == ':' && (p[2] == '/' || p[2] == '\\')
 }
 
-// ValidateLocalOrAbsDir validates a local directory path in `replace` or local ruleset imports
+// validateLocalOrAbsDir validates a local directory path in `replace` or local ruleset imports
 // (forward-slash relative `.`, `..`, `./...`, `../...` or forward-slash absolute `/...`, `C:/...`, `//host/share/...`).
-func ValidateLocalOrAbsDir(p string) error {
+func validateLocalOrAbsDir(p string) error {
 	if p == "" {
 		return fmt.Errorf("%w: empty directory path", ErrInvalidPath)
 	}

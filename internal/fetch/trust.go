@@ -10,18 +10,17 @@ import (
 	"context"
 	_ "embed"
 	"encoding/base64"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/url"
 	"slices"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/greatliontech/git-go/object"
 	"github.com/greatliontech/glob"
 	"github.com/greatliontech/pb/internal/config"
 	"github.com/greatliontech/pb/internal/mod"
@@ -351,10 +350,10 @@ type EffectiveTrustRule struct {
 	Keys       []provenance.PinnedKey
 }
 
-// MatchSegmentPrefix reports whether `subject` matches `prefix` on a `/` segment boundary
+// matchSegmentPrefix reports whether `subject` matches `prefix` on a `/` segment boundary
 // (`""` matches everything with score 0; `"github.com/acme/"` or `"github.com/acme"` matches
 // `"github.com/acme"` and `"github.com/acme/api"` with score `len(trimmedPrefix)+1`, never `"github.com/acmecorp"`).
-func MatchSegmentPrefix(prefix, subject string) (int, bool) {
+func matchSegmentPrefix(prefix, subject string) (int, bool) {
 	if prefix == "" {
 		return 0, true
 	}
@@ -425,7 +424,7 @@ func EvaluateModuleTrustRule(tc *config.TrustConfig, modulePath, canonicalRepoUR
 		}
 		for i := range tc.Modules {
 			r := &tc.Modules[i]
-			if score, ok := MatchSegmentPrefix(r.Prefix, modulePath); ok && score > bestScore {
+			if score, ok := matchSegmentPrefix(r.Prefix, modulePath); ok && score > bestScore {
 				bestScore = score
 				matched = r
 			}
@@ -513,7 +512,7 @@ func EvaluatePluginTrustRule(tc *config.TrustConfig, pluginRef string) (Effectiv
 		}
 		for i := range tc.Plugins {
 			r := &tc.Plugins[i]
-			score, ok := MatchSegmentPrefix(r.Prefix, repoPart)
+			score, ok := matchSegmentPrefix(r.Prefix, repoPart)
 			if !ok && (pluginRef == r.Prefix || withoutDigest == r.Prefix) {
 				score, ok = len(r.Prefix)+1, true
 			}
@@ -697,11 +696,15 @@ func verifySingleGitEvidence(
 		return config.ProvenanceRecord{}, fmt.Errorf("unsupported objectFormat %q", ev.ObjectFormat)
 	}
 
-	commitOIDRaw, err := mod.GitObjectHash(ev.ObjectFormat, "commit", ev.Commit)
+	gitFmt, err := ev.ObjectFormat.GitFormat()
 	if err != nil {
 		return config.ProvenanceRecord{}, err
 	}
-	commitOIDHex := hex.EncodeToString(commitOIDRaw)
+	commitID, err := object.ComputeID(ctx, gitFmt, object.KindCommit, object.NewBytesContent(ev.Commit))
+	if err != nil {
+		return config.ProvenanceRecord{}, err
+	}
+	commitOIDHex := commitID.String()
 	if sub.ExpectedCommit != "" && commitOIDHex != sub.ExpectedCommit {
 		return config.ProvenanceRecord{}, fmt.Errorf("commit OID %s does not match expected %s", commitOIDHex, sub.ExpectedCommit)
 	}
@@ -709,7 +712,7 @@ func verifySingleGitEvidence(
 		if !strings.HasPrefix(commitOIDHex, wantPrefix12) {
 			return config.ProvenanceRecord{}, fmt.Errorf("commit OID %s does not match pseudo-version prefix %s", commitOIDHex, wantPrefix12)
 		}
-		commitSec, cErr := parseRawGitCommitTimestamp(ev.Commit)
+		commitSec, cErr := parseVerifiedRawCommitTimestamp(ctx, gitFmt, ev.Commit)
 		if cErr != nil {
 			return config.ProvenanceRecord{}, cErr
 		}
@@ -728,24 +731,24 @@ func verifySingleGitEvidence(
 		if sub.ExpectedTag == "" {
 			return config.ProvenanceRecord{}, errors.New("git-signed-tag evidence is invalid for untagged pseudo-version")
 		}
-		targetHex, targetType, tagName, tErr := parseRawGitTagHeaders(ev.Tag)
+		targetID, targetKind, tagName, tErr := parseVerifiedRawTagHeaders(ctx, gitFmt, ev.Tag)
 		if tErr != nil {
 			return config.ProvenanceRecord{}, tErr
 		}
-		if targetType != "commit" {
-			return config.ProvenanceRecord{}, fmt.Errorf("signed tag target type is %q, want commit", targetType)
+		if targetKind != object.KindCommit {
+			return config.ProvenanceRecord{}, fmt.Errorf("signed tag target type is %q, want commit", targetKind)
 		}
 		if tagName != sub.ExpectedTag {
 			return config.ProvenanceRecord{}, fmt.Errorf("signed tag name %q does not match expected %q", tagName, sub.ExpectedTag)
 		}
-		if targetHex != commitOIDHex {
-			return config.ProvenanceRecord{}, fmt.Errorf("signed tag object header %s does not match commit hash %s", targetHex, commitOIDHex)
+		if targetID != commitID {
+			return config.ProvenanceRecord{}, fmt.Errorf("signed tag object header %s does not match commit hash %s", targetID, commitOIDHex)
 		}
-		tagOIDRaw, err := mod.GitObjectHash(ev.ObjectFormat, "tag", ev.Tag)
+		tagID, err := object.ComputeID(ctx, gitFmt, object.KindTag, object.NewBytesContent(ev.Tag))
 		if err != nil {
 			return config.ProvenanceRecord{}, err
 		}
-		signedOIDHex = hex.EncodeToString(tagOIDRaw)
+		signedOIDHex = tagID.String()
 		signedObj = provenance.Object{Kind: provenance.Tag, Format: pFormat, Raw: ev.Tag}
 		keylessRecordType = config.ProvGitSignedTag
 
@@ -796,95 +799,90 @@ func verifySingleGitEvidence(
 	return rec, nil
 }
 
-func parseRawGitTagHeaders(raw []byte) (objectHex, objectType, tagName string, err error) {
-	headerBlock, _, hasBodySep := bytes.Cut(raw, []byte("\n\n"))
-	if !hasBodySep {
-		return "", "", "", errors.New("raw Git tag missing header/body blank line")
+func parseVerifiedRawTagHeaders(ctx context.Context, gitFmt object.Format, raw []byte) (targetID object.ID, targetKind object.Kind, tagName string, err error) {
+	if _, _, hasSep, hErr := object.InspectHeaders(raw); hErr != nil || !hasSep {
+		return object.ID{}, object.KindInvalid, "", errors.New("raw Git tag missing valid header/body separator")
 	}
-	for line := range bytes.SplitSeq(headerBlock, []byte("\n")) {
-		k, v, ok := bytes.Cut(line, []byte(" "))
-		if !ok {
-			continue
-		}
-		switch string(k) {
-		case "object":
-			if objectHex != "" {
-				return "", "", "", errors.New("duplicate object header in Git tag")
-			}
-			objectHex = string(v)
-		case "type":
-			if objectType != "" {
-				return "", "", "", errors.New("duplicate type header in Git tag")
-			}
-			objectType = string(v)
-		case "tag":
-			if tagName != "" {
-				return "", "", "", errors.New("duplicate tag header in Git tag")
-			}
-			tagName = string(v)
-		}
+	content := object.NewBytesContent(raw)
+	tagID, err := object.ComputeID(ctx, gitFmt, object.KindTag, content)
+	if err != nil {
+		return object.ID{}, object.KindInvalid, "", err
 	}
-	if objectHex == "" || objectType == "" || tagName == "" {
-		return "", "", "", errors.New("raw Git tag missing required object/type/tag headers")
+	lazyObj, err := object.NewLazyObject(tagID, object.KindTag, content, nil)
+	if err != nil {
+		return object.ID{}, object.KindInvalid, "", err
 	}
-	return objectHex, objectType, tagName, nil
+	tg := lazyObj.(object.Tag)
+	target, err := tg.Target(ctx)
+	if err != nil {
+		return object.ID{}, object.KindInvalid, "", err
+	}
+	name, err := tg.Name(ctx)
+	if err != nil {
+		return object.ID{}, object.KindInvalid, "", err
+	}
+	return target.ID(), target.Kind(), name, nil
 }
 
-func parseRawGitCommitTimestamp(raw []byte) (int64, error) {
-	headerBlock, _, hasBodySep := bytes.Cut(raw, []byte("\n\n"))
-	if !hasBodySep {
-		return 0, errors.New("raw Git commit missing header/body blank line")
+func parseVerifiedRawCommitTimestamp(ctx context.Context, gitFmt object.Format, raw []byte) (int64, error) {
+	headers, _, hasSep, hErr := object.InspectHeaders(raw)
+	if hErr != nil || !hasSep {
+		return 0, errors.New("raw Git commit missing valid header/body separator")
 	}
-	var found bool
-	var parsedSec int64
-	for line := range bytes.SplitSeq(headerBlock, []byte("\n")) {
-		rest, ok := bytes.CutPrefix(line, []byte("committer "))
-		if !ok {
+	var committerVal string
+	var sawCommitter bool
+	for _, h := range headers {
+		if h.Name != "committer" {
 			continue
 		}
-		if found {
+		if sawCommitter {
 			return 0, errors.New("duplicate committer header in raw Git commit")
 		}
-		found = true
-		gt := bytes.LastIndexByte(rest, '>')
-		if gt < 0 || gt+1 >= len(rest) {
-			return 0, errors.New("malformed committer header in raw Git commit")
-		}
-		rawTail := string(rest[gt+1:])
-		trimmed := strings.TrimLeft(rawTail, " \t")
-		if len(trimmed) == len(rawTail) {
-			return 0, errors.New("malformed committer header missing whitespace after '>'")
-		}
-		secToken, tzRest, hasSpace := strings.Cut(strings.ReplaceAll(trimmed, "\t", " "), " ")
-		if !hasSpace {
-			return 0, errors.New("malformed committer timestamp/timezone in raw Git commit")
-		}
-		tz := strings.TrimLeft(tzRest, " ")
-		if secToken == "" || (len(secToken) > 1 && secToken[0] == '0') {
-			return 0, errors.New("non-canonical committer timestamp in raw Git commit")
-		}
-		for i := 0; i < len(secToken); i++ {
-			if secToken[i] < '0' || secToken[i] > '9' {
-				return 0, errors.New("non-digit committer timestamp in raw Git commit")
-			}
-		}
-		sec, err := strconv.ParseInt(secToken, 10, 64)
-		if err != nil {
-			return 0, err
-		}
-		if len(tz) != 5 || (tz[0] != '+' && tz[0] != '-') {
-			return 0, errors.New("malformed committer timezone in raw Git commit")
-		}
-		hhmm, tzErr := strconv.ParseUint(tz[1:], 10, 16)
-		if tzErr != nil || hhmm%100 >= 60 {
-			return 0, errors.New("invalid committer timezone offset in raw Git commit")
-		}
-		parsedSec = sec
+		sawCommitter = true
+		committerVal = h.Value
 	}
-	if !found {
-		return 0, errors.New("raw Git commit missing committer header")
+	if !sawCommitter || !hasCanonicalIdentitySecondsToken(committerVal) {
+		return 0, errors.New("non-canonical or missing committer timestamp in raw Git commit")
 	}
-	return parsedSec, nil
+	content := object.NewBytesContent(raw)
+	commitID, err := object.ComputeID(ctx, gitFmt, object.KindCommit, content)
+	if err != nil {
+		return 0, err
+	}
+	lazyObj, err := object.NewLazyObject(commitID, object.KindCommit, content, nil)
+	if err != nil {
+		return 0, err
+	}
+	committer, err := lazyObj.(object.Commit).Committer(ctx)
+	if err != nil {
+		return 0, err
+	}
+	if _, err := committer.When.CheckedTime(); err != nil {
+		return 0, err
+	}
+	return committer.When.Seconds, nil
+}
+
+func hasCanonicalIdentitySecondsToken(val string) bool {
+	gt := strings.LastIndexByte(val, '>')
+	if gt < 0 || gt+1 >= len(val) {
+		return false
+	}
+	tail := val[gt+1:]
+	trimmed := strings.TrimLeft(tail, " \t")
+	if len(trimmed) == len(tail) {
+		return false
+	}
+	secToken, _, hasSpace := strings.Cut(strings.ReplaceAll(trimmed, "\t", " "), " ")
+	if !hasSpace || secToken == "" || (len(secToken) > 1 && secToken[0] == '0') {
+		return false
+	}
+	for i := 0; i < len(secToken); i++ {
+		if secToken[i] < '0' || secToken[i] > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 // VerifyLockedModulePin re-evaluates a pinned `pb.lock` module or ruleset provenance record

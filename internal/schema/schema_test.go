@@ -1740,3 +1740,30 @@ message BrokenSibling {
 		}
 	})
 }
+
+func TestCompileEmbeddedWellKnownFilesMapIsolation(t *testing.T) {
+	m1, err := CompileEmbeddedWellKnownFiles()
+	if err != nil {
+		t.Fatalf("CompileEmbeddedWellKnownFiles: %v", err)
+	}
+	wantLen := len(WellKnownPaths())
+	if len(m1) != wantLen {
+		t.Fatalf("got %d WKTs, want %d", len(m1), wantLen)
+	}
+	delete(m1, "google/protobuf/timestamp.proto")
+	m1["poison.proto"] = nil
+
+	m2, err := CompileEmbeddedWellKnownFiles()
+	if err != nil {
+		t.Fatalf("second CompileEmbeddedWellKnownFiles: %v", err)
+	}
+	if len(m2) != wantLen {
+		t.Fatalf("mutating returned map poisoned memoized cache: got %d entries, want %d", len(m2), wantLen)
+	}
+	if m2["google/protobuf/timestamp.proto"] == nil {
+		t.Fatal("google/protobuf/timestamp.proto missing after caller map mutation")
+	}
+	if _, poisoned := m2["poison.proto"]; poisoned {
+		t.Fatal("poison.proto leaked across CompileEmbeddedWellKnownFiles calls")
+	}
+}

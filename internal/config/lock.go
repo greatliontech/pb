@@ -582,6 +582,16 @@ func formatLockRaw(lf *LockFile) []byte {
 	return w.Bytes()
 }
 
+// SortModulePins sorts `pins` in place by `(Path, Version)` lexical order.
+func SortModulePins(pins []ModulePin) {
+	slices.SortFunc(pins, func(a, b ModulePin) int {
+		if c := strings.Compare(a.Path, b.Path); c != 0 {
+			return c
+		}
+		return strings.Compare(a.Version, b.Version)
+	})
+}
+
 func writeModulePins(w *Writer, key string, pins []ModulePin, alwaysEmit bool) {
 	if len(pins) == 0 {
 		if alwaysEmit {
@@ -590,12 +600,7 @@ func writeModulePins(w *Writer, key string, pins []ModulePin, alwaysEmit bool) {
 		return
 	}
 	sorted := slices.Clone(pins)
-	slices.SortFunc(sorted, func(a, b ModulePin) int {
-		if c := strings.Compare(a.Path, b.Path); c != 0 {
-			return c
-		}
-		return strings.Compare(a.Version, b.Version)
-	})
+	SortModulePins(sorted)
 	w.Sequence(key, len(sorted), func(i int) {
 		p := sorted[i]
 		w.Scalar("path", p.Path)

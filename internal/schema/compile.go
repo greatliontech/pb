@@ -292,14 +292,39 @@ func (w *World) checkReachableClosureImports(ctx context.Context, entries []stri
 	return trees, nil
 }
 
-func parseTreeAndImports(filename string, src []byte) (*syntax.Tree, []string, error) {
-	tree := syntax.Parse(src, syntax.Options{File: filename})
+// ExtractDeclaredImports returns all syntactically valid `import` (including
+// `import public`, `import weak`, and `import option`) paths declared in tree
+// in source order.
+func ExtractDeclaredImports(tree *syntax.Tree) []string {
+	if tree == nil {
+		return nil
+	}
 	var out []string
 	for impDecl := range tree.View().Imports() {
 		if impPath, ok := impDecl.UnquotedPath(); ok {
 			out = append(out, impPath)
 		}
 	}
+	return out
+}
+
+// ParseProtoImports parses a `.proto` source buffer and returns its declared
+// import paths, failing if any outer `.proto` syntax error is present.
+func ParseProtoImports(filename string, src []byte) ([]string, error) {
+	tree := syntax.Parse(src, syntax.Options{File: filename})
+	li := tree.LineIndex()
+	for _, d := range tree.Diagnostics() {
+		if d.Severity == diag.SeverityError && !syntax.IsAggregateCode(d.Code) {
+			pos, _ := li.OffsetToPos(d.Span.Start)
+			return nil, fmt.Errorf("%s: %s", span.FormatLocation(filename, pos), d.Message)
+		}
+	}
+	return ExtractDeclaredImports(tree), nil
+}
+
+func parseTreeAndImports(filename string, src []byte) (*syntax.Tree, []string, error) {
+	tree := syntax.Parse(src, syntax.Options{File: filename})
+	out := ExtractDeclaredImports(tree)
 	var outerErrDiags []diag.Diagnostic
 	for _, d := range tree.Diagnostics() {
 		if d.Severity == diag.SeverityError && !syntax.IsAggregateCode(d.Code) {

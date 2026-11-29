@@ -1,16 +1,15 @@
 package check
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"io/fs"
+	"maps"
 	"os"
 	"path/filepath"
 	"runtime"
 	"slices"
-	"sort"
 	"strings"
 
 	"github.com/greatliontech/pb/internal/config"
@@ -102,11 +101,7 @@ func BuildRulesetFromFiles(
 	ruleFiles map[string][]byte,
 	resolveImport func(imp config.RulesetImport, fromFile string) (*RulesetScope, error),
 ) (*Ruleset, error) {
-	paths := make([]string, 0, len(ruleFiles))
-	for p := range ruleFiles {
-		paths = append(paths, p)
-	}
-	sort.Strings(paths)
+	paths := slices.Sorted(maps.Keys(ruleFiles))
 
 	scope := &RulesetScope{
 		Label:    label,
@@ -123,12 +118,12 @@ func BuildRulesetFromFiles(
 		if err != nil {
 			return nil, fmt.Errorf("%w: %s (%s): %w", ErrRuleset, label, relPath, err)
 		}
-		if !ProvidesEnvironment(rf.CELEnv) {
+		if !providesEnvironment(rf.CELEnv) {
 			return nil, fmt.Errorf("%w: %s (%s): unsupported celEnv %d", ErrRuleset, label, relPath, rf.CELEnv)
 		}
 
 		for _, imp := range rf.Imports {
-			if IsReservedAlias(imp.Alias) {
+			if isReservedAlias(imp.Alias) {
 				return nil, fmt.Errorf("%w: %s (%s): import alias %q is a reserved celEnv: 1 binding name",
 					ErrRuleset, label, relPath, imp.Alias)
 			}
@@ -202,15 +197,15 @@ func BuildRulesetFromFiles(
 				}
 			}
 
-			kind, ok := ParseKind(rs.Kind)
+			kind, ok := parseKind(rs.Kind)
 			if !ok {
 				return nil, fmt.Errorf("%w: %s (%s): rule %s: invalid kind %q", ErrRuleset, label, relPath, rs.ID, rs.Kind)
 			}
-			target, ok := ParseTarget(rs.Target)
+			target, ok := parseTarget(rs.Target)
 			if !ok {
 				return nil, fmt.Errorf("%w: %s (%s): rule %s: invalid target %q", ErrRuleset, label, relPath, rs.ID, rs.Target)
 			}
-			sev, ok := ParseSeverity(rs.Severity)
+			sev, ok := parseSeverity(rs.Severity)
 			if !ok {
 				return nil, fmt.Errorf("%w: %s (%s): rule %s: invalid severity %q", ErrRuleset, label, relPath, rs.ID, rs.Severity)
 			}
@@ -295,7 +290,7 @@ func LoadRulesets(ctx context.Context, opts RulesetLoadOptions, imports []config
 
 	seenTopAlias := make(map[string]bool, len(imports))
 	for _, imp := range imports {
-		if IsReservedAlias(imp.Alias) {
+		if isReservedAlias(imp.Alias) {
 			return nil, nil, fmt.Errorf("%w: ruleset alias %q is a reserved celEnv: 1 binding name", ErrConfig, imp.Alias)
 		}
 		if seenTopAlias[imp.Alias] {
@@ -602,7 +597,7 @@ func LoadRulesets(ctx context.Context, opts RulesetLoadOptions, imports []config
 			if origModPath != fetchModPath {
 				origArg = origModPath
 			}
-			lArt, dir, lErr := c.LoadVerified(ctx, origArg, *existingPin, effectiveTrust, tr, extraOriginalPathsForRuleset(replacements, *existingPin)...)
+			lArt, dir, lErr := c.LoadVerified(ctx, origArg, *existingPin, effectiveTrust, tr, fetch.ReplacedOriginalPaths(replacements, *existingPin)...)
 			if lErr != nil {
 				if opts.OfflineOnly && errors.Is(lErr, os.ErrNotExist) {
 					return nil, fmt.Errorf("%w: ruleset %s is not cached in offline mode: %w", ErrRuleset, idKey, lErr)
@@ -701,7 +696,7 @@ func LoadRulesets(ctx context.Context, opts RulesetLoadOptions, imports []config
 	for _, p := range resolvedPins {
 		pins = append(pins, p)
 	}
-	sortModulePins(pins)
+	config.SortModulePins(pins)
 
 	if opts.UpdateLock && !opts.Locked && !opts.OfflineOnly && lockPath != "" && len(resolvedPins) > 0 {
 		mergedByKey := make(map[string]config.ModulePin, len(lockPinsByKey)+len(resolvedPins))
@@ -715,7 +710,7 @@ func LoadRulesets(ctx context.Context, opts RulesetLoadOptions, imports []config
 		for _, p := range mergedByKey {
 			mergedPins = append(mergedPins, p)
 		}
-		sortModulePins(mergedPins)
+		config.SortModulePins(mergedPins)
 
 		lf := &config.LockFile{Version: 1}
 		if existingLock != nil {
@@ -727,7 +722,7 @@ func LoadRulesets(ctx context.Context, opts RulesetLoadOptions, imports []config
 		if err != nil {
 			return nil, nil, err
 		}
-		if err := writeAtomicLockBytes(lockPath, raw); err != nil {
+		if err := config.WriteAtomicRegularFile(lockPath, raw, 0o644); err != nil {
 			return nil, nil, err
 		}
 		if opts.World != nil {
@@ -736,26 +731,6 @@ func LoadRulesets(ctx context.Context, opts RulesetLoadOptions, imports []config
 	}
 
 	return imported, pins, nil
-}
-
-func sortModulePins(pins []config.ModulePin) {
-	slices.SortFunc(pins, func(a, b config.ModulePin) int {
-		if c := strings.Compare(a.Path, b.Path); c != 0 {
-			return c
-		}
-		return strings.Compare(a.Version, b.Version)
-	})
-}
-
-func extraOriginalPathsForRuleset(reps map[string]mod.ResolvedReplace, pin config.ModulePin) []string {
-	var out []string
-	for orig, rr := range reps {
-		if !rr.IsDir() && rr.Module == pin.Path && rr.Version.String() == pin.Version {
-			out = append(out, orig)
-		}
-	}
-	slices.Sort(out)
-	return out
 }
 
 // verifyProjectLockedRulesets enforces `--locked` drift checks against the `rulesets` section of
@@ -836,7 +811,7 @@ func verifyProjectLockedRulesets(ctx context.Context, world *schema.World, opts 
 		}
 
 		// Also verify `imports` declared inside owned `*.rules.yaml` files (`REQ-rule-ruleset-loading`, `REQ-mod-minimal-deps`).
-		for _, relRule := range sortedMapKeys(src.RuleFiles) {
+		for _, relRule := range slices.Sorted(maps.Keys(src.RuleFiles)) {
 			rf, pErr := config.ParseRuleFile(src.RuleFiles[relRule])
 			if pErr != nil {
 				return fmt.Errorf("%w: %s: %w", ErrRuleset, relRule, pErr)
@@ -872,7 +847,7 @@ func verifyProjectLockedRulesets(ctx context.Context, world *schema.World, opts 
 			if wErr != nil {
 				return wErr
 			}
-			for _, rel := range sortedMapKeys(extraWalked) {
+			for _, rel := range slices.Sorted(maps.Keys(extraWalked)) {
 				leaf := filepath.Base(filepath.FromSlash(rel))
 				if !strings.HasSuffix(leaf, ".rules.yaml") || len(leaf) <= len(".rules.yaml") {
 					continue
@@ -892,7 +867,7 @@ func verifyProjectLockedRulesets(ctx context.Context, world *schema.World, opts 
 	for _, p := range expectedByKey {
 		expectedPins = append(expectedPins, p)
 	}
-	sortModulePins(expectedPins)
+	config.SortModulePins(expectedPins)
 
 	expectedLock := &config.LockFile{
 		Version:  1,
@@ -900,42 +875,7 @@ func verifyProjectLockedRulesets(ctx context.Context, world *schema.World, opts 
 		Rulesets: expectedPins,
 		Plugins:  onDiskLock.Plugins,
 	}
-	wantBytes, err := config.FormatLock(expectedLock)
-	if err != nil {
-		return err
-	}
-	if !bytes.Equal(raw, wantBytes) {
-		return fmt.Errorf("%w: %s is out of date (--locked forbids ruleset lockfile drift)", fetch.ErrLockedDrift, world.LockPath)
-	}
-	return nil
-}
-
-func writeAtomicLockBytes(lockPath string, raw []byte) error {
-	f, err := os.CreateTemp(filepath.Dir(lockPath), ".pb-lock-*.tmp")
-	if err != nil {
-		return err
-	}
-	tmpName := f.Name()
-	_, wErr := f.Write(raw)
-	cErr := f.Close()
-	if wErr != nil || cErr != nil {
-		_ = os.Remove(tmpName)
-		return errors.Join(wErr, cErr)
-	}
-	if runtime.GOOS != "windows" {
-		_ = os.Chmod(tmpName, 0o644)
-	}
-	if err := os.Rename(tmpName, lockPath); err != nil {
-		if runtime.GOOS == "windows" {
-			_ = os.Remove(lockPath)
-			if rErr := os.Rename(tmpName, lockPath); rErr == nil {
-				return nil
-			}
-		}
-		_ = os.Remove(tmpName)
-		return err
-	}
-	return nil
+	return fetch.CheckLockedBytes(world.LockPath, raw, exists, expectedLock)
 }
 
 func readLocalRulesetDir(absModuleDir string, overlay *schema.Overlay) (map[string][]byte, string, error) {
@@ -1149,7 +1089,7 @@ func SelectRules(kind Kind, rulesets []*ImportedRuleset, cfg SelectionConfig) ([
 			for a := range totalAliases {
 				aliases = append(aliases, a+":"+sel)
 			}
-			sort.Strings(aliases)
+			slices.Sort(aliases)
 			return selectorMatch{}, fmt.Errorf("%w: %s: bare selector %q is ambiguous across rulesets (%s)",
 				ErrConfig, where, sel, strings.Join(aliases, ", "))
 		}
@@ -1192,10 +1132,10 @@ func SelectRules(kind Kind, rulesets []*ImportedRuleset, cfg SelectionConfig) ([
 	// Resolve `severity` overrides (tag-level first, exact rule-ID overriding tag-level).
 	tagSev := make([]Severity, len(candidates))
 	idSev := make([]Severity, len(candidates))
-	sevKeys := sortedMapKeys(cfg.Severity)
+	sevKeys := slices.Sorted(maps.Keys(cfg.Severity))
 	for _, sel := range sevKeys {
 		rawSev := cfg.Severity[sel]
-		parsedSev, ok := ParseSeverity(rawSev)
+		parsedSev, ok := parseSeverity(rawSev)
 		if !ok {
 			return nil, fmt.Errorf("%w: %s.severity[%s]: invalid severity %q", ErrConfig, kind, sel, rawSev)
 		}
@@ -1225,14 +1165,14 @@ func SelectRules(kind Kind, rulesets []*ImportedRuleset, cfg SelectionConfig) ([
 	// exact rule-ID keys override tag-level keys and fall back to declared `default`.
 	tagParamOverrides := make([]map[string]config.ParamValue, len(candidates))
 	idParamOverrides := make([]map[string]config.ParamValue, len(candidates))
-	paramSelKeys := sortedMapKeys(cfg.Params)
+	paramSelKeys := slices.Sorted(maps.Keys(cfg.Params))
 	for _, sel := range paramSelKeys {
 		m, err := resolveSelector(sel, string(kind)+".params")
 		if err != nil {
 			return nil, err
 		}
 		kvMap := cfg.Params[sel]
-		pNames := sortedMapKeys(kvMap)
+		pNames := slices.Sorted(maps.Keys(kvMap))
 		if m.isTag {
 			for _, pName := range pNames {
 				pv := kvMap[pName]
@@ -1335,16 +1275,4 @@ func findRuleParamDef(defs []RuleParamDef, name string) (RuleParamDef, bool) {
 		}
 	}
 	return RuleParamDef{}, false
-}
-
-func sortedMapKeys[V any](m map[string]V) []string {
-	if len(m) == 0 {
-		return nil
-	}
-	keys := make([]string, 0, len(m))
-	for k := range m {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
-	return keys
 }

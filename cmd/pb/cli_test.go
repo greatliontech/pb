@@ -818,6 +818,38 @@ message Req {
 		t.Fatal("expected pb dep update on undeclared plugin ref to exit non-zero")
 	}
 
+	// Corrupt `pb.lock` MUST abort `pb dep get` and `pb dep update` BEFORE mutating `pb.yaml`!
+	manifestBeforeCorrupt, err := os.ReadFile(filepath.Join(appDir, "pb.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	lockBackup, err := os.ReadFile(filepath.Join(wsDir, "pb.lock"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(wsDir, "pb.lock"), []byte("version: [corrupt-yaml\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	resCorruptGet := execCLI(t, appDir, envMap, "", clientOpts, nil, "dep", "get", "example.com/ext/money@v1.0.0")
+	if resCorruptGet.code == 0 {
+		t.Fatalf("expected pb dep get to fail on corrupt pb.lock, got %+v", resCorruptGet)
+	}
+	manifestAfterCorruptGet, _ := os.ReadFile(filepath.Join(appDir, "pb.yaml"))
+	if !bytes.Equal(manifestBeforeCorrupt, manifestAfterCorruptGet) {
+		t.Fatalf("pb dep get mutated pb.yaml despite corrupt pb.lock:\nbefore:\n%s\nafter:\n%s", manifestBeforeCorrupt, manifestAfterCorruptGet)
+	}
+	resCorruptUp := execCLI(t, appDir, envMap, "", clientOpts, nil, "dep", "update", "example.com/ext/money@v1.0.0")
+	if resCorruptUp.code == 0 {
+		t.Fatalf("expected pb dep update to fail on corrupt pb.lock, got %+v", resCorruptUp)
+	}
+	manifestAfterCorruptUp, _ := os.ReadFile(filepath.Join(appDir, "pb.yaml"))
+	if !bytes.Equal(manifestBeforeCorrupt, manifestAfterCorruptUp) {
+		t.Fatalf("pb dep update mutated pb.yaml despite corrupt pb.lock:\nbefore:\n%s\nafter:\n%s", manifestBeforeCorrupt, manifestAfterCorruptUp)
+	}
+	if err := os.WriteFile(filepath.Join(wsDir, "pb.lock"), lockBackup, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
 	// 3. `--config <strict.yaml>` with `trust: { posture: require-provenance }` MUST reject unsigned external ruleset in `pb lint --config`!
 	strictCfg := filepath.Join(baseTmp, "strict_trust.yaml")
 	_ = os.WriteFile(strictCfg, []byte(`trust:

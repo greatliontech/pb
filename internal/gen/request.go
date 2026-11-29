@@ -10,7 +10,6 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
-	"maps"
 	"math"
 	"os"
 	"path/filepath"
@@ -1541,8 +1540,4 @@ func BuildCodeGeneratorRequest(inputs *CompiledInputs, plugin config.PluginSpec)
 		return nil, fmt.Errorf("%w: %w", ErrRequest, err)
 	}
 	return req, nil
-}
-
-func sortedKeys[V any](m map[string]V) []string {
-	return slices.Sorted(maps.Keys(m))
 }

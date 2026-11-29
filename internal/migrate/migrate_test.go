@@ -25,6 +25,7 @@ import (
 	"github.com/google/go-containerregistry/pkg/v1/remote"
 	"github.com/greatliontech/git-go"
 	cfgremote "github.com/greatliontech/git-go/config/remote"
+	cfgsettings "github.com/greatliontech/git-go/config/settings"
 	"github.com/greatliontech/git-go/gitdir"
 	"pgregory.net/rapid"
 
@@ -275,7 +276,11 @@ func initGitRepoWithOrigin(t *testing.T, dir, originURL string) {
 		CommonDir: filepath.Join(dir, ".git"),
 		GitDir:    filepath.Join(dir, ".git"),
 	})
-	if err := store.AddRemoteConfig(ctx, "origin", originURL, nil, false, false, false, 5*time.Second); err != nil {
+	if err := store.AddRemoteConfig(ctx, cfgsettings.AddRemoteConfigRequest{
+		Name:      "origin",
+		URL:       originURL,
+		WaitBound: 5 * time.Second,
+	}); err != nil {
 		t.Fatalf("AddRemoteConfig: %v", err)
 	}
 }
@@ -464,7 +469,7 @@ deps:
 		t.Fatalf("ParseBufLock(v1beta1): %v %+v", err, lBeta)
 	}
 
-	gBeta, err := ParseBufGen([]byte(`version: v1beta1
+	gBeta, err := ParseBufGenNamed([]byte(`version: v1beta1
 managed:
   enabled: true
   go_package_prefix:
@@ -474,7 +479,7 @@ plugins:
     out: gen/go
     opt:
       - paths=source_relative
-`))
+`), BufGenFileName)
 	if err != nil || len(gBeta.Plugins) != 1 || !slices.Equal(gBeta.Plugins[0].Local, []string{"protoc-gen-go"}) {
 		t.Fatalf("ParseBufGen(v1beta1): %v %+v", err, gBeta)
 	}
@@ -2323,5 +2328,70 @@ plugins:
 	if strings.Contains(repStr, "buf.gen.wkt.yaml inputs[0].module buf.build/protocolbuffers/wellknowntypes ->") ||
 		strings.Contains(repStr, "buf.gen.bad.name.yaml inputs[0]") {
 		t.Fatalf("unexpected mapped/invalid-template dep fact in report:\n%s", repStr)
+	}
+}
+
+func TestTidyProjectRefusesSymlinkTargets(t *testing.T) {
+	dir := t.TempDir()
+	cacheDir := t.TempDir()
+	outsideLock := filepath.Join(t.TempDir(), "outside.lock")
+	if err := os.WriteFile(outsideLock, []byte("sentinel\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "pb.yaml"), []byte("module: github.com/acme/symtest\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "a.proto"), []byte("syntax = \"proto3\";\npackage symtest.v1;\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	lockPath := filepath.Join(dir, "pb.lock")
+	if err := os.Symlink(outsideLock, lockPath); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+
+	_, err := TidyProject(context.Background(), TidyOptions{
+		WorkingDir: dir,
+		CacheDir:   cacheDir,
+		Getenv:     func(string) string { return "" },
+	})
+	if !errors.Is(err, config.ErrSymlinkTarget) {
+		t.Fatalf("expected ErrSymlinkTarget for symlinked pb.lock, got %v", err)
+	}
+	raw, rErr := os.ReadFile(outsideLock)
+	if rErr != nil || string(raw) != "sentinel\n" {
+		t.Fatalf("symlink target modified: %q (%v)", string(raw), rErr)
+	}
+
+	// `--locked` must also refuse a symlinked pb.lock rather than following it,
+	// and `fetch.CheckLockedFile` directly must wrap `fetch.ErrLockedDrift`.
+	_, err = TidyProject(context.Background(), TidyOptions{
+		WorkingDir: dir,
+		CacheDir:   cacheDir,
+		Locked:     true,
+		Getenv:     func(string) string { return "" },
+	})
+	if !errors.Is(err, config.ErrSymlinkTarget) {
+		t.Fatalf("expected ErrSymlinkTarget symlink refusal under --locked TidyProject, got %v", err)
+	}
+	if cErr := fetch.CheckLockedFile(lockPath, &config.LockFile{Version: 1}); !errors.Is(cErr, fetch.ErrLockedDrift) || !strings.Contains(cErr.Error(), "symbolic link") {
+		t.Fatalf("expected ErrLockedDrift symlink refusal from CheckLockedFile, got %v", cErr)
+	}
+
+	// `OriginPath` inside a subdirectory module must ignore ambient `GIT_DIR` hook environment variables
+	// so upward worktree discovery still resolves `<repo>/<subpath>`.
+	hookRepo := t.TempDir()
+	initGitRepoWithOrigin(t, hookRepo, "https://github.com/acme/hookmono.git")
+	subMod := filepath.Join(hookRepo, "services", "orders")
+	if err := os.MkdirAll(subMod, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	gotPath, err := OriginPath(context.Background(), subMod, func(k string) string {
+		if k == "GIT_DIR" {
+			return ".git"
+		}
+		return ""
+	})
+	if err != nil || gotPath != "github.com/acme/hookmono/services/orders" {
+		t.Fatalf("OriginPath under GIT_DIR=.git failed: got (%q, %v)", gotPath, err)
 	}
 }

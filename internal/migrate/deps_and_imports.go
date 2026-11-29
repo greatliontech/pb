@@ -5,16 +5,13 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"maps"
 	"os"
 	"path"
 	"path/filepath"
 	"slices"
 	"sort"
 	"strings"
-
-	"github.com/greatliontech/protoc-go/diag"
-	"github.com/greatliontech/protoc-go/span"
-	"github.com/greatliontech/protoc-go/syntax"
 
 	"github.com/greatliontech/pb/internal/config"
 	"github.com/greatliontech/pb/internal/fetch"
@@ -24,9 +21,9 @@ import (
 
 // Embedded toolchain BSR module names (`REQ-mig-deps`).
 const (
-	WellKnownTypes = "buf.build/protocolbuffers/wellknowntypes"
-	GoFeatures     = "buf.build/protocolbuffers/gofeatures"
-	CSharpFeatures = "buf.build/protocolbuffers/csharpfeatures"
+	wellKnownTypes = "buf.build/protocolbuffers/wellknowntypes"
+	goFeatures     = "buf.build/protocolbuffers/gofeatures"
+	csharpFeatures = "buf.build/protocolbuffers/csharpfeatures"
 )
 
 // DepEntry describes one BSR-to-Git entry in `Dependencies` (`REQ-mig-deps`).
@@ -49,9 +46,9 @@ var Dependencies = map[string]DepEntry{
 	"buf.build/opencensus/opencensus":          {Path: "github.com/census-instrumentation/opencensus-proto/src"},
 	"buf.build/opentelemetry/opentelemetry":    {Path: "github.com/open-telemetry/opentelemetry-proto"},
 	"buf.build/prometheus/client-model":        {Path: "github.com/prometheus/client_model"},
-	CSharpFeatures:                             {},
-	GoFeatures:                                 {},
-	WellKnownTypes:                             {},
+	csharpFeatures:                             {},
+	goFeatures:                                 {},
+	wellKnownTypes:                             {},
 }
 
 func isEmbeddedToolchainBSR(bsrName string) bool {
@@ -150,18 +147,9 @@ func bsrSplit(s string) (name, ref string) {
 	return s, ""
 }
 
-func sortedKeys[V any](m map[string]V) []string {
-	out := make([]string, 0, len(m))
-	for k := range m {
-		out = append(out, k)
-	}
-	sort.Strings(out)
-	return out
-}
-
 func unusedReplacements[V any](flag string, repl map[string]V, declared map[string]bool, why string) error {
 	var unused []string
-	for _, name := range sortedKeys(repl) {
+	for _, name := range slices.Sorted(maps.Keys(repl)) {
 		if !declared[name] {
 			unused = append(unused, name)
 		}
@@ -200,7 +188,7 @@ func resolveDeps(ctx context.Context, d Discovery, src *Source, lock *BufLock, g
 			})
 		}
 	}
-	for _, dir := range sortedKeys(src.Members) {
+	for _, dir := range slices.Sorted(maps.Keys(src.Members)) {
 		for i, dep := range src.Members[dir].Deps {
 			specs = append(specs, depSpec{
 				raw:       dep,
@@ -224,7 +212,7 @@ func resolveDeps(ctx context.Context, d Discovery, src *Source, lock *BufLock, g
 			})
 		}
 	}
-	for _, dir := range sortedKeys(src.MemberLocks) {
+	for _, dir := range slices.Sorted(maps.Keys(src.MemberLocks)) {
 		for i, dep := range src.MemberLocks[dir].Deps {
 			locked = append(locked, lockSpec{
 				from:      fmt.Sprintf("%s deps[%d] %s %s", path.Join(dir, BufLockFileName), i, dep.Name, dep.Commit),
@@ -293,7 +281,7 @@ func resolveDeps(ctx context.Context, d Discovery, src *Source, lock *BufLock, g
 	}
 	collectGenModuleInputs(BufGenFileName, genCfg)
 	for _, tmpl := range templates {
-		if jn, ok := GenTemplateJobName(tmpl.Name); ok && isValidJobName(jn) {
+		if jn, ok := genTemplateJobName(tmpl.Name); ok && isValidJobName(jn) {
 			collectGenModuleInputs(tmpl.Name, tmpl.Gen)
 		}
 	}
@@ -344,7 +332,7 @@ func resolveDeps(ctx context.Context, d Discovery, src *Source, lock *BufLock, g
 
 	versions := make(map[string]string)
 	pinnedBy := make(map[string]string)
-	for _, name := range sortedKeys(repl.Deps) {
+	for _, name := range slices.Sorted(maps.Keys(repl.Deps)) {
 		r := repl.Deps[name]
 		if r.Version == "" {
 			continue
@@ -488,7 +476,7 @@ func resolveDeps(ctx context.Context, d Discovery, src *Source, lock *BufLock, g
 		if pinnedBy[Ruleset] != "" {
 			from = "--dep"
 		}
-		facts = append(facts, mapped(rulesetFactSource, "rulesets: path "+Ruleset+" version "+rv+" alias "+RulesetAlias+" ("+from+")"))
+		facts = append(facts, mapped(rulesetFactSource, "rulesets: path "+Ruleset+" version "+rv+" alias "+rulesetAlias+" ("+from+")"))
 	}
 
 	return append(facts, lockFacts...), nil
@@ -581,26 +569,6 @@ func collectModuleProtoFiles(rootDir, cfgDir string, decl declaredModule) ([]own
 	return protos, nil
 }
 
-// parseProtoImports parses a `.proto` file CST using `protoc-go/syntax` and extracts all `import`
-// (and `Edition 2024+` `import option`) paths.
-func parseProtoImports(filename string, raw []byte) ([]string, error) {
-	tree := syntax.Parse(raw, syntax.Options{File: filename})
-	li := tree.LineIndex()
-	for _, d := range tree.Diagnostics() {
-		if d.Severity == diag.SeverityError && !syntax.IsAggregateCode(d.Code) {
-			pos, _ := li.OffsetToPos(d.Span.Start)
-			return nil, fmt.Errorf("%s: %s", span.FormatLocation(filename, pos), d.Message)
-		}
-	}
-	var imports []string
-	for impDecl := range tree.View().Imports() {
-		if impPath, ok := impDecl.UnquotedPath(); ok {
-			imports = append(imports, impPath)
-		}
-	}
-	return imports, nil
-}
-
 // resolveImplicitImports scans owned `.proto` files and adds cross-workspace sibling modules
 // to the importing module's `deps` (`REQ-mig-imports`).
 func resolveImplicitImports(ctx context.Context, rootDir, cfgDir string, src *Source, d Discovery, repl Replacements, l *Layout) ([]Fact, error) {
@@ -658,7 +626,7 @@ func resolveImplicitImports(ctx context.Context, rootDir, cfgDir string, src *So
 				facts = append(facts, unmapped(pf.rootRel, "imports unread: "+oneLine(rErr.Error())))
 				continue
 			}
-			imps, pErr := parseProtoImports(pf.importPath, raw)
+			imps, pErr := schema.ParseProtoImports(pf.importPath, raw)
 			if pErr != nil {
 				facts = append(facts, unmapped(pf.rootRel, "imports unread: "+oneLine(pErr.Error())))
 				continue

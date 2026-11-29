@@ -6,11 +6,11 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"maps"
 	"net/http"
 	"os"
 	"path"
 	"path/filepath"
-	"runtime"
 	"slices"
 	"sort"
 	"strings"
@@ -203,7 +203,7 @@ func (s *Source) declarations() ([]declaredModule, error) {
 		if prior, dup := seen[d.dir]; dup {
 			return nil, fmt.Errorf("%s: module at %q is declared twice (first by %s)", d.from, d.dir, prior)
 		}
-		for _, other := range sortedKeys(seen) {
+		for _, other := range slices.Sorted(maps.Keys(seen)) {
 			prior := seen[other]
 			if pathContains(other, d.dir) || pathContains(d.dir, other) {
 				return nil, fmt.Errorf("%s: module %q nests with module %q (%s); nested module roots are forbidden", d.from, d.dir, other, prior)
@@ -526,7 +526,7 @@ func ReadSource(rootDir, cfgRel string) (*Source, *BufGen, []Template, *BufLock,
 		return nil, nil, nil, nil, fmt.Errorf("reading %s: %w", cfgDir, err)
 	}
 	for _, de := range entries {
-		if !de.IsDir() && IsGenTemplate(de.Name()) {
+		if !de.IsDir() && isGenTemplate(de.Name()) {
 			src.Templates = append(src.Templates, de.Name())
 		}
 	}
@@ -651,55 +651,25 @@ func Run(ctx context.Context, opts Options) error {
 	}
 
 	// Build default `fetch.Client`, `Discovery`, and `TagLister` when not overridden by caller.
-	ms := opts.MachineSettings
-	if ms == nil {
-		ms, err = config.LoadMachineSettingsWithEnv(runtime.GOOS, getenv)
-		if err != nil {
-			return err
-		}
+	env, err := fetch.BootstrapEnv(fetch.BootstrapOptions{
+		MachineSettings: opts.MachineSettings,
+		TrustedRoot:     opts.TrustedRoot,
+		Cache:           opts.Cache,
+		CacheDir:        opts.CacheDir,
+		Getenv:          getenv,
+	})
+	if err != nil {
+		return err
 	}
-	tr := opts.TrustedRoot
-	if tr == nil {
-		trRes, tErr := ms.Resolve(config.KeyTrustedRoot, "", false)
-		if tErr != nil {
-			return tErr
-		}
-		tr, err = fetch.LoadTrustedRoot(trRes.Value)
-		if err != nil {
-			return err
-		}
-	}
-	cacheDir := opts.CacheDir
-	if cacheDir == "" && opts.Cache != nil {
-		cacheDir = opts.Cache.Root()
-	}
-	if cacheDir == "" {
-		cRes, cErr := ms.Resolve(config.KeyCache, "", false)
-		if cErr != nil {
-			return cErr
-		}
-		if cRes.Value != "" {
-			cacheDir = cRes.Value
-		} else {
-			cacheDir, err = config.DefaultCacheDir(runtime.GOOS, getenv)
-			if err != nil {
-				return err
-			}
-		}
-	}
+	ms := env.MachineSettings
+	tr := env.TrustedRoot
+	cacheDir := env.CacheDir
 
 	disc := opts.Discovery
 	client := opts.Client
 	if disc == nil {
 		if client == nil {
-			modCache := opts.Cache
-			if modCache == nil {
-				modCache, err = fetch.NewCache(cacheDir)
-				if err != nil {
-					return err
-				}
-			}
-			client, err = BuildFetchClient(ms, modCache, tr, nil, nil, opts.ClientOptions, getenv)
+			client, err = fetch.NewClientFromSettings(ms, env.Cache, tr, nil, nil, opts.ClientOptions, getenv)
 			if err != nil {
 				return err
 			}
@@ -766,7 +736,7 @@ func Run(ctx context.Context, opts Options) error {
 			return err
 		}
 	}
-	for _, dir := range sortedKeys(l.Modules) {
+	for _, dir := range slices.Sorted(maps.Keys(l.Modules)) {
 		b, fErr := config.FormatManifest(l.Modules[dir])
 		if err := addPlanned(path.Join(dir, config.ManifestFileName), b, fErr); err != nil {
 			return err
@@ -834,7 +804,7 @@ func Run(ctx context.Context, opts Options) error {
 	sort.Slice(planned, func(i, j int) bool { return planned[i].relPath < planned[j].relPath })
 	for _, pf := range planned {
 		abs := filepath.Join(rootDir, filepath.FromSlash(pf.relPath))
-		if wErr := AtomicWriteFile(abs, pf.data); wErr != nil {
+		if wErr := config.WriteAtomicRegularFileMkdir(abs, pf.data, 0o644); wErr != nil {
 			return printReport(fmt.Errorf("writing %s: %w", pf.relPath, wErr))
 		}
 		facts = append(facts, mapped(pf.relPath, "written"))
@@ -958,7 +928,7 @@ func collectUnmodeledFacts(src *Source, genCfg *BufGen, templates []Template, lo
 	if src.Work != nil {
 		note(BufWorkFileName, src.Work.Unmodeled)
 	}
-	for _, dir := range sortedKeys(src.Members) {
+	for _, dir := range slices.Sorted(maps.Keys(src.Members)) {
 		note(path.Join(dir, BufFileName), src.Members[dir].Unmodeled)
 	}
 	if genCfg != nil {
@@ -970,7 +940,7 @@ func collectUnmodeledFacts(src *Source, genCfg *BufGen, templates []Template, lo
 	if lockCfg != nil {
 		note(BufLockFileName, lockCfg.Unmodeled)
 	}
-	for _, dir := range sortedKeys(src.MemberLocks) {
+	for _, dir := range slices.Sorted(maps.Keys(src.MemberLocks)) {
 		note(path.Join(dir, BufLockFileName), src.MemberLocks[dir].Unmodeled)
 	}
 	return facts
@@ -1001,7 +971,7 @@ func rewriteOwnedProtoComments(rootDir, cfgDir string, src *Source, l *Layout) (
 				continue
 			}
 			if res.Rewritten > 0 {
-				if wErr := AtomicWriteFile(pf.absPath, res.Text); wErr != nil {
+				if wErr := config.WriteAtomicExistingRegularFile(pf.absPath, res.Text, 0); wErr != nil {
 					return facts, fmt.Errorf("writing %s: %w", pf.rootRel, wErr)
 				}
 				facts = append(facts, mapped(pf.rootRel, fmt.Sprintf("%d suppression comment(s) rewritten to pb:ignore", res.Rewritten)))

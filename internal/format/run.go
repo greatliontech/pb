@@ -332,52 +332,10 @@ func isCacheDirectory(dir string, cacheRoots []string) bool {
 }
 
 func writeAtomicPreservingMode(destPath string, perm fs.FileMode, data []byte) error {
-	info, err := os.Lstat(destPath)
-	if err != nil {
-		return err
-	}
-	if info.Mode()&fs.ModeSymlink != 0 {
-		return fmt.Errorf("%w: %s", ErrSymlink, destPath)
-	}
-	if !info.Mode().IsRegular() {
-		return fmt.Errorf("%s is not a regular file", destPath)
-	}
-
-	parentDir := filepath.Dir(destPath)
-	f, err := os.CreateTemp(parentDir, ".pb-fmt-*.tmp")
-	if err != nil {
-		return err
-	}
-	tmpName := f.Name()
-	_, wErr := f.Write(data)
-	cErr := f.Close()
-	if wErr != nil || cErr != nil {
-		_ = os.Remove(tmpName)
-		return errors.Join(wErr, cErr)
-	}
-	if err := os.Chmod(tmpName, perm); err != nil && runtime.GOOS != "windows" {
-		_ = os.Remove(tmpName)
-		return err
-	}
-
-	infoAfter, err := os.Lstat(destPath)
-	if err != nil {
-		_ = os.Remove(tmpName)
-		return err
-	}
-	if infoAfter.Mode()&fs.ModeSymlink != 0 {
-		_ = os.Remove(tmpName)
-		return fmt.Errorf("%w: %s", ErrSymlink, destPath)
-	}
-
-	if err := os.Rename(tmpName, destPath); err != nil {
-		if runtime.GOOS == "windows" {
-			_ = os.Remove(destPath)
-			if rErr := os.Rename(tmpName, destPath); rErr == nil {
-				return nil
-			}
+	if err := config.WriteAtomicExistingRegularFile(destPath, data, perm); err != nil {
+		if errors.Is(err, config.ErrSymlinkTarget) {
+			return fmt.Errorf("%w: %s", ErrSymlink, destPath)
 		}
-		_ = os.Remove(tmpName)
 		return err
 	}
 	return nil

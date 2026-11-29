@@ -11,9 +11,11 @@ import (
 	"encoding/pem"
 	"errors"
 	"flag"
+	"io/fs"
 	"math"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -785,5 +787,80 @@ func TestRuleFileAndMachineSettings(t *testing.T) {
 	_ = os.WriteFile(badCfg, []byte("cache: \"/tmp/bad\\tpath\"\n"), 0o644)
 	if _, err := config.LoadMachineSettingsFile(badCfg, nil); err == nil || !strings.Contains(err.Error(), "config file") || !strings.Contains(err.Error(), "cache") {
 		t.Fatalf("expected control-char rejection naming config file and cache key, got %v", err)
+	}
+}
+
+func TestAtomicFileWritersSymlinkRefusalAndModePreservation(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+
+	// 1. WriteAtomicRegularFileMkdir creates missing parent dirs and writes regular file.
+	nestedDest := filepath.Join(dir, "nested", "sub", "pb.lock")
+	if err := config.WriteAtomicRegularFileMkdir(nestedDest, []byte("v1\n"), 0o644); err != nil {
+		t.Fatalf("WriteAtomicRegularFileMkdir: %v", err)
+	}
+	if got, err := os.ReadFile(nestedDest); err != nil || string(got) != "v1\n" {
+		t.Fatalf("ReadFile(nestedDest) = (%q, %v)", got, err)
+	}
+
+	// 2. WriteAtomicExistingRegularFile fails on missing file and preserves permissions when perm == 0.
+	missingDest := filepath.Join(dir, "missing.proto")
+	if err := config.WriteAtomicExistingRegularFile(missingDest, []byte("x"), 0); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("WriteAtomicExistingRegularFile(missing) = %v, want fs.ErrNotExist", err)
+	}
+	modeDest := filepath.Join(dir, "exec.proto")
+	if err := os.WriteFile(modeDest, []byte("old"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := config.WriteAtomicExistingRegularFile(modeDest, []byte("new"), 0); err != nil {
+		t.Fatalf("WriteAtomicExistingRegularFile(modeDest): %v", err)
+	}
+	if got, _ := os.ReadFile(modeDest); string(got) != "new" {
+		t.Fatalf("modeDest content = %q, want %q", got, "new")
+	}
+	if runtime.GOOS != "windows" {
+		if st, err := os.Stat(modeDest); err != nil || st.Mode().Perm()&0o100 == 0 {
+			t.Fatalf("expected executable bit preserved on modeDest, got %v (err=%v)", st.Mode(), err)
+		}
+	}
+
+	// 3. Directory destination is refused with ErrNotRegularFile.
+	subDir := filepath.Join(dir, "subdir")
+	if err := os.MkdirAll(subDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := config.WriteAtomicRegularFile(subDir, []byte("bad"), 0o644); !errors.Is(err, config.ErrNotRegularFile) {
+		t.Fatalf("WriteAtomicRegularFile(dir) = %v, want ErrNotRegularFile", err)
+	}
+
+	// 4. Symbolic link destination is refused with ErrSymlinkTarget without modifying target.
+	realTarget := filepath.Join(dir, "real-target.txt")
+	if err := os.WriteFile(realTarget, []byte("untouched"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	symPath := filepath.Join(dir, "pb.yaml")
+	if err := os.Symlink(realTarget, symPath); err == nil {
+		if wErr := config.WriteAtomicRegularFile(symPath, []byte("overwritten"), 0o644); !errors.Is(wErr, config.ErrSymlinkTarget) {
+			t.Fatalf("WriteAtomicRegularFile(symlink) = %v, want ErrSymlinkTarget", wErr)
+		}
+		if wErr := config.WriteAtomicExistingRegularFile(symPath, []byte("overwritten"), 0o644); !errors.Is(wErr, config.ErrSymlinkTarget) {
+			t.Fatalf("WriteAtomicExistingRegularFile(symlink) = %v, want ErrSymlinkTarget", wErr)
+		}
+		if got, _ := os.ReadFile(realTarget); string(got) != "untouched" {
+			t.Fatalf("symlink target was modified: %q", got)
+		}
+	}
+}
+
+func TestSortModulePins(t *testing.T) {
+	t.Parallel()
+	pins := []config.ModulePin{
+		{Path: "github.com/acme/b", Version: "v1.0.0"},
+		{Path: "github.com/acme/a", Version: "v1.2.0"},
+		{Path: "github.com/acme/a", Version: "v1.1.0"},
+	}
+	config.SortModulePins(pins)
+	if pins[0].Path != "github.com/acme/a" || pins[0].Version != "v1.1.0" || pins[1].Version != "v1.2.0" || pins[2].Path != "github.com/acme/b" {
+		t.Fatalf("SortModulePins order mismatch: %+v", pins)
 	}
 }

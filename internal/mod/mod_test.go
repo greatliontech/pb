@@ -3,6 +3,7 @@ package mod_test
 import (
 	"archive/zip"
 	"bytes"
+	"context"
 	"encoding/base64"
 	"encoding/hex"
 	"errors"
@@ -15,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/greatliontech/git-go/object"
 	"github.com/greatliontech/pb/internal/config"
 	"github.com/greatliontech/pb/internal/mod"
 	"pgregory.net/rapid"
@@ -425,11 +427,15 @@ func encodeRawGitTree(t *testing.T, format mod.ObjectFormat, items []struct {
 		buf.Write(it.oid)
 	}
 	raw = buf.Bytes()
-	oid, err := mod.GitObjectHash(format, "tree", raw)
+	gf, err := format.GitFormat()
 	if err != nil {
 		t.Fatal(err)
 	}
-	return raw, oid
+	id, err := object.ComputeID(context.Background(), gf, object.KindTree, object.NewBytesContent(raw))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return raw, id.RawBytes()
 }
 
 func TestArchiveValidationMaterializationAndTreeBinding(t *testing.T) {
@@ -554,16 +560,11 @@ func TestArchiveValidationMaterializationAndTreeBinding(t *testing.T) {
 
 			// Build authentic Git tree hierarchy:
 			// <repo_root> -> services -> billing (holds pb.yaml, go.mod [unfetched!], and api) -> api -> proto -> billing/v1/invoice.proto
-			pbBlobOID, _ := mod.GitObjectHash(format, "blob", modYAML)
-			unfetchedGoModOID, _ := mod.GitObjectHash(format, "blob", []byte("module example.com/ignored\n"))
-			protoSubtreeOID, err := mod.RecomputeGitTree(format, []mod.TreeEntry{{
-				Path: "billing/v1/invoice.proto",
-				Kind: mod.KindFile,
-				OID:  mustGitBlob(t, format, protoBytes),
-			}})
-			if err != nil {
-				t.Fatal(err)
-			}
+			pbBlobOID := mustGitBlob(t, format, modYAML)
+			unfetchedGoModOID := mustGitBlob(t, format, []byte("module example.com/ignored\n"))
+			protoSubtreeOID := mustBuildSubtree(t, format, []object.PathEntry{
+				mustNewFilePathEntry(t, format, "billing/v1/invoice.proto", false, protoBytes),
+			})
 
 			apiTreeRaw, apiTreeOID := encodeRawGitTree(t, format, []struct {
 				mode string
@@ -650,8 +651,9 @@ func TestArchiveValidationMaterializationAndTreeBinding(t *testing.T) {
 			var leadingZeroTree bytes.Buffer
 			leadingZeroTree.WriteString("040000 services\x00")
 			leadingZeroTree.Write(servicesTreeOID)
-			lzRootOID, _ := mod.GitObjectHash(format, "tree", leadingZeroTree.Bytes())
-			lzCommit := []byte("tree " + hex.EncodeToString(lzRootOID) + "\n\nmsg\n")
+			gf, _ := format.GitFormat()
+			lzRootID, _ := object.ComputeID(context.Background(), gf, object.KindTree, object.NewBytesContent(leadingZeroTree.Bytes()))
+			lzCommit := []byte("tree " + lzRootID.String() + "\n\nmsg\n")
 			if err := mod.VerifyTreeBinding(format, lzCommit, "services/billing", "api/proto", [][]byte{leadingZeroTree.Bytes(), servicesTreeRaw, billingTreeRaw, apiTreeRaw}, bytes.NewReader(modZip.Bytes()), int64(modZip.Len())); !errors.Is(err, mod.ErrTreeMismatch) {
 				t.Fatalf("expected ErrTreeMismatch on leading-zero mode 040000, got %v", err)
 			}
@@ -661,11 +663,49 @@ func TestArchiveValidationMaterializationAndTreeBinding(t *testing.T) {
 
 func mustGitBlob(t testing.TB, format mod.ObjectFormat, data []byte) []byte {
 	t.Helper()
-	oid, err := mod.GitObjectHash(format, "blob", data)
+	gf, err := format.GitFormat()
 	if err != nil {
 		t.Fatal(err)
 	}
-	return oid
+	id, err := object.ComputeID(context.Background(), gf, object.KindBlob, object.NewBytesContent(data))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return id.RawBytes()
+}
+
+func mustNewFilePathEntry(t testing.TB, format mod.ObjectFormat, relPath string, exec bool, data []byte) object.PathEntry {
+	t.Helper()
+	gf, err := format.GitFormat()
+	if err != nil {
+		t.Fatal(err)
+	}
+	blobObj, err := object.NewBlob(context.Background(), gf, object.NewBytesContent(data))
+	if err != nil {
+		t.Fatal(err)
+	}
+	mode := object.ModeRegular
+	if exec {
+		mode = object.ModeExecutable
+	}
+	pe, err := object.NewPathEntry(relPath, mode, blobObj)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return pe
+}
+
+func mustBuildSubtree(t testing.TB, format mod.ObjectFormat, entries []object.PathEntry) []byte {
+	t.Helper()
+	gf, err := format.GitFormat()
+	if err != nil {
+		t.Fatal(err)
+	}
+	tr, err := object.PutPaths(context.Background(), gf, nil, entries...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return tr.ID().RawBytes()
 }
 
 func TestTreeBindingProperty(t *testing.T) {
@@ -696,24 +736,13 @@ func TestTreeBindingProperty(t *testing.T) {
 		}
 
 		// Build matching Git commit & Merkle treePath from bottom (<root>) up to <repo_root>.
-		var leafEntries []mod.TreeEntry
-		leafEntries = append(leafEntries, mod.TreeEntry{
-			Path: protoRel,
-			Kind: mod.KindFile,
-			OID:  mustGitBlob(t, format, protoBody),
-		})
+		leafEntries := []object.PathEntry{
+			mustNewFilePathEntry(t, format, protoRel, false, protoBody),
+		}
 		if root == "." {
-			leafEntries = append(leafEntries, mod.TreeEntry{
-				Path: "pb.yaml",
-				Kind: mod.KindFile,
-				Exec: execManifest,
-				OID:  mustGitBlob(t, format, modYAML),
-			})
+			leafEntries = append(leafEntries, mustNewFilePathEntry(t, format, "pb.yaml", execManifest, modYAML))
 		}
-		curOID, err := mod.RecomputeGitTree(format, leafEntries)
-		if err != nil {
-			rt.Fatal(err)
-		}
+		curOID := mustBuildSubtree(t, format, leafEntries)
 
 		segs, err := mod.AncestorSegments(subpath, root)
 		if err != nil {

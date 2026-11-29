@@ -10,7 +10,6 @@ import (
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -28,6 +27,7 @@ import (
 
 	"github.com/greatliontech/git-go/credential"
 	"github.com/greatliontech/git-go/object"
+	"github.com/greatliontech/git-go/object/signature"
 	"github.com/greatliontech/git-go/reference"
 	objmem "github.com/greatliontech/git-go/stores/object/mem"
 	"github.com/greatliontech/git-go/transport"
@@ -1841,8 +1841,8 @@ func TestProxyProtocolCacheAndLockedMode(t *testing.T) {
 		t.Fatalf("conflicting pb-import during ProxyHTTPS fetch MUST fail closed, got %v", err)
 	}
 
-	// Also verify `DefaultCacheDir` across Linux, macOS, and Windows (including exact Windows separator and relative-path rejections).
-	if p, err := DefaultCacheDir("linux", func(k string) string {
+	// Also verify `config.DefaultCacheDir` across Linux, macOS, and Windows (including exact Windows separator and relative-path rejections).
+	if p, err := config.DefaultCacheDir("linux", func(k string) string {
 		if k == "XDG_CACHE_HOME" {
 			return "/var/cache/user"
 		}
@@ -1860,7 +1860,7 @@ func TestProxyProtocolCacheAndLockedMode(t *testing.T) {
 		{"darwin", "HOME", "relative/home"},
 		{"windows", "LocalAppData", `relative\local`},
 	} {
-		if _, err := DefaultCacheDir(badGOOS.goos, func(k string) string {
+		if _, err := config.DefaultCacheDir(badGOOS.goos, func(k string) string {
 			if k == badGOOS.key {
 				return badGOOS.val
 			}
@@ -1869,7 +1869,7 @@ func TestProxyProtocolCacheAndLockedMode(t *testing.T) {
 			t.Fatalf("relative %s on %s must fail", badGOOS.key, badGOOS.goos)
 		}
 	}
-	if p, err := DefaultCacheDir("darwin", func(k string) string {
+	if p, err := config.DefaultCacheDir("darwin", func(k string) string {
 		if k == "HOME" {
 			return "/Users/dev"
 		}
@@ -1877,7 +1877,7 @@ func TestProxyProtocolCacheAndLockedMode(t *testing.T) {
 	}); err != nil || p != "/Users/dev/Library/Caches/pb" {
 		t.Fatalf("darwin DefaultCacheDir = %q, %v", p, err)
 	}
-	if p, err := DefaultCacheDir("windows", func(k string) string {
+	if p, err := config.DefaultCacheDir("windows", func(k string) string {
 		if k == "LocalAppData" {
 			return `C:\Users\dev\AppData\Local`
 		}
@@ -2214,7 +2214,8 @@ func TestGitEvidenceEnvelopeAndMerkleSkeletonInvariant(t *testing.T) {
 			if tamperKind == 6 {
 				signedCommit = bytes.Replace(signedCommit, []byte("\n\nrelease\n"), []byte("\n\ntampered\n"), 1)
 			}
-			cIDRaw, hErr := mod.GitObjectHash(modFmt, "commit", signedCommit)
+			gf, _ := modFmt.GitFormat()
+			cID, hErr := object.ComputeID(ctx, gf, object.KindCommit, object.NewBytesContent(signedCommit))
 			if hErr != nil {
 				rt.Fatal(hErr)
 			}
@@ -2223,7 +2224,7 @@ func TestGitEvidenceEnvelopeAndMerkleSkeletonInvariant(t *testing.T) {
 				pvTime = when.Add(10 * time.Second)
 			}
 			var pvErr error
-			ver, pvErr = mod.PseudoVersion(nil, pvTime, hex.EncodeToString(cIDRaw))
+			ver, pvErr = mod.PseudoVersion(nil, pvTime, cID.String())
 			if pvErr != nil {
 				rt.Fatal(pvErr)
 			}
@@ -2386,11 +2387,7 @@ func TestExistentialMultiSignatureInvariant(t *testing.T) {
 			commitHeaders = append(commitHeaders, provtest.CommitHeader{Format: provenance.SHA1, Signature: unpinnedSSH.SignatureOver(t, uCommit, provtest.SSHOptions{})})
 		}
 		rawCommit := provtest.JoinCommit(uCommit, commitHeaders...)
-		cIDRaw, err := mod.GitObjectHash(mod.ObjectSHA1, "commit", rawCommit)
-		if err != nil {
-			rt.Fatal(err)
-		}
-		cID, err := object.ParseID(object.SHA1, hex.EncodeToString(cIDRaw))
+		cID, err := object.ComputeID(ctx, object.SHA1, object.KindCommit, object.NewBytesContent(rawCommit))
 		if err != nil {
 			rt.Fatal(err)
 		}
@@ -2547,15 +2544,26 @@ func TestTrustPolicyEvaluationAndNoDowngradeInvariant(t *testing.T) {
 		}
 	}
 
-	// Verify strict `parseRawGitCommitTimestamp` rejections (duplicate committer, signed/leading-zero seconds, invalid timezone).
-	for _, badCommit := range []string{
-		"tree deadbeef\ncommitter A <a@b> 1700000000 +0000\ncommitter B <b@c> 1700000001 +0000\n\nmsg\n",
-		"tree deadbeef\ncommitter A <a@b> +1700000000 +0000\n\nmsg\n",
-		"tree deadbeef\ncommitter A <a@b> 01700000000 +0000\n\nmsg\n",
-		"tree deadbeef\ncommitter A <a@b> 1700000000 +0099\n\nmsg\n",
+	// Verify `parseVerifiedRawCommitTimestamp` accepts commits with empty author names or NUL bytes in the commit message body,
+	// while rejecting duplicate committer headers, signed/leading-zero epoch seconds, and out-of-range timezones.
+	validTree := strings.Repeat("a", 40)
+	for _, okCommit := range []string{
+		"tree " + validTree + "\nauthor <bot@example.com> 1700000000 +0000\ncommitter Release Bot <bot@example.com> 1700000000 +0000\n\nmsg\x00body\n",
+		"tree " + validTree + "\nauthor A <a@b> 0 +0000\ncommitter A <a@b> 0 +0000\n\nepoch zero\n",
 	} {
-		if _, err := parseRawGitCommitTimestamp([]byte(badCommit)); err == nil {
-			t.Fatalf("expected parseRawGitCommitTimestamp(%q) to fail", badCommit)
+		if _, err := parseVerifiedRawCommitTimestamp(context.Background(), object.SHA1, []byte(okCommit)); err != nil {
+			t.Fatalf("expected parseVerifiedRawCommitTimestamp(%q) to succeed, got %v", okCommit, err)
+		}
+	}
+	for _, badCommit := range []string{
+		"tree " + validTree + "\nauthor A <a@b> 1700000000 +0000\ncommitter A <a@b> 1700000000 +0000\ncommitter B <b@c> 1700000001 +0000\n\nmsg\n",
+		"tree " + validTree + "\nauthor A <a@b> 1700000000 +0000\ncommitter A <a@b> +1700000000 +0000\n\nmsg\n",
+		"tree " + validTree + "\nauthor A <a@b> 1700000000 +0000\ncommitter A <a@b> -1700000000 +0000\n\nmsg\n",
+		"tree " + validTree + "\nauthor A <a@b> 1700000000 +0000\ncommitter A <a@b> 01700000000 +0000\n\nmsg\n",
+		"tree " + validTree + "\nauthor A <a@b> 1700000000 +0000\ncommitter A <a@b> 1700000000 +0099\n\nmsg\n",
+	} {
+		if _, err := parseVerifiedRawCommitTimestamp(context.Background(), object.SHA1, []byte(badCommit)); err == nil {
+			t.Fatalf("expected parseVerifiedRawCommitTimestamp(%q) to fail", badCommit)
 		}
 	}
 
@@ -2918,5 +2926,187 @@ func mustCache(t testing.TB) *Cache {
 	return c
 }
 
-// Keep json import used cleanly for future wire assertions.
-var _ = json.Valid
+func TestGitDiscoveryOptionsAndCandidateSignatureFiltering(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	realSub := filepath.Join(dir, "real")
+	if err := os.MkdirAll(realSub, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	litSub := filepath.Join(dir, "lit")
+	sep := string(os.PathListSeparator)
+	ceilRaw := strings.Join([]string{"relative/ignored", realSub, "", litSub}, sep)
+
+	// Ambient `GIT_DIR` / `GIT_WORK_TREE` (e.g. inside Git hooks) MUST NOT populate `DiscoverOptions`,
+	// which would bypass upward discovery and `GIT_CEILING_DIRECTORIES`.
+	discOpts, err := ResolveGitDiscoveryOptions(ctx, func(k string) string {
+		switch k {
+		case "GIT_DIR":
+			return ".git"
+		case "GIT_WORK_TREE":
+			return filepath.Join(dir, "other")
+		case "GIT_CEILING_DIRECTORIES":
+			return ceilRaw
+		case "GIT_DISCOVERY_ACROSS_FILESYSTEM":
+			return "yes"
+		default:
+			return ""
+		}
+	})
+	if err != nil {
+		t.Fatalf("ResolveGitDiscoveryOptions: %v", err)
+	}
+	if discOpts.GitDir != "" || discOpts.WorktreeDir != "" || discOpts.NoImplicitWorktree {
+		t.Fatalf("ambient GIT_DIR/GIT_WORK_TREE must not leak into DiscoverOptions: %+v", discOpts)
+	}
+	if !discOpts.AcrossFilesystem || len(discOpts.CeilingDirs) != 1 || len(discOpts.LiteralCeilingDirs) != 1 || discOpts.LiteralCeilingDirs[0] != filepath.Clean(litSub) {
+		t.Fatalf("unexpected DiscoverOptions: %+v", discOpts)
+	}
+
+	// Verify candidate Git signature filtering end-to-end through `DirectGitSource.FetchModule`:
+	// 1. Unsigned prose-marker tags and header-only `gpgsig` tags (no body signature) are NOT classified as signed.
+	// 2. Mixed-format co-signed commits (SSH + OpenPGP) and signed tags preceded by unclosed prose markers SUCCEED
+	//    under `PostureRequireProvenance` (`REQ-trust-existential`).
+	unpinnedSSH := provtest.NewSSHKey(t)
+	pinnedSSH := provtest.NewSSHKey(t)
+	pinnedSSHKey, err := provenance.ParsePinnedKey(provenance.SSH, pinnedSSH.Public())
+	if err != nil {
+		t.Fatal(err)
+	}
+	pinnedPGP := provtest.NewOpenPGPKey(t)
+	pinnedPGPKey, err := provenance.ParsePinnedKey(provenance.OpenPGP, pinnedPGP.Public(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	repo := newTestGitRepo(t, object.SHA1)
+	tr := repo.buildTree([]repoFile{
+		{path: "pb.yaml", mode: object.ModeRegular, data: []byte("module: github.com/acme/cosigned\n")},
+		{path: "v1/msg.proto", mode: object.ModeRegular, data: []byte("syntax = \"proto3\";\npackage cosigned.v1;\n")},
+	})
+	when := time.Date(2026, 9, 1, 10, 0, 0, 0, time.UTC)
+	unsignedCommit := formatUnsignedCommitPayload(tr.ID(), nil, when, "release\n")
+
+	// Build a commit carrying BOTH an unpinned SSH `gpgsig` header AND a pinned OpenPGP `gpgsig` header.
+	sshCommitRaw := unpinnedSSH.SignedCommit(t, unsignedCommit, provenance.SHA1, provtest.SSHOptions{})
+	pgpCommitRaw := pinnedPGP.SignedCommit(t, unsignedCommit, provenance.SHA1, provtest.OpenPGPOptions{})
+	pgpHdrs, _, _, err := object.InspectHeaders(pgpCommitRaw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var pgpSigVal string
+	for _, h := range pgpHdrs {
+		if h.Name == "gpgsig" {
+			pgpSigVal = h.Value
+			break
+		}
+	}
+	hdrPart, bodyPart, ok := bytes.Cut(sshCommitRaw, []byte("\n\n"))
+	if !ok || pgpSigVal == "" {
+		t.Fatal("failed to construct mixed-format co-signed commit")
+	}
+	mixedCommitRaw := append(append([]byte{}, hdrPart...), []byte("\n"+signature.FoldHeader("gpgsig", pgpSigVal)+"\n")...)
+	mixedCommitRaw = append(mixedCommitRaw, bodyPart...)
+	coSignedCommit := repo.persistRawCommit(mixedCommitRaw)
+	unsignedCommitObj := repo.persistRawCommit(unsignedCommit)
+
+	// Build an annotated tag whose release notes contain an unclosed `-----BEGIN PGP SIGNATURE-----` prose example
+	// followed by a valid trailing SSH signature.
+	proseSignedTagRaw := pinnedSSH.SignedTag(t, formatUnsignedTagPayload(
+		unsignedCommitObj.ID(),
+		"v1.1.0",
+		when,
+		"Release notes:\nExample opening marker:\n-----BEGIN PGP SIGNATURE-----\n(not closed in prose)\n",
+	), provtest.SSHOptions{})
+	proseSignedTag := repo.persistRawTag(proseSignedTagRaw)
+
+	// Build an unsigned prose-marker tag and a header-only `gpgsig` tag (no body signature); neither may count as signed.
+	unsignedProseTagRaw := formatUnsignedTagPayload(
+		unsignedCommitObj.ID(),
+		"v1.2.0",
+		when,
+		"Release notes:\n-----BEGIN PGP SIGNATURE-----\nnot-closed-and-no-real-sig\n",
+	)
+	if hasCandidateTagSignature(unsignedProseTagRaw) {
+		t.Fatal("unsigned prose-marker tag must not be classified as signed")
+	}
+	tagHdrPart, tagBodyPart, _ := bytes.Cut(formatUnsignedTagPayload(unsignedCommitObj.ID(), "v1.3.0", when, "header-only\n"), []byte("\n\n"))
+	headerOnlyTagRaw := append(append([]byte{}, tagHdrPart...), []byte("\n"+signature.FoldHeader("gpgsig", pgpSigVal)+"\n")...)
+	headerOnlyTagRaw = append(headerOnlyTagRaw, tagBodyPart...)
+	if hasCandidateTagSignature(headerOnlyTagRaw) {
+		t.Fatal("header-only gpgsig tag without body signature must not be classified as signed")
+	}
+	headerOnlyTag := repo.persistRawTag(headerOnlyTagRaw)
+
+	coSignedCommitID := coSignedCommit.ID()
+	unsignedCommitID := unsignedCommitObj.ID()
+	repo.setRef("HEAD", coSignedCommitID, nil)
+	repo.setRef("refs/tags/v1.0.0", coSignedCommitID, nil)
+	repo.setRef("refs/tags/v1.1.0", proseSignedTag.ID(), &unsignedCommitID)
+	repo.setRef("refs/tags/v1.3.0", headerOnlyTag.ID(), &unsignedCommitID)
+
+	srv := httptest.NewTLSServer(repo.httpHandler("/acme/cosigned"))
+	t.Cleanup(srv.Close)
+	direct := NewDirectGitSource(DirectGitOptions{
+		RootCAs:            serverRootPool(t, srv),
+		HTTPSDialURLMapper: func(Origin) string { return srv.URL + "/acme/cosigned" },
+	})
+	orig := Origin{
+		CanonicalRepoURL: "https://github.com/acme/cosigned",
+		HTTPSDialURL:     "https://github.com/acme/cosigned",
+		Host:             "github.com",
+		RepoPath:         "acme/cosigned",
+		DialRepoPath:     "acme/cosigned",
+	}
+
+	// Mixed-format co-signed commit at lightweight tag v1.0.0 MUST verify via pinnedPGPKey!
+	artCommit, err := direct.FetchModule(ctx, DirectFetchRequest{
+		ModulePath: "github.com/acme/cosigned",
+		Version:    mustVer(t, "v1.0.0"),
+		Origin:     orig,
+		TrustRule: EffectiveTrustRule{
+			Posture: config.PostureRequireProvenance,
+			Keys:    []provenance.PinnedKey{pinnedPGPKey},
+		},
+	})
+	if err != nil || artCommit.Provenance.Type != config.ProvGitPinnedKey {
+		t.Fatalf("mixed-format co-signed commit FetchModule failed: art=%+v, err=%v", artCommit, err)
+	}
+
+	// Signed tag v1.1.0 with earlier unclosed prose marker MUST verify via pinnedSSHKey!
+	artTag, err := direct.FetchModule(ctx, DirectFetchRequest{
+		ModulePath: "github.com/acme/cosigned",
+		Version:    mustVer(t, "v1.1.0"),
+		Origin:     orig,
+		TrustRule: EffectiveTrustRule{
+			Posture: config.PostureRequireProvenance,
+			Keys:    []provenance.PinnedKey{pinnedSSHKey},
+		},
+	})
+	if err != nil || artTag.Provenance.Type != config.ProvGitPinnedKey {
+		t.Fatalf("prose-preceded signed tag FetchModule failed: art=%+v, err=%v", artTag, err)
+	}
+
+	// Header-only `gpgsig` tag v1.3.0 over unsigned commit MUST have empty `ProvBytes` under `allow-unsigned`
+	// and fail with `ErrProvenanceRejected` under `require-provenance`.
+	artHdrOnly, err := direct.FetchModule(ctx, DirectFetchRequest{
+		ModulePath: "github.com/acme/cosigned",
+		Version:    mustVer(t, "v1.3.0"),
+		Origin:     orig,
+		TrustRule:  EffectiveTrustRule{Posture: config.PostureAllowUnsigned},
+	})
+	if err != nil || len(artHdrOnly.ProvBytes) != 0 {
+		t.Fatalf("expected header-only gpgsig tag to emit empty ProvBytes, got len=%d, err=%v", len(artHdrOnly.ProvBytes), err)
+	}
+	if _, err := direct.FetchModule(ctx, DirectFetchRequest{
+		ModulePath: "github.com/acme/cosigned",
+		Version:    mustVer(t, "v1.3.0"),
+		Origin:     orig,
+		TrustRule: EffectiveTrustRule{
+			Posture: config.PostureRequireProvenance,
+			Keys:    []provenance.PinnedKey{pinnedPGPKey},
+		},
+	}); !errors.Is(err, ErrProvenanceRejected) {
+		t.Fatalf("expected ErrProvenanceRejected on header-only gpgsig tag, got %v", err)
+	}
+}

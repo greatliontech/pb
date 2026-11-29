@@ -30,16 +30,16 @@ const (
 // ErrInvalidBuf classifies syntactic or schema errors in input Buf configuration files.
 var ErrInvalidBuf = errors.New("invalid buf configuration")
 
-// IsGenTemplate reports whether `name` is `buf.gen.<name>.yaml` with a non-empty `<name>`.
-func IsGenTemplate(name string) bool {
+// isGenTemplate reports whether `name` is `buf.gen.<name>.yaml` with a non-empty `<name>`.
+func isGenTemplate(name string) bool {
 	return strings.HasPrefix(name, genTemplatePfx) &&
 		strings.HasSuffix(name, genTemplateSfx) &&
 		len(name) > len(genTemplatePfx)+len(genTemplateSfx)
 }
 
-// GenTemplateJobName extracts `<name>` from `buf.gen.<name>.yaml`.
-func GenTemplateJobName(name string) (string, bool) {
-	if !IsGenTemplate(name) {
+// genTemplateJobName extracts `<name>` from `buf.gen.<name>.yaml`.
+func genTemplateJobName(name string) (string, bool) {
+	if !isGenTemplate(name) {
 		return "", false
 	}
 	return name[len(genTemplatePfx) : len(name)-len(genTemplateSfx)], true
@@ -790,11 +790,6 @@ func ParseBufLock(data []byte) (*BufLock, error) {
 	}
 	l.Unmodeled = r.unmodeled
 	return l, nil
-}
-
-// ParseBufGen parses `buf.gen.yaml` or `buf.gen.<name>.yaml` (`v1beta1`, `v1`, or `v2`) (`REQ-mig-generation`).
-func ParseBufGen(data []byte) (*BufGen, error) {
-	return ParseBufGenNamed(data, BufGenFileName)
 }
 
 // ParseBufGenNamed parses a Buf generation template naming `fileName` in diagnostics.
