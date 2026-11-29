@@ -37,6 +37,8 @@ github.com/greatliontech/lsp v0.2.0 h1:+ZSr6C/BMiE01ninL+eNPd2G3wiQI5KpK+0gKzrl0
 github.com/greatliontech/lsp v0.2.0/go.mod h1:qc5OoXeOUHM2ziyxkHZTO6L/ApQ0fzbF5sMdYiHX7wg=
 github.com/greatliontech/ocifs v0.13.1 h1:eOGURx4yYQqUYQR8PBBhO+XCBOXQAOGsSBZRYhDT7MM=
 github.com/greatliontech/ocifs v0.13.1/go.mod h1:mRTmjJ3W5Iloth6MNuOMw8me6jc02aVcHxrl2CkphKg=
+github.com/greatliontech/protoc-go v0.3.0 h1:yDqYsat8yiAds5pwBt0kmdULH1cW94Ap+o2UeIglyRs=
+github.com/greatliontech/protoc-go v0.3.0/go.mod h1:exr6WvaKhH2MV6Ida3YB/EemvUgb2pqMYhhxIMZvRJY=
 github.com/greatliontech/provenance v0.1.1 h1:aVj1mj+eQhyW/IXKQXLWsjKcpruiQuut2EQVyAzuk64=
 github.com/greatliontech/provenance v0.1.1/go.mod h1:sqkBoBQiKVSNdGOMQOX03yM28Lxqd3uNKaVrTfZtGSQ=
 github.com/greatliontech/sandbox v0.10.0 h1:YFY9vbDt7vdbVS6yAyktz+tzfGz5x5cg6beAh/UsT1A=
