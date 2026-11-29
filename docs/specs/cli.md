@@ -4,7 +4,7 @@
 
 ## Platform and dependency closure guarantees
 
-**REQ-cli-platform-pure-go** (structural): `cmd/pb` MUST compile with `CGO_ENABLED=0` across `{linux, darwin, windows} × {amd64, arm64}` with zero direct or transitive imports of `github.com/go-git/*`, `github.com/go-billy/*`, `github.com/hanwen/go-fuse/*`, `github.com/greatliontech/projfs-go`, `github.com/greatliontech/fskit-go`, `github.com/sigstore/*`, or cloud KMS SDKs.
+**REQ-cli-platform-pure-go** (structural): `cmd/pb` MUST compile with `CGO_ENABLED=0` across `{linux, darwin, windows} × {amd64, arm64}` with zero direct or transitive imports of `github.com/bufbuild/protocompile/*`, `github.com/go-git/*`, `github.com/go-billy/*`, `github.com/hanwen/go-fuse/*`, `github.com/greatliontech/projfs-go`, `github.com/greatliontech/fskit-go`, `github.com/sigstore/*`, or cloud KMS SDKs.
 
 ## Command surface, target defaults, and flags
 

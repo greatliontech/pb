@@ -12,6 +12,7 @@ import (
 	"github.com/greatliontech/lsp/jsonrpc2"
 	"github.com/greatliontech/lsp/protocol"
 	"github.com/greatliontech/lsp/uri"
+	"github.com/greatliontech/protoc-go/workspace"
 	"github.com/greatliontech/provenance"
 
 	"github.com/greatliontech/pb/internal/config"
@@ -132,6 +133,9 @@ type Server struct {
 type contextState struct {
 	spec          evalContextSpec
 	world         *schema.World
+	ws            *workspace.Workspace
+	wsSnap        *workspace.Snapshot
+	readOnlySig   [32]byte
 	latest        *semanticIndex // non-nil only if the latest turn compiled
 	lastCompiling *semanticIndex // retained across broken compiles (`REQ-editor-navigation`)
 	disallowCmt   map[string]bool

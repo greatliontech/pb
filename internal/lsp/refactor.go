@@ -6,19 +6,21 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"math"
 	"path/filepath"
 	"regexp"
 	"slices"
 	"strconv"
 	"strings"
 
-	"github.com/bufbuild/protocompile/ast"
-	"github.com/bufbuild/protocompile/linker"
-	"github.com/bufbuild/protocompile/parser"
-	"github.com/bufbuild/protocompile/reporter"
 	"github.com/greatliontech/lsp/jsonrpc2"
 	"github.com/greatliontech/lsp/protocol"
 	"github.com/greatliontech/lsp/uri"
+	"github.com/greatliontech/protoc-go/cst"
+	"github.com/greatliontech/protoc-go/diag"
+	"github.com/greatliontech/protoc-go/span"
+	"github.com/greatliontech/protoc-go/syntax"
+	"github.com/greatliontech/protoc-go/token"
 	"google.golang.org/protobuf/reflect/protoreflect"
 
 	"github.com/greatliontech/pb/internal/check"
@@ -273,9 +275,13 @@ func (s *Server) renameSymbol(snap *Snapshot, primaryIdx *semanticIndex, decl *d
 	}
 
 	// Check for declaration collisions across all active indexes (`REQ-editor-refactoring-and-actions`).
+	_, _, _, isGroup := isProto2GroupDecl(decl)
+	lowerName := strings.ToLower(newName)
 	newFullName := newName
+	lowerFullName := lowerName
 	if dot := strings.LastIndexByte(decl.fullName, '.'); dot >= 0 {
 		newFullName = decl.fullName[:dot+1] + newName
+		lowerFullName = decl.fullName[:dot+1] + lowerName
 	}
 	if err := checkSymbolRenameCollision(indexes, decl, newName, newFullName); err != nil {
 		return nil, err
@@ -306,19 +312,22 @@ func (s *Server) renameSymbol(snap *Snapshot, primaryIdx *semanticIndex, decl *d
 
 			editRng := occ.rng
 			repText := newName
+			repFullName := newFullName
+			if isGroup && !occ.isDecl {
+				if f := idx.byURI[occ.uri]; f != nil && occ.startByte >= 0 && occ.endByte <= len(f.text) {
+					if string(f.text[occ.startByte:occ.endByte]) == strings.ToLower(decl.name) {
+						repText = lowerName
+						repFullName = lowerFullName
+					}
+				}
+			}
 
 			// If this is an unqualified type reference that would become shadowed by an enclosing nested declaration
-			// named `newName`, qualify the reference automatically so semantics are preserved.
+			// named `repText`, qualify the reference automatically so semantics are preserved.
 			if !occ.isDecl && occ.compound != nil && !occ.compound.hasLeadingDot && !strings.Contains(occ.compound.rawText, ".") {
-				if wouldShadowUnqualifiedRef(idx, occ.compound.enclosingScope, occ.compound.filePkg, newName, newFullName) {
+				if wouldShadowUnqualifiedRef(idx, occ.compound.enclosingScope, occ.compound.filePkg, repText, repFullName) {
 					editRng = occ.compound.rng
-					if decl.pkg != "" && decl.pkg != occ.compound.filePkg {
-						repText = "." + newFullName
-					} else if decl.pkg != "" {
-						repText = "." + newFullName
-					} else {
-						repText = "." + newFullName
-					}
+					repText = "." + repFullName
 				}
 			}
 
@@ -335,45 +344,93 @@ func (s *Server) renameSymbol(snap *Snapshot, primaryIdx *semanticIndex, decl *d
 	return &protocol.WorkspaceEdit{Changes: changes}, nil
 }
 
-func isProto2GroupDecl(decl *declSymbol) (protoreflect.MessageDescriptor, bool) {
+func isProto2GroupDecl(decl *declSymbol) (protoreflect.MessageDescriptor, protoreflect.FileDescriptor, bool, bool) {
 	if decl == nil || decl.desc == nil {
-		return nil, false
+		return nil, nil, false, false
 	}
 	if xd, ok := decl.desc.(protoreflect.ExtensionDescriptor); ok && xd.Kind() == protoreflect.GroupKind {
-		if p, okP := xd.Parent().(protoreflect.MessageDescriptor); okP {
-			return p, true
+		switch p := xd.Parent().(type) {
+		case protoreflect.MessageDescriptor:
+			return p, nil, true, true
+		case protoreflect.FileDescriptor:
+			return nil, p, true, true
+		default:
+			return nil, nil, true, true
 		}
-		return nil, true
 	}
 	md, ok := decl.desc.(protoreflect.MessageDescriptor)
 	if !ok {
-		return nil, false
+		return nil, nil, false, false
 	}
-	parentMD, ok := md.Parent().(protoreflect.MessageDescriptor)
-	if !ok {
-		return nil, false
-	}
-	for i := 0; i < parentMD.Fields().Len(); i++ {
-		fld := parentMD.Fields().Get(i)
-		if fld.Kind() == protoreflect.GroupKind && fld.Message() != nil && fld.Message().FullName() == md.FullName() {
-			return parentMD, true
+	switch p := md.Parent().(type) {
+	case protoreflect.MessageDescriptor:
+		for i := 0; i < p.Fields().Len(); i++ {
+			fld := p.Fields().Get(i)
+			if fld.Kind() == protoreflect.GroupKind && fld.Message() != nil && fld.Message().FullName() == md.FullName() {
+				return p, nil, false, true
+			}
+		}
+		for i := 0; i < p.Extensions().Len(); i++ {
+			xd := p.Extensions().Get(i)
+			if xd.Kind() == protoreflect.GroupKind && xd.Message() != nil && xd.Message().FullName() == md.FullName() {
+				return p, nil, true, true
+			}
+		}
+	case protoreflect.FileDescriptor:
+		for i := 0; i < p.Extensions().Len(); i++ {
+			xd := p.Extensions().Get(i)
+			if xd.Kind() == protoreflect.GroupKind && xd.Message() != nil && xd.Message().FullName() == md.FullName() {
+				return nil, p, true, true
+			}
 		}
 	}
-	return nil, false
+	return nil, nil, false, false
 }
 
 func checkSymbolRenameCollision(indexes []*semanticIndex, decl *declSymbol, newName, newFullName string) error {
-	if parentMD, isGroup := isProto2GroupDecl(decl); isGroup {
+	if parentMD, parentFD, isExtGroup, isGroup := isProto2GroupDecl(decl); isGroup {
 		if len(newName) == 0 || newName[0] < 'A' || newName[0] > 'Z' {
 			return jsonrpc2.NewError(jsonrpc2.InvalidParams, fmt.Sprintf("proto2 group name %q must start with an uppercase ASCII letter", newName))
 		}
 		lowerField := strings.ToLower(newName)
+		oldLower := strings.ToLower(decl.name)
+		lowerFullName := lowerField
+		if dot := strings.LastIndexByte(decl.fullName, '.'); dot >= 0 {
+			lowerFullName = decl.fullName[:dot+1] + lowerField
+		}
 		if parentMD != nil {
-			if parentMD.ReservedNames().Has(protoreflect.Name(lowerField)) {
+			if !isExtGroup && parentMD.ReservedNames().Has(protoreflect.Name(lowerField)) {
 				return jsonrpc2.NewError(jsonrpc2.InvalidParams, fmt.Sprintf("group field name %q is reserved in %s", lowerField, parentMD.FullName()))
 			}
-			if existingFld := parentMD.Fields().ByName(protoreflect.Name(lowerField)); existingFld != nil && string(existingFld.Name()) != strings.ToLower(decl.name) {
+			if existingFld := parentMD.Fields().ByName(protoreflect.Name(lowerField)); existingFld != nil && (isExtGroup || string(existingFld.Name()) != oldLower) {
 				return jsonrpc2.NewError(jsonrpc2.InvalidParams, fmt.Sprintf("group field name %q collides with field %s", lowerField, existingFld.FullName()))
+			}
+			if existingExt := parentMD.Extensions().ByName(protoreflect.Name(lowerField)); existingExt != nil && (!isExtGroup || string(existingExt.Name()) != oldLower) {
+				return jsonrpc2.NewError(jsonrpc2.InvalidParams, fmt.Sprintf("group extension name %q collides with extension %s", lowerField, existingExt.FullName()))
+			}
+			for i := 0; i < parentMD.Enums().Len(); i++ {
+				if ev := parentMD.Enums().Get(i).Values().ByName(protoreflect.Name(lowerField)); ev != nil {
+					return jsonrpc2.NewError(jsonrpc2.InvalidParams, fmt.Sprintf("group field name %q collides with enum value %s", lowerField, ev.FullName()))
+				}
+			}
+		}
+		for _, idx := range indexes {
+			if existing := idx.lookupOccupiedSymbol("sym:" + lowerFullName); existing != nil && existing.key != decl.key {
+				return jsonrpc2.NewError(jsonrpc2.InvalidParams, fmt.Sprintf("group field name %q collides with %s in %s", lowerFullName, existing.fullName, existing.importPath))
+			}
+			if parentFD != nil {
+				for _, f := range idx.byImport {
+					if f.fd.Package() == parentFD.Package() {
+						if existingExt := f.fd.Extensions().ByName(protoreflect.Name(lowerField)); existingExt != nil && string(existingExt.Name()) != oldLower {
+							return jsonrpc2.NewError(jsonrpc2.InvalidParams, fmt.Sprintf("group extension name %q collides with extension %s", lowerField, existingExt.FullName()))
+						}
+						for i := 0; i < f.fd.Enums().Len(); i++ {
+							if ev := f.fd.Enums().Get(i).Values().ByName(protoreflect.Name(lowerField)); ev != nil {
+								return jsonrpc2.NewError(jsonrpc2.InvalidParams, fmt.Sprintf("group extension name %q collides with package-scoped enum value %s", lowerField, ev.FullName()))
+							}
+						}
+					}
+				}
 			}
 		}
 	}
@@ -398,7 +455,7 @@ func checkSymbolRenameCollision(indexes []*semanticIndex, decl *declSymbol, newN
 				siblingFull = string(p.Parent().FullName()) + "." + newName
 			}
 			for _, idx := range indexes {
-				if existing := idx.decls["sym:"+siblingFull]; existing != nil {
+				if existing := idx.lookupOccupiedSymbol("sym:" + siblingFull); existing != nil && existing.key != decl.key {
 					return jsonrpc2.NewError(jsonrpc2.InvalidParams, fmt.Sprintf("enum value %q collides with %s in enclosing scope", newName, existing.fullName))
 				}
 			}
@@ -406,7 +463,7 @@ func checkSymbolRenameCollision(indexes []*semanticIndex, decl *declSymbol, newN
 	}
 
 	for _, idx := range indexes {
-		if existing := idx.decls["sym:"+newFullName]; existing != nil {
+		if existing := idx.lookupOccupiedSymbol("sym:" + newFullName); existing != nil && existing.key != decl.key {
 			return jsonrpc2.NewError(jsonrpc2.InvalidParams, fmt.Sprintf("declaration collision: %q already exists in %s", newFullName, existing.importPath))
 		}
 		// Also check if renaming an enum/message/field collides with a sibling enum value in C++ scope!
@@ -438,7 +495,7 @@ func wouldShadowUnqualifiedRef(idx *semanticIndex, enclosingScope, filePkg, newN
 	cur := enclosingScope
 	for cur != "" && cur != filePkg {
 		cand := cur + "." + newName
-		if existing := idx.decls["sym:"+cand]; existing != nil && existing.fullName != wantFullName &&
+		if existing := idx.lookupOccupiedSymbol("sym:" + cand); existing != nil && existing.fullName != wantFullName &&
 			(existing.kind == declMessage || existing.kind == declEnum) {
 			return true
 		}
@@ -473,11 +530,31 @@ func (s *Server) renamePackage(snap *Snapshot, oldPkg, newPkg string) (*protocol
 			if d.kind == declFile || d.kind == declPackage || d.pkg != oldPkg {
 				continue
 			}
-			rel := strings.TrimPrefix(d.fullName, oldPkg+".")
-			movedFull := newPkg + "." + rel
-			if existing := idx.decls["sym:"+movedFull]; existing != nil {
+			rel := d.fullName
+			if oldPkg != "" {
+				rel = strings.TrimPrefix(d.fullName, oldPkg+".")
+			}
+			movedFull := rel
+			if newPkg != "" {
+				movedFull = newPkg + "." + rel
+			}
+			if existing := idx.lookupOccupiedSymbol("sym:" + movedFull); existing != nil {
 				return nil, jsonrpc2.NewError(jsonrpc2.InvalidParams,
 					fmt.Sprintf("package rename collision: %q already exists in %s", movedFull, existing.importPath))
+			}
+			if _, _, _, isGrp := isProto2GroupDecl(d); isGrp {
+				lowerRel := strings.ToLower(d.name)
+				if dot := strings.LastIndexByte(rel, '.'); dot >= 0 {
+					lowerRel = rel[:dot+1] + lowerRel
+				}
+				movedLower := lowerRel
+				if newPkg != "" {
+					movedLower = newPkg + "." + lowerRel
+				}
+				if existing := idx.lookupOccupiedSymbol("sym:" + movedLower); existing != nil {
+					return nil, jsonrpc2.NewError(jsonrpc2.InvalidParams,
+						fmt.Sprintf("package rename collision: %q already exists in %s", movedLower, existing.importPath))
+				}
 			}
 		}
 	}
@@ -515,7 +592,7 @@ func (s *Server) renamePackage(snap *Snapshot, oldPkg, newPkg string) (*protocol
 			}
 			comp := cr.compound
 			targetInMovedPkg := cr.target.pkg == oldPkg
-			fileInMovedPkg := comp.filePkg == oldPkg
+			fileInMovedPkg := !comp.isAnyURL && comp.filePkg == oldPkg
 
 			if !targetInMovedPkg && !fileInMovedPkg {
 				continue
@@ -524,15 +601,43 @@ func (s *Server) renamePackage(snap *Snapshot, oldPkg, newPkg string) (*protocol
 				return nil, jsonrpc2.NewError(jsonrpc2.InvalidParams, fmt.Sprintf("cannot rename package %q referenced by read-only file %s", oldPkg, cr.uri))
 			}
 
-			relToTargetPkg := cr.target.fullName
+			targetFull := cr.target.fullName
+			rawLeaf := strings.TrimPrefix(comp.rawText, ".")
+			if dot := strings.LastIndexByte(rawLeaf, '.'); dot >= 0 {
+				rawLeaf = rawLeaf[dot+1:]
+			}
+			if rawLeaf == strings.ToLower(cr.target.name) && cr.target.name != rawLeaf {
+				if dot := strings.LastIndexByte(targetFull, '.'); dot >= 0 {
+					targetFull = targetFull[:dot+1] + rawLeaf
+				} else {
+					targetFull = rawLeaf
+				}
+			}
+
+			relToTargetPkg := targetFull
 			if cr.target.pkg != "" {
-				relToTargetPkg = strings.TrimPrefix(cr.target.fullName, cr.target.pkg+".")
+				relToTargetPkg = strings.TrimPrefix(targetFull, cr.target.pkg+".")
+			}
+
+			if comp.isAnyURL {
+				if targetInMovedPkg {
+					raw := comp.rawText
+					switch {
+					case strings.HasPrefix(raw, "."+oldPkg+"."):
+						suffix := strings.TrimPrefix(raw, "."+oldPkg+".")
+						addEdit(cr.uri, comp.startByte, comp.endByte, comp.rng, "."+newPkg+"."+suffix)
+					case strings.HasPrefix(raw, oldPkg+"."):
+						suffix := strings.TrimPrefix(raw, oldPkg+".")
+						addEdit(cr.uri, comp.startByte, comp.endByte, comp.rng, newPkg+"."+suffix)
+					}
+				}
+				continue
 			}
 
 			if targetInMovedPkg {
-				movedFull := cr.target.fullName
+				movedFull := targetFull
 				if oldPkg != "" {
-					movedFull = newPkg + "." + strings.TrimPrefix(cr.target.fullName, oldPkg+".")
+					movedFull = newPkg + "." + strings.TrimPrefix(targetFull, oldPkg+".")
 				}
 				topIdent := relToTargetPkg
 				if dot := strings.IndexByte(topIdent, '.'); dot >= 0 {
@@ -584,7 +689,7 @@ func (s *Server) renamePackage(snap *Snapshot, oldPkg, newPkg string) (*protocol
 					if cr.target.pkg == newPkg {
 						addEdit(cr.uri, comp.startByte, comp.endByte, comp.rng, relToTargetPkg)
 					} else {
-						addEdit(cr.uri, comp.startByte, comp.endByte, comp.rng, cr.target.fullName)
+						addEdit(cr.uri, comp.startByte, comp.endByte, comp.rng, targetFull)
 					}
 				}
 			}
@@ -625,21 +730,11 @@ func validateWorkspaceEdits(snap *Snapshot, changes map[uri.URI][]protocol.TextE
 			return jsonrpc2.NewError(jsonrpc2.InternalError, fmt.Sprintf("conflicting rename edits in %s: %v", u, err))
 		}
 		if strings.HasSuffix(absPath, ".proto") {
-			var parseErr error
-			h := reporter.NewHandler(reporter.NewReporter(
-				func(e reporter.ErrorWithPos) error {
-					if parseErr == nil {
-						parseErr = e
-					}
-					return nil
-				},
-				func(reporter.ErrorWithPos) {},
-			))
-			if _, pErr := parser.Parse(filepath.Base(absPath), bytes.NewReader(edited), h); pErr != nil && parseErr == nil {
-				parseErr = pErr
-			}
-			if parseErr != nil {
-				return jsonrpc2.NewError(jsonrpc2.InvalidParams, fmt.Sprintf("rename would produce invalid Protobuf syntax in %s: %v", filepath.Base(absPath), parseErr))
+			tr := syntax.Parse(edited, syntax.Options{File: filepath.Base(absPath)})
+			for _, d := range tr.Diagnostics() {
+				if d.Severity == diag.SeverityError {
+					return jsonrpc2.NewError(jsonrpc2.InvalidParams, fmt.Sprintf("rename would produce invalid Protobuf syntax in %s: %s", filepath.Base(absPath), d.Message))
+				}
 			}
 		}
 	}
@@ -864,47 +959,30 @@ type unusedImportEdit struct {
 
 func (s *Server) findUnusedImportEdits(snap *Snapshot, cu uri.URI, raw []byte, mapper *protocol.Mapper) ([]protocol.TextEdit, []unusedImportEdit) {
 	_, f := s.resolveFileIndex(snap, cu)
-	if f == nil || f.linkRes == nil || f.astFile == nil || !s.isUnmodifiedInSnapshot(snap, f) {
-		return nil, nil
-	}
-
-	unusedPaths := make(map[string]bool)
-	h := reporter.NewHandler(reporter.NewReporter(
-		func(reporter.ErrorWithPos) error { return nil },
-		func(w reporter.ErrorWithPos) {
-			var ui linker.ErrorUnusedImport
-			if errors.As(w, &ui) {
-				unusedPaths[ui.UnusedImport()] = true
-			}
-		},
-	))
-	f.linkRes.CheckForUnusedImports(h)
-	if len(unusedPaths) == 0 {
+	if f == nil || f.tree == nil || len(f.unusedImports) == 0 || !s.isUnmodifiedInSnapshot(snap, f) {
 		return nil, nil
 	}
 
 	var allDeletes []protocol.TextEdit
 	var perImport []unusedImportEdit
-	for _, decl := range f.astFile.Decls {
-		imp, ok := decl.(*ast.ImportNode)
-		if !ok || imp.Name == nil || !unusedPaths[imp.Name.AsString()] {
+	for impDecl := range f.tree.View().Imports() {
+		impPath, ok := impDecl.UnquotedPath()
+		if !ok || !f.unusedImports[impPath] {
 			continue
 		}
-		info := f.astFile.NodeInfo(imp)
-		if !info.IsValid() {
+		sp := impDecl.Node().Span()
+		if sp.End <= sp.Start {
 			continue
 		}
-		impStart := info.Start().Offset
-		impEnd := impStart + len(info.RawText())
-		sB, eB := fullLineDeleteBounds(raw, impStart, impEnd)
+		sB, eB := fullLineDeleteBounds(raw, sp.Start, sp.End)
 		delEdit := protocol.TextEdit{
 			Range:   mapper.OffsetRange(sB, eB),
 			NewText: "",
 		}
-		stmtRng := mapper.OffsetRange(impStart, impEnd)
+		stmtRng := mapper.OffsetRange(sp.Start, sp.End)
 		allDeletes = append(allDeletes, delEdit)
 		perImport = append(perImport, unusedImportEdit{
-			importPath: imp.Name.AsString(),
+			importPath: impPath,
 			stmtRange:  stmtRng,
 			deleteEdit: delEdit,
 		})
@@ -944,6 +1022,7 @@ func computeNextFieldNumberAction(
 	allowsKind func(protocol.CodeActionKind) bool,
 ) *protocol.CodeAction {
 	cursorLine := int(reqRange.Start.Line)
+	cursorOffset := mapper.PositionOffset(reqRange.Start)
 	lineStartB := mapper.PositionOffset(protocol.Position{Line: reqRange.Start.Line, Character: 0})
 	lineEndB := lineStartB
 	for lineEndB < len(raw) && raw[lineEndB] != '\n' && raw[lineEndB] != '\r' {
@@ -951,8 +1030,8 @@ func computeNextFieldNumberAction(
 	}
 	lineStr := string(raw[lineStartB:lineEndB])
 
-	// Find enclosing `message { ... }` body around `lineStartB` and collect used/reserved/extension tag intervals.
-	intervals, maxFieldTag, insideMsg := collectEnclosingMessageTags(string(cu), raw, lineStartB, cursorLine+1)
+	// Find enclosing `message` / `group` `{ ... }` body around `cursorOffset` and collect used/reserved/extension tag intervals.
+	intervals, maxFieldTag, insideMsg := collectEnclosingMessageTags(string(cu), raw, cursorOffset, cursorLine+1)
 	if !insideMsg {
 		return nil
 	}
@@ -982,30 +1061,27 @@ func computeNextFieldNumberAction(
 		}
 	}
 
-	// Pattern B: existing AST field on `cursorLine` whose tag is duplicate/reserved/zero or requested as a refactor!
-	astFile := parseProtoLenient(string(cu), raw)
-	if astFile != nil {
-		if tagNode, isInvalidOrDup := findFieldTagNodeAtLine(astFile, cursorLine+1); tagNode != nil {
-			sB, eB, ok := nodeOffsets(astFile, tagNode)
-			if ok {
-				chosenKind := refactorKind
-				if isInvalidOrDup && allowsKind(qfKind) {
-					chosenKind = qfKind
-				}
-				if allowsKind(chosenKind) {
-					return &protocol.CodeAction{
-						Title:       fmt.Sprintf("Assign next available field number (%d)", nextTag),
-						Kind:        &chosenKind,
-						IsPreferred: boolPtr(isInvalidOrDup),
-						Edit: &protocol.WorkspaceEdit{
-							Changes: map[uri.URI][]protocol.TextEdit{
-								cu: {{
-									Range:   mapper.OffsetRange(sB, eB),
-									NewText: strconv.FormatInt(nextTag, 10),
-								}},
-							},
+	// Pattern B: existing CST field on `cursorLine` whose tag is duplicate/reserved/zero or requested as a refactor!
+	tree := parseProtoLenient(string(cu), raw)
+	if tree != nil {
+		if tagSpan, isInvalidOrDup, foundTag := findFieldTagSpanAtLine(tree, cursorLine, cursorOffset); foundTag {
+			chosenKind := refactorKind
+			if isInvalidOrDup && allowsKind(qfKind) {
+				chosenKind = qfKind
+			}
+			if allowsKind(chosenKind) {
+				return &protocol.CodeAction{
+					Title:       fmt.Sprintf("Assign next available field number (%d)", nextTag),
+					Kind:        &chosenKind,
+					IsPreferred: boolPtr(isInvalidOrDup),
+					Edit: &protocol.WorkspaceEdit{
+						Changes: map[uri.URI][]protocol.TextEdit{
+							cu: {{
+								Range:   mapper.OffsetRange(tagSpan.Start, tagSpan.End),
+								NewText: strconv.FormatInt(nextTag, 10),
+							}},
 						},
-					}
+					},
 				}
 			}
 		}
@@ -1015,124 +1091,194 @@ func computeNextFieldNumberAction(
 }
 
 func collectEnclosingMessageTags(name string, raw []byte, cursorOffset int, cursorLine1 int) ([]tagInterval, int64, bool) {
-	// If the incomplete line prevents full parse, also try parsing with `cursorLine` blanked out so we still get the exact AST of the enclosing message!
-	astFile := parseProtoLenient(name, raw)
-	var targetMsg *ast.MessageNode
-	if astFile != nil {
-		targetMsg = innermostMessageContaining(astFile, cursorOffset)
+	// If the incomplete line prevents full parse, also try parsing with `cursorLine` blanked out so we still get the exact CST of the enclosing message!
+	tree := parseProtoLenient(name, raw)
+	var targetMsg cst.Node
+	if tree != nil {
+		targetMsg = innermostMessageContaining(tree.Root(), cursorOffset)
 	}
-	if targetMsg == nil {
+	if targetMsg.IsZero() {
 		blanked := blankSingleLine(raw, cursorLine1)
-		if altAST := parseProtoLenient(name, blanked); altAST != nil {
-			targetMsg = innermostMessageContaining(altAST, cursorOffset)
+		if altTree := parseProtoLenient(name, blanked); altTree != nil {
+			targetMsg = innermostMessageContaining(altTree.Root(), cursorOffset)
 		}
 	}
-	if targetMsg == nil {
+	if targetMsg.IsZero() {
 		return nil, 0, false
 	}
 
 	var intervals []tagInterval
 	var maxField int64
 
-	recordTag := func(tagNode *ast.UintLiteralNode) {
-		if tagNode == nil {
+	recordTag := func(tagTok cst.Token, ok bool) {
+		if !ok {
 			return
 		}
-		v := int64(tagNode.Val)
-		if v > 0 {
-			intervals = append(intervals, tagInterval{lo: v, hi: v})
-			if v > maxField && v < 19000 {
-				maxField = v
-			} else if v > maxField && v <= 536_870_911 {
-				maxField = v
-			}
+		u, okU := token.ParseUintLiteral(tagTok.Text(), math.MaxInt64)
+		if !okU || u == 0 {
+			return
 		}
-	}
-	recordRanges := func(ranges []*ast.RangeNode) {
-		for _, r := range ranges {
-			if r == nil || r.StartVal == nil {
-				continue
-			}
-			lo, okLo := intValOfRangeBound(r.StartVal)
-			if !okLo {
-				continue
-			}
-			hi := lo
-			if r.Max != nil {
-				hi = 536_870_911
-			} else if r.EndVal != nil {
-				if e, okHi := intValOfRangeBound(r.EndVal); okHi {
-					hi = e
-				}
-			}
-			if hi >= lo {
-				intervals = append(intervals, tagInterval{lo: lo, hi: hi})
-			}
+		v := int64(u)
+		intervals = append(intervals, tagInterval{lo: v, hi: v})
+		if v > maxField && v < 19000 {
+			maxField = v
+		} else if v > maxField && v <= 536_870_911 {
+			maxField = v
 		}
 	}
 
-	for _, elem := range targetMsg.Decls {
-		switch d := elem.(type) {
-		case *ast.FieldNode:
-			recordTag(d.Tag)
-		case *ast.MapFieldNode:
-			recordTag(d.Tag)
-		case *ast.GroupNode:
-			recordTag(d.Tag)
-		case *ast.OneofNode:
-			for _, oe := range d.Decls {
-				switch of := oe.(type) {
-				case *ast.FieldNode:
-					recordTag(of.Tag)
-				case *ast.GroupNode:
-					recordTag(of.Tag)
+	for ch := range targetMsg.ChildNodes() {
+		switch ch.Kind() {
+		case cst.KindFieldDecl:
+			fd, _ := syntax.CastFieldDecl(ch)
+			recordTag(fd.TagToken())
+		case cst.KindGroupDecl:
+			gd, _ := syntax.CastGroupDecl(ch)
+			recordTag(gd.TagToken())
+		case cst.KindOneofDecl:
+			for och := range ch.ChildNodes() {
+				switch och.Kind() {
+				case cst.KindFieldDecl:
+					fd, _ := syntax.CastFieldDecl(och)
+					recordTag(fd.TagToken())
+				case cst.KindGroupDecl:
+					gd, _ := syntax.CastGroupDecl(och)
+					recordTag(gd.TagToken())
 				}
 			}
-		case *ast.ReservedNode:
-			recordRanges(d.Ranges)
-		case *ast.ExtensionRangeNode:
-			recordRanges(d.Ranges)
+		case cst.KindReservedDecl:
+			rd, _ := syntax.CastReservedDecl(ch)
+			intervals = append(intervals, extractReservedRangeIntervals(rd)...)
+		case cst.KindExtensionsDecl:
+			xd, _ := syntax.CastExtensionsDecl(ch)
+			intervals = append(intervals, extractExtensionRangeIntervals(xd)...)
 		}
 	}
 	return intervals, maxField, true
 }
 
-func intValOfRangeBound(n ast.IntValueNode) (int64, bool) {
-	if n == nil {
-		return 0, false
+func extractReservedRangeIntervals(rd syntax.ReservedDecl) []tagInterval {
+	var out []tagInterval
+	for r := range rd.Ranges() {
+		sEl, okS := r.StartElement()
+		if !okS {
+			continue
+		}
+		lo, okLo := intValOfRangeElement(sEl)
+		if !okLo {
+			continue
+		}
+		hi := lo
+		if r.IsMax() {
+			hi = 536_870_911
+		} else if eEl, okE := r.EndElement(); okE {
+			if e, okHi := intValOfRangeElement(eEl); okHi {
+				hi = e
+			}
+		}
+		if hi >= lo {
+			out = append(out, tagInterval{lo: lo, hi: hi})
+		}
 	}
-	switch v := n.Value().(type) {
-	case uint64:
-		return int64(v), true
-	case int64:
-		return v, true
+	return out
+}
+
+func extractExtensionRangeIntervals(xd syntax.ExtensionsDecl) []tagInterval {
+	var out []tagInterval
+	for r := range xd.Ranges() {
+		sTok, okS := r.StartToken()
+		if !okS {
+			continue
+		}
+		uLo, okLo := token.ParseUintLiteral(sTok.Text(), math.MaxInt64)
+		if !okLo {
+			continue
+		}
+		lo := int64(uLo)
+		hi := lo
+		if r.IsMax() {
+			hi = 536_870_911
+		} else if eTok, okE := r.EndToken(); okE && eTok.Kind() == token.KindInt {
+			if uHi, okHi := token.ParseUintLiteral(eTok.Text(), math.MaxInt64); okHi {
+				hi = int64(uHi)
+			}
+		}
+		if hi >= lo {
+			out = append(out, tagInterval{lo: lo, hi: hi})
+		}
+	}
+	return out
+}
+
+func intValOfRangeElement(el cst.Element) (int64, bool) {
+	if tok, ok := el.AsToken(); ok && tok.Kind() == token.KindInt {
+		u, okU := token.ParseUintLiteral(tok.Text(), math.MaxInt64)
+		return int64(u), okU
+	}
+	if nd, ok := el.AsNode(); ok && nd.Kind() == cst.KindSignedNumber {
+		sn, _ := syntax.CastSignedNumber(nd)
+		lit, okL := sn.Literal()
+		if !okL || lit.Kind() != token.KindInt {
+			return 0, false
+		}
+		_, hasMinus := sn.Minus()
+		if hasMinus {
+			u, okU := token.ParseUintLiteral(lit.Text(), uint64(-math.MinInt64))
+			if !okU {
+				return 0, false
+			}
+			return -int64(u), true
+		}
+		u, okU := token.ParseUintLiteral(lit.Text(), math.MaxInt64)
+		return int64(u), okU
 	}
 	return 0, false
 }
 
-func innermostMessageContaining(f *ast.FileNode, offset int) *ast.MessageNode {
-	var best *ast.MessageNode
-	var walk func(decls []ast.MessageElement)
-	walk = func(decls []ast.MessageElement) {
-		for _, elem := range decls {
-			if sub, ok := elem.(*ast.MessageNode); ok {
-				sB, eB, okO := nodeOffsets(f, sub)
-				if okO && sB <= offset && offset <= eB {
-					best = sub
-					walk(sub.Decls)
+func innermostMessageContaining(root cst.Node, offset int) cst.Node {
+	var best cst.Node
+	var walk func(parent cst.Node)
+	walk = func(parent cst.Node) {
+		for ch := range parent.ChildNodes() {
+			switch ch.Kind() {
+			case cst.KindMessageDecl:
+				md, _ := syntax.CastMessageDecl(ch)
+				bodyStart := ch.Span().Start
+				bodyEnd := ch.Span().End
+				if lb, hasLB := md.LBrace(); hasLB {
+					bodyStart = lb.Span().End
+				}
+				if rb, hasRB := md.RBrace(); hasRB {
+					bodyEnd = rb.Span().Start
+				}
+				if bodyStart <= offset && offset <= bodyEnd {
+					best = ch
+					walk(ch)
+				}
+			case cst.KindGroupDecl:
+				gd, _ := syntax.CastGroupDecl(ch)
+				lb, hasLB := gd.LBrace()
+				if !hasLB {
+					continue
+				}
+				bodyStart := lb.Span().End
+				bodyEnd := ch.Span().End
+				if rb, hasRB := gd.RBrace(); hasRB {
+					bodyEnd = rb.Span().Start
+				}
+				if bodyStart <= offset && offset <= bodyEnd {
+					best = ch
+					walk(ch)
+				}
+			case cst.KindOneofDecl, cst.KindExtendDecl:
+				sp := ch.Span()
+				if sp.Start <= offset && offset <= sp.End {
+					walk(ch)
 				}
 			}
 		}
 	}
-	for _, top := range f.Decls {
-		if m, ok := top.(*ast.MessageNode); ok {
-			sB, eB, okO := nodeOffsets(f, m)
-			if okO && sB <= offset && offset <= eB {
-				best = m
-				walk(m.Decls)
-			}
-		}
-	}
+	walk(root)
 	return best
 }
 
@@ -1155,111 +1301,102 @@ func blankSingleLine(raw []byte, targetLine1 int) []byte {
 	return cp
 }
 
-func findFieldTagNodeAtLine(f *ast.FileNode, line1 int) (*ast.UintLiteralNode, bool) {
-	var found *ast.UintLiteralNode
+func findFieldTagSpanAtLine(tree *syntax.Tree, line0 int, cursorOffset int) (span.Span, bool, bool) {
+	targetMsg := innermostMessageContaining(tree.Root(), cursorOffset)
+	if targetMsg.IsZero() {
+		return span.Span{}, false, false
+	}
+	li := tree.LineIndex()
+
+	type tagCand struct {
+		val      uint64
+		sp       span.Span
+		declSpan span.Span
+	}
+
+	tagCounts := make(map[uint64]int)
+	var fields []tagCand
+	var blocked []tagInterval
+	addTag := func(tok cst.Token, ok bool, declSp span.Span) {
+		if !ok {
+			return
+		}
+		u, okU := token.ParseUintLiteral(tok.Text(), math.MaxUint64)
+		if !okU {
+			return
+		}
+		tagCounts[u]++
+		fields = append(fields, tagCand{val: u, sp: tok.Span(), declSpan: declSp})
+	}
+	groupHeaderSpan := func(ch cst.Node, gd syntax.GroupDecl) span.Span {
+		sp := ch.Span()
+		if lb, hasLB := gd.LBrace(); hasLB {
+			sp.End = lb.Span().Start
+		}
+		return sp
+	}
+	for ch := range targetMsg.ChildNodes() {
+		switch ch.Kind() {
+		case cst.KindFieldDecl:
+			fd, _ := syntax.CastFieldDecl(ch)
+			tok, ok := fd.TagToken()
+			addTag(tok, ok, ch.Span())
+		case cst.KindGroupDecl:
+			gd, _ := syntax.CastGroupDecl(ch)
+			tok, ok := gd.TagToken()
+			addTag(tok, ok, groupHeaderSpan(ch, gd))
+		case cst.KindOneofDecl:
+			for och := range ch.ChildNodes() {
+				switch och.Kind() {
+				case cst.KindFieldDecl:
+					fd, _ := syntax.CastFieldDecl(och)
+					tok, ok := fd.TagToken()
+					addTag(tok, ok, och.Span())
+				case cst.KindGroupDecl:
+					gd, _ := syntax.CastGroupDecl(och)
+					tok, ok := gd.TagToken()
+					addTag(tok, ok, groupHeaderSpan(och, gd))
+				}
+			}
+		case cst.KindReservedDecl:
+			rd, _ := syntax.CastReservedDecl(ch)
+			blocked = append(blocked, extractReservedRangeIntervals(rd)...)
+		case cst.KindExtensionsDecl:
+			xd, _ := syntax.CastExtensionsDecl(ch)
+			blocked = append(blocked, extractExtensionRangeIntervals(xd)...)
+		}
+	}
+	isInBlockedRange := func(v int64) bool {
+		for _, iv := range blocked {
+			if v >= iv.lo && v <= iv.hi {
+				return true
+			}
+		}
+		return false
+	}
+
+	var foundSpan span.Span
+	found := false
 	invalidOrDup := false
-
-	inspectMsg := func(decls []ast.MessageElement) {
-		tagCounts := make(map[uint64]int)
-		var fields []*ast.UintLiteralNode
-		var blocked []tagInterval
-		addRanges := func(ranges []*ast.RangeNode) {
-			for _, r := range ranges {
-				if r == nil || r.StartVal == nil {
-					continue
-				}
-				lo, okLo := intValOfRangeBound(r.StartVal)
-				if !okLo {
-					continue
-				}
-				hi := lo
-				if r.Max != nil {
-					hi = 536_870_911
-				} else if r.EndVal != nil {
-					if e, okHi := intValOfRangeBound(r.EndVal); okHi {
-						hi = e
-					}
-				}
-				if hi >= lo {
-					blocked = append(blocked, tagInterval{lo: lo, hi: hi})
-				}
-			}
+	matchedCursor := false
+	for _, t := range fields {
+		pos, okP := li.OffsetToPos(t.sp.Start)
+		if !okP || pos.Line != line0 {
+			continue
 		}
-		for _, elem := range decls {
-			switch d := elem.(type) {
-			case *ast.FieldNode:
-				if d.Tag != nil {
-					tagCounts[d.Tag.Val]++
-					fields = append(fields, d.Tag)
-				}
-			case *ast.MapFieldNode:
-				if d.Tag != nil {
-					tagCounts[d.Tag.Val]++
-					fields = append(fields, d.Tag)
-				}
-			case *ast.GroupNode:
-				if d.Tag != nil {
-					tagCounts[d.Tag.Val]++
-					fields = append(fields, d.Tag)
-				}
-			case *ast.OneofNode:
-				for _, oe := range d.Decls {
-					switch of := oe.(type) {
-					case *ast.FieldNode:
-						if of.Tag != nil {
-							tagCounts[of.Tag.Val]++
-							fields = append(fields, of.Tag)
-						}
-					case *ast.GroupNode:
-						if of.Tag != nil {
-							tagCounts[of.Tag.Val]++
-							fields = append(fields, of.Tag)
-						}
-					}
-				}
-			case *ast.ReservedNode:
-				addRanges(d.Ranges)
-			case *ast.ExtensionRangeNode:
-				addRanges(d.Ranges)
-			}
-		}
-		isInBlockedRange := func(v int64) bool {
-			for _, iv := range blocked {
-				if v >= iv.lo && v <= iv.hi {
-					return true
-				}
-			}
-			return false
-		}
-		for _, t := range fields {
-			info := f.NodeInfo(t)
-			if info.IsValid() && info.Start().Line == line1 {
-				found = t
-				if t.Val == 0 || (t.Val >= 19000 && t.Val <= 19999) || t.Val > 536_870_911 || tagCounts[t.Val] > 1 || isInBlockedRange(int64(t.Val)) {
-					invalidOrDup = true
-				}
-			}
+		inDecl := t.declSpan.Start <= cursorOffset && cursorOffset <= t.declSpan.End
+		if !found || (inDecl && !matchedCursor) {
+			foundSpan = t.sp
+			found = true
+			matchedCursor = inDecl
+			invalidOrDup = t.val == 0 ||
+				(t.val >= 19000 && t.val <= 19999) ||
+				t.val > 536_870_911 ||
+				tagCounts[t.val] > 1 ||
+				isInBlockedRange(int64(t.val))
 		}
 	}
-
-	var walk func(decls []ast.MessageElement)
-	walk = func(decls []ast.MessageElement) {
-		inspectMsg(decls)
-		for _, elem := range decls {
-			switch sub := elem.(type) {
-			case *ast.MessageNode:
-				walk(sub.Decls)
-			case *ast.GroupNode:
-				walk(sub.Decls)
-			}
-		}
-	}
-	for _, top := range f.Decls {
-		if m, ok := top.(*ast.MessageNode); ok {
-			walk(m.Decls)
-		}
-	}
-	return found, invalidOrDup
+	return foundSpan, invalidOrDup, found
 }
 
 func pickNextAvailableFieldTag(intervals []tagInterval, maxField int64) (int64, bool) {

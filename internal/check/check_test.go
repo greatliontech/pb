@@ -4035,4 +4035,203 @@ rules:
 	if len(ed24Rep.Findings) != 1 || ed24Rep.Findings[0].Rule != "ed:NO_FORBIDDEN_AUDIT_TAG" {
 		t.Fatalf("expected 1 ed:NO_FORBIDDEN_AUDIT_TAG finding via import option, got %+v", ed24Rep.Findings)
 	}
+
+	// Verify Edition 2026 (`export`/`local` symbol visibility, `import option`, `features()`, and mixed `.binpb` + `.proto` inputs)!
+	ed26Linked, err := compileProtoByteMap(ctx, map[string][]byte{
+		"acme/opt/v1/opt.proto": []byte(`edition = "2024";
+package acme.opt.v1;
+import "google/protobuf/descriptor.proto";
+extend google.protobuf.MessageOptions {
+  string policy_id = 50045 [retention = RETENTION_SOURCE];
+}
+`),
+		"acme/pay/v1/payment.proto": []byte(`edition = "2026";
+package acme.pay.v1;
+import option "acme/opt/v1/opt.proto";
+local message InternalDetail {
+  string secret = 1;
+}
+export message Payment {
+  option (acme.opt.v1.policy_id) = "pci-dss";
+  string id = 1;
+}
+`),
+	}, []string{"acme/pay/v1/payment.proto"})
+	if err != nil {
+		t.Fatalf("compileProtoByteMap(Edition 2026): %v", err)
+	}
+	ed26Env, err := NewEnv(NewSet(ed26Linked), nil)
+	if err != nil {
+		t.Fatalf("NewEnv(Edition 2026): %v", err)
+	}
+	ed26RS, err := BuildRulesetFromFiles("test:ed26", "ed26", map[string][]byte{"ed26.rules.yaml": []byte(`celEnv: 1
+rules:
+  - id: ED2026_VISIBILITY_AND_OPT
+    kind: lint
+    target: message
+    severity: error
+    cel: |
+      syntax(file) == "editions" &&
+      features(message).message_encoding == google.protobuf.FeatureSet.MessageEncoding.LENGTH_PREFIXED &&
+      (message.name != "Payment" || proto.getExt(message.options, acme.opt.v1.policy_id) == "pci-dss")
+    message: Edition 2026 features and import option must resolve cleanly
+`)}, nil)
+	if err != nil {
+		t.Fatalf("BuildRulesetFromFiles(ed26): %v", err)
+	}
+	ed26Imp := []*ImportedRuleset{{Alias: "ed26", Ruleset: ed26RS}}
+	ed26Sel, _ := SelectRules(KindLint, ed26Imp, SelectionConfig{})
+	ed26Rep, err := EvaluateLint(ed26Env, []string{"acme/pay/v1/payment.proto"}, nil, ed26Imp, ed26Sel, SuppressionConfig{})
+	if err != nil {
+		t.Fatalf("EvaluateLint(ed26): %v", err)
+	}
+	if len(ed26Rep.Findings) != 0 {
+		t.Fatalf("expected 0 findings on Edition 2026 schema, got %+v", ed26Rep.Findings)
+	}
+}
+
+func TestMixedDescriptorAndSourceInputsSingleFilePathAndAggregateFixValidation(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. `ComputeFixedFiles` rejects quick-fix replacements that corrupt an `{ ... }` aggregate option!
+	origAggregateProto := []byte(`syntax = "proto3";
+package acme.v1;
+import "google/protobuf/descriptor.proto";
+message Cfg { string name = 1; }
+extend google.protobuf.MessageOptions { Cfg cfg = 50001; }
+message Item {
+  option (acme.v1.cfg) = { name: "ok" };
+  string id = 1;
+}
+`)
+	badStart := bytes.Index(origAggregateProto, []byte(`name: "ok"`))
+	badEnd := badStart + len(`name: "ok"`)
+	_, fixErr := ComputeFixedFiles(
+		[]Finding{{
+			Path: "acme/v1/item.proto",
+			Fix: &TextEdit{
+				Path:      "acme/v1/item.proto",
+				StartByte: badStart,
+				EndByte:   badEnd,
+				NewText:   "name: =",
+			},
+		}},
+		func(p string) ([]byte, error) {
+			if p == "acme/v1/item.proto" {
+				return origAggregateProto, nil
+			}
+			return nil, os.ErrNotExist
+		},
+	)
+	if !errors.Is(fixErr, ErrEval) {
+		t.Fatalf("expected ComputeFixedFiles to reject broken aggregate quick-fix with ErrEval, got %v", fixErr)
+	}
+
+	// 2. Mixed single-file `path` `.proto` + `descriptor_set` `.binpb` where `.binpb` imports `.proto`!
+	tmp := t.TempDir()
+	typesProto := `syntax = "proto3";
+package common.v1;
+
+message Money {
+  string currency_code = 1;
+}
+`
+	svcProto := `syntax = "proto3";
+package api.v1;
+
+import "common/v1/types.proto";
+
+message ChargeRequest {
+  common.v1.Money amount = 1;
+}
+`
+	svcLinked, err := compileProtoByteMap(ctx, map[string][]byte{
+		"common/v1/types.proto": []byte(typesProto),
+		"api/v1/svc.proto":      []byte(svcProto),
+	}, []string{"api/v1/svc.proto"})
+	if err != nil {
+		t.Fatalf("compileProtoByteMap(svc): %v", err)
+	}
+	svcFD, ok := svcLinked.FileByPath("api/v1/svc.proto")
+	if !ok {
+		t.Fatalf("missing api/v1/svc.proto descriptor")
+	}
+	// Build `svc.binpb` WITHOUT `--include_imports` (`common/v1/types.proto` omitted from `.binpb`).
+	svcOnlyFDS := &descriptorpb.FileDescriptorSet{
+		File: []*descriptorpb.FileDescriptorProto{svcFD.ToSourceProto()},
+	}
+	svcBinpb, err := proto.Marshal(svcOnlyFDS)
+	if err != nil {
+		t.Fatalf("proto.Marshal(svcOnlyFDS): %v", err)
+	}
+
+	rulesYAML := `celEnv: 1
+rules:
+  - id: NO_CHARGE_REQUEST
+    kind: lint
+    target: message
+    severity: error
+    cel: message.name != "ChargeRequest"
+    message: ChargeRequest is flagged
+`
+	if err := os.MkdirAll(filepath.Join(tmp, "common/v1"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(tmp, "api/v1"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(tmp, "rules"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(tmp, "common/v1/types.proto"), []byte(typesProto), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(tmp, "api/v1/svc.binpb"), svcBinpb, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(tmp, "rules/check.rules.yaml"), []byte(rulesYAML), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	pbYAML := `module: github.com/acme/mixed
+lint:
+  rulesets:
+    - path: ./rules
+      alias: rs
+  inputs:
+    - path: common/v1/types.proto
+    - descriptor_set: api/v1/svc.binpb
+`
+	if err := os.WriteFile(filepath.Join(tmp, "pb.yaml"), []byte(pbYAML), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	rep, err := Lint(ctx, LintOptions{WorkingDir: tmp})
+	if err != nil {
+		t.Fatalf("Lint(mixed single-file path + .binpb importing .proto): %v", err)
+	}
+	if len(rep.Findings) != 1 || rep.Findings[0].Path != "api/v1/svc.proto" {
+		t.Fatalf("expected 1 finding on api/v1/svc.proto, got %+v", rep.Findings)
+	}
+
+	// 3. Conflicting schema between `.proto` and `.binpb` MUST fail closed with `ErrConfig`!
+	staleTypesLinked, err := compileProtoByteMap(ctx, map[string][]byte{
+		"common/v1/types.proto": []byte(`syntax = "proto3"; package common.v1; message Money { int64 units = 1; }`),
+	}, []string{"common/v1/types.proto"})
+	if err != nil {
+		t.Fatalf("compileProtoByteMap(staleTypes): %v", err)
+	}
+	staleTypesFD, _ := staleTypesLinked.FileByPath("common/v1/types.proto")
+	conflictFDS := &descriptorpb.FileDescriptorSet{
+		File: []*descriptorpb.FileDescriptorProto{staleTypesFD.ToSourceProto(), svcFD.ToSourceProto()},
+	}
+	conflictBinpb, err := proto.Marshal(conflictFDS)
+	if err != nil {
+		t.Fatalf("proto.Marshal(conflictFDS): %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(tmp, "api/v1/svc.binpb"), conflictBinpb, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Lint(ctx, LintOptions{WorkingDir: tmp}); !errors.Is(err, ErrConfig) {
+		t.Fatalf("expected conflicting .proto vs .binpb schema to fail closed with ErrConfig, got %v", err)
+	}
 }

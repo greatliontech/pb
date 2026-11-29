@@ -436,7 +436,7 @@ func discoverEvalContexts(snap *Snapshot, overlay *schema.Overlay, cacheRoot str
 	return out
 }
 
-// wktBundle holds the 14 embedded `google/protobuf/*.proto` files materialized at deterministic
+// wktBundle holds the 20 embedded `google/protobuf/*.proto` files materialized at deterministic
 // read-only cache file URIs (`REQ-editor-navigation`).
 type wktBundle struct {
 	dir     string

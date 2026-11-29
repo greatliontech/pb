@@ -13,9 +13,9 @@ import (
 	"strings"
 	"unicode/utf8"
 
-	"github.com/bufbuild/protocompile/parser"
-	"github.com/bufbuild/protocompile/reporter"
 	"github.com/greatliontech/glob"
+	"github.com/greatliontech/protoc-go/diag"
+	"github.com/greatliontech/protoc-go/syntax"
 	"google.golang.org/protobuf/reflect/protoreflect"
 
 	"github.com/greatliontech/pb/internal/config"
@@ -749,16 +749,15 @@ func ComputeFixedFiles(findings []Finding, srcLookup SourceLookup) (map[string][
 		newBytes := buf.Bytes()
 
 		// Verify the patched `.proto` buffer remains syntactically valid before accepting!
+		tr := syntax.Parse(newBytes, syntax.Options{File: p})
 		var parseErrs []error
-		h := reporter.NewHandler(reporter.NewReporter(
-			func(e reporter.ErrorWithPos) error { parseErrs = append(parseErrs, e); return nil },
-			func(reporter.ErrorWithPos) {},
-		))
-		if _, pErr := parser.Parse(p, bytes.NewReader(newBytes), h); pErr != nil || len(parseErrs) > 0 {
-			if len(parseErrs) > 0 {
-				pErr = errors.Join(parseErrs...)
+		for _, d := range tr.Diagnostics() {
+			if d.Severity == diag.SeverityError {
+				parseErrs = append(parseErrs, errors.New(d.Message))
 			}
-			return nil, fmt.Errorf("%w: %s: quick-fix produced invalid Protobuf syntax: %v", ErrEval, p, pErr)
+		}
+		if len(parseErrs) > 0 {
+			return nil, fmt.Errorf("%w: %s: quick-fix produced invalid Protobuf syntax: %v", ErrEval, p, errors.Join(parseErrs...))
 		}
 		patched[p] = newBytes
 	}

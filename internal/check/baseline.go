@@ -1,7 +1,6 @@
 package check
 
 import (
-	"bytes"
 	"cmp"
 	"context"
 	"errors"
@@ -16,8 +15,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/bufbuild/protocompile"
-	"github.com/bufbuild/protocompile/linker"
 	"github.com/greatliontech/git-go"
 	"github.com/greatliontech/git-go/credential"
 	"github.com/greatliontech/git-go/gitdir"
@@ -28,10 +25,10 @@ import (
 	"github.com/greatliontech/git-go/syntax/revparse"
 	"github.com/greatliontech/git-go/transport"
 	"github.com/greatliontech/glob"
+	"github.com/greatliontech/protoc-go/compile"
+	"github.com/greatliontech/protoc-go/descriptor"
+	"github.com/greatliontech/protoc-go/source"
 	"github.com/greatliontech/provenance"
-	"google.golang.org/protobuf/proto"
-	"google.golang.org/protobuf/reflect/protoreflect"
-	"google.golang.org/protobuf/reflect/protoregistry"
 	"google.golang.org/protobuf/types/descriptorpb"
 
 	"github.com/greatliontech/pb/internal/config"
@@ -202,9 +199,14 @@ func resolveInputPopulationScoped(
 	}
 	sourceBytes := make(map[string][]byte, len(baseProviders))
 	sourceLabels := make(map[string]string, len(baseProviders))
+	sourceHosts := make(map[string]string, len(baseProviders))
 	for p, idx := range baseProviders {
-		sourceBytes[p] = world.Sources[idx].ProtoFiles[p]
-		sourceLabels[p] = world.Sources[idx].Label
+		src := world.Sources[idx]
+		sourceBytes[p] = src.ProtoFiles[p]
+		sourceLabels[p] = src.Label
+		if hp := src.ProtoHostPath[p]; hp != "" {
+			sourceHosts[p] = filepath.Clean(hp)
+		}
 	}
 
 	var protoEntries []string
@@ -251,24 +253,21 @@ func resolveInputPopulationScoped(
 			if !filepath.IsAbs(absPath) {
 				absPath = filepath.Join(baseDir, filepath.FromSlash(in.Path))
 			}
-			extraBytes, extraHosts, candidates, pErr := loadInputPathFiles(absPath, in.Path, overlay)
+			loaded, pErr := schema.LoadExplicitPathInput(absPath, in.Path, world, baseProviders, overlay)
 			if pErr != nil {
 				return nil, fmt.Errorf("%w: %s: %v", ErrConfig, where, pErr)
 			}
-			matched, fErr := filterInputFiles(candidates, in.Files, where)
+			matched, fErr := filterInputFiles(loaded.Candidates, in.Files, where)
 			if fErr != nil {
 				return nil, fErr
 			}
-			for imp, raw := range extraBytes {
+			for imp, raw := range loaded.Protos {
 				if prevLabel, exists := sourceLabels[imp]; exists {
-					// Permit identical physical host file when `path` points inside an already-loaded owned root;
+					// Permit identical physical host file when `path` points inside an already-loaded root;
 					// otherwise reject ambiguous non-WKT import paths (`REQ-schema-closure-compile`).
-					sameOwned := false
-					if idx, ok := baseProviders[imp]; ok && world.Sources[idx].ProtoHostPath[imp] != "" &&
-						filepath.Clean(world.Sources[idx].ProtoHostPath[imp]) == filepath.Clean(extraHosts[imp]) {
-						sameOwned = true
-					}
-					if !sameOwned {
+					samePhysical := sourceHosts[imp] != "" && loaded.Hosts[imp] != "" &&
+						filepath.Clean(sourceHosts[imp]) == filepath.Clean(loaded.Hosts[imp])
+					if !samePhysical {
 						return nil, &schema.AmbiguousImportError{
 							Paths: []schema.AmbiguousImport{{
 								Path:      imp,
@@ -279,6 +278,9 @@ func resolveInputPopulationScoped(
 				} else {
 					sourceBytes[imp] = raw
 					sourceLabels[imp] = in.Path
+					if hp := loaded.Hosts[imp]; hp != "" {
+						sourceHosts[imp] = filepath.Clean(hp)
+					}
 				}
 			}
 			for _, imp := range matched {
@@ -286,7 +288,7 @@ func resolveInputPopulationScoped(
 					seenProtoEntry[imp] = true
 					protoEntries = append(protoEntries, imp)
 				}
-				if hp := extraHosts[imp]; hp != "" {
+				if hp := loaded.Hosts[imp]; hp != "" {
 					hostByImport[imp] = filepath.Clean(hp)
 				}
 			}
@@ -306,7 +308,7 @@ func resolveInputPopulationScoped(
 			if !exists {
 				return nil, fmt.Errorf("%w: %s: descriptor_set %q: %v", ErrConfig, where, in.DescriptorSet, fs.ErrNotExist)
 			}
-			fds, uErr := unmarshalIsolatedDescriptorSet(raw)
+			fds, uErr := schema.UnmarshalIsolatedDescriptorSet(raw)
 			if uErr != nil {
 				return nil, fmt.Errorf("%w: %s: decoding %q: %v", ErrConfig, where, in.DescriptorSet, uErr)
 			}
@@ -334,11 +336,6 @@ func resolveInputPopulationScoped(
 		}
 	}
 
-	set, err := compileCombinedInputs(ctx, sourceBytes, protoEntries, descSets)
-	if err != nil {
-		return nil, err
-	}
-
 	allChecked := make([]string, 0, len(protoEntries)+len(descChecked))
 	seenAll := make(map[string]bool, len(protoEntries)+len(descChecked))
 	for _, p := range protoEntries {
@@ -353,6 +350,12 @@ func resolveInputPopulationScoped(
 			allChecked = append(allChecked, p)
 		}
 	}
+
+	set, err := compileCombinedInputs(ctx, sourceBytes, protoEntries, descSets, allChecked)
+	if err != nil {
+		return nil, err
+	}
+
 	sort.Strings(allChecked)
 
 	if len(cliTargets) > 0 {
@@ -400,126 +403,57 @@ func filterInputFiles(candidates []string, patterns []string, where string) ([]s
 	return slices.Sorted(maps.Keys(matchedSet)), nil
 }
 
-func loadInputPathFiles(absPath, rawLabel string, overlay *schema.Overlay) (map[string][]byte, map[string]string, []string, error) {
-	raw, exists, isSym, err := overlay.ReadRegularFile(absPath)
-	if err != nil {
-		return nil, nil, nil, err
-	}
-	if isSym {
-		return nil, nil, nil, fmt.Errorf("%q must not be a symbolic link", rawLabel)
-	}
-	if exists {
-		if !strings.HasSuffix(absPath, ".proto") {
-			return nil, nil, nil, fmt.Errorf("%q is not a .proto file or directory", rawLabel)
-		}
-		base := filepath.ToSlash(filepath.Base(absPath))
-		if schema.IsWellKnownImport(base) {
-			return nil, nil, nil, fmt.Errorf("%q collides with an embedded google/protobuf well-known type", rawLabel)
-		}
-		return map[string][]byte{base: raw}, map[string]string{base: absPath}, []string{base}, nil
-	}
-
-	dirClean, dErr := config.EvalExistingPath(absPath)
-	if dErr != nil {
-		if overlay.HasOverlayFilesUnder(absPath) {
-			dirClean = filepath.Clean(absPath)
-		} else {
-			return nil, nil, nil, dErr
-		}
-	}
-	walked, wErr := overlay.WalkRegularFiles(dirClean, func(_, relSlash string) (bool, error) {
-		b := filepath.Base(filepath.FromSlash(relSlash))
-		return b == ".git" || b == "@v", nil
-	})
-	if wErr != nil {
-		return nil, nil, nil, wErr
-	}
-	protos := make(map[string][]byte)
-	hosts := make(map[string]string)
-	var names []string
-	for relSlash, f := range walked {
-		leaf := filepath.Base(filepath.FromSlash(relSlash))
-		if strings.HasSuffix(leaf, ".proto") && len(leaf) > len(".proto") && !schema.IsWellKnownImport(relSlash) {
-			protos[relSlash] = f.Data
-			hosts[relSlash] = f.HostPath
-			names = append(names, relSlash)
-		}
-	}
-	sort.Strings(names)
-	return protos, hosts, names, nil
-}
-
 func compileCombinedInputs(
 	ctx context.Context,
 	sourceBytes map[string][]byte,
 	protoEntries []string,
 	descSets []*descriptorpb.FileDescriptorSet,
+	allTargets []string,
 ) (*Set, error) {
+	linked, err := schema.LinkCombinedInputs(ctx, sourceBytes, protoEntries, descSets, allTargets, ErrConfig)
+	if err != nil {
+		return nil, err
+	}
 	if len(descSets) == 0 {
-		if len(protoEntries) == 0 {
+		if len(linked.Order) == 0 {
 			return NewSet(nil), nil
 		}
-		linked, err := compileProtoByteMap(ctx, sourceBytes, protoEntries)
-		if err != nil {
-			return nil, err
-		}
-		return NewSet(linked), nil
+		return NewSetFromFilesRegistry(linked.Order, linked.FilesReg, linked.RawByPath)
 	}
-	if len(protoEntries) == 0 && len(descSets) == 1 {
-		return NewSetFromDescriptorSet(descSets[0])
+	merged := &descriptorpb.FileDescriptorSet{
+		File: make([]*descriptorpb.FileDescriptorProto, 0, len(linked.Order)),
 	}
-
-	merged := &descriptorpb.FileDescriptorSet{}
-	seen := make(map[string]bool)
-	for _, ds := range descSets {
-		for _, fp := range ds.GetFile() {
-			if p := fp.GetName(); p != "" && !seen[p] {
-				seen[p] = true
-				merged.File = append(merged.File, proto.Clone(fp).(*descriptorpb.FileDescriptorProto))
-			}
-		}
-	}
-	if len(protoEntries) > 0 {
-		linked, err := compileProtoByteMap(ctx, sourceBytes, protoEntries)
-		if err != nil {
-			return nil, err
-		}
-		var addFD func(fd protoreflect.FileDescriptor)
-		addFD = func(fd protoreflect.FileDescriptor) {
-			if seen[fd.Path()] {
-				return
-			}
-			imps := fd.Imports()
-			for i := 0; i < imps.Len(); i++ {
-				addFD(imps.Get(i).FileDescriptor)
-			}
-			seen[fd.Path()] = true
-			if r, ok := fd.(linker.Result); ok {
-				merged.File = append(merged.File, proto.Clone(r.FileDescriptorProto()).(*descriptorpb.FileDescriptorProto))
-			}
-		}
-		for _, f := range linked {
-			addFD(f)
+	for _, p := range linked.Order {
+		if fdp := linked.RawByPath[p]; fdp != nil {
+			merged.File = append(merged.File, fdp)
 		}
 	}
 	return NewSetFromDescriptorSet(merged)
 }
 
-func compileProtoByteMap(ctx context.Context, sourceBytes map[string][]byte, entries []string) (linker.Files, error) {
-	resolver := protocompile.ResolverFunc(func(p string) (protocompile.SearchResult, error) {
-		if raw, ok := schema.WellKnownBytes(p); ok {
-			return protocompile.SearchResult{Source: bytes.NewReader(raw)}, nil
+func compileProtoByteMap(ctx context.Context, sourceBytes map[string][]byte, entries []string) (*descriptor.Set, error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, err
 		}
-		if raw, ok := sourceBytes[p]; ok {
-			return protocompile.SearchResult{Source: bytes.NewReader(raw)}, nil
-		}
-		return protocompile.SearchResult{}, protoregistry.NotFound
-	})
-	compiler := protocompile.Compiler{
-		Resolver:       resolver,
-		SourceInfoMode: protocompile.SourceInfoStandard,
 	}
-	return compiler.Compile(ctx, entries...)
+	resolver := source.ResolverFunc(func(p string) ([]byte, error) {
+		if raw, ok := sourceBytes[p]; ok {
+			return raw, nil
+		}
+		return nil, source.ErrNotFound
+	})
+	res, err := compile.Compile(entries, compile.Options{
+		Resolver:               resolver,
+		IncludeStandardImports: true,
+		IncludeImports:         true,
+		IncludeSourceInfo:      true,
+		RetainSourceOptions:    true,
+	})
+	if err != nil {
+		return nil, err
+	}
+	return res.Set(), nil
 }
 
 func narrowCheckedByTargets(checked []string, hostByImport map[string]string, workDir string, targets []string) ([]string, error) {
@@ -659,6 +593,10 @@ func narrowBaselineCheckedPaths(pop *Population, kind BaselineKind, baseDir stri
 		}
 	}
 	if hasExplicitInputs {
+		var worldProviders map[string]int
+		if opts.World != nil {
+			worldProviders, _ = opts.World.Providers()
+		}
 		for _, in := range opts.Manifest.Breaking.Inputs {
 			switch {
 			case in.Module != "" && opts.World != nil:
@@ -678,19 +616,23 @@ func narrowBaselineCheckedPaths(pop *Population, kind BaselineKind, baseDir stri
 				if !filepath.IsAbs(absPath) {
 					absPath = filepath.Join(baseDir, filepath.FromSlash(in.Path))
 				}
-				if _, _, cands, pErr := loadInputPathFiles(absPath, in.Path, opts.Overlay); pErr == nil {
-					for _, p := range cands {
+				if loaded, pErr := schema.LoadExplicitPathInput(absPath, in.Path, opts.World, worldProviders, opts.Overlay); pErr == nil {
+					for _, p := range loaded.Candidates {
 						unitUnscopedImports[p] = true
 					}
 				}
-				includeDirs = append(includeDirs, absPath)
+				if st, sErr := os.Stat(absPath); sErr == nil && st.IsDir() {
+					includeDirs = append(includeDirs, absPath)
+				} else if opts.Overlay.HasOverlayFilesUnder(absPath) {
+					includeDirs = append(includeDirs, absPath)
+				}
 			case in.DescriptorSet != "":
 				dsPath := in.DescriptorSet
 				if !filepath.IsAbs(dsPath) {
 					dsPath = filepath.Join(baseDir, filepath.FromSlash(in.DescriptorSet))
 				}
 				if raw, exists, isSym, rErr := opts.Overlay.ReadRegularFile(dsPath); rErr == nil && exists && !isSym {
-					if fds, uErr := unmarshalIsolatedDescriptorSet(raw); uErr == nil {
+					if fds, uErr := schema.UnmarshalIsolatedDescriptorSet(raw); uErr == nil {
 						for _, fp := range fds.GetFile() {
 							if p := fp.GetName(); p != "" && !schema.IsWellKnownImport(p) {
 								unitUnscopedImports[p] = true
@@ -825,7 +767,7 @@ func materializeDescriptorSetBaseline(raw, baseDir string, opts BaselineOptions)
 	if !exists {
 		return nil, fmt.Errorf("%w: baseline %q: %v", ErrBaseline, raw, fs.ErrNotExist)
 	}
-	fds, err := unmarshalIsolatedDescriptorSet(data)
+	fds, err := schema.UnmarshalIsolatedDescriptorSet(data)
 	if err != nil {
 		return nil, fmt.Errorf("%w: decoding %q: %v", ErrBaseline, raw, err)
 	}

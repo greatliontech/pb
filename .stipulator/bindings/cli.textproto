@@ -3,8 +3,8 @@
 
 bindings {
   requirement_id: "REQ-cli-platform-pure-go"
-  content_hash: "cf88c1fdbe46d8b754714f4e9339af7da413bafb7caa357396133269534278f2"
-  source_hash: "f24d0f3f2bd884c6e1df1bf9fbc129b8333eeb6e5cab7e59f3b6e69ffb6e14a1"
+  content_hash: "12c5841bd0b0d684bbdf02a3b46677afa6be3d88aaf9974552ac8def3fd05b10"
+  source_hash: "2664a5ea47d28f3706b17254d34763e48f0e0973489d939a9cba61a3e8908578"
   backend: "go"
   symbol: "github.com/greatliontech/pb/cmd/pb.main"
   role: BINDING_ROLE_IMPLEMENTS
@@ -13,8 +13,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-cli-platform-pure-go"
-  content_hash: "cf88c1fdbe46d8b754714f4e9339af7da413bafb7caa357396133269534278f2"
-  source_hash: "f24d0f3f2bd884c6e1df1bf9fbc129b8333eeb6e5cab7e59f3b6e69ffb6e14a1"
+  content_hash: "12c5841bd0b0d684bbdf02a3b46677afa6be3d88aaf9974552ac8def3fd05b10"
+  source_hash: "2664a5ea47d28f3706b17254d34763e48f0e0973489d939a9cba61a3e8908578"
   backend: "go"
   symbol: "github.com/greatliontech/pb/cmd/pb.TestPlatformPureGoAndForbiddenDependencies"
   role: BINDING_ROLE_PROVES

@@ -15,16 +15,12 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
-	"sort"
 	"strconv"
 	"strings"
 
 	"github.com/greatliontech/glob"
-	"github.com/greatliontech/protoc-go/compile"
 	"github.com/greatliontech/protoc-go/descriptor"
 	protoplugin "github.com/greatliontech/protoc-go/plugin"
-	"github.com/greatliontech/protoc-go/source"
-	"github.com/greatliontech/protoc-go/syntax"
 	"github.com/greatliontech/protoc-go/wkt"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/reflect/protoreflect"
@@ -35,7 +31,6 @@ import (
 
 	"github.com/greatliontech/pb/internal/check"
 	"github.com/greatliontech/pb/internal/config"
-	"github.com/greatliontech/pb/internal/mod"
 	"github.com/greatliontech/pb/internal/schema"
 )
 
@@ -308,6 +303,7 @@ func resolveExplicitInputs(
 	}
 	sourceBytes := make(map[string][]byte, len(baseProviders))
 	sourceLabels := make(map[string]string, len(baseProviders))
+	sourceHosts := make(map[string]string, len(baseProviders))
 	fileModule := make(map[string]string, len(baseProviders))
 	hostByImport := make(map[string]string)
 
@@ -320,6 +316,9 @@ func resolveExplicitInputs(
 		src := opts.World.Sources[idx]
 		sourceBytes[p] = src.ProtoFiles[p]
 		sourceLabels[p] = src.Label
+		if hp := src.ProtoHostPath[p]; hp != "" {
+			sourceHosts[p] = filepath.Clean(hp)
+		}
 		fileModule[p] = src.Module
 	}
 
@@ -375,25 +374,22 @@ func resolveExplicitInputs(
 			if !filepath.IsAbs(absPath) {
 				absPath = filepath.Join(baseDir, filepath.FromSlash(in.Path))
 			}
-			extraBytes, extraHosts, extraMods, candidates, protPath, pErr := loadExplicitPathInput(absPath, in.Path, opts.World, baseProviders, opts.Overlay)
+			loaded, pErr := schema.LoadExplicitPathInput(absPath, in.Path, opts.World, baseProviders, opts.Overlay)
 			if pErr != nil {
 				return nil, fmt.Errorf("%w: %s: %v", ErrConfig, where, pErr)
 			}
-			if protPath != "" {
-				protected = append(protected, protPath)
+			if loaded.ProtectedPath != "" {
+				protected = append(protected, loaded.ProtectedPath)
 			}
-			matched, fErr := selectGlobFiles(candidates, in.Files, where+".files")
+			matched, fErr := selectGlobFiles(loaded.Candidates, in.Files, where+".files")
 			if fErr != nil {
 				return nil, fErr
 			}
-			for imp, raw := range extraBytes {
+			for imp, raw := range loaded.Protos {
 				if prevLabel, exists := sourceLabels[imp]; exists {
-					sameOwned := false
-					if idx, ok := baseProviders[imp]; ok && opts.World.Sources[idx].ProtoHostPath[imp] != "" &&
-						filepath.Clean(opts.World.Sources[idx].ProtoHostPath[imp]) == filepath.Clean(extraHosts[imp]) {
-						sameOwned = true
-					}
-					if !sameOwned {
+					samePhysical := sourceHosts[imp] != "" && loaded.Hosts[imp] != "" &&
+						filepath.Clean(sourceHosts[imp]) == filepath.Clean(loaded.Hosts[imp])
+					if !samePhysical {
 						return nil, &schema.AmbiguousImportError{
 							Paths: []schema.AmbiguousImport{{
 								Path:      imp,
@@ -404,7 +400,10 @@ func resolveExplicitInputs(
 				} else {
 					sourceBytes[imp] = raw
 					sourceLabels[imp] = in.Path
-					if m := extraMods[imp]; m != "" {
+					if hp := loaded.Hosts[imp]; hp != "" {
+						sourceHosts[imp] = filepath.Clean(hp)
+					}
+					if m := loaded.Modules[imp]; m != "" {
 						fileModule[imp] = m
 					}
 				}
@@ -414,7 +413,7 @@ func resolveExplicitInputs(
 					seenProtoTarget[imp] = true
 					protoTargets = append(protoTargets, imp)
 				}
-				if hp := extraHosts[imp]; hp != "" {
+				if hp := loaded.Hosts[imp]; hp != "" {
 					cleanHP := filepath.Clean(hp)
 					hostByImport[imp] = cleanHP
 					protected = append(protected, cleanHP)
@@ -442,7 +441,7 @@ func resolveExplicitInputs(
 			}
 			protected = append(protected, cleanDS)
 
-			fds, uErr := unmarshalIsolatedDescriptorSet(raw)
+			fds, uErr := schema.UnmarshalIsolatedDescriptorSet(raw)
 			if uErr != nil {
 				return nil, fmt.Errorf("%w: %s: decoding %q: %v", ErrConfig, where, in.DescriptorSet, uErr)
 			}
@@ -513,10 +512,14 @@ func resolveExplicitInputs(
 		protoTargets = keptProto
 	}
 
-	order, rawProtos, filesReg, typesReg, err := linkCombinedInputs(ctx, sourceBytes, protoTargets, descSets, allTargets)
+	linked, err := schema.LinkCombinedInputs(ctx, sourceBytes, protoTargets, descSets, allTargets, ErrConfig)
 	if err != nil {
 		return nil, err
 	}
+	order := linked.Order
+	rawProtos := linked.RawByPath
+	filesReg := linked.FilesReg
+	typesReg := linked.TypesReg
 
 	protos := make(map[string]*descriptorpb.FileDescriptorProto, len(order))
 	for _, p := range order {
@@ -538,478 +541,6 @@ func resolveExplicitInputs(
 		ProtectedPaths:    protected,
 		MatchedCLITargets: matchedCLI,
 	}, nil
-}
-
-func loadExplicitPathInput(
-	absPath string,
-	rawLabel string,
-	world *schema.World,
-	baseProviders map[string]int,
-	overlay *schema.Overlay,
-) (map[string][]byte, map[string]string, map[string]string, []string, string, error) {
-	raw, exists, isSym, err := overlay.ReadRegularFile(absPath)
-	if err != nil {
-		return nil, nil, nil, nil, "", err
-	}
-	if isSym {
-		return nil, nil, nil, nil, "", fmt.Errorf("%q must not be a symbolic link", rawLabel)
-	}
-	if exists {
-		if !strings.HasSuffix(absPath, ".proto") {
-			return nil, nil, nil, nil, "", fmt.Errorf("%q is not a .proto file or directory", rawLabel)
-		}
-		cleanFile := filepath.Clean(absPath)
-		if evalParent, eErr := config.EvalExistingPath(filepath.Dir(cleanFile)); eErr == nil {
-			cleanFile = filepath.Join(evalParent, filepath.Base(cleanFile))
-		}
-		// Reuse existing owned import path when `path` points to a file inside an owned source root.
-		for imp, idx := range baseProviders {
-			src := world.Sources[idx]
-			if hp := src.ProtoHostPath[imp]; hp != "" && filepath.Clean(hp) == cleanFile {
-				return map[string][]byte{imp: raw}, map[string]string{imp: cleanFile}, map[string]string{imp: src.Module}, []string{imp}, cleanFile, nil
-			}
-		}
-		imp := filepath.ToSlash(filepath.Base(cleanFile))
-		if !filepath.IsAbs(rawLabel) {
-			slashRel := strings.TrimPrefix(filepath.ToSlash(rawLabel), "./")
-			if mod.ValidatePaths([]string{slashRel}) == nil {
-				imp = slashRel
-			}
-		}
-		if schema.IsWellKnownImport(imp) {
-			return nil, nil, nil, nil, "", fmt.Errorf("%q collides with an embedded google/protobuf well-known type", rawLabel)
-		}
-		return map[string][]byte{imp: raw}, map[string]string{imp: cleanFile}, nil, []string{imp}, cleanFile, nil
-	}
-
-	dirClean, dErr := config.EvalExistingPath(absPath)
-	if dErr != nil {
-		if overlay.HasOverlayFilesUnder(absPath) {
-			dirClean = filepath.Clean(absPath)
-		} else {
-			return nil, nil, nil, nil, "", dErr
-		}
-	}
-	st, stErr := statDirOrOverlay(dirClean, overlay)
-	if stErr != nil {
-		return nil, nil, nil, nil, "", stErr
-	}
-	if !st {
-		return nil, nil, nil, nil, "", fmt.Errorf("%q is not a directory", rawLabel)
-	}
-
-	walked, wErr := overlay.WalkRegularFiles(dirClean, func(_, relSlash string) (bool, error) {
-		b := filepath.Base(filepath.FromSlash(relSlash))
-		return b == ".git" || b == "@v", nil
-	})
-	if wErr != nil {
-		return nil, nil, nil, nil, "", wErr
-	}
-	protos := make(map[string][]byte)
-	hosts := make(map[string]string)
-	var names []string
-	var validatePaths []string
-	for relSlash, f := range walked {
-		leaf := filepath.Base(filepath.FromSlash(relSlash))
-		if strings.HasSuffix(leaf, ".proto") && len(leaf) > len(".proto") {
-			if schema.IsWellKnownImport(relSlash) {
-				continue
-			}
-			validatePaths = append(validatePaths, relSlash)
-			protos[relSlash] = f.Data
-			hosts[relSlash] = f.HostPath
-			names = append(names, relSlash)
-		}
-	}
-	if len(validatePaths) > 0 {
-		if err := mod.ValidatePaths(validatePaths); err != nil {
-			return nil, nil, nil, nil, "", err
-		}
-	}
-	sort.Strings(names)
-	return protos, hosts, nil, names, dirClean, nil
-}
-
-func statDirOrOverlay(dir string, overlay *schema.Overlay) (bool, error) {
-	if overlay.HasOverlayFilesUnder(dir) {
-		return true, nil
-	}
-	st, err := os.Stat(dir)
-	if err != nil {
-		return false, err
-	}
-	return st.IsDir(), nil
-}
-
-func unmarshalIsolatedDescriptorSet(raw []byte) (*descriptorpb.FileDescriptorSet, error) {
-	var fds descriptorpb.FileDescriptorSet
-	opts := proto.UnmarshalOptions{
-		Resolver: new(protoregistry.Types),
-	}
-	if err := opts.Unmarshal(raw, &fds); err != nil {
-		return nil, err
-	}
-	return &fds, nil
-}
-
-func linkCombinedInputs(
-	_ context.Context,
-	sourceBytes map[string][]byte,
-	protoTargets []string,
-	descSets []*descriptorpb.FileDescriptorSet,
-	allTargets []string,
-) ([]string, map[string]*descriptorpb.FileDescriptorProto, *protoregistry.Files, schema.TypeResolver, error) {
-	descByPath := make(map[string]*descriptorpb.FileDescriptorProto)
-	for _, ds := range descSets {
-		for _, fp := range ds.GetFile() {
-			p := fp.GetName()
-			if p == "" {
-				return nil, nil, nil, nil, fmt.Errorf("%w: descriptor set contains file with empty name", ErrConfig)
-			}
-			// Embedded standard WKTs are authoritative and unshadowable (`REQ-schema-wkt-authority`).
-			if schema.IsWellKnownImport(p) {
-				continue
-			}
-			if prev, exists := descByPath[p]; exists {
-				if !proto.Equal(prev, fp) {
-					return nil, nil, nil, nil, fmt.Errorf("%w: conflicting descriptor definitions for %q across inputs", ErrConfig, p)
-				}
-				continue
-			}
-			descByPath[p] = proto.Clone(fp).(*descriptorpb.FileDescriptorProto)
-		}
-	}
-
-	if len(protoTargets) > 0 && len(descSets) == 0 {
-		mapRes, err := source.NewMap(sourceBytes)
-		if err != nil {
-			return nil, nil, nil, nil, err
-		}
-		compRes, err := compile.Compile(protoTargets, compile.Options{
-			Resolver:               mapRes,
-			IncludeStandardImports: true,
-			IncludeImports:         true,
-			IncludeSourceInfo:      true,
-			RetainSourceOptions:    true,
-		})
-		if err != nil {
-			return nil, nil, nil, nil, err
-		}
-		files := compRes.Files()
-		order := make([]string, 0, len(files))
-		rawByPath := make(map[string]*descriptorpb.FileDescriptorProto, len(files))
-		for _, cf := range files {
-			order = append(order, cf.Path())
-			rawByPath[cf.Path()] = cf.SourceProto()
-		}
-		set := compRes.Set()
-		return order, rawByPath, set.ProtoRegistry(), set.Types(), nil
-	}
-
-	wktMap, err := schema.CompileEmbeddedWellKnownFiles()
-	if err != nil {
-		return nil, nil, nil, nil, err
-	}
-
-	// Compute the exact topological dependency-before-importer order across all
-	// reachable `.proto` sources, `.binpb` descriptors, and embedded WKTs first,
-	// so every path materializes into a single unified `*descriptor.Set`.
-	reachableOrder, err := collectMixedTopologicalOrder(allTargets, sourceBytes, descByPath)
-	if err != nil {
-		return nil, nil, nil, nil, err
-	}
-
-	protoReg := new(protoregistry.Files)
-	builtList := make([]*descriptor.File, 0, len(reachableOrder))
-	builtSet := make(map[string]bool, len(reachableOrder))
-	rawByPath := make(map[string]*descriptorpb.FileDescriptorProto, len(reachableOrder))
-
-	registerBuilt := func(df *descriptor.File) error {
-		if df == nil || builtSet[df.Path()] {
-			return nil
-		}
-		if err := protoReg.RegisterFile(df); err != nil {
-			return fmt.Errorf("%w: registering %q: %v", ErrConfig, df.Path(), err)
-		}
-		builtSet[df.Path()] = true
-		builtList = append(builtList, df)
-		return nil
-	}
-
-	for i := 0; i < len(reachableOrder); {
-		p := reachableOrder[i]
-		if schema.IsWellKnownImport(p) {
-			fd, ok := wktMap[p]
-			if !ok {
-				return nil, nil, nil, nil, fmt.Errorf("%w: missing embedded WKT %q", ErrConfig, p)
-			}
-			df, ok := fd.(*descriptor.File)
-			if !ok {
-				return nil, nil, nil, nil, fmt.Errorf("%w: unexpected embedded WKT descriptor type for %q", ErrConfig, p)
-			}
-			if err := registerBuilt(df); err != nil {
-				return nil, nil, nil, nil, err
-			}
-			rawByPath[p] = df.ToSourceProto()
-			i++
-			continue
-		}
-
-		if _, inSrc := sourceBytes[p]; inSrc {
-			// Batch contiguous `.proto` entries in topological order into one `protoc-go/compile` invocation.
-			var batch []string
-			batchMap := make(map[string][]byte)
-			for i < len(reachableOrder) {
-				cand := reachableOrder[i]
-				if schema.IsWellKnownImport(cand) {
-					break
-				}
-				raw, ok := sourceBytes[cand]
-				if !ok {
-					break
-				}
-				batch = append(batch, cand)
-				batchMap[cand] = raw
-				i++
-			}
-			batchRes, mErr := source.NewMap(batchMap)
-			if mErr != nil {
-				return nil, nil, nil, nil, mErr
-			}
-			var prebuiltSet *descriptor.Set
-			if len(builtList) > 0 {
-				var sErr error
-				prebuiltSet, sErr = descriptor.NewSet(builtList...)
-				if sErr != nil {
-					return nil, nil, nil, nil, sErr
-				}
-			}
-			compRes, cErr := compile.Compile(batch, compile.Options{
-				Resolver:               batchRes,
-				Descriptors:            prebuiltSet,
-				IncludeStandardImports: true,
-				IncludeImports:         true,
-				IncludeSourceInfo:      true,
-				RetainSourceOptions:    true,
-			})
-			if cErr != nil {
-				return nil, nil, nil, nil, cErr
-			}
-			for _, fp := range batch {
-				cf, ok := compRes.FileByPath(fp)
-				if !ok || cf.Descriptor() == nil {
-					return nil, nil, nil, nil, fmt.Errorf("%w: missing compiled descriptor for %q", ErrConfig, fp)
-				}
-				compiledFDP := cf.SourceProto()
-				if existingDesc, hasDesc := descByPath[fp]; hasDesc {
-					if !equalDescriptorSchema(compiledFDP, existingDesc) {
-						return nil, nil, nil, nil, fmt.Errorf("%w: conflicting schema definitions for %q between .proto source and descriptor_set input", ErrConfig, fp)
-					}
-				}
-				if err := registerBuilt(cf.Descriptor()); err != nil {
-					return nil, nil, nil, nil, err
-				}
-				rawByPath[fp] = compiledFDP
-			}
-			continue
-		}
-
-		// `.binpb`-only descriptor: all its dependencies precede `p` in `reachableOrder` and are already in `protoReg`.
-		fdp, ok := descByPath[p]
-		if !ok {
-			return nil, nil, nil, nil, fmt.Errorf("%w: missing dependency %q", ErrConfig, p)
-		}
-		for _, widx := range fdp.GetWeakDependency() {
-			if widx < 0 || int(widx) >= len(fdp.GetDependency()) {
-				return nil, nil, nil, nil, fmt.Errorf("%w: descriptor %q has invalid weak_dependency index %d", ErrConfig, p, widx)
-			}
-		}
-		df, nErr := descriptor.BuildFile(proto.Clone(fdp).(*descriptorpb.FileDescriptorProto), protoReg, descriptor.BuildOptions{
-			Fallback: wkt.FallbackResolver(),
-		}, nil)
-		if nErr != nil {
-			return nil, nil, nil, nil, fmt.Errorf("%w: linking descriptor %q: %v", ErrConfig, p, nErr)
-		}
-		if err := registerBuilt(df); err != nil {
-			return nil, nil, nil, nil, err
-		}
-		rawByPath[p] = fdp
-		i++
-	}
-
-	finalSet, err := descriptor.NewSet(builtList...)
-	if err != nil {
-		return nil, nil, nil, nil, fmt.Errorf("%w: building combined descriptor set: %v", ErrConfig, err)
-	}
-	return reachableOrder, rawByPath, finalSet.ProtoRegistry(), finalSet.Types(), nil
-}
-
-func collectMixedTopologicalOrder(
-	roots []string,
-	sourceBytes map[string][]byte,
-	descByPath map[string]*descriptorpb.FileDescriptorProto,
-) ([]string, error) {
-	var order []string
-	seen := make(map[string]bool)
-	active := make(map[string]bool)
-	parsedImports := make(map[string][]string)
-
-	var visit func(p string) error
-	visit = func(p string) error {
-		if seen[p] {
-			return nil
-		}
-		if active[p] {
-			return fmt.Errorf("%w: import cycle involving %q", ErrConfig, p)
-		}
-		active[p] = true
-
-		switch {
-		case schema.IsWellKnownImport(p):
-			rawWKT, ok := schema.WellKnownBytes(p)
-			if !ok {
-				return fmt.Errorf("%w: missing embedded WKT %q", ErrConfig, p)
-			}
-			imps, ok := parsedImports[p]
-			if !ok {
-				var err error
-				imps, err = parseDeclaredProtoImports(p, rawWKT)
-				if err != nil {
-					return err
-				}
-				parsedImports[p] = imps
-			}
-			for _, dep := range imps {
-				if err := visit(dep); err != nil {
-					return err
-				}
-			}
-
-		default:
-			if _, inSrc := sourceBytes[p]; inSrc {
-				imps, ok := parsedImports[p]
-				if !ok {
-					var err error
-					imps, err = parseDeclaredProtoImports(p, sourceBytes[p])
-					if err != nil {
-						return err
-					}
-					parsedImports[p] = imps
-				}
-				for _, dep := range imps {
-					if err := visit(dep); err != nil {
-						return err
-					}
-				}
-				break
-			}
-			fdp, ok := descByPath[p]
-			if !ok {
-				return fmt.Errorf("%w: missing dependency %q in descriptor inputs", ErrConfig, p)
-			}
-			for _, dep := range fdp.GetDependency() {
-				if err := visit(dep); err != nil {
-					return err
-				}
-			}
-			for _, odep := range fdp.GetOptionDependency() {
-				_, odepInSrc := sourceBytes[odep]
-				if schema.IsWellKnownImport(odep) || odepInSrc || descByPath[odep] != nil {
-					if err := visit(odep); err != nil {
-						return err
-					}
-				}
-			}
-		}
-
-		delete(active, p)
-		seen[p] = true
-		order = append(order, p)
-		return nil
-	}
-
-	for _, r := range roots {
-		if err := visit(r); err != nil {
-			return nil, err
-		}
-	}
-	return order, nil
-}
-
-func parseDeclaredProtoImports(filename string, src []byte) ([]string, error) {
-	tree := syntax.Parse(src, syntax.Options{File: filename})
-	if tree.HasProtoErrors() {
-		diags := tree.Diagnostics()
-		if len(diags) > 0 {
-			return nil, fmt.Errorf("%w: parsing %s: %s", ErrConfig, filename, diags[0].Format(tree.LineIndex()))
-		}
-		return nil, fmt.Errorf("%w: parsing %s: syntax error", ErrConfig, filename)
-	}
-	var out []string
-	for impDecl := range tree.View().Imports() {
-		if p, ok := impDecl.UnquotedPath(); ok {
-			out = append(out, p)
-		}
-	}
-	return out, nil
-}
-
-func equalDescriptorSchema(a, b *descriptorpb.FileDescriptorProto) bool {
-	return proto.Equal(stripNonSchemaMetadata(a), stripNonSchemaMetadata(b))
-}
-
-func stripNonSchemaMetadata(src *descriptorpb.FileDescriptorProto) *descriptorpb.FileDescriptorProto {
-	c := proto.Clone(src).(*descriptorpb.FileDescriptorProto)
-	c.SourceCodeInfo = nil
-	c.OptionDependency = nil
-	c.Options = nil
-
-	var stripEnum func(e *descriptorpb.EnumDescriptorProto)
-	stripEnum = func(e *descriptorpb.EnumDescriptorProto) {
-		e.Options = nil
-		for _, v := range e.Value {
-			v.Options = nil
-		}
-	}
-	var stripMsg func(m *descriptorpb.DescriptorProto)
-	stripMsg = func(m *descriptorpb.DescriptorProto) {
-		m.Options = nil
-		for _, f := range m.Field {
-			f.Options = nil
-		}
-		for _, ext := range m.Extension {
-			ext.Options = nil
-		}
-		for _, o := range m.OneofDecl {
-			o.Options = nil
-		}
-		for _, er := range m.ExtensionRange {
-			er.Options = nil
-		}
-		for _, ne := range m.EnumType {
-			stripEnum(ne)
-		}
-		for _, nm := range m.NestedType {
-			stripMsg(nm)
-		}
-	}
-
-	for _, m := range c.MessageType {
-		stripMsg(m)
-	}
-	for _, e := range c.EnumType {
-		stripEnum(e)
-	}
-	for _, s := range c.Service {
-		s.Options = nil
-		for _, m := range s.Method {
-			m.Options = nil
-		}
-	}
-	for _, ext := range c.Extension {
-		ext.Options = nil
-	}
-	return c
 }
 
 func topologicalProtoOrder(roots []string, pool map[string]*descriptorpb.FileDescriptorProto) ([]string, error) {

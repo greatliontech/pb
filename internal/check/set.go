@@ -7,11 +7,9 @@ import (
 	"strconv"
 
 	"cel.dev/cel-go/cel"
-	"github.com/bufbuild/protocompile/linker"
 	"github.com/greatliontech/protoc-go/descriptor"
 	"github.com/greatliontech/protoc-go/wkt"
 	"google.golang.org/protobuf/proto"
-	"google.golang.org/protobuf/reflect/protodesc"
 	"google.golang.org/protobuf/reflect/protoreflect"
 	"google.golang.org/protobuf/reflect/protoregistry"
 	"google.golang.org/protobuf/types/descriptorpb"
@@ -94,14 +92,18 @@ type Set struct {
 	totalDecls  int
 }
 
-// NewSet constructs an immutable `Set` from linked `protocompile` files and their transitive imports.
-func NewSet(files linker.Files) *Set {
+// NewSet constructs an immutable `Set` from a compiled `*descriptor.Set` and its transitive imports.
+func NewSet(set *descriptor.Set) *Set {
 	s := &Set{
 		byPath:      make(map[string]int),
 		featureExts: make(map[protoreflect.FullName]protoreflect.ExtensionType),
 	}
-	for _, f := range files {
-		s.addLinkedFile(f)
+	if set == nil {
+		return s
+	}
+	filesReg := set.ProtoRegistry()
+	for _, f := range set.Files() {
+		s.addDescriptorFile(f, filesReg)
 	}
 	s.collectFeatureExtensions()
 	return s
@@ -127,8 +129,8 @@ func NewSetFromResult(res *schema.Result) *Set {
 }
 
 // NewSetFromFilesRegistry constructs an immutable `Set` directly from an already-linked
-// `*protoregistry.Files` and ordered `FileDescriptorProto` map without re-linking via `protodesc`
-// (preserving `protocompile` MessageSet descriptors while remaining isolated from GlobalFiles/GlobalTypes).
+// `*protoregistry.Files` and ordered `FileDescriptorProto` map while remaining isolated
+// from `protoregistry.GlobalFiles` and `protoregistry.GlobalTypes`.
 func NewSetFromFilesRegistry(
 	order []string,
 	filesReg *protoregistry.Files,
@@ -178,8 +180,6 @@ func NewSetFromFilesRegistry(
 		var fp *descriptorpb.FileDescriptorProto
 		if raw := protos[fd.Path()]; raw != nil {
 			fp = proto.Clone(raw).(*descriptorpb.FileDescriptorProto)
-		} else if res, ok := fd.(linker.Result); ok {
-			fp = proto.Clone(res.FileDescriptorProto()).(*descriptorpb.FileDescriptorProto)
 		} else {
 			fp = descriptor.ToFileDescriptorProto(fd)
 		}
@@ -196,17 +196,6 @@ func NewSetFromFilesRegistry(
 	}
 	s.collectFeatureExtensions()
 	return s, nil
-}
-
-// unmarshalIsolatedDescriptorSet decodes serialized `FileDescriptorSet` bytes using an empty
-// `protoregistry.Types` resolver so `protoregistry.GlobalTypes` is never consulted (`REQ-schema-registry-isolation`).
-func unmarshalIsolatedDescriptorSet(raw []byte) (*descriptorpb.FileDescriptorSet, error) {
-	var fds descriptorpb.FileDescriptorSet
-	opts := proto.UnmarshalOptions{Resolver: new(protoregistry.Types)}
-	if err := opts.Unmarshal(raw, &fds); err != nil {
-		return nil, err
-	}
-	return &fds, nil
 }
 
 // NewSetFromDescriptorSet constructs an immutable `Set` from a serialized `FileDescriptorSet`
@@ -308,20 +297,32 @@ func NewSetFromDescriptorSet(fds *descriptorpb.FileDescriptorSet) (*Set, error) 
 	return s, nil
 }
 
-func (s *Set) addLinkedFile(fd protoreflect.FileDescriptor) {
+func (s *Set) addDescriptorFile(fd protoreflect.FileDescriptor, filesReg *protoregistry.Files) {
+	if fd == nil || fd.IsPlaceholder() {
+		return
+	}
 	if _, exists := s.byPath[fd.Path()]; exists {
 		return
 	}
 	imps := fd.Imports()
 	for i := 0; i < imps.Len(); i++ {
-		s.addLinkedFile(imps.Get(i).FileDescriptor)
+		s.addDescriptorFile(imps.Get(i).FileDescriptor, filesReg)
 	}
-	var fp *descriptorpb.FileDescriptorProto
-	if res, ok := fd.(linker.Result); ok {
-		fp = proto.Clone(res.FileDescriptorProto()).(*descriptorpb.FileDescriptorProto)
-	} else {
-		fp = protodesc.ToFileDescriptorProto(fd)
+	if hasOpt, ok := fd.(interface {
+		OptionImports() protoreflect.FileImports
+	}); ok {
+		oimps := hasOpt.OptionImports()
+		for i := 0; i < oimps.Len(); i++ {
+			odep := oimps.Get(i).FileDescriptor
+			if odep != nil && odep.IsPlaceholder() && filesReg != nil {
+				if resolved, err := filesReg.FindFileByPath(odep.Path()); err == nil {
+					odep = resolved
+				}
+			}
+			s.addDescriptorFile(odep, filesReg)
+		}
 	}
+	fp := descriptor.ToFileDescriptorProto(fd)
 	s.byPath[fd.Path()] = len(s.files)
 	s.files = append(s.files, rawSchemaFile{fd: fd, rawProto: fp})
 	s.totalDecls += countFileDecls(fd)
@@ -675,8 +676,7 @@ func buildIsolatedCELFamily(
 			for i, odep := range fdpCopy.OptionDependency {
 				fdpCopy.OptionDependency[i] = celDescriptorPath(odep, sidePfx)
 			}
-			sanitizeForProtodesc(fdpCopy)
-			newFD, err := protodesc.NewFile(fdpCopy, reg)
+			newFD, err := descriptor.BuildFile(fdpCopy, reg, descriptor.DefaultBuildOptions(), nil)
 			if err != nil {
 				return nil, nil, nil, fmt.Errorf("%s: %w", origPath, err)
 			}
@@ -948,49 +948,6 @@ func compatibleFieldLayouts(
 	default:
 		return true
 	}
-}
-
-// sanitizeForProtodesc strips `message_set_wire_format = true`, drops/clamps extension ranges above
-// `536870912`, and omits 31-bit MessageSet extensions (`number >= 536870912`) ONLY on the synthetic
-// `cel.TypeDescs` copy so `protodesc.NewFile` links legacy MessageSet schemas without `-tags=protolegacy`
-// while leaving `indexedSide`'s `rawProto` and `protocompile` descriptors untouched.
-func sanitizeForProtodesc(fdp *descriptorpb.FileDescriptorProto) {
-	const maxNormalExtEnd int32 = 536870912
-	filterExts := func(exts []*descriptorpb.FieldDescriptorProto) []*descriptorpb.FieldDescriptorProto {
-		if len(exts) == 0 {
-			return exts
-		}
-		out := exts[:0]
-		for _, ext := range exts {
-			if ext.GetNumber() < maxNormalExtEnd {
-				out = append(out, ext)
-			}
-		}
-		return out
-	}
-	fdp.Extension = filterExts(fdp.Extension)
-	var walkMsgs func(ms []*descriptorpb.DescriptorProto)
-	walkMsgs = func(ms []*descriptorpb.DescriptorProto) {
-		for _, m := range ms {
-			m.Extension = filterExts(m.Extension)
-			if m.Options != nil && m.Options.GetMessageSetWireFormat() {
-				m.Options.MessageSetWireFormat = nil
-				keptRanges := m.ExtensionRange[:0]
-				for _, er := range m.ExtensionRange {
-					if er.GetStart() >= maxNormalExtEnd {
-						continue
-					}
-					if er.GetEnd() > maxNormalExtEnd {
-						er.End = proto.Int32(maxNormalExtEnd)
-					}
-					keptRanges = append(keptRanges, er)
-				}
-				m.ExtensionRange = keptRanges
-			}
-			walkMsgs(m.NestedType)
-		}
-	}
-	walkMsgs(fdp.MessageType)
 }
 
 func redecodeConcreteOptionsTree(m protoreflect.Message, resolver protoregistry.ExtensionTypeResolver) {

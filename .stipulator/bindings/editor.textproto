@@ -123,8 +123,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-editor-diagnostics"
-  content_hash: "a80cbd433223cede008f112f96031fffac3ed3bc2ad15bd4d8fddc4c23ec7646"
-  source_hash: "2940d67a65b6a56cf05f5c24648bae6a3563c2e1d220c35b321e41b9acca304c"
+  content_hash: "3201f0695bcf8382ebce63c4cd0b8b5c265f044eea70ac7876e141e459b84a8c"
+  source_hash: "a7e7d383a671f7c7afb5a7dee3cfaa5f370dcd40fded65a7f52242d2ddd43d32"
   backend: "go"
   symbol: "github.com/greatliontech/pb/internal/lsp.Server.runEvaluation"
   role: BINDING_ROLE_IMPLEMENTS
@@ -133,8 +133,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-editor-diagnostics"
-  content_hash: "a80cbd433223cede008f112f96031fffac3ed3bc2ad15bd4d8fddc4c23ec7646"
-  source_hash: "2940d67a65b6a56cf05f5c24648bae6a3563c2e1d220c35b321e41b9acca304c"
+  content_hash: "3201f0695bcf8382ebce63c4cd0b8b5c265f044eea70ac7876e141e459b84a8c"
+  source_hash: "a7e7d383a671f7c7afb5a7dee3cfaa5f370dcd40fded65a7f52242d2ddd43d32"
   backend: "go"
   symbol: "github.com/greatliontech/pb/internal/lsp.TestLiveDiagnosticsAndSupersededTurnDropping"
   role: BINDING_ROLE_TESTS
@@ -323,8 +323,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-editor-diagnostics"
-  content_hash: "a80cbd433223cede008f112f96031fffac3ed3bc2ad15bd4d8fddc4c23ec7646"
-  source_hash: "2940d67a65b6a56cf05f5c24648bae6a3563c2e1d220c35b321e41b9acca304c"
+  content_hash: "3201f0695bcf8382ebce63c4cd0b8b5c265f044eea70ac7876e141e459b84a8c"
+  source_hash: "a7e7d383a671f7c7afb5a7dee3cfaa5f370dcd40fded65a7f52242d2ddd43d32"
   backend: "go"
   symbol: "github.com/greatliontech/pb/internal/lsp.TestReplaceIsolationDefaultEnumGroupRenameAndSiblingLint"
   role: BINDING_ROLE_TESTS

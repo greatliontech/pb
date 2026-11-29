@@ -9,12 +9,14 @@ import (
 )
 
 // TestPlatformPureGoAndForbiddenDependencies proves `REQ-cli-platform-pure-go`:
-//   - Zero direct or transitive production imports of `go-git`, `go-billy`, FUSE/ProjFS/FSKit/`ocifs/mount`,
+//   - Zero direct or transitive production imports of `protocompile`, `go-git`, `go-billy`, FUSE/ProjFS/FSKit/`ocifs/mount`,
 //     `gitprov`, `sigstore`, or cloud KMS SDKs (`structural.NoImport`).
 //   - `CGO_ENABLED=0` pure-Go compilation closure across all six supported target platforms
 //     (`{linux, darwin, windows} × {amd64, arm64}`) with zero cgo files and zero build-constraint gaps.
 func TestPlatformPureGoAndForbiddenDependencies(t *testing.T) {
 	forbidden := []string{
+		"github.com/bufbuild/protocompile",
+		"github.com/bufbuild/protocompile/...",
 		"github.com/go-git/...",
 		"github.com/go-billy/...",
 		"github.com/hanwen/go-fuse/...",
@@ -52,6 +54,7 @@ func TestPlatformPureGoAndForbiddenDependencies(t *testing.T) {
 
 	// Verify all 6 target platforms resolve `./cmd/pb` cleanly under CGO_ENABLED=0 with zero forbidden packages.
 	forbiddenPrefixes := []string{
+		"github.com/bufbuild/protocompile",
 		"github.com/go-git/",
 		"github.com/go-billy/",
 		"github.com/hanwen/go-fuse/",

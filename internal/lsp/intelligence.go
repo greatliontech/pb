@@ -10,10 +10,13 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/bufbuild/protocompile/ast"
-	"github.com/bufbuild/protocompile/protoutil"
 	"github.com/greatliontech/lsp/protocol"
 	"github.com/greatliontech/lsp/uri"
+	"github.com/greatliontech/protoc-go/cst"
+	"github.com/greatliontech/protoc-go/edition"
+	"github.com/greatliontech/protoc-go/syntax"
+	"github.com/greatliontech/protoc-go/token"
+	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/reflect/protoreflect"
 	"google.golang.org/protobuf/types/descriptorpb"
 
@@ -234,14 +237,20 @@ func formatResolvedEditionsFeatures(desc protoreflect.Descriptor, kind declKind)
 		return ""
 	}
 
+	fs := resolveHoverFeatureSet(desc)
+	if fs == nil {
+		return ""
+	}
+	fsm := fs.ProtoReflect()
+
 	var pairs []string
 	for _, fname := range wanted {
 		ff := featMsg.Fields().ByName(protoreflect.Name(fname))
-		if ff == nil {
+		if ff == nil || !fsm.Has(ff) {
 			continue
 		}
-		val, err := protoutil.ResolveFeature(desc, ff)
-		if err != nil || !val.IsValid() {
+		val := fsm.Get(ff)
+		if !val.IsValid() {
 			continue
 		}
 		valStr := val.String()
@@ -256,6 +265,61 @@ func formatResolvedEditionsFeatures(desc protoreflect.Descriptor, kind declKind)
 		return ""
 	}
 	return "**Features:** " + strings.Join(pairs, ", ")
+}
+
+func resolveHoverFeatureSet(desc protoreflect.Descriptor) *descriptorpb.FeatureSet {
+	var fs *descriptorpb.FeatureSet
+	if hasRF, ok := desc.(interface {
+		ResolvedFeatures() *descriptorpb.FeatureSet
+	}); ok {
+		if rf := hasRF.ResolvedFeatures(); rf != nil {
+			fs = proto.Clone(rf).(*descriptorpb.FeatureSet)
+		}
+	}
+	if fs == nil {
+		ed := edition.Proto2
+		if pf := desc.ParentFile(); pf != nil {
+			switch pf.Syntax() {
+			case protoreflect.Proto3:
+				ed = edition.Proto3
+			case protoreflect.Editions:
+				if hasEd, ok := pf.(interface{ EditionValue() edition.Edition }); ok {
+					ed = hasEd.EditionValue()
+				} else {
+					ed = edition.Edition2023
+				}
+			}
+		}
+		if res, err := edition.NewDefaultResolver(ed); err == nil && res != nil {
+			fs = res.Baseline()
+		}
+	}
+	if fs == nil {
+		return nil
+	}
+	if fld, ok := desc.(protoreflect.FieldDescriptor); ok {
+		switch {
+		case fld.Cardinality() == protoreflect.Required:
+			fs.FieldPresence = descriptorpb.FeatureSet_LEGACY_REQUIRED.Enum()
+		case fld.Syntax() == protoreflect.Proto3 && (fld.HasOptionalKeyword() || (fld.ContainingOneof() != nil && !fld.ContainingOneof().IsSynthetic())):
+			fs.FieldPresence = descriptorpb.FeatureSet_EXPLICIT.Enum()
+		}
+		if fld.Kind() == protoreflect.GroupKind {
+			fs.MessageEncoding = descriptorpb.FeatureSet_DELIMITED.Enum()
+		}
+		if fld.IsList() && !fld.IsMap() {
+			switch fld.Kind() {
+			case protoreflect.MessageKind, protoreflect.GroupKind, protoreflect.StringKind, protoreflect.BytesKind:
+			default:
+				if fld.IsPacked() {
+					fs.RepeatedFieldEncoding = descriptorpb.FeatureSet_PACKED.Enum()
+				} else {
+					fs.RepeatedFieldEncoding = descriptorpb.FeatureSet_EXPANDED.Enum()
+				}
+			}
+		}
+	}
+	return fs
 }
 
 // Completion serves context-aware completions across `.proto`, `pb.yaml`, `pb.work`,
@@ -660,8 +724,8 @@ func (s *Server) completeProto(snap *Snapshot, cu uri.URI, raw []byte, offset in
 		})
 	}
 	for _, kw := range []string{
-		"edition", "syntax", "package", "import", "public", "option",
-		"message", "enum", "service", "rpc", "returns", "stream",
+		"edition", "syntax", "package", "import", "public", "weak", "option",
+		"export", "local", "message", "enum", "service", "rpc", "returns", "stream",
 		"oneof", "repeated", "optional", "required", "map",
 		"reserved", "extensions", "extend", "max", "to",
 	} {
@@ -765,7 +829,11 @@ func (s *Server) completeOptions(idx *semanticIndex, f *indexedFile) []protocol.
 	// Visible custom extension options `(pkg.my_opt)`.
 	if f != nil && f.fd != nil {
 		filePkg := string(f.fd.Package())
-		for _, visFD := range collectVisibleFiles(f.fd) {
+		var byImp map[string]*indexedFile
+		if idx != nil {
+			byImp = idx.byImport
+		}
+		for _, visFD := range collectOptionVisibleFiles(f.fd, byImp) {
 			collectCustomOptionCompletions(visFD, filePkg, add)
 		}
 	} else if idx != nil {
@@ -881,16 +949,16 @@ func (s *Server) SemanticTokensFull(_ context.Context, params *protocol.Semantic
 	}
 
 	idx, f := s.resolveFileIndex(snap, cu)
-	var astFile *ast.FileNode
+	var tree *syntax.Tree
 	var mapper *protocol.Mapper
 	if f != nil && s.isUnmodifiedInSnapshot(snap, f) {
-		astFile = f.astFile
+		tree = f.tree
 		mapper = f.mapper
 	} else if strings.HasSuffix(string(cu), ".proto") {
-		astFile = parseProtoLenient(string(cu), raw)
+		tree = parseProtoLenient(string(cu), raw)
 		mapper = protocol.NewMapper(raw, snap.enc)
 	}
-	if astFile == nil || mapper == nil {
+	if tree == nil || mapper == nil {
 		return &protocol.SemanticTokens{Data: []uint32{}}, nil
 	}
 
@@ -980,52 +1048,37 @@ func (s *Server) SemanticTokensFull(_ context.Context, params *protocol.Semantic
 		}
 	}
 
-	// Pass 2: walk AST terminal tokens and comments for keywords, literals, numbers, and comments.
-	var walkAST func(n ast.Node)
-	walkAST = func(n ast.Node) {
-		if n == nil {
-			return
-		}
-		if comp, isComp := n.(ast.CompositeNode); isComp {
-			for _, ch := range comp.Children() {
-				walkAST(ch)
-			}
-			return
-		}
-		info := astFile.NodeInfo(n)
-		if !info.IsValid() {
-			return
-		}
-		for i := 0; i < info.LeadingComments().Len(); i++ {
-			c := info.LeadingComments().Index(i)
-			cs := c.Start().Offset
-			emitByteSpan(cs, cs+len(c.RawText()), tokComment, 0)
-		}
-		for i := 0; i < info.TrailingComments().Len(); i++ {
-			c := info.TrailingComments().Index(i)
-			cs := c.Start().Offset
-			emitByteSpan(cs, cs+len(c.RawText()), tokComment, 0)
-		}
-
-		sB := info.Start().Offset
-		eB := sB + len(info.RawText())
-		if occupied[sB] || eB <= sB {
-			return
-		}
-		switch tok := n.(type) {
-		case *ast.KeywordNode:
-			emitByteSpan(sB, eB, tokKeyword, 0)
-		case *ast.StringLiteralNode:
-			emitByteSpan(sB, eB, tokString, 0)
-		case *ast.UintLiteralNode, *ast.FloatLiteralNode:
-			emitByteSpan(sB, eB, tokNumber, 0)
-		case *ast.IdentNode:
-			if protoScalarTypes[tok.Val] {
-				emitByteSpan(sB, eB, tokType, modDefaultLib)
-			}
+	// Pass 2: walk CST tokens and trivia for comments, keywords, literals, numbers, and scalar types.
+	emitTrivia := func(tr cst.Trivia) {
+		switch tr.Kind() {
+		case token.TriviaLineComment, token.TriviaBlockComment:
+			sp := tr.Span()
+			emitByteSpan(sp.Start, sp.End, tokComment, 0)
 		}
 	}
-	walkAST(astFile)
+	for tok := range tree.Root().Tokens() {
+		for tr := range tok.Leading() {
+			emitTrivia(tr)
+		}
+		if tok.Kind() != token.KindEOF {
+			sp := tok.Span()
+			if !occupied[sp.Start] && sp.End > sp.Start {
+				switch tok.Kind() {
+				case token.KindString:
+					emitByteSpan(sp.Start, sp.End, tokString, 0)
+				case token.KindInt, token.KindFloat:
+					emitByteSpan(sp.Start, sp.End, tokNumber, 0)
+				case token.KindIdent:
+					if tt, mods, okK := classifyProtoIdentToken(tok, tree.Mode()); okK {
+						emitByteSpan(sp.Start, sp.End, tt, mods)
+					}
+				}
+			}
+		}
+		for tr := range tok.Trailing() {
+			emitTrivia(tr)
+		}
+	}
 
 	slices.SortFunc(tokens, func(a, b rawSemToken) int {
 		return cmp.Or(
@@ -1060,6 +1113,129 @@ func (s *Server) SemanticTokensFull(_ context.Context, params *protocol.Semantic
 	return &protocol.SemanticTokens{Data: data}, nil
 }
 
+func classifyProtoIdentToken(tok cst.Token, mode syntax.SyntaxMode) (uint32, uint32, bool) {
+	parent, hasParent := tok.Parent()
+	if !hasParent {
+		return 0, 0, false
+	}
+	txt := tok.Text()
+	isFirstIdent := func(n cst.Node) bool {
+		for ch := range n.ChildTokens() {
+			if ch.Kind() == token.KindIdent {
+				return ch.Span() == tok.Span()
+			}
+		}
+		return false
+	}
+	switch parent.Kind() {
+	case cst.KindTypeRef:
+		if protoScalarTypes[txt] {
+			return tokType, modDefaultLib, true
+		}
+	case cst.KindSyntaxDecl:
+		if txt == "syntax" && isFirstIdent(parent) {
+			return tokKeyword, 0, true
+		}
+	case cst.KindEditionDecl:
+		if txt == "edition" && isFirstIdent(parent) {
+			return tokKeyword, 0, true
+		}
+	case cst.KindPackageDecl:
+		if txt == "package" && isFirstIdent(parent) {
+			return tokKeyword, 0, true
+		}
+	case cst.KindImportDecl:
+		switch txt {
+		case "import":
+			if isFirstIdent(parent) {
+				return tokKeyword, 0, true
+			}
+		case "public", "weak", "option":
+			return tokKeyword, 0, true
+		}
+	case cst.KindOptionDecl:
+		if txt == "option" && isFirstIdent(parent) {
+			return tokKeyword, 0, true
+		}
+		if txt == "true" || txt == "false" {
+			return tokKeyword, 0, true
+		}
+	case cst.KindOptionAssign:
+		if txt == "true" || txt == "false" {
+			return tokKeyword, 0, true
+		}
+	case cst.KindMessageDecl:
+		md, _ := syntax.CastMessageDecl(parent)
+		if vTok, ok := md.VisibilityToken(); ok && vTok.Span() == tok.Span() {
+			return tokKeyword, 0, true
+		}
+		if kTok, ok := md.Keyword(); ok && kTok.Span() == tok.Span() {
+			return tokKeyword, 0, true
+		}
+	case cst.KindEnumDecl:
+		ed, _ := syntax.CastEnumDecl(parent)
+		if vTok, ok := ed.VisibilityToken(); ok && vTok.Span() == tok.Span() {
+			return tokKeyword, 0, true
+		}
+		if kTok, ok := ed.Keyword(); ok && kTok.Span() == tok.Span() {
+			return tokKeyword, 0, true
+		}
+	case cst.KindServiceDecl:
+		if txt == "service" && isFirstIdent(parent) {
+			return tokKeyword, 0, true
+		}
+	case cst.KindExtendDecl:
+		if txt == "extend" && isFirstIdent(parent) {
+			return tokKeyword, 0, true
+		}
+	case cst.KindOneofDecl:
+		if txt == "oneof" && isFirstIdent(parent) {
+			return tokKeyword, 0, true
+		}
+	case cst.KindMethodDecl:
+		if (txt == "rpc" && isFirstIdent(parent)) || txt == "returns" {
+			return tokKeyword, 0, true
+		}
+	case cst.KindMethodType:
+		if txt == "stream" && isFirstIdent(parent) {
+			return tokKeyword, 0, true
+		}
+	case cst.KindFieldDecl:
+		switch txt {
+		case "optional", "repeated", "required":
+			if isFirstIdent(parent) && (txt != "required" || !mode.IsEdition()) {
+				return tokKeyword, 0, true
+			}
+		}
+	case cst.KindGroupDecl:
+		switch txt {
+		case "optional", "repeated", "required":
+			if isFirstIdent(parent) {
+				return tokKeyword, 0, true
+			}
+		case "group":
+			return tokKeyword, 0, true
+		}
+	case cst.KindMapType:
+		if txt == "map" && isFirstIdent(parent) {
+			return tokKeyword, 0, true
+		}
+	case cst.KindReservedDecl:
+		if txt == "reserved" && isFirstIdent(parent) {
+			return tokKeyword, 0, true
+		}
+	case cst.KindExtensionsDecl:
+		if txt == "extensions" && isFirstIdent(parent) {
+			return tokKeyword, 0, true
+		}
+	case cst.KindReservedRange, cst.KindExtensionRange:
+		if txt == "to" || txt == "max" {
+			return tokKeyword, 0, true
+		}
+	}
+	return 0, 0, false
+}
+
 // FoldingRanges computes folding ranges for `.proto` and YAML files (`REQ-editor-intelligence`).
 func (s *Server) FoldingRanges(_ context.Context, params *protocol.FoldingRangeParams) ([]protocol.FoldingRange, error) {
 	if params == nil {
@@ -1078,15 +1254,15 @@ func (s *Server) FoldingRanges(_ context.Context, params *protocol.FoldingRangeP
 }
 
 func computeProtoFoldingRanges(name string, raw []byte, enc protocol.PositionEncodingKind) []protocol.FoldingRange {
-	astFile := parseProtoLenient(name, raw)
-	if astFile == nil {
+	tree := parseProtoLenient(name, raw)
+	if tree == nil {
 		return []protocol.FoldingRange{}
 	}
 	m := protocol.NewMapper(raw, enc)
 	var out []protocol.FoldingRange
 
-	addNodeFold := func(n ast.Node, kind protocol.FoldingRangeKind) {
-		_, _, rng, ok := nodeRange(astFile, m, n)
+	addNodeFold := func(n cst.Node, kind protocol.FoldingRangeKind) {
+		_, _, rng, ok := spanRange(m, n.Span())
 		if ok && rng.End.Line > rng.Start.Line {
 			out = append(out, protocol.FoldingRange{
 				StartLine: rng.Start.Line,
@@ -1110,46 +1286,31 @@ func computeProtoFoldingRanges(name string, raw []byte, enc protocol.PositionEnc
 		impStart, impEnd = -1, -1
 	}
 
-	var walkDecls func(n ast.Node)
-	walkDecls = func(n ast.Node) {
-		switch d := n.(type) {
-		case *ast.MessageNode:
-			addNodeFold(d, protocol.FoldingRangeKindRegion)
-			for _, sub := range d.Decls {
+	var walkDecls func(n cst.Node)
+	walkDecls = func(n cst.Node) {
+		switch n.Kind() {
+		case cst.KindMessageDecl, cst.KindGroupDecl, cst.KindServiceDecl:
+			addNodeFold(n, protocol.FoldingRangeKindRegion)
+			for sub := range n.ChildNodes() {
 				walkDecls(sub)
 			}
-		case *ast.GroupNode:
-			addNodeFold(d, protocol.FoldingRangeKindRegion)
-			for _, sub := range d.Decls {
-				walkDecls(sub)
-			}
-		case *ast.EnumNode:
-			addNodeFold(d, protocol.FoldingRangeKindRegion)
-		case *ast.OneofNode:
-			addNodeFold(d, protocol.FoldingRangeKindRegion)
-		case *ast.ExtendNode:
-			addNodeFold(d, protocol.FoldingRangeKindRegion)
-		case *ast.ServiceNode:
-			addNodeFold(d, protocol.FoldingRangeKindRegion)
-			for _, sub := range d.Decls {
-				walkDecls(sub)
-			}
-		case *ast.RPCNode:
-			addNodeFold(d, protocol.FoldingRangeKindRegion)
-		case *ast.OptionNode:
-			addNodeFold(d, protocol.FoldingRangeKindRegion)
+		case cst.KindEnumDecl, cst.KindOneofDecl, cst.KindExtendDecl, cst.KindMethodDecl, cst.KindOptionDecl:
+			addNodeFold(n, protocol.FoldingRangeKindRegion)
 		}
 	}
 
-	for _, top := range astFile.Decls {
-		if imp, ok := top.(*ast.ImportNode); ok {
-			if _, _, rng, okR := nodeRange(astFile, m, imp); okR {
+	for top := range tree.Root().ChildNodes() {
+		if top.Kind() == cst.KindImportDecl {
+			if _, _, rng, okR := spanRange(m, top.Span()); okR {
 				if impStart < 0 {
 					impStart = int(rng.Start.Line)
 				}
 				impEnd = int(rng.End.Line)
 				continue
 			}
+		}
+		if top.Kind() == cst.KindEmptyDecl {
+			continue
 		}
 		flushImports()
 		walkDecls(top)

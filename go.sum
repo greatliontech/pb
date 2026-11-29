@@ -6,8 +6,6 @@ github.com/ProtonMail/go-crypto v1.5.1 h1:pTrLDQHyOT8y3DFYIpijgPBTw/7E2GLMimutvO
 github.com/ProtonMail/go-crypto v1.5.1/go.mod h1:/RaSu30DaKO4RY+XdV/ACcCcZkGr7AhUIduq5sjzzCo=
 github.com/antlr4-go/antlr/v4 v4.13.1 h1:SqQKkuVZ+zWkMMNkjy5FZe5mr5WURWnlpmOuzYWrPrQ=
 github.com/antlr4-go/antlr/v4 v4.13.1/go.mod h1:GKmUxMtwp6ZgGwZSva4eWPC5mS6vUAmOABFgjdkM7Nw=
-github.com/bufbuild/protocompile v0.14.1 h1:iA73zAf/fyljNjQKwYzUHD6AD4R8KMasmwa/FBatYVw=
-github.com/bufbuild/protocompile v0.14.1/go.mod h1:ppVdAIhbr2H8asPk6k4pY7t9zB1OU5DoEw9xY/FUi1c=
 github.com/cloudflare/circl v1.6.3 h1:9GPOhQGF9MCYUeXyMYlqTR6a5gTrgR/fBLXvUgtVcg8=
 github.com/cloudflare/circl v1.6.3/go.mod h1:2eXP6Qfat4O/Yhh8BznvKnJ+uzEoTQ6jVKJRn81BiS4=
 github.com/cpuguy83/go-md2man/v2 v2.0.6/go.mod h1:oOW0eioCTA6cOiMLiUPZOpcVxMig6NIQQ7OS05n1F4g=
@@ -39,6 +37,8 @@ github.com/greatliontech/lsp v0.2.0 h1:+ZSr6C/BMiE01ninL+eNPd2G3wiQI5KpK+0gKzrl0
 github.com/greatliontech/lsp v0.2.0/go.mod h1:qc5OoXeOUHM2ziyxkHZTO6L/ApQ0fzbF5sMdYiHX7wg=
 github.com/greatliontech/ocifs v0.13.1 h1:eOGURx4yYQqUYQR8PBBhO+XCBOXQAOGsSBZRYhDT7MM=
 github.com/greatliontech/ocifs v0.13.1/go.mod h1:mRTmjJ3W5Iloth6MNuOMw8me6jc02aVcHxrl2CkphKg=
+github.com/greatliontech/protoc-go v0.2.0 h1:EefNMTqUOxAqToa960mCtB2FoMX0XxmYTVYCVvoU248=
+github.com/greatliontech/protoc-go v0.2.0/go.mod h1:exr6WvaKhH2MV6Ida3YB/EemvUgb2pqMYhhxIMZvRJY=
 github.com/greatliontech/provenance v0.1.1 h1:aVj1mj+eQhyW/IXKQXLWsjKcpruiQuut2EQVyAzuk64=
 github.com/greatliontech/provenance v0.1.1/go.mod h1:sqkBoBQiKVSNdGOMQOX03yM28Lxqd3uNKaVrTfZtGSQ=
 github.com/greatliontech/sandbox v0.10.0 h1:YFY9vbDt7vdbVS6yAyktz+tzfGz5x5cg6beAh/UsT1A=

@@ -746,7 +746,7 @@ func sampleValidContentForRel(rt *rapid.T, rel string, salt int) string {
 // TestLiveDiagnosticsAndSupersededTurnDropping verifies `REQ-editor-diagnostics`:
 //   - Superseded in-flight evaluations are dropped unpublished when a newer edit arrives
 //   - YAML/config errors on `pb.yaml`/`pb.work`/`pb.lock`, CEL compile/type errors on `*.rules.yaml`,
-//     `protocompile` closure errors on `.proto`, and live `pb lint` findings match `check.Lint` verbatim
+//     schema compilation errors on `.proto`, and live `pb lint` findings match `check.Lint` verbatim
 //   - Cleared files are withdrawn with `[]`
 func TestLiveDiagnosticsAndSupersededTurnDropping(t *testing.T) {
 	tmp := t.TempDir()
@@ -2048,4 +2048,538 @@ func mustRawJSON(t *testing.T, v any) protocol.LSPAny {
 		t.Fatal(err)
 	}
 	return protocol.LSPAny(b)
+}
+
+func TestEdition2026ImportOptionWorkspaceIntelligenceAndRename(t *testing.T) {
+	tmp := t.TempDir()
+	optProto := `edition = "2024";
+package opt.v1;
+
+import "google/protobuf/descriptor.proto";
+
+extend google.protobuf.FieldOptions {
+  string trace_id = 50077 [retention = RETENTION_SOURCE];
+}
+`
+	unusedOptProto := `edition = "2024";
+package opt.v1;
+
+import "google/protobuf/descriptor.proto";
+
+extend google.protobuf.MessageOptions {
+  string unused_meta = 50078 [retention = RETENTION_SOURCE];
+}
+`
+	invoiceProto := `edition = "2026";
+package billing.v1;
+
+import option "opt/v1/trace.proto";
+import option "opt/v1/unused.proto";
+
+// Invoice represents a billed statement.
+export message Invoice {
+  // Primary invoice identifier.
+  string invoice_id = 1 [(opt.v1.trace_id) = "span-01"];
+}
+`
+	receiptProto := `edition = "2026";
+package billing.v1;
+
+import "billing/v1/invoice.proto";
+
+export message Receipt {
+  Invoice invoice = 1;
+}
+`
+	writeFiles(t, tmp, map[string]string{
+		"pb.yaml":                  "module: github.com/acme/billing\n",
+		"opt/v1/trace.proto":       optProto,
+		"opt/v1/unused.proto":      unusedOptProto,
+		"billing/v1/invoice.proto": invoiceProto,
+		"billing/v1/receipt.proto": receiptProto,
+	})
+
+	sess := startSession(t, lsp.Options{})
+	defer sess.cleanShutdown(t)
+
+	prepareSupport := true
+	if _, err := sess.peer.Initialize(sess.ctx, &protocol.InitializeParams{
+		WorkspaceFoldersInitializeParams: protocol.WorkspaceFoldersInitializeParams{
+			WorkspaceFolders: protocol.NewNullable([]protocol.WorkspaceFolder{{URI: fileURI(tmp), Name: "billing"}}),
+		},
+		Capabilities: protocol.ClientCapabilities{
+			TextDocument: &protocol.TextDocumentClientCapabilities{
+				Rename: &protocol.RenameClientCapabilities{PrepareSupport: &prepareSupport},
+			},
+		},
+	}); err != nil {
+		t.Fatalf("Initialize: %v", err)
+	}
+	_ = sess.peer.Initialized(sess.ctx, &protocol.InitializedParams{})
+	sess.waitEval(t)
+
+	invPath := filepath.Join(tmp, "billing/v1/invoice.proto")
+	invURI := fileURI(invPath)
+	invRaw := []byte(invoiceProto)
+	rcptPath := filepath.Join(tmp, "billing/v1/receipt.proto")
+	rcptURI := fileURI(rcptPath)
+	traceURI := fileURI(filepath.Join(tmp, "opt/v1/trace.proto"))
+
+	posInInv := func(needle string) protocol.Position {
+		idx := bytes.Index(invRaw, []byte(needle))
+		if idx < 0 {
+			t.Fatalf("missing %q in invoice.proto", needle)
+		}
+		return protocol.ByteOffsetToPosition(invRaw, idx+1, protocol.PositionEncodingKindUTF16)
+	}
+
+	// 1. Go-to-Definition on `(opt.v1.trace_id)` resolves into `import option "opt/v1/trace.proto"`!
+	optDef, err := sess.peer.Definition(sess.ctx, &protocol.DefinitionParams{
+		TextDocumentPositionParams: protocol.TextDocumentPositionParams{
+			TextDocument: protocol.TextDocumentIdentifier{URI: invURI},
+			Position:     posInInv("trace_id)"),
+		},
+	})
+	if err != nil || optDef == nil {
+		t.Fatalf("Definition(trace_id): %#v err=%v", optDef, err)
+	}
+	if gotLoc := optDef.(*protocol.Location); gotLoc.URI != traceURI {
+		t.Fatalf("Definition(trace_id) URI = %q, want %q", gotLoc.URI, traceURI)
+	}
+
+	// 2. Hover on Edition 2026 `invoice_id` reports signature, wire tag, resolved features, and doc comment!
+	hov, err := sess.peer.Hover(sess.ctx, &protocol.HoverParams{
+		TextDocumentPositionParams: protocol.TextDocumentPositionParams{
+			TextDocument: protocol.TextDocumentIdentifier{URI: invURI},
+			Position:     posInInv("invoice_id = 1"),
+		},
+	})
+	if err != nil || hov == nil {
+		t.Fatalf("Hover(invoice_id): %#v err=%v", hov, err)
+	}
+	hovMD := hov.Contents.(*protocol.MarkupContent).Value
+	for _, want := range []string{"invoice_id = 1;", "tag `1`", "`field_presence=EXPLICIT`", "Primary invoice identifier."} {
+		if !strings.Contains(hovMD, want) {
+			t.Fatalf("Edition 2026 Hover missing %q:\n%s", want, hovMD)
+		}
+	}
+
+	// 3. Option completions inside `[...]` include `(opt.v1.trace_id)` from `import option`!
+	optComp, err := sess.peer.Completion(sess.ctx, &protocol.CompletionParams{
+		TextDocumentPositionParams: protocol.TextDocumentPositionParams{
+			TextDocument: protocol.TextDocumentIdentifier{URI: invURI},
+			Position:     posInInv("(opt.v1.trace_id)"),
+		},
+	})
+	if err != nil {
+		t.Fatalf("Completion(options): %v", err)
+	}
+	sawTraceOpt := false
+	for _, it := range optComp.(protocol.CompletionItemSlice) {
+		if it.Label == "(opt.v1.trace_id)" {
+			sawTraceOpt = true
+		}
+	}
+	if !sawTraceOpt {
+		t.Fatalf("expected (opt.v1.trace_id) from import option in option completions")
+	}
+
+	// 4. Unused-import CodeAction removes unused `import option "opt/v1/unused.proto"` while keeping used `trace.proto`!
+	cas, err := sess.peer.CodeAction(sess.ctx, &protocol.CodeActionParams{
+		TextDocument: protocol.TextDocumentIdentifier{URI: invURI},
+		Range:        protocol.Range{Start: posInInv("unused.proto"), End: posInInv("unused.proto")},
+	})
+	if err != nil {
+		t.Fatalf("CodeAction(unused import option): %v", err)
+	}
+	removedUnusedOpt := false
+	for _, item := range cas {
+		if ca, ok := item.(*protocol.CodeAction); ok && ca.Title == "Remove unused imports" && ca.Edit != nil {
+			patched, pErr := protocol.ApplyTextEdits(invRaw, ca.Edit.Changes[invURI], protocol.PositionEncodingKindUTF16)
+			if pErr == nil && !bytes.Contains(patched, []byte("unused.proto")) && bytes.Contains(patched, []byte("trace.proto")) {
+				removedUnusedOpt = true
+			}
+		}
+	}
+	if !removedUnusedOpt {
+		t.Fatalf("expected Remove unused imports to remove unused import option while preserving used trace.proto, got %#v", cas)
+	}
+
+	// 5. Cross-file Rename of `export message Invoice` -> `BilledInvoice` updates both Edition 2026 files!
+	renEdit, err := sess.peer.Rename(sess.ctx, &protocol.RenameParams{
+		TextDocumentPositionParams: protocol.TextDocumentPositionParams{
+			TextDocument: protocol.TextDocumentIdentifier{URI: invURI},
+			Position:     posInInv("Invoice {"),
+		},
+		NewName: "BilledInvoice",
+	})
+	if err != nil || renEdit == nil {
+		t.Fatalf("Rename(Invoice -> BilledInvoice): %#v err=%v", renEdit, err)
+	}
+	patchedInv, err := protocol.ApplyTextEdits(invRaw, renEdit.Changes[invURI], protocol.PositionEncodingKindUTF16)
+	if err != nil || !bytes.Contains(patchedInv, []byte("export message BilledInvoice {")) {
+		t.Fatalf("ApplyTextEdits(invoice.proto): %q err=%v", string(patchedInv), err)
+	}
+	rcptRaw, _ := os.ReadFile(rcptPath)
+	patchedRcpt, err := protocol.ApplyTextEdits(rcptRaw, renEdit.Changes[rcptURI], protocol.PositionEncodingKindUTF16)
+	if err != nil || !bytes.Contains(patchedRcpt, []byte("BilledInvoice invoice = 1;")) {
+		t.Fatalf("ApplyTextEdits(receipt.proto): %q err=%v", string(patchedRcpt), err)
+	}
+}
+
+func TestAggregateOptionDiagnosticsProto2GroupsAndMessageLiteralExtensionScope(t *testing.T) {
+	tmp := t.TempDir()
+	optProto := `syntax = "proto2";
+package opt.v1;
+
+import "google/protobuf/descriptor.proto";
+
+message Baz {
+  optional string code = 1;
+}
+
+message OptBox {
+  extensions 100 to 200;
+  optional group Inner = 1 {
+    optional int32 x = 2;
+  }
+  oneof choice {
+    group AltGroup = 3 {
+      optional int32 z = 4;
+    }
+  }
+}
+
+message MyOpt {
+  extensions 1 to 10;
+  extend MyOpt {
+    optional string nested_tag = 1;
+  }
+}
+
+extend MyOpt {
+  optional string pkg_tag = 2;
+}
+
+message WireSet {
+  option message_set_wire_format = true;
+  extensions 4 to max;
+}
+
+message SetPayload {
+  extend WireSet {
+    optional SetPayload message_set_extension = 10;
+  }
+  optional string label = 1;
+}
+
+extend google.protobuf.MessageOptions {
+  optional group ExtGroup = 50010 {
+    optional Baz item = 1;
+  }
+  optional OptBox box = 50011;
+  optional MyOpt my_opt = 50012;
+  optional WireSet wire_set = 50013;
+}
+`
+	appProto := `syntax = "proto2";
+package app.v1;
+
+import "opt/v1/opts.proto";
+
+extend opt.v1.MyOpt {
+  optional string pkg_tag = 9;
+}
+
+message ServiceRecord {
+  option (opt.v1.extgroup).item = { code: "c1" };
+  option (opt.v1.box).inner.x = 7;
+  option (opt.v1.my_opt) = {
+    [MyOpt.nested_tag]: "nested-val"
+    [pkg_tag]: "pkg-val"
+  };
+  option (opt.v1.wire_set) = {
+    [SetPayload]: { label: "mset-ok" }
+  };
+  optional opt.v1.Baz direct_baz = 1;
+}
+
+message ServiceRecordLowerLit {
+  option (opt.v1.box) = {
+    inner: { x: 8 }
+  };
+}
+
+message ServiceRecordUpperLit {
+  option (opt.v1.box) = {
+    Inner: { x: 9 }
+  };
+}
+`
+	writeFiles(t, tmp, map[string]string{
+		"pb.yaml":           "module: github.com/acme/grp\n",
+		"opt/v1/opts.proto": optProto,
+		"app/v1/app.proto":  appProto,
+	})
+
+	sess := startSession(t, lsp.Options{})
+	defer sess.cleanShutdown(t)
+
+	prepareSupport := true
+	if _, err := sess.peer.Initialize(sess.ctx, &protocol.InitializeParams{
+		WorkspaceFoldersInitializeParams: protocol.WorkspaceFoldersInitializeParams{
+			WorkspaceFolders: protocol.NewNullable([]protocol.WorkspaceFolder{{URI: fileURI(tmp), Name: "grp"}}),
+		},
+		Capabilities: protocol.ClientCapabilities{
+			TextDocument: &protocol.TextDocumentClientCapabilities{
+				Rename: &protocol.RenameClientCapabilities{PrepareSupport: &prepareSupport},
+			},
+		},
+	}); err != nil {
+		t.Fatalf("Initialize: %v", err)
+	}
+	_ = sess.peer.Initialized(sess.ctx, &protocol.InitializedParams{})
+	sess.waitEval(t)
+
+	optPath := filepath.Join(tmp, "opt/v1/opts.proto")
+	optURI := fileURI(optPath)
+	optRaw := []byte(optProto)
+	appPath := filepath.Join(tmp, "app/v1/app.proto")
+	appURI := fileURI(appPath)
+	appRaw := []byte(appProto)
+	if d := sess.client.diagsFor(optURI); len(d) != 0 {
+		t.Fatalf("unexpected initial opts.proto diagnostics: %+v", d)
+	}
+	if d := sess.client.diagsFor(appURI); len(d) != 0 {
+		t.Fatalf("unexpected initial app.proto diagnostics: %+v", d)
+	}
+
+	posIn := func(raw []byte, needle string) protocol.Position {
+		idx := bytes.Index(raw, []byte(needle))
+		if idx < 0 {
+			t.Fatalf("missing %q", needle)
+		}
+		return protocol.ByteOffsetToPosition(raw, idx+1, protocol.PositionEncodingKindUTF16)
+	}
+
+	// 1. DocumentSymbol includes `ExtGroup` (with child `item`), `Inner`, and `AltGroup` under `oneof choice`.
+	docSyms, err := sess.peer.DocumentSymbol(sess.ctx, &protocol.DocumentSymbolParams{
+		TextDocument: protocol.TextDocumentIdentifier{URI: optURI},
+	})
+	if err != nil {
+		t.Fatalf("DocumentSymbol(opts.proto): %v", err)
+	}
+	var symNames []string
+	var collectNames func(syms []protocol.DocumentSymbol)
+	collectNames = func(syms []protocol.DocumentSymbol) {
+		for _, s := range syms {
+			symNames = append(symNames, s.Name)
+			collectNames(s.Children)
+		}
+	}
+	collectNames(docSyms.(protocol.DocumentSymbolSlice))
+	for _, want := range []string{"ExtGroup", "item", "Inner", "AltGroup"} {
+		if !slices.Contains(symNames, want) {
+			t.Fatalf("DocumentSymbol missing %q in %v", want, symNames)
+		}
+	}
+
+	// 2. Bracketed `[MyOpt.nested_tag]`, `[pkg_tag]`, and MessageSet `[SetPayload]` inside `MessageLiteral`
+	// resolve relative to `msgDesc.Parent().FullName()` (`opt.v1`), NOT `app.v1`.
+	nestedDef, err := sess.peer.Definition(sess.ctx, &protocol.DefinitionParams{
+		TextDocumentPositionParams: protocol.TextDocumentPositionParams{
+			TextDocument: protocol.TextDocumentIdentifier{URI: appURI},
+			Position:     posIn(appRaw, "nested_tag]"),
+		},
+	})
+	if err != nil || nestedDef == nil || nestedDef.(*protocol.Location).URI != optURI {
+		t.Fatalf("Definition([MyOpt.nested_tag]) = %#v, err=%v (want %q)", nestedDef, err, optURI)
+	}
+	pkgTagDef, err := sess.peer.Definition(sess.ctx, &protocol.DefinitionParams{
+		TextDocumentPositionParams: protocol.TextDocumentPositionParams{
+			TextDocument: protocol.TextDocumentIdentifier{URI: appURI},
+			Position:     posIn(appRaw, "pkg_tag]:"),
+		},
+	})
+	if err != nil || pkgTagDef == nil || pkgTagDef.(*protocol.Location).URI != optURI {
+		t.Fatalf("Definition([pkg_tag]) = %#v, err=%v (want opt.v1 in %q, not app.v1)", pkgTagDef, err, optURI)
+	}
+	msetDef, err := sess.peer.Definition(sess.ctx, &protocol.DefinitionParams{
+		TextDocumentPositionParams: protocol.TextDocumentPositionParams{
+			TextDocument: protocol.TextDocumentIdentifier{URI: appURI},
+			Position:     posIn(appRaw, "SetPayload]:"),
+		},
+	})
+	if err != nil || msetDef == nil || msetDef.(*protocol.Location).URI != optURI {
+		t.Fatalf("Definition([SetPayload]) = %#v, err=%v (want %q)", msetDef, err, optURI)
+	}
+
+	// 3. Rename on `Baz` -> `RenamedBaz` updates `optional Baz item = 1;` inside `extend` group `ExtGroup`!
+	bazEdit, err := sess.peer.Rename(sess.ctx, &protocol.RenameParams{
+		TextDocumentPositionParams: protocol.TextDocumentPositionParams{
+			TextDocument: protocol.TextDocumentIdentifier{URI: optURI},
+			Position:     posIn(optRaw, "Baz {"),
+		},
+		NewName: "RenamedBaz",
+	})
+	if err != nil || bazEdit == nil {
+		t.Fatalf("Rename(Baz -> RenamedBaz): %#v err=%v", bazEdit, err)
+	}
+	patchedOptBaz, err := protocol.ApplyTextEdits(optRaw, bazEdit.Changes[optURI], protocol.PositionEncodingKindUTF16)
+	if err != nil || !bytes.Contains(patchedOptBaz, []byte("optional RenamedBaz item = 1;")) {
+		t.Fatalf("Rename(Baz) missed field inside ExtGroup:\n%s (err=%v)", string(patchedOptBaz), err)
+	}
+
+	// 4. Rename on `ExtGroup`: lowercase `"extgroup"` is rejected, and `"RenamedExtGroup"` rewrites
+	// declaration capitalized and `(opt.v1.extgroup)` lowercase!
+	if _, err := sess.peer.Rename(sess.ctx, &protocol.RenameParams{
+		TextDocumentPositionParams: protocol.TextDocumentPositionParams{
+			TextDocument: protocol.TextDocumentIdentifier{URI: optURI},
+			Position:     posIn(optRaw, "ExtGroup ="),
+		},
+		NewName: "extgroup",
+	}); err == nil {
+		t.Fatalf("expected lowercase group rename ExtGroup -> extgroup to fail closed")
+	}
+	extGrpEdit, err := sess.peer.Rename(sess.ctx, &protocol.RenameParams{
+		TextDocumentPositionParams: protocol.TextDocumentPositionParams{
+			TextDocument: protocol.TextDocumentIdentifier{URI: optURI},
+			Position:     posIn(optRaw, "ExtGroup ="),
+		},
+		NewName: "RenamedExtGroup",
+	})
+	if err != nil || extGrpEdit == nil {
+		t.Fatalf("Rename(ExtGroup -> RenamedExtGroup): %#v err=%v", extGrpEdit, err)
+	}
+	patchedOptGrp, err := protocol.ApplyTextEdits(optRaw, extGrpEdit.Changes[optURI], protocol.PositionEncodingKindUTF16)
+	if err != nil || !bytes.Contains(patchedOptGrp, []byte("optional group RenamedExtGroup = 50010")) {
+		t.Fatalf("Rename(ExtGroup) bad declaration edit:\n%s (err=%v)", string(patchedOptGrp), err)
+	}
+	patchedAppGrp, err := protocol.ApplyTextEdits(appRaw, extGrpEdit.Changes[appURI], protocol.PositionEncodingKindUTF16)
+	if err != nil || !bytes.Contains(patchedAppGrp, []byte("option (opt.v1.renamedextgroup).item")) {
+		t.Fatalf("Rename(ExtGroup) bad option reference edit:\n%s (err=%v)", string(patchedAppGrp), err)
+	}
+
+	// Renaming a non-group symbol into an existing group's implicit lowercase name MUST fail closed!
+	if _, err := sess.peer.Rename(sess.ctx, &protocol.RenameParams{
+		TextDocumentPositionParams: protocol.TextDocumentPositionParams{
+			TextDocument: protocol.TextDocumentIdentifier{URI: optURI},
+			Position:     posIn(optRaw, "box = 50011"),
+		},
+		NewName: "extgroup",
+	}); err == nil {
+		t.Fatalf("expected non-group rename box -> extgroup to fail closed on ExtGroup collision")
+	}
+	if _, err := sess.peer.Rename(sess.ctx, &protocol.RenameParams{
+		TextDocumentPositionParams: protocol.TextDocumentPositionParams{
+			TextDocument: protocol.TextDocumentIdentifier{URI: optURI},
+			Position:     posIn(optRaw, "choice {"),
+		},
+		NewName: "inner",
+	}); err == nil {
+		t.Fatalf("expected non-group rename choice -> inner to fail closed on group Inner collision")
+	}
+
+	// 5. Rename on message group `Inner` -> `RenamedInner` updates `.inner.x`, `inner: {`, and `Inner: {`!
+	innerEdit, err := sess.peer.Rename(sess.ctx, &protocol.RenameParams{
+		TextDocumentPositionParams: protocol.TextDocumentPositionParams{
+			TextDocument: protocol.TextDocumentIdentifier{URI: optURI},
+			Position:     posIn(optRaw, "Inner = 1"),
+		},
+		NewName: "RenamedInner",
+	})
+	if err != nil || innerEdit == nil {
+		t.Fatalf("Rename(Inner -> RenamedInner): %#v err=%v", innerEdit, err)
+	}
+	patchedAppInner, err := protocol.ApplyTextEdits(appRaw, innerEdit.Changes[appURI], protocol.PositionEncodingKindUTF16)
+	if err != nil ||
+		!bytes.Contains(patchedAppInner, []byte("option (opt.v1.box).renamedinner.x = 7;")) ||
+		!bytes.Contains(patchedAppInner, []byte("renamedinner: { x: 8 }")) ||
+		!bytes.Contains(patchedAppInner, []byte("RenamedInner: { x: 9 }")) {
+		t.Fatalf("Rename(Inner) missed option/textproto references:\n%s (err=%v)", string(patchedAppInner), err)
+	}
+
+	// 6. Rename on `nested_tag` -> `renamed_nested_tag` updates `[MyOpt.nested_tag]` in `app.proto`!
+	nestedEdit, err := sess.peer.Rename(sess.ctx, &protocol.RenameParams{
+		TextDocumentPositionParams: protocol.TextDocumentPositionParams{
+			TextDocument: protocol.TextDocumentIdentifier{URI: optURI},
+			Position:     posIn(optRaw, "nested_tag = 1"),
+		},
+		NewName: "renamed_nested_tag",
+	})
+	if err != nil || nestedEdit == nil {
+		t.Fatalf("Rename(nested_tag): %#v err=%v", nestedEdit, err)
+	}
+	patchedAppNested, err := protocol.ApplyTextEdits(appRaw, nestedEdit.Changes[appURI], protocol.PositionEncodingKindUTF16)
+	if err != nil || !bytes.Contains(patchedAppNested, []byte("[MyOpt.renamed_nested_tag]: \"nested-val\"")) {
+		t.Fatalf("Rename(nested_tag) missed [MyOpt.nested_tag]:\n%s (err=%v)", string(patchedAppNested), err)
+	}
+
+	// 7. Next-field-number CodeAction inside message group `Inner` (used tag {2}) and `extend` group `ExtGroup` (used tag {1}).
+	optWithZero := strings.Replace(optProto, "optional int32 x = 2;\n  }", "optional int32 x = 2;\n    optional string pending = 0;\n  }", 1)
+	optWithZero = strings.Replace(optWithZero, "optional Baz item = 1;\n  }", "optional Baz item = 1;\n    optional int32 ext_pending = 0;\n  }", 1)
+	if err := sess.peer.DidOpen(sess.ctx, &protocol.DidOpenTextDocumentParams{
+		TextDocument: protocol.TextDocumentItem{
+			URI:        optURI,
+			LanguageID: "protobuf",
+			Version:    1,
+			Text:       optWithZero,
+		},
+	}); err != nil {
+		t.Fatalf("DidOpen(opts.proto): %v", err)
+	}
+	sess.waitEval(t)
+
+	optZeroRaw := []byte(optWithZero)
+	innerCAs, err := sess.peer.CodeAction(sess.ctx, &protocol.CodeActionParams{
+		TextDocument: protocol.TextDocumentIdentifier{URI: optURI},
+		Range:        protocol.Range{Start: posIn(optZeroRaw, "pending = 0"), End: posIn(optZeroRaw, "pending = 0")},
+	})
+	if err != nil {
+		t.Fatalf("CodeAction(Inner pending = 0): %v", err)
+	}
+	sawInnerTag3 := false
+	for _, item := range innerCAs {
+		if ca, ok := item.(*protocol.CodeAction); ok && ca.Title == "Assign next available field number (3)" {
+			sawInnerTag3 = true
+		}
+	}
+	if !sawInnerTag3 {
+		t.Fatalf("expected Assign next available field number (3) inside group Inner, got %#v", innerCAs)
+	}
+
+	extGrpCAs, err := sess.peer.CodeAction(sess.ctx, &protocol.CodeActionParams{
+		TextDocument: protocol.TextDocumentIdentifier{URI: optURI},
+		Range:        protocol.Range{Start: posIn(optZeroRaw, "ext_pending = 0"), End: posIn(optZeroRaw, "ext_pending = 0")},
+	})
+	if err != nil {
+		t.Fatalf("CodeAction(ExtGroup ext_pending = 0): %v", err)
+	}
+	sawExtGrpTag2 := false
+	for _, item := range extGrpCAs {
+		if ca, ok := item.(*protocol.CodeAction); ok && ca.Title == "Assign next available field number (2)" {
+			sawExtGrpTag2 = true
+		}
+	}
+	if !sawExtGrpTag2 {
+		t.Fatalf("expected Assign next available field number (2) inside extend group ExtGroup, got %#v", extGrpCAs)
+	}
+
+	// 8. Stage-2 malformed aggregate option publishes a non-empty `pb compile` diagnostic!
+	brokenApp := strings.Replace(appProto, "inner: { x: 8 }", "inner: { x: : }", 1)
+	if err := sess.peer.DidOpen(sess.ctx, &protocol.DidOpenTextDocumentParams{
+		TextDocument: protocol.TextDocumentItem{
+			URI:        appURI,
+			LanguageID: "protobuf",
+			Version:    1,
+			Text:       brokenApp,
+		},
+	}); err != nil {
+		t.Fatalf("DidOpen(broken app.proto): %v", err)
+	}
+	sess.waitEval(t)
+	appDiags := sess.client.diagsFor(appURI)
+	if len(appDiags) == 0 || appDiags[0].Source != protocol.NewOptional("pb compile") {
+		t.Fatalf("expected Stage-2 aggregate syntax diagnostic from pb compile, got %+v", appDiags)
+	}
 }

@@ -14,15 +14,12 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/bufbuild/protocompile"
-	"github.com/bufbuild/protocompile/ast"
-	"github.com/bufbuild/protocompile/linker"
-	"github.com/bufbuild/protocompile/parser"
-	"github.com/bufbuild/protocompile/reporter"
 	"github.com/greatliontech/lsp/protocol"
 	"github.com/greatliontech/lsp/uri"
 	"github.com/greatliontech/protoc-go/compile"
-	"google.golang.org/protobuf/reflect/protoregistry"
+	"github.com/greatliontech/protoc-go/diag"
+	"github.com/greatliontech/protoc-go/source"
+	"github.com/greatliontech/protoc-go/workspace"
 
 	"github.com/greatliontech/pb/internal/check"
 	"github.com/greatliontech/pb/internal/config"
@@ -386,7 +383,7 @@ func (s *Server) evaluateOneContext(
 	// Validate owned `*.rules.yaml` files (YAML schema + `celEnv: 1` compile/type errors).
 	s.validateWorldRuleFiles(ctx, world, overlay, cfgOverride, cfgDir, snap.enc, dc, checkedRuleFiles)
 
-	// Compile `.proto` closure and collect `protocompile` diagnostics (`REQ-editor-diagnostics`).
+	// Compile `.proto` closure incrementally via `protoc-go/workspace` and collect diagnostics (`REQ-editor-diagnostics`).
 	providers, ambErr := world.Providers()
 	if ambErr != nil {
 		var amb *schema.AmbiguousImportError
@@ -398,7 +395,7 @@ func (s *Server) evaluateOneContext(
 							diag: protocol.Diagnostic{
 								Range:    protocol.Range{},
 								Severity: protocol.DiagnosticSeverityError,
-								Source:   protocol.NewOptional("protocompile"),
+								Source:   protocol.NewOptional("pb compile"),
 								Message:  protocol.String(fmt.Sprintf("ambiguous import path %q provided by %s", a.Path, strings.Join(a.Providers, " and "))),
 							},
 							projectRoot: world.RootDir,
@@ -425,15 +422,22 @@ func (s *Server) evaluateOneContext(
 	}
 	slices.Sort(entries)
 
+	ws, wsSnap, roSig, wsErr := buildOrUpdateWorkspace(prev, world, providers, entries)
+	if wsErr == nil {
+		cs.ws = ws
+		cs.wsSnap = wsSnap
+		cs.readOnlySig = roSig
+	}
+
 	if len(entries) == 0 {
-		cs.latest = buildSemanticIndex(world, nil, s.wkt, snap.enc)
+		cs.latest = buildSemanticIndex(world, wsSnap, nil, s.wkt, snap.enc)
 		cs.lastCompiling = cs.latest
 		s.validateWorldManifestOverridesCEL(ctx, snap, world, overlay, snap.enc, dc)
 		s.runLiveLint(ctx, world, overlay, cfgOverride, cfgDir, providers, snap.enc, dc)
 		return cs
 	}
 
-	linkedFiles, compileOK := s.compileEntriesForDiagnostics(ctx, world, providers, entries, snap.enc, dc)
+	compRes, compileOK := s.compileEntriesForDiagnostics(ctx, world, wsSnap, providers, entries, snap.enc, dc)
 	if !compileOK {
 		s.validateWorldManifestOverridesCEL(ctx, snap, world, overlay, snap.enc, dc)
 		if world.Mode == schema.ModeWorkspace && cfgOverride == nil {
@@ -442,7 +446,7 @@ func (s *Server) evaluateOneContext(
 		return cs
 	}
 
-	semIdx := buildSemanticIndex(world, linkedFiles, s.wkt, snap.enc)
+	semIdx := buildSemanticIndex(world, wsSnap, compRes, s.wkt, snap.enc)
 	cs.latest = semIdx
 	cs.lastCompiling = semIdx
 
@@ -1086,15 +1090,102 @@ func (s *Server) validateRuleFileSet(
 	}
 }
 
+func buildOrUpdateWorkspace(
+	prev *contextState,
+	world *schema.World,
+	providers map[string]int,
+	ownedEntries []string,
+) (*workspace.Workspace, *workspace.Snapshot, [32]byte, error) {
+	var readOnlyFiles []string
+	for imp, srcIdx := range providers {
+		if schema.IsWellKnownImport(imp) {
+			continue
+		}
+		if !world.Sources[srcIdx].IsOwned() {
+			readOnlyFiles = append(readOnlyFiles, imp)
+		}
+	}
+	slices.Sort(readOnlyFiles)
+
+	roHash := sha256.New()
+	for _, imp := range readOnlyFiles {
+		raw := world.Sources[providers[imp]].ProtoFiles[imp]
+		_, _ = fmt.Fprintf(roHash, "%s\x00%d\x00", imp, len(raw))
+		_, _ = roHash.Write(raw)
+	}
+	var roSig [32]byte
+	copy(roSig[:], roHash.Sum(nil))
+
+	if prev != nil && prev.ws != nil && prev.readOnlySig == roSig {
+		snap := prev.ws.Snapshot()
+		ownedSet := make(map[string]bool, len(ownedEntries))
+		for _, p := range ownedEntries {
+			ownedSet[p] = true
+		}
+		reusable := true
+		for _, basePath := range snap.Files() {
+			if !ownedSet[basePath] {
+				next, dErr := snap.Delete(basePath)
+				if dErr != nil {
+					reusable = false
+					break
+				}
+				snap = next
+			}
+		}
+		if reusable {
+			for _, p := range ownedEntries {
+				raw := world.Sources[providers[p]].ProtoFiles[p]
+				next, oErr := snap.Open(p, raw)
+				if oErr != nil {
+					reusable = false
+					break
+				}
+				snap = next
+			}
+		}
+		if reusable {
+			return prev.ws, snap, roSig, nil
+		}
+	}
+
+	baseMap := make(map[string][]byte, len(providers))
+	for imp, srcIdx := range providers {
+		if schema.IsWellKnownImport(imp) {
+			continue
+		}
+		baseMap[imp] = world.Sources[srcIdx].ProtoFiles[imp]
+	}
+	res, err := source.NewMap(baseMap)
+	if err != nil {
+		return nil, nil, roSig, err
+	}
+	ws, err := workspace.New(workspace.Options{
+		Resolver:               res,
+		Files:                  ownedEntries,
+		ReadOnlyFiles:          readOnlyFiles,
+		IncludeStandardImports: true,
+	})
+	if err != nil {
+		return nil, nil, roSig, err
+	}
+	return ws, ws.Snapshot(), roSig, nil
+}
+
 func (s *Server) compileEntriesForDiagnostics(
 	ctx context.Context,
 	world *schema.World,
+	wsSnap *workspace.Snapshot,
 	providers map[string]int,
 	entries []string,
 	enc protocol.PositionEncodingKind,
 	dc *diagCollector,
-) (linker.Files, bool) {
-	// First check reachable closure for unsatisfied imports (`UnsatisfiedImportError`) while collecting syntax errors too.
+) (*workspace.CompileResult, bool) {
+	if ctx.Err() != nil || wsSnap == nil {
+		return nil, false
+	}
+
+	// First check reachable closure for unsatisfied imports (`UnsatisfiedImportError`) using `wsSnap`'s memoized CSTs.
 	queue := slices.Clone(entries)
 	visited := make(map[string]bool, len(entries))
 	hasUnsatisfied := false
@@ -1111,38 +1202,31 @@ func (s *Server) compileEntriesForDiagnostics(
 		}
 		modSrc := world.Sources[srcIdx]
 		raw := modSrc.ProtoFiles[p]
-		var pErrs []reporter.ErrorWithPos
-		h := reporter.NewHandler(reporter.NewReporter(
-			func(e reporter.ErrorWithPos) error { pErrs = append(pErrs, e); return nil },
-			func(reporter.ErrorWithPos) {},
-		))
-		astFile, _ := parser.Parse(p, bytes.NewReader(raw), h)
-		if astFile == nil {
+		tree, tErr := wsSnap.Tree(p)
+		if tErr != nil || tree == nil {
 			continue
 		}
-		for _, decl := range astFile.Decls {
-			impNode, ok := decl.(*ast.ImportNode)
-			if !ok || impNode.Name == nil {
-				continue
-			}
-			impStr := impNode.Name.AsString()
-			if schema.IsWellKnownImport(impStr) {
+		for impDecl := range tree.View().Imports() {
+			impStr, okPath := impDecl.UnquotedPath()
+			if !okPath || schema.IsWellKnownImport(impStr) {
 				continue
 			}
 			if _, exists := providers[impStr]; !exists {
 				hasUnsatisfied = true
 				hp := modSrc.ProtoHostPath[p]
 				if hp != "" {
-					m := protocol.NewMapper(raw, enc)
-					_, _, rng, okR := nodeRange(astFile, m, impNode)
-					if !okR {
+					sp := impDecl.Node().Span()
+					var rng protocol.Range
+					if sp.End > sp.Start && sp.Start >= 0 && sp.End <= len(raw) {
+						rng = protocol.ByteRange(raw, sp.Start, sp.End, enc)
+					} else {
 						rng = substringRangeInBytes(raw, impStr, enc)
 					}
 					dc.add(filePathToURI(hp), publishedDiagnostic{
 						diag: protocol.Diagnostic{
 							Range:    rng,
 							Severity: protocol.DiagnosticSeverityError,
-							Source:   protocol.NewOptional("protocompile"),
+							Source:   protocol.NewOptional("pb compile"),
 							Message:  protocol.String(fmt.Sprintf("unsatisfied import %q: no root or dependency provides this file", impStr)),
 						},
 						projectRoot: world.RootDir,
@@ -1156,79 +1240,52 @@ func (s *Server) compileEntriesForDiagnostics(
 		}
 	}
 
-	// Build source resolver over all satisfied files + embedded WKTs so `protocompile` reports
-	// every parse and link `ErrorWithPos` across the closure.
-	wktMap := s.wkt.byPath
-	resolver := protocompile.ResolverFunc(func(p string) (protocompile.SearchResult, error) {
-		if schema.IsWellKnownImport(p) {
-			if raw, ok := wktMap[p]; ok {
-				return protocompile.SearchResult{Source: bytes.NewReader(raw)}, nil
-			}
-			return protocompile.SearchResult{}, protoregistry.NotFound
-		}
-		if idx, ok := providers[p]; ok {
-			return protocompile.SearchResult{Source: bytes.NewReader(world.Sources[idx].ProtoFiles[p])}, nil
-		}
-		return protocompile.SearchResult{}, protoregistry.NotFound
+	compRes, err := wsSnap.Compile(entries, workspace.CompileOptions{
+		IncludeImports:      true,
+		IncludeSourceInfo:   true,
+		RetainSourceOptions: true,
+		Partial:             true,
 	})
-
-	var compileErrs []reporter.ErrorWithPos
-	comp := protocompile.Compiler{
-		Resolver:       resolver,
-		SourceInfoMode: protocompile.SourceInfoStandard,
-		Reporter: reporter.NewReporter(
-			func(e reporter.ErrorWithPos) error {
-				compileErrs = append(compileErrs, e)
-				return nil
-			},
-			func(reporter.ErrorWithPos) {},
-		),
-	}
-	linked, err := comp.Compile(ctx, entries...)
-	if len(compileErrs) > 0 || err != nil || hasUnsatisfied {
-		for _, ce := range compileErrs {
-			pos := ce.GetPosition()
-			endPos := ce.End()
-			impPath := pos.Filename
-			idx, ok := providers[impPath]
-			if !ok {
-				continue
-			}
-			src := world.Sources[idx]
-			hp := src.ProtoHostPath[impPath]
-			if hp == "" {
-				continue
-			}
-			// Suppress cascading "symbol not found" errors caused solely by an already-reported unsatisfied import.
-			msg := ce.Unwrap().Error()
-			if hasUnsatisfied && strings.Contains(msg, "not found") && strings.Contains(msg, "import") {
-				continue
-			}
-			raw := src.ProtoFiles[impPath]
-			var rng protocol.Range
-			if pos.Offset > 0 || (pos.Line == 1 && pos.Col <= 1 && endPos.Offset >= pos.Offset) {
-				// `protocompile` `SourceSpan.End().Offset` is the inclusive last byte offset of the token.
-				eOff := endPos.Offset + 1
-				if eOff <= pos.Offset {
-					eOff = pos.Offset + 1
+	if compRes == nil || compRes.HasErrors() || err != nil || hasUnsatisfied {
+		if compRes != nil {
+			for _, d := range compRes.Diagnostics() {
+				if d.Severity != diag.SeverityError {
+					continue
 				}
-				rng = protocol.ByteRange(raw, pos.Offset, min(len(raw), eOff), enc)
-			} else {
-				rng = rangeFrom1BasedUTF32(raw, pos.Line, pos.Col, endPos.Line, endPos.Col, enc)
+				if hasUnsatisfied && d.Code == compile.CodeImportNotFound {
+					continue
+				}
+				idx, ok := providers[d.File]
+				if !ok {
+					continue
+				}
+				src := world.Sources[idx]
+				hp := src.ProtoHostPath[d.File]
+				if hp == "" {
+					continue
+				}
+				raw := src.ProtoFiles[d.File]
+				sOff := min(max(0, d.Span.Start), len(raw))
+				eOff := d.Span.End
+				if eOff <= sOff && sOff < len(raw) {
+					eOff = sOff + 1
+				}
+				eOff = min(max(sOff, eOff), len(raw))
+				rng := protocol.ByteRange(raw, sOff, eOff, enc)
+				dc.add(filePathToURI(hp), publishedDiagnostic{
+					diag: protocol.Diagnostic{
+						Range:    rng,
+						Severity: protocol.DiagnosticSeverityError,
+						Source:   protocol.NewOptional("pb compile"),
+						Message:  protocol.String(d.Message),
+					},
+					projectRoot: world.RootDir,
+				})
 			}
-			dc.add(filePathToURI(hp), publishedDiagnostic{
-				diag: protocol.Diagnostic{
-					Range:    rng,
-					Severity: protocol.DiagnosticSeverityError,
-					Source:   protocol.NewOptional("protocompile"),
-					Message:  protocol.String(msg),
-				},
-				projectRoot: world.RootDir,
-			})
 		}
 		return nil, false
 	}
-	return linked, true
+	return compRes, true
 }
 
 func (s *Server) runLiveLint(
@@ -1255,9 +1312,8 @@ func (s *Server) runLiveLint(
 			UpdateLock:     false,
 		})
 		if err != nil {
-			var ewp reporter.ErrorWithPos
 			var compErr *compile.Error
-			if errors.As(err, &ewp) || errors.As(err, &compErr) || errors.Is(err, schema.ErrUnsatisfiedImport) || errors.Is(err, schema.ErrAmbiguousImport) {
+			if errors.As(err, &compErr) || errors.Is(err, schema.ErrUnsatisfiedImport) || errors.Is(err, schema.ErrAmbiguousImport) {
 				return
 			}
 			if unitManifestPath != "" {

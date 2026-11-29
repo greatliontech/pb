@@ -10,7 +10,7 @@
 
 ## Live diagnostics and read-only dependency navigation
 
-**REQ-editor-diagnostics** (behavior): After `initialized` and after every overlay or watched-file change (dropping superseded in-flight evaluations unpublished), `pb lsp` MUST publish exact `textDocument/publishDiagnostics` sets — withdrawing cleared files with `[]` — covering YAML/config schema errors on `pb.yaml`/`pb.work`/`pb.lock`, CEL compile/type errors on `*.rules.yaml` and `pb.yaml` `generate` `cel` overrides, `protocompile` closure errors on `.proto` files, and live `lint` findings (matching `pb lint` verbatim).
+**REQ-editor-diagnostics** (behavior): After `initialized` and after every overlay or watched-file change (dropping superseded in-flight evaluations unpublished), `pb lsp` MUST publish exact `textDocument/publishDiagnostics` sets — withdrawing cleared files with `[]` — covering YAML/config schema errors on `pb.yaml`/`pb.work`/`pb.lock`, CEL compile/type errors on `*.rules.yaml` and `pb.yaml` `generate` `cel` overrides, schema compilation errors on `.proto` files, and live `lint` findings (matching `pb lint` verbatim).
 
 **REQ-editor-navigation** (behavior): `textDocument/definition`, `textDocument/references`, `textDocument/documentSymbol`, and `workspace/symbol` MUST resolve declarations and references across owned modules, `replace` directories, materialized read-only cached dependencies (at deterministic cache file URIs), and embedded `google/protobuf/*.proto` WKTs, falling back to the last compiling snapshot of an unmodified document when an edit elsewhere breaks compilation.
 
