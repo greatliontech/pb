@@ -3,8 +3,6 @@ package lsp_test
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"fmt"
 	"io/fs"
 	"maps"
@@ -27,9 +25,13 @@ import (
 	"github.com/greatliontech/pb/internal/config"
 	"github.com/greatliontech/pb/internal/fetch"
 	"github.com/greatliontech/pb/internal/lsp"
-	"github.com/greatliontech/pb/internal/mod"
+	"github.com/greatliontech/pb/internal/pbtest"
 	"github.com/greatliontech/pb/internal/schema"
 )
+
+func TestMain(m *testing.M) {
+	pbtest.InitMain(m)
+}
 
 type testClient struct {
 	protocol.UnimplementedClient
@@ -82,7 +84,6 @@ func (c *testClient) hasPublished(u uri.URI) bool {
 }
 
 type lspSession struct {
-	t        *testing.T
 	ctx      context.Context
 	cancel   context.CancelFunc
 	server   *lsp.Server
@@ -94,10 +95,21 @@ type lspSession struct {
 	cache    *fetch.Cache
 }
 
-func startSession(t *testing.T, opts lsp.Options) *lspSession {
-	t.Helper()
+func startSession(t pbtest.T, opts lsp.Options) *lspSession {
+	if h, ok := t.(interface{ Helper() }); ok {
+		h.Helper()
+	}
 	if opts.CacheDir == "" && opts.Cache == nil {
-		opts.CacheDir = filepath.Join(t.TempDir(), "pbcache")
+		if td, ok := t.(interface{ TempDir() string }); ok {
+			opts.CacheDir = filepath.Join(td.TempDir(), "pbcache")
+		} else {
+			tmp, err := os.MkdirTemp("", "pblsp-cache-*")
+			if err != nil {
+				t.Fatalf("MkdirTemp: %v", err)
+			}
+			t.Cleanup(func() { _ = os.RemoveAll(tmp) })
+			opts.CacheDir = tmp
+		}
 	}
 	evalCh := make(chan uint64, 128)
 	prevOnEval := opts.OnEvaluated
@@ -127,7 +139,9 @@ func startSession(t *testing.T, opts lsp.Options) *lspSession {
 	)
 
 	exitCode := make(chan int, 1)
+	streamDone := make(chan struct{})
 	go func() {
+		defer close(streamDone)
 		code := srv.ServeStream(ctx, jsonrpc2.NewStream(sConn))
 		_ = sConn.Close()
 		exitCode <- code
@@ -141,7 +155,6 @@ func startSession(t *testing.T, opts lsp.Options) *lspSession {
 	}
 
 	sess := &lspSession{
-		t:        t,
 		ctx:      ctx,
 		cancel:   cancel,
 		server:   srv,
@@ -155,17 +168,20 @@ func startSession(t *testing.T, opts lsp.Options) *lspSession {
 	t.Cleanup(func() {
 		cancel()
 		_ = cConn.Close()
+		<-streamDone
 	})
 	return sess
 }
 
-func (s *lspSession) waitEval(t *testing.T) uint64 {
-	t.Helper()
+func (s *lspSession) waitEval(t pbtest.T) uint64 {
+	if h, ok := t.(interface{ Helper() }); ok {
+		h.Helper()
+	}
 	var gen uint64
 	select {
 	case gen = <-s.evalCh:
 	case <-time.After(15 * time.Second):
-		t.Fatal("timed out waiting for pb lsp evaluation turn")
+		t.Fatalf("timed out waiting for pb lsp evaluation turn")
 		return 0
 	}
 	// Drain any queued earlier eval notifications and perform a quick synchronous barrier call
@@ -183,8 +199,10 @@ func (s *lspSession) waitEval(t *testing.T) uint64 {
 	}
 }
 
-func (s *lspSession) cleanShutdown(t *testing.T) {
-	t.Helper()
+func (s *lspSession) cleanShutdown(t pbtest.T) {
+	if h, ok := t.(interface{ Helper() }); ok {
+		h.Helper()
+	}
 	if err := s.peer.Shutdown(s.ctx); err != nil {
 		t.Fatalf("Shutdown: %v", err)
 	}
@@ -197,7 +215,7 @@ func (s *lspSession) cleanShutdown(t *testing.T) {
 			t.Fatalf("ServeStream exit code = %d, want 0 after clean shutdown", code)
 		}
 	case <-time.After(10 * time.Second):
-		t.Fatal("timed out waiting for ServeStream exit")
+		t.Fatalf("timed out waiting for ServeStream exit")
 	}
 }
 
@@ -220,53 +238,13 @@ func fileURI(absPath string) uri.URI {
 
 func storeCachedModule(t *testing.T, cache *fetch.Cache, modPath, verStr string, files map[string]string) config.ModulePin {
 	t.Helper()
-	ver, err := mod.ParseVersion(verStr)
-	if err != nil {
-		t.Fatalf("ParseVersion(%q): %v", verStr, err)
-	}
-	var arcFiles []mod.ArchiveFile
-	for _, p := range slices.Sorted(maps.Keys(files)) {
-		arcFiles = append(arcFiles, mod.ArchiveFile{
-			Path: p,
-			Kind: mod.KindFile,
-			Data: []byte(files[p]),
-		})
-	}
-	var zipBuf bytes.Buffer
-	digest, err := mod.WriteZip(&zipBuf, arcFiles, ".")
-	if err != nil {
-		t.Fatalf("WriteZip: %v", err)
-	}
-	modBytes, hasMod := files["pb.yaml"]
-	modRaw := []byte("module: " + modPath + "\n")
-	modHash := ""
-	if hasMod {
-		modRaw = []byte(modBytes)
-		sum := sha256.Sum256(modRaw)
-		modHash = "sha256:" + hex.EncodeToString(sum[:])
-	}
-	art := &fetch.FetchedArtifact{
-		ModulePath:  modPath,
-		Version:     ver,
-		CommitTime:  time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC),
-		ZipBytes:    zipBuf.Bytes(),
-		Digest:      digest,
-		ModBytes:    modRaw,
-		ModfileHash: modHash,
-		HasModfile:  hasMod,
-		Root:        ".",
-		Provenance:  config.ProvenanceRecord{Type: config.ProvNone},
-	}
-	if _, err := cache.Store(art); err != nil {
-		t.Fatalf("cache.Store(%s@%s): %v", modPath, verStr, err)
-	}
-	return config.ModulePin{
-		Path:       modPath,
-		Version:    verStr,
-		Digest:     digest,
-		Modfile:    modHash,
-		Provenance: config.ProvenanceRecord{Type: config.ProvNone},
-	}
+	_, hasMod := files[config.ManifestFileName]
+	return pbtest.StoreCachedModule(t, cache, pbtest.ModuleSpec{
+		Path:        modPath,
+		Version:     verStr,
+		Synthesized: !hasMod,
+		Files:       files,
+	})
 }
 
 // TestPositionEncodingAndMultiContextSession verifies `REQ-editor-multi-context`:

@@ -38,6 +38,7 @@ import (
 	"pgregory.net/rapid"
 
 	"github.com/greatliontech/pb/internal/config"
+	"github.com/greatliontech/pb/internal/pbtest"
 	"github.com/greatliontech/pb/internal/schema"
 )
 
@@ -347,6 +348,7 @@ func buildStaticLinuxTestPluginBinary(t testing.TB, arch string) string {
 }
 
 func TestMain(m *testing.M) {
+	pbtest.ConfigureFlagsAndEnv()
 	code := m.Run()
 	if helperDir != "" {
 		_ = os.RemoveAll(helperDir)

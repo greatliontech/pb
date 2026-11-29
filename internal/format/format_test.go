@@ -13,6 +13,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/greatliontech/pb/internal/pbtest"
 	"github.com/greatliontech/protoc-go/compile"
 	"github.com/greatliontech/protoc-go/cst"
 	"github.com/greatliontech/protoc-go/source"
@@ -24,6 +25,10 @@ import (
 )
 
 var update = flag.Bool("update", false, "rewrite golden files under testdata/pb from the canonical formatter")
+
+func TestMain(m *testing.M) {
+	pbtest.InitMain(m)
+}
 
 // pairs loads every .proto / .golden pair under testdata/pb.
 func pairs(t *testing.T) map[string][2][]byte {

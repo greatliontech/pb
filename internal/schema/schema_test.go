@@ -3,17 +3,13 @@ package schema
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"errors"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"runtime"
 	"slices"
 	"strings"
 	"testing"
-	"time"
 
 	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
@@ -27,21 +23,13 @@ import (
 	"github.com/greatliontech/pb/internal/config"
 	"github.com/greatliontech/pb/internal/fetch"
 	"github.com/greatliontech/pb/internal/mod"
+	"github.com/greatliontech/pb/internal/pbtest"
 )
 
 func TestMain(m *testing.M) {
-	if os.Getenv("GOCACHE") == "" {
-		if out, err := exec.Command("go", "env", "GOCACHE").Output(); err == nil {
-			if gc := strings.TrimSpace(string(out)); gc != "" {
-				_ = os.Setenv("GOCACHE", gc)
-			}
-		}
-	}
-	os.Exit(m.Run())
+	pbtest.InitMain(m)
 }
 
-// storeExternalModuleInCache builds a canonical module ZIP archive, stores it in `cache`,
-// and returns the corresponding `config.ModulePin` for `pb.lock`.
 func storeExternalModuleInCache(
 	t testing.TB,
 	cache *fetch.Cache,
@@ -51,86 +39,19 @@ func storeExternalModuleInCache(
 	extraFiles []mod.ArchiveFile,
 ) config.ModulePin {
 	t.Helper()
-	ver, err := mod.ParseVersion(verStr)
-	if err != nil {
-		t.Fatalf("ParseVersion(%q): %v", verStr, err)
-	}
-	var archiveFiles []mod.ArchiveFile
-	var modBytes []byte
-	var modHash string
-	normRoot := root
-	if normRoot == "" {
-		normRoot = "."
-	}
-	if !synthesized {
-		mf := &config.Manifest{
-			Module: modPath,
-			Root:   normRoot,
-			Deps:   deps,
-		}
-		mb, fErr := config.FormatManifest(mf)
-		if fErr != nil {
-			t.Fatalf("FormatManifest: %v", fErr)
-		}
-		modBytes = mb
-		sum := sha256.Sum256(mb)
-		modHash = "sha256:" + hex.EncodeToString(sum[:])
-		archiveFiles = append(archiveFiles, mod.ArchiveFile{
-			Path: config.ManifestFileName,
-			Kind: mod.KindFile,
-			Data: mb,
-		})
-	} else {
-		modBytes = []byte("module: " + modPath + "\n")
-	}
-	archiveFiles = append(archiveFiles, extraFiles...)
-
-	var zipBuf bytes.Buffer
-	digest, err := mod.WriteZip(&zipBuf, archiveFiles, normRoot)
-	if err != nil {
-		t.Fatalf("WriteZip(%s@%s): %v", modPath, verStr, err)
-	}
-	art := &fetch.FetchedArtifact{
-		ModulePath:  modPath,
-		Version:     ver,
-		CommitTime:  time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC),
-		ZipBytes:    zipBuf.Bytes(),
-		Digest:      digest,
-		ModBytes:    modBytes,
-		ModfileHash: modHash,
-		HasModfile:  !synthesized,
-		Root:        normRoot,
-		Deps:        deps,
-		Provenance:  config.ProvenanceRecord{Type: config.ProvNone},
-	}
-	if _, err := cache.Store(art); err != nil {
-		t.Fatalf("cache.Store(%s@%s): %v", modPath, verStr, err)
-	}
-	return config.ModulePin{
-		Path:       modPath,
-		Version:    verStr,
-		Digest:     digest,
-		Modfile:    modHash,
-		Provenance: config.ProvenanceRecord{Type: config.ProvNone},
-	}
+	return pbtest.StoreCachedModule(t, cache, pbtest.ModuleSpec{
+		Path:         modPath,
+		Version:      verStr,
+		Root:         root,
+		Deps:         deps,
+		Synthesized:  synthesized,
+		ExtraArchive: extraFiles,
+	})
 }
 
 func writeLockFile(t testing.TB, lockPath string, pins ...config.ModulePin) {
 	t.Helper()
-	sorted := slices.Clone(pins)
-	slices.SortFunc(sorted, func(a, b config.ModulePin) int {
-		if c := strings.Compare(a.Path, b.Path); c != 0 {
-			return c
-		}
-		return strings.Compare(a.Version, b.Version)
-	})
-	raw, err := config.FormatLock(&config.LockFile{Version: 1, Modules: sorted})
-	if err != nil {
-		t.Fatalf("FormatLock: %v", err)
-	}
-	if err := os.WriteFile(lockPath, raw, 0o644); err != nil {
-		t.Fatalf("writing %s: %v", lockPath, err)
-	}
+	pbtest.WriteLockFile(t, lockPath, pins...)
 }
 
 func TestWorldsAndSnapshotOverlays(t *testing.T) {

@@ -11,7 +11,6 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"errors"
-	"flag"
 	"fmt"
 	"net"
 	"net/http"
@@ -34,6 +33,7 @@ import (
 	tssh "github.com/greatliontech/git-go/transport/ssh"
 	"github.com/greatliontech/pb/internal/config"
 	"github.com/greatliontech/pb/internal/mod"
+	"github.com/greatliontech/pb/internal/pbtest/testmain"
 	"github.com/greatliontech/provenance"
 	"github.com/greatliontech/provenance/provtest"
 	gossh "golang.org/x/crypto/ssh"
@@ -43,14 +43,7 @@ import (
 )
 
 func TestMain(m *testing.M) {
-	flag.Parse()
-	if f := flag.Lookup("rapid.seed"); f != nil && f.Value.String() == "0" {
-		_ = flag.Set("rapid.seed", "1")
-	}
-	if flag.Lookup("rapid.nofailfile") != nil {
-		_ = flag.Set("rapid.nofailfile", "true")
-	}
-	os.Exit(m.Run())
+	testmain.InitMain(m)
 }
 
 // repoFile describes one file/symlink/gitlink entry when building an in-memory Git tree.

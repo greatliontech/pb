@@ -1,25 +1,25 @@
 package dep
 
 import (
-	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
-	"net/http"
-	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/greatliontech/pb/internal/check"
 	"github.com/greatliontech/pb/internal/config"
 	"github.com/greatliontech/pb/internal/fetch"
 	"github.com/greatliontech/pb/internal/mod"
+	"github.com/greatliontech/pb/internal/pbtest"
 	"github.com/greatliontech/pb/internal/schema"
 )
+
+func TestMain(m *testing.M) {
+	pbtest.InitMain(m)
+}
 
 type mockProxyModule struct {
 	modPath string
@@ -28,136 +28,21 @@ type mockProxyModule struct {
 	root    string
 }
 
-func startMockModuleProxy(t *testing.T, modules ...mockProxyModule) (*httptest.Server, *fetch.ClientOptions) {
+func startMockModuleProxy(t *testing.T, modules ...mockProxyModule) (*pbtest.ProxyServer, *fetch.ClientOptions) {
 	t.Helper()
-	type stored struct {
-		ver     mod.Version
-		infoRaw []byte
-		modRaw  []byte
-		zipRaw  []byte
-	}
-	byEscPath := make(map[string][]stored)
-
+	specs := make([]pbtest.ModuleSpec, 0, len(modules))
 	for _, m := range modules {
-		ver, err := mod.ParseVersion(m.version)
-		if err != nil {
-			t.Fatalf("ParseVersion(%s): %v", m.version, err)
-		}
-		normRoot := m.root
-		if normRoot == "" {
-			normRoot = "."
-		}
-		var archFiles []mod.ArchiveFile
-		var modBytes []byte
-		hasMod := false
-		for p, content := range m.files {
-			raw := []byte(content)
-			if p == "pb.yaml" {
-				hasMod = true
-				modBytes = raw
-			}
-			archFiles = append(archFiles, mod.ArchiveFile{
-				Path: p,
-				Kind: mod.KindFile,
-				Data: raw,
-			})
-		}
-		if !hasMod {
-			modBytes = []byte("module: " + m.modPath + "\n")
-		}
-		var zipBuf bytes.Buffer
-		if _, err := mod.WriteZip(&zipBuf, archFiles, normRoot); err != nil {
-			t.Fatalf("WriteZip(%s@%s): %v", m.modPath, m.version, err)
-		}
-		infoBytes, err := json.Marshal(map[string]string{
-			"Version": ver.String(),
-			"Time":    time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC).Format(time.RFC3339),
-		})
-		if err != nil {
-			t.Fatal(err)
-		}
-		escPath, err := mod.EscapePath(m.modPath)
-		if err != nil {
-			t.Fatal(err)
-		}
-		byEscPath[escPath] = append(byEscPath[escPath], stored{
-			ver:     ver,
-			infoRaw: infoBytes,
-			modRaw:  modBytes,
-			zipRaw:  zipBuf.Bytes(),
+		_, hasMod := m.files[config.ManifestFileName]
+		specs = append(specs, pbtest.ModuleSpec{
+			Path:        m.modPath,
+			Version:     m.version,
+			Root:        m.root,
+			Synthesized: !hasMod,
+			Files:       m.files,
 		})
 	}
-
-	for k := range byEscPath {
-		slices.SortFunc(byEscPath[k], func(a, b stored) int {
-			return mod.Compare(a.ver, b.ver)
-		})
-	}
-
-	mux := http.NewServeMux()
-	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
-		p := strings.TrimPrefix(r.URL.Path, "/")
-		if before, ok := strings.CutSuffix(p, "/@latest"); ok {
-			items := byEscPath[before]
-			if len(items) == 0 {
-				http.NotFound(w, r)
-				return
-			}
-			_, _ = w.Write(items[len(items)-1].infoRaw)
-			return
-		}
-		if before, ok := strings.CutSuffix(p, "/@v/list"); ok {
-			items := byEscPath[before]
-			if len(items) == 0 {
-				http.NotFound(w, r)
-				return
-			}
-			var lines []string
-			for _, it := range items {
-				lines = append(lines, it.ver.String())
-			}
-			_, _ = w.Write([]byte(strings.Join(lines, "\n") + "\n"))
-			return
-		}
-		idx := strings.Index(p, "/@v/")
-		if idx < 0 {
-			http.NotFound(w, r)
-			return
-		}
-		escMod := p[:idx]
-		rest := p[idx+len("/@v/"):]
-		items := byEscPath[escMod]
-		for _, it := range items {
-			escVer, _ := mod.EscapePath(it.ver.String())
-			switch rest {
-			case escVer + ".info":
-				_, _ = w.Write(it.infoRaw)
-				return
-			case escVer + ".mod":
-				_, _ = w.Write(it.modRaw)
-				return
-			case escVer + ".zip":
-				_, _ = w.Write(it.zipRaw)
-				return
-			case escVer + ".prov":
-				http.NotFound(w, r)
-				return
-			}
-		}
-		http.NotFound(w, r)
-	})
-
-	srv := httptest.NewTLSServer(mux)
-	t.Cleanup(srv.Close)
-
-	srcs, err := fetch.ParseProxyList(srv.URL + ",off")
-	if err != nil {
-		t.Fatal(err)
-	}
-	return srv, &fetch.ClientOptions{
-		ProxySources: srcs,
-		HTTPClient:   srv.Client(),
-	}
+	srv := pbtest.NewProxyServer(t, specs...)
+	return srv, srv.ClientOptions(t)
 }
 
 // Witnesses: REQ-mig-invocation, REQ-mod-minimal-deps
@@ -971,5 +856,115 @@ lint:
 		Getenv:        func(string) string { return "" },
 	}); err == nil || !strings.Contains(err.Error(), "external ruleset cannot import local filesystem path") {
 		t.Fatalf("expected TidyProject to reject local path import from external ruleset, got %v", err)
+	}
+}
+
+func TestDiamondMVSGraphPinsAllVisitedNodesForLockedAndOfflineLoads(t *testing.T) {
+	ctx := context.Background()
+	sb := pbtest.NewSandbox(t)
+	proxy := pbtest.NewProxyServer(t,
+		pbtest.ModuleSpec{
+			Path:    "example.com/diam/leaf",
+			Version: "v1.0.0",
+			Files: map[string]string{
+				"leaf/v1/leaf.proto": "syntax = \"proto3\";\npackage leaf.v1;\nmessage Leaf { string id = 1; }\n",
+			},
+		},
+		pbtest.ModuleSpec{
+			Path:    "example.com/diam/leaf",
+			Version: "v1.1.0",
+			Files: map[string]string{
+				"leaf/v1/leaf.proto": "syntax = \"proto3\";\npackage leaf.v1;\nmessage Leaf { string id = 1; int32 rev = 2; }\n",
+			},
+		},
+		pbtest.ModuleSpec{
+			Path:    "example.com/diam/left",
+			Version: "v1.0.0",
+			Deps:    map[string]string{"example.com/diam/leaf": "v1.0.0"},
+			Files: map[string]string{
+				"left/v1/left.proto": "syntax = \"proto3\";\npackage left.v1;\nimport \"leaf/v1/leaf.proto\";\nmessage Left { leaf.v1.Leaf l = 1; }\n",
+			},
+		},
+		pbtest.ModuleSpec{
+			Path:    "example.com/diam/right",
+			Version: "v1.0.0",
+			Deps:    map[string]string{"example.com/diam/leaf": "v1.1.0"},
+			Files: map[string]string{
+				"right/v1/right.proto": "syntax = \"proto3\";\npackage right.v1;\nimport \"leaf/v1/leaf.proto\";\nmessage Right { leaf.v1.Leaf r = 1; }\n",
+			},
+		},
+	)
+	clientOpts := proxy.ClientOptions(t)
+
+	sb.WriteManifest(t, ".", &config.Manifest{
+		Module: "github.com/acme/diamond_app",
+		Root:   ".",
+		Deps: map[string]string{
+			"example.com/diam/left":  "v1.0.0",
+			"example.com/diam/right": "v1.0.0",
+		},
+	})
+	sb.WriteFiles(t, map[string]string{
+		"app/v1/app.proto": "syntax = \"proto3\";\npackage app.v1;\nimport \"left/v1/left.proto\";\nimport \"right/v1/right.proto\";\nmessage App { left.v1.Left a = 1; right.v1.Right b = 2; }\n",
+	})
+
+	lf, err := TidyProject(ctx, TidyOptions{
+		WorkingDir:    sb.WorkDir,
+		Cache:         sb.Cache,
+		CacheDir:      sb.CacheDir,
+		ClientOptions: clientOpts,
+		Getenv:        sb.Getenv,
+	})
+	if err != nil {
+		t.Fatalf("TidyProject: %v", err)
+	}
+
+	// Both `leaf@v1.0.0` (consulted via `left@v1.0.0`) and `leaf@v1.1.0` (selected via `right@v1.0.0`)
+	// MUST be pinned in `pb.lock.modules` so `--locked` and `OfflineOnly` MVS traversal succeed!
+	gotPins := make([]string, 0, len(lf.Modules))
+	for _, mp := range lf.Modules {
+		gotPins = append(gotPins, mp.Path+"@"+mp.Version)
+	}
+	wantPins := []string{
+		"example.com/diam/leaf@v1.0.0",
+		"example.com/diam/leaf@v1.1.0",
+		"example.com/diam/left@v1.0.0",
+		"example.com/diam/right@v1.0.0",
+	}
+	if !slices.Equal(gotPins, wantPins) {
+		t.Fatalf("pb.lock.modules = %v, want %v", gotPins, wantPins)
+	}
+
+	// `schema.LoadWorld(Locked: true)` MUST succeed and expose ONLY `leaf@v1.1.0` in `Sources`!
+	lockedWorld, err := schema.LoadWorld(ctx, schema.WorldOptions{
+		WorkingDir:    sb.WorkDir,
+		Cache:         sb.Cache,
+		ClientOptions: clientOpts,
+		Locked:        true,
+	})
+	if err != nil {
+		t.Fatalf("LoadWorld(Locked: true) failed on diamond MVS graph: %v", err)
+	}
+	var leafSourceVers []string
+	for _, s := range lockedWorld.Sources {
+		if s.Module == "example.com/diam/leaf" {
+			leafSourceVers = append(leafSourceVers, s.Version)
+		}
+	}
+	if !slices.Equal(leafSourceVers, []string{"v1.1.0"}) {
+		t.Fatalf("expected sole selected leaf@v1.1.0 in World.Sources, got %v", leafSourceVers)
+	}
+	if _, err := lockedWorld.Compile(ctx); err != nil {
+		t.Fatalf("lockedWorld.Compile: %v", err)
+	}
+
+	// `schema.LoadWorld(OfflineOnly: true)` MUST succeed with zero `Unpinned` entries!
+	offWorld, err := schema.LoadWorld(ctx, schema.WorldOptions{
+		WorkingDir:  sb.WorkDir,
+		Cache:       sb.Cache,
+		OfflineOnly: true,
+	})
+	if err != nil || len(offWorld.Unpinned) != 0 {
+		t.Fatalf("LoadWorld(OfflineOnly: true): err=%v unpinned=%v", err, offWorld.Unpinned)
 	}
 }

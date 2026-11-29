@@ -5,10 +5,8 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"net/http"
-	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -17,12 +15,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/google/go-containerregistry/pkg/name"
-	"github.com/google/go-containerregistry/pkg/registry"
-	v1 "github.com/google/go-containerregistry/pkg/v1"
-	"github.com/google/go-containerregistry/pkg/v1/empty"
-	"github.com/google/go-containerregistry/pkg/v1/mutate"
-	"github.com/google/go-containerregistry/pkg/v1/remote"
 	"github.com/greatliontech/git-go"
 	cfgremote "github.com/greatliontech/git-go/config/remote"
 	cfgsettings "github.com/greatliontech/git-go/config/settings"
@@ -33,9 +25,13 @@ import (
 	"github.com/greatliontech/pb/internal/config"
 	"github.com/greatliontech/pb/internal/fetch"
 	"github.com/greatliontech/pb/internal/gen"
-	"github.com/greatliontech/pb/internal/mod"
+	"github.com/greatliontech/pb/internal/pbtest"
 	"github.com/greatliontech/pb/internal/schema"
 )
+
+func TestMain(m *testing.M) {
+	pbtest.InitMain(m)
+}
 
 // --- Hermetic Mock Proxy & OCI Registry Test Harness ---
 
@@ -46,136 +42,21 @@ type mockProxyModule struct {
 	root    string
 }
 
-func startMockModuleProxy(t *testing.T, modules ...mockProxyModule) (*httptest.Server, *fetch.ClientOptions) {
+func startMockModuleProxy(t *testing.T, modules ...mockProxyModule) (*pbtest.ProxyServer, *fetch.ClientOptions) {
 	t.Helper()
-	type stored struct {
-		ver     mod.Version
-		infoRaw []byte
-		modRaw  []byte
-		zipRaw  []byte
-	}
-	byEscPath := make(map[string][]stored)
-
+	specs := make([]pbtest.ModuleSpec, 0, len(modules))
 	for _, m := range modules {
-		ver, err := mod.ParseVersion(m.version)
-		if err != nil {
-			t.Fatalf("ParseVersion(%s): %v", m.version, err)
-		}
-		normRoot := m.root
-		if normRoot == "" {
-			normRoot = "."
-		}
-		var archFiles []mod.ArchiveFile
-		var modBytes []byte
-		hasMod := false
-		for p, content := range m.files {
-			raw := []byte(content)
-			if p == "pb.yaml" {
-				hasMod = true
-				modBytes = raw
-			}
-			archFiles = append(archFiles, mod.ArchiveFile{
-				Path: p,
-				Kind: mod.KindFile,
-				Data: raw,
-			})
-		}
-		if !hasMod {
-			modBytes = []byte("module: " + m.modPath + "\n")
-		}
-		var zipBuf bytes.Buffer
-		if _, err := mod.WriteZip(&zipBuf, archFiles, normRoot); err != nil {
-			t.Fatalf("WriteZip(%s@%s): %v", m.modPath, m.version, err)
-		}
-		infoBytes, err := json.Marshal(map[string]string{
-			"Version": ver.String(),
-			"Time":    time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC).Format(time.RFC3339),
-		})
-		if err != nil {
-			t.Fatal(err)
-		}
-		escPath, err := mod.EscapePath(m.modPath)
-		if err != nil {
-			t.Fatal(err)
-		}
-		byEscPath[escPath] = append(byEscPath[escPath], stored{
-			ver:     ver,
-			infoRaw: infoBytes,
-			modRaw:  modBytes,
-			zipRaw:  zipBuf.Bytes(),
+		_, hasMod := m.files[config.ManifestFileName]
+		specs = append(specs, pbtest.ModuleSpec{
+			Path:        m.modPath,
+			Version:     m.version,
+			Root:        m.root,
+			Synthesized: !hasMod,
+			Files:       m.files,
 		})
 	}
-
-	for k := range byEscPath {
-		slices.SortFunc(byEscPath[k], func(a, b stored) int {
-			return mod.Compare(a.ver, b.ver)
-		})
-	}
-
-	mux := http.NewServeMux()
-	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
-		p := strings.TrimPrefix(r.URL.Path, "/")
-		if before, ok := strings.CutSuffix(p, "/@latest"); ok {
-			items := byEscPath[before]
-			if len(items) == 0 {
-				http.NotFound(w, r)
-				return
-			}
-			_, _ = w.Write(items[len(items)-1].infoRaw)
-			return
-		}
-		if before, ok := strings.CutSuffix(p, "/@v/list"); ok {
-			items := byEscPath[before]
-			if len(items) == 0 {
-				http.NotFound(w, r)
-				return
-			}
-			var lines []string
-			for _, it := range items {
-				lines = append(lines, it.ver.String())
-			}
-			_, _ = w.Write([]byte(strings.Join(lines, "\n") + "\n"))
-			return
-		}
-		idx := strings.Index(p, "/@v/")
-		if idx < 0 {
-			http.NotFound(w, r)
-			return
-		}
-		escMod := p[:idx]
-		rest := p[idx+len("/@v/"):]
-		items := byEscPath[escMod]
-		for _, it := range items {
-			escVer, _ := mod.EscapePath(it.ver.String())
-			switch rest {
-			case escVer + ".info":
-				_, _ = w.Write(it.infoRaw)
-				return
-			case escVer + ".mod":
-				_, _ = w.Write(it.modRaw)
-				return
-			case escVer + ".zip":
-				_, _ = w.Write(it.zipRaw)
-				return
-			case escVer + ".prov":
-				http.NotFound(w, r)
-				return
-			}
-		}
-		http.NotFound(w, r)
-	})
-
-	srv := httptest.NewTLSServer(mux)
-	t.Cleanup(srv.Close)
-
-	srcs, err := fetch.ParseProxyList(srv.URL + ",off")
-	if err != nil {
-		t.Fatal(err)
-	}
-	return srv, &fetch.ClientOptions{
-		ProxySources: srcs,
-		HTTPClient:   srv.Client(),
-	}
+	srv := pbtest.NewProxyServer(t, specs...)
+	return srv, srv.ClientOptions(t)
 }
 
 func loadBufRulesProxyModule(t *testing.T, version string) mockProxyModule {
@@ -208,59 +89,9 @@ func loadBufRulesProxyModule(t *testing.T, version string) mockProxyModule {
 	}
 }
 
-// rewriteHostTransport redirects any outbound HTTPS/HTTP request (e.g. `ghcr.io`) to a local `httptest.Server`.
-type rewriteHostTransport struct {
-	targetScheme string
-	targetHost   string
-	base         http.RoundTripper
-}
-
-func (rt *rewriteHostTransport) RoundTrip(req *http.Request) (*http.Response, error) {
-	clone := req.Clone(req.Context())
-	clone.URL.Scheme = rt.targetScheme
-	clone.URL.Host = rt.targetHost
-	clone.Host = rt.targetHost
-	return rt.base.RoundTrip(clone)
-}
-
 func startMockOCIRegistry(t *testing.T, refs ...string) http.RoundTripper {
 	t.Helper()
-	regSrv := httptest.NewServer(registry.New())
-	t.Cleanup(regSrv.Close)
-
-	host := strings.TrimPrefix(regSrv.URL, "http://")
-	rt := &rewriteHostTransport{
-		targetScheme: "http",
-		targetHost:   host,
-		base:         regSrv.Client().Transport,
-	}
-
-	idx := mutate.IndexMediaType(empty.Index, "application/vnd.oci.image.index.v1+json")
-	imgCfg, err := mutate.ConfigFile(empty.Image, &v1.ConfigFile{
-		OS:           "linux",
-		Architecture: "amd64",
-		Config:       v1.Config{Entrypoint: []string{"/plugin"}},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	idx = mutate.AppendManifests(idx, mutate.IndexAddendum{
-		Add: imgCfg,
-		Descriptor: v1.Descriptor{
-			Platform: &v1.Platform{OS: "linux", Architecture: "amd64"},
-		},
-	})
-
-	for _, refStr := range refs {
-		parsedRef, err := name.ParseReference(refStr, name.StrictValidation)
-		if err != nil {
-			t.Fatalf("ParseReference(%s): %v", refStr, err)
-		}
-		if err := remote.WriteIndex(parsedRef, idx, remote.WithTransport(rt)); err != nil {
-			t.Fatalf("WriteIndex(%s): %v", refStr, err)
-		}
-	}
-	return rt
+	return pbtest.NewOCIRegistry(t, refs...).RewriteTransport()
 }
 
 func initGitRepoWithOrigin(t *testing.T, dir, originURL string) {

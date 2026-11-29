@@ -6,14 +6,12 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
-	"github.com/google/go-containerregistry/pkg/registry"
 	"github.com/greatliontech/git-go"
 	"github.com/greatliontech/lsp/jsonrpc2"
 	"github.com/greatliontech/lsp/protocol"
@@ -21,8 +19,12 @@ import (
 
 	"github.com/greatliontech/pb/internal/config"
 	"github.com/greatliontech/pb/internal/fetch"
-	"github.com/greatliontech/pb/internal/mod"
+	"github.com/greatliontech/pb/internal/pbtest"
 )
+
+func TestMain(m *testing.M) {
+	pbtest.InitMain(m)
+}
 
 type cliResult struct {
 	code   int
@@ -59,114 +61,24 @@ func execCLI(t *testing.T, workDir string, envMap map[string]string, stdin strin
 	}
 }
 
-type proxyModuleVer struct {
-	ver      string
-	modBytes []byte
-	zipBytes []byte
-	infoJSON []byte
-}
-
-func buildProxyModuleVer(t *testing.T, modPath, verStr string, files map[string]string) proxyModuleVer {
-	t.Helper()
-	ver, err := mod.ParseVersion(verStr)
-	if err != nil {
-		t.Fatalf("ParseVersion(%s): %v", verStr, err)
-	}
-	var arc []mod.ArchiveFile
-	for p, body := range files {
-		arc = append(arc, mod.ArchiveFile{
-			Path: p,
-			Kind: mod.KindFile,
-			Data: []byte(body),
-		})
-	}
-	var zb bytes.Buffer
-	if _, err := mod.WriteZip(&zb, arc, "."); err != nil {
-		t.Fatalf("WriteZip: %v", err)
-	}
-	mb := []byte("module: " + modPath + "\n")
-	if rawM, ok := files["pb.yaml"]; ok {
-		mb = []byte(rawM)
-	}
-	ib, err := fetch.FormatVersionInfoJSON(ver, time.Date(2026, 2, 1, 0, 0, 0, 0, time.UTC))
-	if err != nil {
-		t.Fatalf("FormatVersionInfoJSON: %v", err)
-	}
-	return proxyModuleVer{
-		ver:      verStr,
-		modBytes: mb,
-		zipBytes: zb.Bytes(),
-		infoJSON: ib,
+func buildProxyModuleVer(_ *testing.T, modPath, verStr string, files map[string]string) pbtest.ModuleSpec {
+	_, hasMod := files[config.ManifestFileName]
+	return pbtest.ModuleSpec{
+		Path:        modPath,
+		Version:     verStr,
+		Synthesized: !hasMod,
+		Files:       files,
 	}
 }
 
-func startTestModuleProxy(t *testing.T, catalog map[string][]proxyModuleVer) (*httptest.Server, *fetch.ClientOptions) {
+func startTestModuleProxy(t *testing.T, catalog map[string][]pbtest.ModuleSpec) (*pbtest.ProxyServer, *fetch.ClientOptions) {
 	t.Helper()
-	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		p := strings.TrimPrefix(r.URL.Path, "/")
-		if modEsc, rest, ok := strings.Cut(p, "/@v/"); ok {
-			modPath, uErr := mod.UnescapePath(modEsc)
-			if uErr != nil {
-				http.NotFound(w, r)
-				return
-			}
-			vers := catalog[modPath]
-			if len(vers) == 0 {
-				http.NotFound(w, r)
-				return
-			}
-			if rest == "list" {
-				for _, v := range vers {
-					_, _ = fmt.Fprintln(w, v.ver)
-				}
-				return
-			}
-			for _, v := range vers {
-				escV, _ := mod.EscapePath(v.ver)
-				switch rest {
-				case escV + ".info":
-					_, _ = w.Write(v.infoJSON)
-					return
-				case escV + ".mod":
-					_, _ = w.Write(v.modBytes)
-					return
-				case escV + ".zip":
-					_, _ = w.Write(v.zipBytes)
-					return
-				case escV + ".prov":
-					http.NotFound(w, r)
-					return
-				}
-			}
-			http.NotFound(w, r)
-			return
-		}
-		if modEsc, ok := strings.CutSuffix(p, "/@latest"); ok {
-			modPath, uErr := mod.UnescapePath(modEsc)
-			if uErr != nil {
-				http.NotFound(w, r)
-				return
-			}
-			vers := catalog[modPath]
-			if len(vers) == 0 {
-				http.NotFound(w, r)
-				return
-			}
-			_, _ = w.Write(vers[len(vers)-1].infoJSON)
-			return
-		}
-		http.NotFound(w, r)
-	}))
-	t.Cleanup(srv.Close)
-
-	srcs, err := fetch.ParseProxyList(srv.URL)
-	if err != nil {
-		t.Fatalf("ParseProxyList: %v", err)
+	var specs []pbtest.ModuleSpec
+	for _, vers := range catalog {
+		specs = append(specs, vers...)
 	}
-	return srv, &fetch.ClientOptions{
-		ProxySources: srcs,
-		HTTPClient:   srv.Client(),
-	}
+	srv := pbtest.NewProxyServer(t, specs...)
+	return srv, pbtest.NewProxyChain(t, true, srv)
 }
 
 // TestCommandSurfaceAndLifecycle verifies `REQ-cli-command-surface`:
@@ -256,7 +168,7 @@ func TestCommandSurfaceAndLifecycle(t *testing.T) {
 	}
 
 	// 4. `pb dep {get, graph, why, update, download, verify, tidy}` + `--locked`.
-	_, proxyOpts := startTestModuleProxy(t, map[string][]proxyModuleVer{
+	_, proxyOpts := startTestModuleProxy(t, map[string][]pbtest.ModuleSpec{
 		"example.com/acme/base": {
 			buildProxyModuleVer(t, "example.com/acme/base", "v0.5.0", map[string]string{
 				"pb.yaml":            "module: example.com/acme/base\n",
@@ -350,12 +262,10 @@ func TestCommandSurfaceAndLifecycle(t *testing.T) {
 		t.Fatalf("pb plugin build: %+v", pBuild)
 	}
 
-	regSrv := httptest.NewServer(registry.New())
-	defer regSrv.Close()
-	regHost := strings.TrimPrefix(regSrv.URL, "http://")
-	pluginRef := regHost + "/acme/demo:v1.0.0"
+	ociReg := pbtest.NewOCIRegistry(t)
+	pluginRef := ociReg.Host() + "/acme/demo:v1.0.0"
 
-	pPush := execCLI(t, baseTmp, baseEnv, "", nil, regSrv.Client().Transport,
+	pPush := execCLI(t, baseTmp, baseEnv, "", nil, ociReg.DirectTransport(),
 		"plugin", "push", pluginRef, "--from", layoutOut,
 	)
 	if pPush.code != 0 || !strings.HasPrefix(strings.TrimSpace(pPush.stdout), pluginRef+"@sha256:") {
@@ -365,7 +275,7 @@ func TestCommandSurfaceAndLifecycle(t *testing.T) {
 	// Pull and hold the image in `<cacheDir>/plugins/oci` via `ocifs.Hold`, then verify `pb clean --plugincache`
 	// respects the active hold lease while `pb clean --modcache` cleans only modules!
 	ociDir := filepath.Join(cacheDir, "plugins", "oci")
-	ofs, err := ocifs.New(ocifs.WithWorkDir(ociDir), ocifs.WithTransport(regSrv.Client().Transport))
+	ofs, err := ocifs.New(ocifs.WithWorkDir(ociDir), ocifs.WithTransport(ociReg.DirectTransport()))
 	if err != nil {
 		t.Fatalf("ocifs.New: %v", err)
 	}
@@ -703,7 +613,7 @@ func TestDepGetWorkspaceSiblingsReplaceRootAndDepUpdateScoping(t *testing.T) {
 	cacheDir := filepath.Join(baseTmp, "cache")
 	cfgFile := filepath.Join(baseTmp, "config.yaml")
 
-	catalog := map[string][]proxyModuleVer{
+	catalog := map[string][]pbtest.ModuleSpec{
 		"example.com/ext/money": {
 			buildProxyModuleVer(t, "example.com/ext/money", "v1.0.0", map[string]string{
 				"pb.yaml":              "module: example.com/ext/money\n",
@@ -735,7 +645,7 @@ rules:
 		},
 	}
 	proxySrv, clientOpts := startTestModuleProxy(t, catalog)
-	_ = os.WriteFile(cfgFile, fmt.Appendf(nil, "proxy: %s\n", proxySrv.URL), 0o644)
+	_ = os.WriteFile(cfgFile, fmt.Appendf(nil, "proxy: %s\n", proxySrv.URL()), 0o644)
 	envMap := map[string]string{
 		"PBCACHE":  cacheDir,
 		"PBCONFIG": cfgFile,

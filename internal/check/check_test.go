@@ -6,7 +6,6 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
-	"flag"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -35,18 +34,12 @@ import (
 	"github.com/greatliontech/pb/internal/config"
 	"github.com/greatliontech/pb/internal/fetch"
 	"github.com/greatliontech/pb/internal/mod"
+	"github.com/greatliontech/pb/internal/pbtest"
 	"github.com/greatliontech/pb/internal/schema"
 )
 
 func TestMain(m *testing.M) {
-	flag.Parse()
-	if f := flag.Lookup("rapid.seed"); f != nil && f.Value.String() == "0" {
-		_ = flag.Set("rapid.seed", "1")
-	}
-	if flag.Lookup("rapid.nofailfile") != nil {
-		_ = flag.Set("rapid.nofailfile", "true")
-	}
-	os.Exit(m.Run())
+	pbtest.InitMain(m)
 }
 
 func mustLoadDirRuleset(t *testing.T, alias, dir string) *ImportedRuleset {

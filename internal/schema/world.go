@@ -884,7 +884,6 @@ func loadProjectWorld(ctx context.Context, absWorkDir string, layout *config.Pro
 	w.BuildList = buildList
 	w.Edges = edges
 
-	pinsByCoord := make(map[string]config.ModulePin)
 	for _, r := range buildList {
 		cn, lErr := loadNode(r.Path, r.Version)
 		if lErr != nil {
@@ -892,6 +891,17 @@ func loadProjectWorld(ctx context.Context, absWorkDir string, layout *config.Pro
 		}
 		if cn.src.Module != "" {
 			w.Sources = append(w.Sources, cn.src)
+		}
+	}
+
+	pinsByCoord := make(map[string]config.ModulePin)
+	for _, e := range edges {
+		if ownedModules[e.Path] {
+			continue
+		}
+		cn, lErr := loadNode(e.Path, e.Version)
+		if lErr != nil {
+			return nil, lErr
 		}
 		if cn.pin != nil {
 			pinsByCoord[cn.pin.Path+"@"+cn.pin.Version] = *cn.pin

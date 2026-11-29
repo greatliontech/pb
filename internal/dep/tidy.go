@@ -388,22 +388,29 @@ func TidyProject(ctx context.Context, opts TidyOptions) (*config.LockFile, error
 		}
 	}
 
-	// Recompute final MVS build list over reconciled `deps` so `pb.lock.modules` pins ONLY reachable external modules.
+	// Recompute final MVS build list and requirement graph over reconciled `deps` so `pb.lock.modules`
+	// pins every non-local `(path, version)` node visited during MVS resolution (`REQ-cfg-lock-schema`, `REQ-mod-proxy-protocol`).
 	finalRoots, err := buildRootModules()
 	if err != nil {
 		return nil, err
 	}
-	finalBuildList, _, err := mod.BuildList(finalRoots, ownedModules, mvsLoad)
+	finalBuildList, finalEdges, err := mod.BuildList(finalRoots, ownedModules, mvsLoad)
 	if err != nil {
 		return nil, err
 	}
 
-	var modulePins []config.ModulePin
-	seenModPin := make(map[string]bool)
 	activeBuildMods := maps.Clone(ownedModules)
 	for _, req := range finalBuildList {
 		activeBuildMods[req.Path] = true
-		det, lErr := loader.load(req.Path, req.Version)
+	}
+
+	var modulePins []config.ModulePin
+	seenModPin := make(map[string]bool)
+	for _, e := range finalEdges {
+		if ownedModules[e.Path] {
+			continue
+		}
+		det, lErr := loader.load(e.Path, e.Version)
 		if lErr != nil {
 			return nil, lErr
 		}

@@ -7,7 +7,6 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"errors"
-	"flag"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -19,18 +18,12 @@ import (
 	"github.com/greatliontech/git-go/object"
 	"github.com/greatliontech/pb/internal/config"
 	"github.com/greatliontech/pb/internal/mod"
+	"github.com/greatliontech/pb/internal/pbtest"
 	"pgregory.net/rapid"
 )
 
 func TestMain(m *testing.M) {
-	flag.Parse()
-	if f := flag.Lookup("rapid.seed"); f != nil && f.Value.String() == "0" {
-		_ = flag.Set("rapid.seed", "1")
-	}
-	if flag.Lookup("rapid.nofailfile") != nil {
-		_ = flag.Set("rapid.nofailfile", "true")
-	}
-	os.Exit(m.Run())
+	pbtest.InitMain(m)
 }
 
 func mustVer(t testing.TB, s string) mod.Version {
