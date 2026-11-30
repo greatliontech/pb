@@ -18,18 +18,6 @@ import (
 	"github.com/greatliontech/pb/internal/pbtest"
 )
 
-func writeMapToDir(tb pbtest.T, baseDir string, files map[string]string) {
-	for rel, content := range files {
-		abs := filepath.Join(baseDir, filepath.FromSlash(rel))
-		if err := os.MkdirAll(filepath.Dir(abs), 0o755); err != nil {
-			tb.Fatalf("MkdirAll(%s): %v", abs, err)
-		}
-		if err := os.WriteFile(abs, []byte(content), 0o644); err != nil {
-			tb.Fatalf("WriteFile(%s): %v", abs, err)
-		}
-	}
-}
-
 func TestWorldOverlayEquivalenceAndMultiSyntaxBuildRapid(t *testing.T) {
 	base := t.TempDir()
 	sharedCache, err := fetch.NewCache(filepath.Join(base, "cache"))
@@ -126,7 +114,7 @@ func TestWorldOverlayEquivalenceAndMultiSyntaxBuildRapid(t *testing.T) {
 		diskFiles[staleLeafRel] = staleLeafSrc
 		effectiveFiles[staleLeafRel] = staleLeafSrc
 
-		writeMapToDir(rt, diskDir, diskFiles)
+		pbtest.WriteFilesIn(rt, diskDir, diskFiles)
 		if useExtDep {
 			pbtest.WriteLockFile(rt, filepath.Join(diskDir, config.LockFileName), extPin)
 		}
@@ -175,7 +163,7 @@ func TestWorldOverlayEquivalenceAndMultiSyntaxBuildRapid(t *testing.T) {
 		}
 
 		// Materialize effectiveFiles cleanly on refDir with nil Overlay!
-		writeMapToDir(rt, refDir, effectiveFiles)
+		pbtest.WriteFilesIn(rt, refDir, effectiveFiles)
 		if useExtDep {
 			pbtest.WriteLockFile(rt, filepath.Join(refDir, config.LockFileName), extPin)
 		}

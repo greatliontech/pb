@@ -97,19 +97,19 @@ func oneLine(text string) string {
 	return ""
 }
 
-// Source captures all Buf configuration files read from `cfgDir`.
-type Source struct {
-	File        *BufFile
-	Work        *BufWork
-	Members     map[string]*BufFile
-	MemberLocks map[string]*BufLock
+// bufSource captures all Buf configuration files read from `cfgDir`.
+type bufSource struct {
+	File        *bufFile
+	Work        *bufWork
+	Members     map[string]*bufFile
+	MemberLocks map[string]*bufLock
 	Templates   []string
 	Rel         string   // `cfgDir` relative to resolution root `Dir` ("." when equal)
 	BufFiles    []string // sorted resolution-root-relative paths of all Buf files read (for `--remove-buf`)
 }
 
 // Rooted joins a `cfgDir`-relative path onto `s.Rel` (returning `"."` or a clean slash path).
-func (s *Source) Rooted(p string) string {
+func (s *bufSource) Rooted(p string) string {
 	return path.Join(s.Rel, p)
 }
 
@@ -117,14 +117,14 @@ type declaredModule struct {
 	dir     string // clean slash path of the module's include root relative to `cfgDir`
 	bufDir  string // clean slash path of the directory holding this module's `buf.yaml` relative to `cfgDir`
 	spelled string
-	mod     *BufModule
+	mod     *bufModule
 	version string
 	from    string
 	in      string
-	file    *BufFile
+	file    *bufFile
 }
 
-func (s *Source) declarations() ([]declaredModule, error) {
+func (s *bufSource) declarations() ([]declaredModule, error) {
 	if s == nil || (s.File == nil && s.Work == nil) {
 		return nil, ErrNoBufConfig
 	}
@@ -139,7 +139,7 @@ func (s *Source) declarations() ([]declaredModule, error) {
 			if err != nil {
 				return nil, fmt.Errorf("%s: %w", from, err)
 			}
-			mod := &BufModule{Path: ".", SpelledPath: "."}
+			mod := &bufModule{Path: ".", SpelledPath: "."}
 			member := s.Members[dir]
 			ver := "v1"
 			if member != nil {
@@ -215,8 +215,8 @@ func (s *Source) declarations() ([]declaredModule, error) {
 	return decls, nil
 }
 
-// Layout holds the target `pb.yaml` and optional `pb.work` files constructed during migration.
-type Layout struct {
+// migLayout holds the target `pb.yaml` and optional `pb.work` files constructed during migration.
+type migLayout struct {
 	Rel                  string
 	SingleModule         bool
 	SingleIncludeDir     string                      // rooted include dir in single-module mode ("." or `root: <subdir>`)
@@ -236,18 +236,18 @@ type Layout struct {
 }
 
 // IsMultiModule reports whether the layout governs multiple modules (`pb.work` emitted).
-func (l *Layout) IsMultiModule() bool {
+func (l *migLayout) IsMultiModule() bool {
 	return !l.SingleModule
 }
 
-func (l *Layout) manifestFor(rootedModuleDir string) *config.Manifest {
+func (l *migLayout) manifestFor(rootedModuleDir string) *config.Manifest {
 	if l.SingleModule {
 		return l.Modules["."]
 	}
 	return l.Modules[rootedModuleDir]
 }
 
-func (l *Layout) resolveBSRModulePath(bsrName string) (string, bool) {
+func (l *migLayout) resolveBSRModulePath(bsrName string) (string, bool) {
 	if p, ok := l.Names[bsrName]; ok {
 		return p, true
 	}
@@ -255,7 +255,7 @@ func (l *Layout) resolveBSRModulePath(bsrName string) (string, bool) {
 	return p, ok
 }
 
-func (l *Layout) findOwningModule(rootRel string) (ownerIncludeDir, ownerModulePath, modRel string, ok bool) {
+func (l *migLayout) findOwningModule(rootRel string) (ownerIncludeDir, ownerModulePath, modRel string, ok bool) {
 	if l.SingleModule {
 		inc := l.SingleIncludeDir
 		modPath := l.Modules["."].Module
@@ -289,7 +289,7 @@ func (l *Layout) findOwningModule(rootRel string) (ownerIncludeDir, ownerModuleP
 
 // AttachGenerate attaches `gc` (and `trust.allow_local: true` when `allowLocal` is true)
 // to root `pb.yaml` in single-module mode or to `.` consumer `pb.yaml` + `pb.work` in multi-module mode.
-func (l *Layout) AttachGenerate(gc *config.GenerateConfig, allowLocal bool) {
+func (l *migLayout) AttachGenerate(gc *config.GenerateConfig, allowLocal bool) {
 	if l.SingleModule {
 		rootM := l.Modules["."]
 		rootM.Generate = gc
@@ -327,10 +327,10 @@ func (l *Layout) AttachGenerate(gc *config.GenerateConfig, allowLocal bool) {
 	}
 }
 
-// BuildLayout constructs the target `Layout` from `src` and `baseModulePath` (`REQ-mig-invocation`):
+// buildLayout constructs the target `Layout` from `src` and `baseModulePath` (`REQ-mig-invocation`):
 // - Single-module repos (including subdirectory modules via `root: <subdir>`) produce ONE root `pb.yaml` and NO `pb.work`!
 // - Multi-module repos (`len(decls) > 1`) produce `pb.work` + `<dir>/pb.yaml` per module!
-func BuildLayout(src *Source, baseModulePath string) (*Layout, error) {
+func buildLayout(src *bufSource, baseModulePath string) (*migLayout, error) {
 	if src == nil {
 		return nil, ErrNoBufConfig
 	}
@@ -346,7 +346,7 @@ func BuildLayout(src *Source, baseModulePath string) (*Layout, error) {
 	}
 
 	single := len(decls) == 1
-	l := &Layout{
+	l := &migLayout{
 		Rel:          src.Rel,
 		SingleModule: single,
 		Modules:      make(map[string]*config.Manifest, len(decls)),
@@ -423,9 +423,9 @@ func BuildLayout(src *Source, baseModulePath string) (*Layout, error) {
 	return l, nil
 }
 
-// ReadSource reads `buf.yaml`, `buf.work.yaml`, member `buf.yaml`/`buf.lock` files, `buf.gen.yaml`,
+// readSource reads `buf.yaml`, `buf.work.yaml`, member `buf.yaml`/`buf.lock` files, `buf.gen.yaml`,
 // `buf.gen.*.yaml` templates, and `buf.lock` from `cfgDir` (`REQ-mig-invocation`).
-func ReadSource(rootDir, cfgRel string) (*Source, *BufGen, []Template, *BufLock, error) {
+func readSource(rootDir, cfgRel string) (*bufSource, *bufGen, []genTemplate, *bufLock, error) {
 	cfgDir := filepath.Join(rootDir, filepath.FromSlash(cfgRel))
 	var bufFiles []string
 	recordBufFile := func(relToCfg string) {
@@ -454,11 +454,11 @@ func ReadSource(rootDir, cfgRel string) (*Source, *BufGen, []Template, *BufLock,
 		return data, true, nil
 	}
 
-	src := &Source{Rel: cfgRel}
+	src := &bufSource{Rel: cfgRel}
 	if b, ok, err := readOpt(BufFileName); err != nil {
 		return nil, nil, nil, nil, err
 	} else if ok {
-		f, pErr := ParseBufFile(b)
+		f, pErr := parseBufFile(b)
 		if pErr != nil {
 			return nil, nil, nil, nil, pErr
 		}
@@ -468,12 +468,12 @@ func ReadSource(rootDir, cfgRel string) (*Source, *BufGen, []Template, *BufLock,
 	if b, ok, err := readOpt(BufWorkFileName); err != nil {
 		return nil, nil, nil, nil, err
 	} else if ok {
-		w, pErr := ParseBufWork(b)
+		w, pErr := parseBufWork(b)
 		if pErr != nil {
 			return nil, nil, nil, nil, pErr
 		}
 		src.Work = w
-		src.Members = make(map[string]*BufFile)
+		src.Members = make(map[string]*bufFile)
 		for _, rawDir := range w.Directories {
 			memberDir, cErr := cleanRelUnder(rawDir, "the configuration's directory")
 			if cErr != nil {
@@ -484,7 +484,7 @@ func ReadSource(rootDir, cfgRel string) (*Source, *BufGen, []Template, *BufLock,
 				return nil, nil, nil, nil, mErr
 			}
 			if mOK {
-				mf, pErr := ParseBufFile(mb)
+				mf, pErr := parseBufFile(mb)
 				if pErr != nil {
 					return nil, nil, nil, nil, fmt.Errorf("%s: %w", path.Join(memberDir, BufFileName), pErr)
 				}
@@ -495,12 +495,12 @@ func ReadSource(rootDir, cfgRel string) (*Source, *BufGen, []Template, *BufLock,
 				return nil, nil, nil, nil, lErr
 			}
 			if lOK {
-				ml, pErr := ParseBufLock(lb)
+				ml, pErr := parseBufLock(lb)
 				if pErr != nil {
 					return nil, nil, nil, nil, fmt.Errorf("%s: %w", path.Join(memberDir, BufLockFileName), pErr)
 				}
 				if src.MemberLocks == nil {
-					src.MemberLocks = make(map[string]*BufLock)
+					src.MemberLocks = make(map[string]*bufLock)
 				}
 				src.MemberLocks[memberDir] = ml
 			}
@@ -511,11 +511,11 @@ func ReadSource(rootDir, cfgRel string) (*Source, *BufGen, []Template, *BufLock,
 		return nil, nil, nil, nil, fmt.Errorf("%w at %s (expected %s or %s)", ErrNoBufConfig, cfgDir, BufFileName, BufWorkFileName)
 	}
 
-	var genCfg *BufGen
+	var genCfg *bufGen
 	if b, ok, err := readOpt(BufGenFileName); err != nil {
 		return nil, nil, nil, nil, err
 	} else if ok {
-		g, pErr := ParseBufGenNamed(b, BufGenFileName)
+		g, pErr := parseBufGenNamed(b, BufGenFileName)
 		if pErr != nil {
 			return nil, nil, nil, nil, pErr
 		}
@@ -533,24 +533,24 @@ func ReadSource(rootDir, cfgRel string) (*Source, *BufGen, []Template, *BufLock,
 	}
 	sort.Strings(src.Templates)
 
-	var templates []Template
+	var templates []genTemplate
 	for _, tName := range src.Templates {
 		tb, _, tErr := readOpt(tName)
 		if tErr != nil {
 			return nil, nil, nil, nil, tErr
 		}
-		tg, pErr := ParseBufGenNamed(tb, tName)
+		tg, pErr := parseBufGenNamed(tb, tName)
 		if pErr != nil {
 			return nil, nil, nil, nil, pErr
 		}
-		templates = append(templates, Template{Name: tName, Gen: tg})
+		templates = append(templates, genTemplate{Name: tName, Gen: tg})
 	}
 
-	var lockCfg *BufLock
+	var lockCfg *bufLock
 	if b, ok, err := readOpt(BufLockFileName); err != nil {
 		return nil, nil, nil, nil, err
 	} else if ok {
-		l, pErr := ParseBufLock(b)
+		l, pErr := parseBufLock(b)
 		if pErr != nil {
 			return nil, nil, nil, nil, pErr
 		}
@@ -573,8 +573,8 @@ type Options struct {
 	Out               io.Writer
 
 	// Optional dependency-resolution, registry, and tidy overrides for hermetic tests and CLI wiring.
-	Discovery       Discovery
-	PluginTags      TagLister
+	discovery       discovery
+	pluginTags      pluginTagLister
 	Tidy            func(ctx context.Context) error
 	CacheDir        string
 	Cache           *fetch.Cache
@@ -628,7 +628,7 @@ func Run(ctx context.Context, opts Options) error {
 	}
 	cfgDir := filepath.Join(rootDir, filepath.FromSlash(cfgRel))
 
-	src, genCfg, templates, lockCfg, err := ReadSource(rootDir, cfgRel)
+	src, genCfg, templates, lockCfg, err := readSource(rootDir, cfgRel)
 	if err != nil {
 		return err
 	}
@@ -638,7 +638,7 @@ func Run(ctx context.Context, opts Options) error {
 
 	modulePath := opts.ModulePath
 	if modulePath == "" {
-		modulePath, err = OriginPath(ctx, rootDir, getenv)
+		modulePath, err = fetch.OriginPath(ctx, rootDir, getenv)
 		if err != nil {
 			return err
 		}
@@ -646,7 +646,7 @@ func Run(ctx context.Context, opts Options) error {
 		return fmt.Errorf("--module %q: %v", modulePath, err)
 	}
 
-	l, err := BuildLayout(src, modulePath)
+	l, err := buildLayout(src, modulePath)
 	if err != nil {
 		return err
 	}
@@ -666,7 +666,7 @@ func Run(ctx context.Context, opts Options) error {
 	tr := env.TrustedRoot
 	cacheDir := env.CacheDir
 
-	disc := opts.Discovery
+	disc := opts.discovery
 	client := opts.Client
 	if disc == nil {
 		if client == nil {
@@ -675,12 +675,12 @@ func Run(ctx context.Context, opts Options) error {
 				return err
 			}
 		}
-		disc = NewClientDiscovery(client)
+		disc = newClientDiscovery(client)
 	}
 
-	tagLister := opts.PluginTags
+	tagLister := opts.pluginTags
 	if tagLister == nil {
-		tagLister = NewRemoteTagLister(opts.OCITransport, opts.OCIAuth)
+		tagLister = newRemoteTagLister(opts.OCITransport, opts.OCIAuth)
 	}
 
 	facts := slices.Clone(l.Facts)
@@ -916,7 +916,7 @@ func checkNoEnclosingPBProject(rootDir string) error {
 	return nil
 }
 
-func collectUnmodeledFacts(src *Source, genCfg *BufGen, templates []Template, lockCfg *BufLock) []Fact {
+func collectUnmodeledFacts(src *bufSource, genCfg *bufGen, templates []genTemplate, lockCfg *bufLock) []Fact {
 	var facts []Fact
 	note := func(file string, keys []string) {
 		for _, k := range keys {
@@ -947,7 +947,7 @@ func collectUnmodeledFacts(src *Source, genCfg *BufGen, templates []Template, lo
 	return facts
 }
 
-func rewriteOwnedProtoComments(rootDir, cfgDir string, src *Source, l *Layout) ([]Fact, error) {
+func rewriteOwnedProtoComments(rootDir, cfgDir string, src *bufSource, l *migLayout) ([]Fact, error) {
 	var facts []Fact
 	decls, err := src.declarations()
 	if err != nil {
@@ -967,7 +967,7 @@ func rewriteOwnedProtoComments(rootDir, cfgDir string, src *Source, l *Layout) (
 			if rErr != nil {
 				return facts, fmt.Errorf("reading %s: %w", pf.rootRel, rErr)
 			}
-			res := RewriteComments(raw)
+			res := rewriteComments(raw)
 			if res.Rewritten == 0 && len(res.Block) == 0 && len(res.Unknown) == 0 {
 				continue
 			}

@@ -77,28 +77,28 @@ func ParseProxyList(raw string) ([]ProxySource, error) {
 	return out, nil
 }
 
-// HTTPProxyOptions configures `HTTPProxyClient`.
-type HTTPProxyOptions struct {
+// httpProxyOptions configures `HTTPProxyClient`.
+type httpProxyOptions struct {
 	HTTPClient *http.Client
 	TLSConfig  *tls.Config
 	Netrc      *HTTPSNetrc
 }
 
-// HTTPProxyClient speaks the stateless HTTP module proxy protocol (`REQ-mod-proxy-protocol`).
-type HTTPProxyClient struct {
+// httpProxyClient speaks the stateless HTTP module proxy protocol (`REQ-mod-proxy-protocol`).
+type httpProxyClient struct {
 	baseURL string
-	opts    HTTPProxyOptions
+	opts    httpProxyOptions
 }
 
-// NewHTTPProxyClient creates a client for `baseURL` (`https://...`).
-func NewHTTPProxyClient(baseURL string, opts HTTPProxyOptions) *HTTPProxyClient {
-	return &HTTPProxyClient{
+// newHTTPProxyClient creates a client for `baseURL` (`https://...`).
+func newHTTPProxyClient(baseURL string, opts httpProxyOptions) *httpProxyClient {
+	return &httpProxyClient{
 		baseURL: strings.TrimRight(baseURL, "/"),
 		opts:    opts,
 	}
 }
 
-func (p *HTTPProxyClient) get(ctx context.Context, suffix string, maxBytes int64) ([]byte, error) {
+func (p *httpProxyClient) get(ctx context.Context, suffix string, maxBytes int64) ([]byte, error) {
 	fullURL := p.baseURL + "/" + suffix
 	body, status, err := doBoundedHTTPSGet(ctx, fullURL, maxBytes, p.opts.HTTPClient, p.opts.TLSConfig, p.opts.Netrc)
 	if err != nil {
@@ -115,7 +115,7 @@ func (p *HTTPProxyClient) get(ctx context.Context, suffix string, maxBytes int64
 }
 
 // ListVersions fetches `<base>/<esc-path>/@v/list`.
-func (p *HTTPProxyClient) ListVersions(ctx context.Context, modulePath string) ([]mod.Version, error) {
+func (p *httpProxyClient) ListVersions(ctx context.Context, modulePath string) ([]mod.Version, error) {
 	escPath, err := mod.EscapePath(modulePath)
 	if err != nil {
 		return nil, err
@@ -145,7 +145,7 @@ func (p *HTTPProxyClient) ListVersions(ctx context.Context, modulePath string) (
 }
 
 // Latest fetches `<base>/<esc-path>/@latest`.
-func (p *HTTPProxyClient) Latest(ctx context.Context, modulePath string) (VersionInfo, error) {
+func (p *httpProxyClient) Latest(ctx context.Context, modulePath string) (VersionInfo, error) {
 	escPath, err := mod.EscapePath(modulePath)
 	if err != nil {
 		return VersionInfo{}, err
@@ -157,8 +157,8 @@ func (p *HTTPProxyClient) Latest(ctx context.Context, modulePath string) (Versio
 	return parseVersionInfoJSON(body, "")
 }
 
-// ProxyFetchRequest specifies one module version to fetch from a stateless HTTP proxy.
-type ProxyFetchRequest struct {
+// proxyFetchRequest specifies one module version to fetch from a stateless HTTP proxy.
+type proxyFetchRequest struct {
 	ModulePath         string
 	OriginalModulePath string
 	Version            mod.Version
@@ -170,7 +170,7 @@ type ProxyFetchRequest struct {
 // FetchModule fetches `.info`, `.mod`, `.zip`, and `.prov` from `p`, enforcing `.mod` byte-identity
 // (or synthesized `module: <path>\n`), canonical archive `h1:` hashing, and offline provenance +
 // Merkle tree-skeleton verification (`REQ-mod-proxy-protocol`).
-func (p *HTTPProxyClient) FetchModule(ctx context.Context, req ProxyFetchRequest) (*FetchedArtifact, error) {
+func (p *httpProxyClient) FetchModule(ctx context.Context, req proxyFetchRequest) (*FetchedArtifact, error) {
 	escPath, err := mod.EscapePath(req.ModulePath)
 	if err != nil {
 		return nil, err
@@ -239,7 +239,7 @@ func (p *HTTPProxyClient) FetchModule(ctx context.Context, req ProxyFetchRequest
 
 	// Fetch optional `.prov`: 404/410 from the serving proxy means no detached provenance (`REQ-mod-proxy-protocol`).
 	var provRaw []byte
-	var evidence []GitEvidence
+	var evidence []gitEvidence
 	provBody, provErr := p.get(ctx, prefix+".prov", maxProxyProvBytes)
 	if provErr != nil {
 		if !errors.Is(provErr, errProxyNotFound) {
@@ -247,7 +247,7 @@ func (p *HTTPProxyClient) FetchModule(ctx context.Context, req ProxyFetchRequest
 		}
 	} else {
 		provRaw = provBody
-		evidence, err = ParseProvenanceEnvelope(provRaw)
+		evidence, err = parseProvenanceEnvelope(provRaw)
 		if err != nil {
 			return nil, fmt.Errorf("proxy %s/%s.prov: %w", p.baseURL, prefix, err)
 		}
@@ -276,10 +276,10 @@ func (p *HTTPProxyClient) FetchModule(ctx context.Context, req ProxyFetchRequest
 
 func verifyProxyProvenance(
 	ctx context.Context,
-	req ProxyFetchRequest,
+	req proxyFetchRequest,
 	normRoot string,
 	hasMod bool,
-	evidence []GitEvidence,
+	evidence []gitEvidence,
 	zipRaw []byte,
 ) (config.ProvenanceRecord, error) {
 	// Determine canonical origin & subpath when already known or derivable from `modulePath` + `treePath`.
@@ -293,7 +293,7 @@ func verifyProxyProvenance(
 		if err != nil {
 			return config.ProvenanceRecord{}, err
 		}
-		return VerifyGitProvenance(ctx, GitVerifySubject{
+		return verifyGitProvenance(ctx, gitVerifySubject{
 			ModulePath:       req.ModulePath,
 			Version:          req.Version,
 			CanonicalRepoURL: defaultOrigin.CanonicalRepoURL,
@@ -327,14 +327,14 @@ func verifyProxyProvenance(
 				expectedTag = req.Version.String()
 			}
 		}
-		rec, vErr := VerifyGitProvenance(ctx, GitVerifySubject{
+		rec, vErr := verifyGitProvenance(ctx, gitVerifySubject{
 			ModulePath:       req.ModulePath,
 			Version:          req.Version,
 			CanonicalRepoURL: orig.CanonicalRepoURL,
 			ModuleSubpath:    orig.Subpath,
 			Root:             normRoot,
 			ExpectedTag:      expectedTag,
-		}, []GitEvidence{ev}, EffectiveTrustRule{
+		}, []gitEvidence{ev}, EffectiveTrustRule{
 			Posture:    config.PostureRequireProvenance,
 			IssuerGlob: rule.IssuerGlob,
 			SANGlob:    rule.SANGlob,

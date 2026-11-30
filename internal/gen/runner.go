@@ -25,46 +25,46 @@ import (
 	"github.com/greatliontech/pb/internal/fetch"
 )
 
-// RunnerMode names the configured plugin execution substrate (`REQ-codegen-sandbox-runner`).
-type RunnerMode string
+// runnerMode names the configured plugin execution substrate (`REQ-codegen-sandbox-runner`).
+type runnerMode string
 
 const (
-	RunnerAuto   RunnerMode = "auto"
-	RunnerNative RunnerMode = "native"
-	RunnerDocker RunnerMode = "docker"
-	RunnerPodman RunnerMode = "podman"
+	runnerAuto   runnerMode = "auto"
+	runnerNative runnerMode = "native"
+	runnerDocker runnerMode = "docker"
+	runnerPodman runnerMode = "podman"
 )
 
-// ParseRunnerMode validates a runner mode string (`auto`, `native`, `docker`, or `podman`).
-func ParseRunnerMode(raw string) (RunnerMode, error) {
-	switch RunnerMode(raw) {
-	case "", RunnerAuto:
-		return RunnerAuto, nil
-	case RunnerNative, RunnerDocker, RunnerPodman:
-		return RunnerMode(raw), nil
+// parseRunnerMode validates a runner mode string (`auto`, `native`, `docker`, or `podman`).
+func parseRunnerMode(raw string) (runnerMode, error) {
+	switch runnerMode(raw) {
+	case "", runnerAuto:
+		return runnerAuto, nil
+	case runnerNative, runnerDocker, runnerPodman:
+		return runnerMode(raw), nil
 	default:
 		return "", fmt.Errorf("%w: invalid runner %q (want auto, native, docker, or podman)", ErrConfig, raw)
 	}
 }
 
-// ResolveRunnerMode resolves `--runner > PBRUNNER > config.yaml runner > auto` (`REQ-codegen-sandbox-runner`).
-func ResolveRunnerMode(ms *config.MachineSettings, flagVal string, flagSet bool) (RunnerMode, error) {
+// resolveRunnerMode resolves `--runner > PBRUNNER > config.yaml runner > auto` (`REQ-codegen-sandbox-runner`).
+func resolveRunnerMode(ms *config.MachineSettings, flagVal string, flagSet bool) (runnerMode, error) {
 	if ms == nil {
 		if flagSet {
-			return ParseRunnerMode(flagVal)
+			return parseRunnerMode(flagVal)
 		}
-		return RunnerAuto, nil
+		return runnerAuto, nil
 	}
 	res, err := ms.Resolve(config.KeyRunner, flagVal, flagSet)
 	if err != nil {
 		return "", err
 	}
-	return ParseRunnerMode(res.Value)
+	return parseRunnerMode(res.Value)
 }
 
-// ParseMinTier resolves `trust.min_tier` (`""` or `"OS"` -> `sandbox.OS`,
+// parseMinTier resolves `trust.min_tier` (`""` or `"OS"` -> `sandbox.OS`,
 // `"Strong"` -> `sandbox.Strong`) (`REQ-codegen-sandbox-runner`).
-func ParseMinTier(tc *config.TrustConfig) (sandbox.Isolation, error) {
+func parseMinTier(tc *config.TrustConfig) (sandbox.Isolation, error) {
 	if tc == nil || tc.MinTier == "" || tc.MinTier == "OS" {
 		return sandbox.OS, nil
 	}
@@ -74,18 +74,18 @@ func ParseMinTier(tc *config.TrustConfig) (sandbox.Isolation, error) {
 	return sandbox.None, fmt.Errorf("%w: invalid trust.min_tier %q (want OS or Strong)", fetch.ErrTrustPolicy, tc.MinTier)
 }
 
-// PluginLimits bounds wall-clock time, memory, CPU time, and process/thread
+// pluginLimits bounds wall-clock time, memory, CPU time, and process/thread
 // count for every plugin invocation (`REQ-codegen-sandbox-runner`).
-type PluginLimits struct {
+type pluginLimits struct {
 	Timeout     time.Duration
 	MemoryBytes uint64
 	CPUSeconds  uint64
 	MaxProcs    uint64
 }
 
-// DefaultPluginLimits returns pb's default per-plugin resource bounds.
-func DefaultPluginLimits() PluginLimits {
-	return PluginLimits{
+// defaultPluginLimits returns pb's default per-plugin resource bounds.
+func defaultPluginLimits() pluginLimits {
+	return pluginLimits{
 		Timeout:     2 * time.Minute,
 		MemoryBytes: 2 << 30, // 2 GiB
 		CPUSeconds:  120,
@@ -93,8 +93,8 @@ func DefaultPluginLimits() PluginLimits {
 	}
 }
 
-func (l PluginLimits) withDefaults() PluginLimits {
-	def := DefaultPluginLimits()
+func (l pluginLimits) withDefaults() pluginLimits {
+	def := defaultPluginLimits()
 	if l.Timeout <= 0 {
 		l.Timeout = def.Timeout
 	}
@@ -113,8 +113,8 @@ func (l PluginLimits) withDefaults() PluginLimits {
 // ErrBoundExceeded classifies plugin termination due to timeout, memory, CPU, or PID bounds.
 var ErrBoundExceeded = errors.New("plugin resource bound exceeded")
 
-// RunResult captures raw `CodeGeneratorResponse` stdout, stderr, and reported isolation facts.
-type RunResult struct {
+// runResult captures raw `CodeGeneratorResponse` stdout, stderr, and reported isolation facts.
+type runResult struct {
 	Stdout   []byte
 	Stderr   []byte
 	Runner   string // "native", "docker", or "podman"
@@ -126,21 +126,21 @@ type RunResult struct {
 
 const sandboxPluginHostname = "pb-plugin"
 
-// SandboxRunner executes `oci` rootfs exports and `local` commands inside
+// sandboxRunner executes `oci` rootfs exports and `local` commands inside
 // `github.com/greatliontech/sandbox` across `{linux, darwin, windows} x {amd64, arm64}`.
-type SandboxRunner struct {
+type sandboxRunner struct {
 	Create func(sandbox.Spec) (sandbox.Sandbox, error)
 	Reach  func(context.Context, sandbox.Spec) (sandbox.Isolation, []string, error)
 }
 
-func (r *SandboxRunner) create(spec sandbox.Spec) (sandbox.Sandbox, error) {
+func (r *sandboxRunner) create(spec sandbox.Spec) (sandbox.Sandbox, error) {
 	if r != nil && r.Create != nil {
 		return r.Create(spec)
 	}
 	return sandbox.New(spec)
 }
 
-func (r *SandboxRunner) reach(ctx context.Context, spec sandbox.Spec) (sandbox.Isolation, []string, error) {
+func (r *sandboxRunner) reach(ctx context.Context, spec sandbox.Spec) (sandbox.Isolation, []string, error) {
 	if r != nil && r.Reach != nil {
 		return r.Reach(ctx, spec)
 	}
@@ -149,13 +149,13 @@ func (r *SandboxRunner) reach(ctx context.Context, spec sandbox.Spec) (sandbox.I
 
 // RunOCI executes an exported, verified OCI plugin rootfs inside `sandbox`
 // (`REQ-codegen-sandbox-runner`).
-func (r *SandboxRunner) RunOCI(
+func (r *sandboxRunner) RunOCI(
 	ctx context.Context,
-	img *AcquiredOCIImage,
+	img *fetch.AcquiredOCIImage,
 	minTier sandbox.Isolation,
-	limits PluginLimits,
+	limits pluginLimits,
 	stdin []byte,
-) (*RunResult, error) {
+) (*runResult, error) {
 	if img == nil || img.Rootfs == "" {
 		return nil, fmt.Errorf("%w: missing verified OCI rootfs", ErrRunner)
 	}
@@ -198,16 +198,16 @@ func (r *SandboxRunner) RunOCI(
 // executable inside `sandbox` with network denied, ambient host environment
 // scrubbed, an isolated empty working directory, and resource bounds enforced
 // (`REQ-codegen-sandbox-runner`, `REQ-codegen-container-and-local`).
-func (r *SandboxRunner) RunLocal(
+func (r *sandboxRunner) RunLocal(
 	ctx context.Context,
 	label string,
 	argv []string,
 	baseDir string,
 	minTier sandbox.Isolation,
-	limits PluginLimits,
+	limits pluginLimits,
 	getenv func(string) string,
 	stdin []byte,
-) (*RunResult, error) {
+) (*runResult, error) {
 	if len(argv) == 0 || strings.TrimSpace(argv[0]) == "" {
 		return nil, fmt.Errorf("%w: empty local plugin command", ErrRunner)
 	}
@@ -256,14 +256,14 @@ func (r *SandboxRunner) RunLocal(
 	return r.execSandbox(ctx, label, spec, minTier, limits, &stdout, &stderr)
 }
 
-func (r *SandboxRunner) execSandbox(
+func (r *sandboxRunner) execSandbox(
 	ctx context.Context,
 	label string,
 	spec sandbox.Spec,
 	minTier sandbox.Isolation,
-	limits PluginLimits,
+	limits pluginLimits,
 	stdout, stderr *bytes.Buffer,
-) (*RunResult, error) {
+) (*runResult, error) {
 	sb, err := r.create(spec)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %s: %w", ErrRunner, label, err)
@@ -295,10 +295,10 @@ func (r *SandboxRunner) execSandbox(
 		return nil, err
 	}
 
-	return &RunResult{
+	return &runResult{
 		Stdout:   stdout.Bytes(),
 		Stderr:   stderr.Bytes(),
-		Runner:   string(RunnerNative),
+		Runner:   string(runnerNative),
 		Tier:     tier,
 		ExitCode: es.Code,
 	}, nil
@@ -312,7 +312,7 @@ func judgeSandboxOutcome(
 	label string,
 	es sandbox.ExitStatus,
 	st sandbox.Stats,
-	limits PluginLimits,
+	limits pluginLimits,
 	clockErr, parentErr, waitErr error,
 	stderr []byte,
 ) error {
@@ -425,16 +425,16 @@ func scrubbedLocalEnv(goos string, getenv func(string) string, scratchDir string
 
 // --- Zero-SDK Container Subprocess Runner (`docker` / `podman`) (`REQ-codegen-container-and-local`) ---
 
-// ContainerExecFunc executes one container CLI subprocess (`docker` or `podman`).
-type ContainerExecFunc func(ctx context.Context, cli string, args []string, stdin io.Reader, stdout, stderr io.Writer) error
+// containerExecFunc executes one container CLI subprocess (`docker` or `podman`).
+type containerExecFunc func(ctx context.Context, cli string, args []string, stdin io.Reader, stdout, stderr io.Writer) error
 
-// ContainerRunner executes verified OCI plugin images via zero-SDK subprocess
+// containerRunner executes verified OCI plugin images via zero-SDK subprocess
 // invocation of `docker` or `podman` (`REQ-codegen-container-and-local`).
-type ContainerRunner struct {
-	Engine   RunnerMode // RunnerDocker or RunnerPodman
+type containerRunner struct {
+	Engine   runnerMode // RunnerDocker or RunnerPodman
 	CLI      string     // defaults to string(Engine)
 	LookPath func(string) (string, error)
-	Exec     ContainerExecFunc
+	Exec     containerExecFunc
 }
 
 type containerEngineInfo struct {
@@ -443,24 +443,24 @@ type containerEngineInfo struct {
 	form ocifs.ArchiveForm
 }
 
-func (r *ContainerRunner) cliName() string {
+func (r *containerRunner) cliName() string {
 	if r.CLI != "" {
 		return r.CLI
 	}
-	if r.Engine == RunnerPodman {
+	if r.Engine == runnerPodman {
 		return "podman"
 	}
 	return "docker"
 }
 
-func (r *ContainerRunner) lookPath(file string) (string, error) {
+func (r *containerRunner) lookPath(file string) (string, error) {
 	if r.LookPath != nil {
 		return r.LookPath(file)
 	}
 	return exec.LookPath(file)
 }
 
-func (r *ContainerRunner) runCLI(ctx context.Context, cli string, stdin io.Reader, args ...string) ([]byte, []byte, error) {
+func (r *containerRunner) runCLI(ctx context.Context, cli string, stdin io.Reader, args ...string) ([]byte, []byte, error) {
 	var stdout, stderr bytes.Buffer
 	execFn := r.Exec
 	if execFn == nil {
@@ -480,7 +480,7 @@ func defaultContainerExec(ctx context.Context, cli string, args []string, stdin 
 
 // Probe verifies that the container engine CLI is installed, reachable, runs
 // Linux containers, and matches `wantArch` without silent CPU emulation.
-func (r *ContainerRunner) Probe(ctx context.Context, wantArch string) (*containerEngineInfo, error) {
+func (r *containerRunner) Probe(ctx context.Context, wantArch string) (*containerEngineInfo, error) {
 	cli, err := r.lookPath(r.cliName())
 	if err != nil {
 		return nil, fmt.Errorf("%s not found on PATH: %w", r.cliName(), err)
@@ -493,7 +493,7 @@ func (r *ContainerRunner) Probe(ctx context.Context, wantArch string) (*containe
 	if vErr == nil {
 		_, _ = fmt.Sscan(string(out), &engOS, &engArch)
 	}
-	if (engOS == "" || engArch == "") && r.Engine == RunnerPodman {
+	if (engOS == "" || engArch == "") && r.Engine == runnerPodman {
 		// Daemonless rootless podman on Linux exposes host platform under `podman info`.
 		infoOut, infoStderr, iErr := r.runCLI(probeCtx, cli, nil, "info", "--format", "{{.Host.Os}} {{.Host.Arch}}")
 		if iErr != nil {
@@ -515,7 +515,7 @@ func (r *ContainerRunner) Probe(ctx context.Context, wantArch string) (*containe
 	}
 
 	form := ocifs.DockerArchive
-	if r.Engine != RunnerPodman {
+	if r.Engine != runnerPodman {
 		if drvOut, _, dErr := r.runCLI(probeCtx, cli, nil, "info", "--format", "{{json .DriverStatus}}"); dErr == nil {
 			var status [][]string
 			if json.Unmarshal(drvOut, &status) == nil {
@@ -539,13 +539,13 @@ func (r *ContainerRunner) Probe(ctx context.Context, wantArch string) (*containe
 // RunOCI loads the verified `ocifs.Image` archive into `docker` or `podman`
 // and runs the verified digest with `--network=none --read-only --cap-drop=ALL
 // --security-opt=no-new-privileges` and resource bounds (`REQ-codegen-container-and-local`).
-func (r *ContainerRunner) RunOCI(
+func (r *containerRunner) RunOCI(
 	ctx context.Context,
 	info *containerEngineInfo,
-	img *AcquiredOCIImage,
-	limits PluginLimits,
+	img *fetch.AcquiredOCIImage,
+	limits pluginLimits,
 	stdin []byte,
-) (*RunResult, error) {
+) (*runResult, error) {
 	if info == nil || img == nil || img.Image == nil {
 		return nil, fmt.Errorf("%w: missing container engine info or verified image", ErrRunner)
 	}
@@ -602,7 +602,7 @@ func (r *ContainerRunner) RunOCI(
 		return nil, fmt.Errorf("%w: %s run %s failed: %v (%s)", ErrRunner, r.cliName(), img.Ref, runErr, tailStderr(stderr))
 	}
 
-	return &RunResult{
+	return &runResult{
 		Stdout:   stdout,
 		Stderr:   stderr,
 		Runner:   string(r.Engine),

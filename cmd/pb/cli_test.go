@@ -7,7 +7,9 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -99,7 +101,7 @@ func TestCommandSurfaceAndLifecycle(t *testing.T) {
 	}
 
 	// 1. Verify complete top-level and nested command tree.
-	root := rootCmd()
+	root := rootCmdWithEnv(nil)
 	for _, wantCmd := range [][]string{
 		{"init"}, {"migrate"}, {"build"}, {"generate"}, {"lint"},
 		{"breaking"}, {"check"}, {"fmt"}, {"test"}, {"export"},
@@ -767,5 +769,468 @@ lint:
 	resStrict := execCLI(t, filepath.Join(wsDir, "common"), envMap, "", clientOpts, nil, "lint", "--config", strictCfg)
 	if resStrict.code == 0 {
 		t.Fatal("expected pb lint --config with require-provenance to reject unsigned external ruleset")
+	}
+}
+
+func TestConfigOverrideEndToEndAcrossAllCommands(t *testing.T) {
+	sb := pbtest.NewSandbox(t)
+	envMap := sb.EnvMap()
+
+	// Proxy serves:
+	//   - `example.com/ext/dep@v1.0.0`
+	//   - `example.com/acme/custom@v1.0.0` (baseline with an extra `Removed` message AND requiring `example.com/ext/localdep@v1.0.0`,
+	//     which is NOT on the proxy and MUST resolve via `replace` in `custom.pb.yaml`!).
+	extDepSpec := pbtest.ModuleSpec{
+		Path:    "example.com/ext/dep",
+		Version: "v1.0.0",
+		Files: map[string]string{
+			"ext/v1/dep.proto": "syntax = \"proto3\";\npackage ext.v1;\nmessage Dep { string tag = 1; }\n",
+		},
+	}
+	remoteRulesSpec := pbtest.ModuleSpec{
+		Path:    "example.com/rules/remote",
+		Version: "v1.0.0",
+		Files: map[string]string{
+			"r.rules.yaml": `celEnv: 1
+rules:
+  - id: REMOTE_MSG_HAS_FIELDS
+    kind: lint
+    target: message
+    severity: error
+    cel: message.field.size() > 0
+    message: message must declare at least one field
+  - id: REMOTE_NO_MESSAGE_DELETE
+    kind: breaking
+    target: message
+    severity: error
+    cel: new != null
+    message: message was deleted
+`,
+		},
+	}
+	suiteOnlyRulesSpec := pbtest.ModuleSpec{
+		Path:    "example.com/rules/suiteonly",
+		Version: "v1.0.0",
+		Files: map[string]string{
+			"s.rules.yaml": "celEnv: 1\nrules: []\n",
+		},
+	}
+	proxy := pbtest.NewProxyServer(t,
+		extDepSpec,
+		pbtest.ModuleSpec{
+			Path:    "example.com/acme/custom",
+			Version: "v1.0.0",
+			Root:    "proto",
+			Deps: map[string]string{
+				"example.com/ext/dep":      "v1.0.0",
+				"example.com/ext/localdep": "v1.0.0",
+			},
+			Files: map[string]string{
+				"proto/acme/v1/item.proto": "syntax = \"proto3\";\npackage acme.v1;\nimport \"ext/v1/dep.proto\";\nimport \"local/v1/local.proto\";\nmessage Item { string id = 1; ext.v1.Dep dep = 2; local.v1.Loc loc = 3; }\nmessage RemovedInHead {}\n",
+			},
+		},
+		remoteRulesSpec,
+		suiteOnlyRulesSpec,
+	)
+	clientOpts := pbtest.NewProxyChain(t, true, proxy)
+
+	localDepDir := filepath.Join(sb.BaseDir, "local_dep")
+	pbtest.WriteFilesIn(t, localDepDir, map[string]string{
+		"pb.yaml":              "module: example.com/ext/localdep\n",
+		"local/v1/local.proto": "syntax = \"proto3\";\npackage local.v1;\nmessage Loc { int32 code = 1; }\n",
+	})
+
+	// Build a minimal stdlib-only protoc plugin executable emitting `generated.txt` into `out: gen`.
+	pluginSrcDir := filepath.Join(sb.BaseDir, "plugin_src")
+	pluginBin := filepath.Join(sb.BaseDir, "protoc-gen-touch")
+	if runtime.GOOS == "windows" {
+		pluginBin += ".exe"
+	}
+	pbtest.WriteFilesIn(t, pluginSrcDir, map[string]string{
+		"main.go": `package main
+
+import (
+	"bytes"
+	"io"
+	"os"
+)
+
+func main() {
+	in, err := io.ReadAll(os.Stdin)
+	if err != nil {
+		os.Exit(1)
+	}
+	for _, want := range []string{"acme/v1/item.proto", "ext/v1/dep.proto", "local/v1/local.proto"} {
+		if !bytes.Contains(in, []byte(want)) {
+			os.Exit(2)
+		}
+	}
+	const name = "generated.txt"
+	const content = "files=acme/v1/item.proto\n"
+	fileMsg := make([]byte, 0, 2+len(name)+2+len(content))
+	fileMsg = append(fileMsg, 0x0a, byte(len(name)))
+	fileMsg = append(fileMsg, name...)
+	fileMsg = append(fileMsg, 0x7a, byte(len(content)))
+	fileMsg = append(fileMsg, content...)
+	resp := make([]byte, 0, 2+2+len(fileMsg))
+	resp = append(resp, 0x10, 0x01) // supported_features = FEATURE_PROTO3_OPTIONAL
+	resp = append(resp, 0x7a, byte(len(fileMsg)))
+	resp = append(resp, fileMsg...)
+	_, _ = os.Stdout.Write(resp)
+}
+`,
+	})
+	buildCmd := exec.Command("go", "build", "-o", pluginBin, filepath.Join(pluginSrcDir, "main.go"))
+	if out, err := buildCmd.CombinedOutput(); err != nil {
+		t.Fatalf("building test plugin: %v\n%s", err, out)
+	}
+
+	projDir := filepath.Join(sb.BaseDir, "custom_proj")
+	cfgPath := filepath.Join(projDir, "custom.pb.yaml")
+	pbtest.WriteFilesIn(t, projDir, map[string]string{
+		"proto/acme/v1/item.proto": "syntax = \"proto3\";\npackage acme.v1;\nimport \"ext/v1/dep.proto\";\nimport \"local/v1/local.proto\";\nmessage Item { string id = 1; ext.v1.Dep dep = 2; local.v1.Loc loc = 3; }\n",
+		"rules/r.rules.yaml": `celEnv: 1
+rules:
+  - id: MSG_HAS_FIELDS
+    kind: lint
+    target: message
+    severity: error
+    cel: message.field.size() > 0
+    message: message must declare at least one field
+  - id: NO_MESSAGE_DELETE
+    kind: breaking
+    target: message
+    severity: error
+    cel: new != null
+    message: message was deleted
+`,
+		"rules/r.test.yaml": `cases:
+  - name: non_empty_message_passes
+    rules: [MSG_HAS_FIELDS]
+    files:
+      t.proto: |
+        syntax = "proto3";
+        message Ok { int32 x = 1; }
+`,
+		"custom.pb.yaml": fmt.Sprintf(`module: example.com/acme/custom
+root: proto
+deps:
+  example.com/ext/dep: v1.0.0
+  example.com/ext/localdep: v1.0.0
+replace:
+  example.com/ext/localdep: ../local_dep
+trust:
+  posture: allow-unsigned
+  allow_local: true
+lint:
+  rulesets:
+    - alias: r
+      path: ./rules
+breaking:
+  against: example.com/acme/custom@v1.0.0
+  rulesets:
+    - alias: r
+      path: ./rules
+generate:
+  plugins:
+    - local: [%q]
+      out: gen
+`, pluginBin),
+	})
+
+	unrelatedWD := filepath.Join(sb.BaseDir, "unrelated_cwd")
+	if err := os.MkdirAll(unrelatedWD, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. `pb ls-files --config`
+	resLS := execCLI(t, unrelatedWD, envMap, "", clientOpts, nil, "ls-files", "--config", cfgPath)
+	if resLS.code != 0 || !strings.Contains(resLS.stdout, "acme/v1/item.proto") {
+		t.Fatalf("pb ls-files --config failed: %+v", resLS)
+	}
+
+	// 2. `pb build --config`
+	binpbOut := filepath.Join(sb.BaseDir, "out.binpb")
+	resBuild := execCLI(t, unrelatedWD, envMap, "", clientOpts, nil, "build", "--config", cfgPath, "-o", binpbOut)
+	if resBuild.code != 0 {
+		t.Fatalf("pb build --config failed: %+v", resBuild)
+	}
+
+	// 3. `pb export --config --all`
+	expDir := filepath.Join(sb.BaseDir, "exported")
+	resExport := execCLI(t, unrelatedWD, envMap, "", clientOpts, nil, "export", expDir, "--config", cfgPath, "--all")
+	if resExport.code != 0 {
+		t.Fatalf("pb export --config failed: %+v", resExport)
+	}
+	for _, wantRel := range []string{"acme/v1/item.proto", "ext/v1/dep.proto", "local/v1/local.proto"} {
+		if _, err := os.Stat(filepath.Join(expDir, filepath.FromSlash(wantRel))); err != nil {
+			t.Fatalf("missing exported %s: %v", wantRel, err)
+		}
+	}
+
+	// 4. `pb convert --config`
+	resConv := execCLI(t, unrelatedWD, envMap, `{"id":"abc","dep":{"tag":"v1"},"loc":{"code":7}}`, clientOpts, nil,
+		"convert", "--config", cfgPath, "--type", "acme.v1.Item", "--from", "json", "--to", "textproto")
+	if resConv.code != 0 || !strings.Contains(resConv.stdout, `id: "abc"`) || !strings.Contains(resConv.stdout, `code: 7`) {
+		t.Fatalf("pb convert --config failed: %+v", resConv)
+	}
+
+	// 5. `pb lint --config`
+	resLint := execCLI(t, unrelatedWD, envMap, "", clientOpts, nil, "lint", "--config", cfgPath)
+	if resLint.code != 0 {
+		t.Fatalf("pb lint --config failed: %+v", resLint)
+	}
+
+	// 6. `pb breaking --config` (verifying `trust` + `replace` propagate to remote module baseline!)
+	resBrk := execCLI(t, unrelatedWD, envMap, "", clientOpts, nil, "breaking", "--config", cfgPath)
+	if resBrk.code == 0 || !strings.Contains(resBrk.stderr, "r:NO_MESSAGE_DELETE") {
+		t.Fatalf("pb breaking --config failed to detect NO_MESSAGE_DELETE: %+v", resBrk)
+	}
+
+	// 7. `pb check --config` (verifying `ConfigOverride` + `ConfigDir` forward into `runBreakingUnit`!)
+	resChk := execCLI(t, unrelatedWD, envMap, "", clientOpts, nil, "check", "--config", cfgPath)
+	if resChk.code == 0 || !strings.Contains(resChk.stderr, "r:NO_MESSAGE_DELETE") {
+		t.Fatalf("pb check --config failed to detect NO_MESSAGE_DELETE: %+v", resChk)
+	}
+
+	// 8. `pb test --config`
+	resTest := execCLI(t, unrelatedWD, envMap, "", clientOpts, nil, "test", "--config", cfgPath)
+	if resTest.code != 0 || !strings.Contains(resTest.stdout, "1 passed") {
+		t.Fatalf("pb test --config failed: %+v", resTest)
+	}
+
+	// 9. `pb generate --config`
+	resGen := execCLI(t, unrelatedWD, envMap, "", clientOpts, nil, "generate", "--config", cfgPath)
+	if resGen.code != 0 {
+		t.Fatalf("pb generate --config failed: %+v", resGen)
+	}
+	genContent, err := os.ReadFile(filepath.Join(projDir, "gen", "generated.txt"))
+	if err != nil || string(genContent) != "files=acme/v1/item.proto\n" {
+		t.Fatalf("unexpected generated output (%v): %q", err, genContent)
+	}
+
+	// 10. `--locked` on `module:`-bearing `--config` succeeds when `<projDir>/pb.lock` matches and fails on stale ruleset drift!
+	pbtest.WriteLockFile(t, filepath.Join(projDir, "pb.lock"), pbtest.BuildModule(t, extDepSpec).Pin)
+	if resLockedOK := execCLI(t, unrelatedWD, envMap, "", clientOpts, nil, "lint", "--config", cfgPath, "--locked"); resLockedOK.code != 0 {
+		t.Fatalf("pb lint --config --locked failed on clean lockfile: %+v", resLockedOK)
+	}
+	projLockPath := filepath.Join(projDir, "pb.lock")
+	origProjLock, err := os.ReadFile(projLockPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	parsedProjLock, err := config.ParseLock(origProjLock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	parsedProjLock.Rulesets = append(parsedProjLock.Rulesets, config.ModulePin{
+		Path:    "example.com/rules/stale",
+		Version: "v0.1.0",
+		Digest:  "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+	})
+	driftedBytes, _ := config.FormatLock(parsedProjLock)
+	if err := os.WriteFile(projLockPath, driftedBytes, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if resLockedDrift := execCLI(t, unrelatedWD, envMap, "", clientOpts, nil, "lint", "--config", cfgPath, "--locked"); resLockedDrift.code == 0 {
+		t.Fatalf("expected pb lint --config --locked to reject stale ruleset pin in pb.lock")
+	}
+	if err := os.WriteFile(projLockPath, origProjLock, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// 11. Module-less policy `--config` (`policy.pb.yaml` omitting `module:` and `deps:`, invoked with `-I`):
+	// exercises `Check` -> `runBreakingUnit` `ConfigOverride` forwarding, `materializeRemoteModuleBaseline`
+	// `replace` propagation on a `ModeManifestFree` world, `<policyDir>/pb.lock` ruleset pinning + `--locked`
+	// verification, AND `REQ-trust-no-downgrade` re-verification!
+	extProtoDir := filepath.Join(sb.BaseDir, "ext_inc")
+	pbtest.WriteFilesIn(t, extProtoDir, map[string]string{
+		"ext/v1/dep.proto": "syntax = \"proto3\";\npackage ext.v1;\nmessage Dep { string tag = 1; }\n",
+		// Stray `*.rules.yaml` inside an `-I` include directory MUST NOT be conflated with `<policyDir>/pb.lock`!
+		"stray.rules.yaml": `celEnv: 1
+imports:
+  - alias: unpinned
+    path: example.com/unrelated/unpinned
+    version: v9.9.9
+rules: []
+`,
+	})
+	policyDir := filepath.Join(sb.BaseDir, "policy_only")
+	policyPath := filepath.Join(policyDir, "policy.pb.yaml")
+	pbtest.WriteFilesIn(t, policyDir, map[string]string{
+		"policy.pb.yaml": fmt.Sprintf(`replace:
+  example.com/ext/localdep: %s
+  example.com/rules/redirected: example.com/rules/remote@v1.0.0
+trust:
+  posture: allow-unsigned
+lint:
+  rulesets:
+    - alias: r
+      path: example.com/rules/redirected
+      version: v1.0.0
+breaking:
+  against: example.com/acme/custom@v1.0.0
+  rulesets:
+    - alias: r
+      path: example.com/rules/redirected
+      version: v1.0.0
+`, filepath.ToSlash(localDepDir)),
+		// Owned `*.rules.yaml` inside `<policyDir>` importing `example.com/rules/suiteonly@v1.0.0`:
+		// `verifyProjectLockedRulesets` MUST scan `<policyDir>` even when `LoadWorld` runs in `ModeManifestFree`!
+		"extra_suite/suite.rules.yaml": `celEnv: 1
+imports:
+  - alias: s
+    path: example.com/rules/suiteonly
+    version: v1.0.0
+rules: []
+`,
+	})
+
+	protoInc := filepath.Join(projDir, "proto")
+	resPolicyChk := execCLI(t, unrelatedWD, envMap, "", clientOpts, nil,
+		"check", "-I", protoInc, "-I", extProtoDir, "-I", localDepDir, "--config", policyPath, protoInc)
+	if resPolicyChk.code == 0 || !strings.Contains(resPolicyChk.stderr, "r:REMOTE_NO_MESSAGE_DELETE") {
+		t.Fatalf("manifest-free pb check -I --config policy.pb.yaml failed to detect REMOTE_NO_MESSAGE_DELETE: %+v", resPolicyChk)
+	}
+	// Ad-hoc `--config` runs MUST NOT overwrite/create `pb.lock` on disk, and `--locked` MUST fail when `pb.lock` is missing!
+	policyLockPath := filepath.Join(policyDir, "pb.lock")
+	if _, err := os.Stat(policyLockPath); !os.IsNotExist(err) {
+		t.Fatalf("expected --config run not to create %s behind caller's back, got err=%v", policyLockPath, err)
+	}
+	if resMissingLock := execCLI(t, unrelatedWD, envMap, "", clientOpts, nil,
+		"lint", "-I", protoInc, "-I", extProtoDir, "-I", localDepDir, "--config", policyPath, "--locked", protoInc); resMissingLock.code == 0 {
+		t.Fatalf("expected pb lint --config --locked to fail when policyDir/pb.lock is missing")
+	}
+
+	// Seed `<policyDir>/pb.lock` with BOTH `remote` AND `suiteonly` ruleset pins and verify `--locked` passes!
+	rulesPins := []config.ModulePin{
+		pbtest.BuildModule(t, remoteRulesSpec).Pin,
+		pbtest.BuildModule(t, suiteOnlyRulesSpec).Pin,
+	}
+	config.SortModulePins(rulesPins)
+	policyLockBytes, err := config.FormatLock(&config.LockFile{
+		Version:  1,
+		Rulesets: rulesPins,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(policyLockPath, policyLockBytes, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if resPolicyLintLocked := execCLI(t, unrelatedWD, envMap, "", clientOpts, nil,
+		"lint", "-I", protoInc, "-I", extProtoDir, "-I", localDepDir, "--config", policyPath, "--locked", protoInc); resPolicyLintLocked.code != 0 {
+		t.Fatalf("manifest-free pb lint -I --config policy.pb.yaml --locked failed: %+v", resPolicyLintLocked)
+	}
+
+	// Tightening `trust.posture: require-provenance` on `policy.pb.yaml` WITHOUT `--locked` MUST re-verify `<policyDir>/pb.lock` and fail (`REQ-trust-no-downgrade`)!
+	strictPolicy := strings.Replace(
+		fmt.Sprintf(`replace:
+  example.com/ext/localdep: %s
+  example.com/rules/redirected: example.com/rules/remote@v1.0.0
+trust:
+  posture: allow-unsigned
+lint:
+  rulesets:
+    - alias: r
+      path: example.com/rules/redirected
+      version: v1.0.0
+`, filepath.ToSlash(localDepDir)),
+		"allow-unsigned", "require-provenance", 1,
+	)
+	if err := os.WriteFile(policyPath, []byte(strictPolicy), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if resDowngrade := execCLI(t, unrelatedWD, envMap, "", clientOpts, nil,
+		"lint", "-I", protoInc, "-I", extProtoDir, "-I", localDepDir, "--config", policyPath, protoInc); resDowngrade.code == 0 {
+		t.Fatalf("expected module-less --config trust posture upgrade to reject unsigned pin in policyDir/pb.lock")
+	}
+
+	// 12. Module-less consumer `pb generate --config consumer.pb.yaml` with an OCI plugin ref:
+	// verifies `--locked` and `REQ-trust-no-downgrade` against `<consumerDir>/pb.lock`!
+	if runtime.GOOS == "linux" && runtime.GOARCH == "amd64" {
+		ociRootfs := filepath.Join(sb.BaseDir, "oci_plugin_rootfs")
+		if err := os.MkdirAll(filepath.Join(ociRootfs, "bin"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		rawBin, err := os.ReadFile(pluginBin)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(ociRootfs, "bin", "protoc-gen-touch"), rawBin, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		ociLayout := filepath.Join(sb.BaseDir, "oci_plugin_layout")
+		if bld := execCLI(t, sb.BaseDir, envMap, "", nil, nil,
+			"plugin", "build", "--out", ociLayout,
+			"--entrypoint", "/bin/protoc-gen-touch",
+			"--executable", "/bin/protoc-gen-touch",
+			"--platform", "linux/amd64="+ociRootfs,
+		); bld.code != 0 {
+			t.Fatalf("pb plugin build: %+v", bld)
+		}
+		ociReg := pbtest.NewOCIRegistry(t)
+		ociRef := ociReg.Host() + "/acme/touch:v1.0.0"
+		psh := execCLI(t, sb.BaseDir, envMap, "", nil, ociReg.DirectTransport(),
+			"plugin", "push", ociRef, "--from", ociLayout,
+		)
+		if psh.code != 0 {
+			t.Fatalf("pb plugin push: %+v", psh)
+		}
+		_, pushedDigest, ok := strings.Cut(strings.TrimSpace(psh.stdout), "@")
+		if !ok {
+			t.Fatalf("unexpected push stdout: %q", psh.stdout)
+		}
+
+		consumerDir := filepath.Join(sb.BaseDir, "consumer_only")
+		consumerCfg := filepath.Join(consumerDir, "consumer.pb.yaml")
+		consumerProto := filepath.Join(consumerDir, "proto")
+		pbtest.WriteFilesIn(t, consumerDir, map[string]string{
+			"proto/acme/v1/item.proto": "syntax = \"proto3\";\npackage acme.v1;\nimport \"ext/v1/dep.proto\";\nimport \"local/v1/local.proto\";\nmessage Item { string id = 1; ext.v1.Dep dep = 2; local.v1.Loc loc = 3; }\n",
+			"consumer.pb.yaml": fmt.Sprintf(`trust:
+  posture: allow-unsigned
+generate:
+  inputs:
+    - path: proto
+  plugins:
+    - ref: %s
+      out: gen_oci
+`, ociRef),
+		})
+		// Missing `consumerDir/pb.lock` MUST fail `--locked`!
+		if genMissingLock := execCLI(t, unrelatedWD, envMap, "", clientOpts, ociReg.DirectTransport(),
+			"generate", "-I", consumerProto, "-I", extProtoDir, "-I", localDepDir, "--config", consumerCfg, "--locked",
+		); genMissingLock.code == 0 {
+			t.Fatalf("expected module-less pb generate --config --locked to fail when consumerDir/pb.lock is missing")
+		}
+		pbtest.WriteFullLockFile(t, filepath.Join(consumerDir, "pb.lock"), nil, []config.PluginPin{{
+			Ref:        ociRef,
+			Scheme:     "oci",
+			Digest:     pushedDigest,
+			Provenance: config.ProvenanceRecord{Type: config.ProvNone},
+		}})
+		if genOCILocked := execCLI(t, unrelatedWD, envMap, "", clientOpts, ociReg.DirectTransport(),
+			"generate", "-I", consumerProto, "-I", extProtoDir, "-I", localDepDir, "--config", consumerCfg, "--locked",
+		); genOCILocked.code != 0 {
+			t.Fatalf("module-less pb generate --config --locked failed: %+v", genOCILocked)
+		}
+		// Upgrade posture to `require-provenance` without `--locked`: `VerifyLockedPluginPin` MUST reject the unsigned pin in `consumerDir/pb.lock`!
+		strictConsumer := fmt.Sprintf(`trust:
+  posture: require-provenance
+generate:
+  inputs:
+    - path: proto
+  plugins:
+    - ref: %s
+      out: gen_oci
+`, ociRef)
+		if err := os.WriteFile(consumerCfg, []byte(strictConsumer), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if genOCIStrict := execCLI(t, unrelatedWD, envMap, "", clientOpts, ociReg.DirectTransport(),
+			"generate", "-I", consumerProto, "-I", extProtoDir, "-I", localDepDir, "--config", consumerCfg,
+		); genOCIStrict.code == 0 {
+			t.Fatalf("expected module-less pb generate --config with require-provenance to reject unsigned plugin pin in consumerDir/pb.lock")
+		}
 	}
 }

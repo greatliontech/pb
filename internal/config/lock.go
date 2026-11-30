@@ -552,11 +552,11 @@ func FormatLock(lf *LockFile) ([]byte, error) {
 }
 
 func formatLockRaw(lf *LockFile) []byte {
-	var w Writer
-	w.Literal("version", "1")
-	writeModulePins(&w, "modules", lf.Modules, true)
+	e := newYAMLEmitter()
+	e.literal("version", "1", nodeComments{})
+	writeModulePins(e, "modules", lf.Modules, true)
 	if len(lf.Rulesets) > 0 {
-		writeModulePins(&w, "rulesets", lf.Rulesets, false)
+		writeModulePins(e, "rulesets", lf.Rulesets, false)
 	}
 	if len(lf.Plugins) > 0 {
 		plugins := slices.Clone(lf.Plugins)
@@ -571,15 +571,18 @@ func formatLockRaw(lf *LockFile) []byte {
 			}
 			return strings.Compare(a.Scheme, b.Scheme)
 		})
-		w.Sequence("plugins", len(plugins), func(i int) {
-			p := plugins[i]
-			w.Scalar("ref", p.Ref)
-			w.Scalar("scheme", p.Scheme)
-			w.Scalar("digest", p.Digest)
-			writeProvenanceRecord(&w, p.Provenance)
+		e.sequenceHeader("plugins", nodeComments{}, func() {
+			for _, p := range plugins {
+				e.mapItem(nodeComments{}, func() {
+					e.scalar("ref", p.Ref, nodeComments{})
+					e.scalar("scheme", p.Scheme, nodeComments{})
+					e.scalar("digest", p.Digest, nodeComments{})
+					writeProvenanceRecord(e, p.Provenance)
+				})
+			}
 		})
 	}
-	return w.Bytes()
+	return e.finish(nil)
 }
 
 // SortModulePins sorts `pins` in place by `(Path, Version)` lexical order.
@@ -592,59 +595,62 @@ func SortModulePins(pins []ModulePin) {
 	})
 }
 
-func writeModulePins(w *Writer, key string, pins []ModulePin, alwaysEmit bool) {
+func writeModulePins(e *yamlEmitter, key string, pins []ModulePin, alwaysEmit bool) {
 	if len(pins) == 0 {
 		if alwaysEmit {
-			w.StringList(key, nil)
+			e.literal(key, "[]", nodeComments{})
 		}
 		return
 	}
 	sorted := slices.Clone(pins)
 	SortModulePins(sorted)
-	w.Sequence(key, len(sorted), func(i int) {
-		p := sorted[i]
-		w.Scalar("path", p.Path)
-		w.Scalar("version", p.Version)
-		w.Scalar("digest", p.Digest)
-		if p.Modfile != "" {
-			w.Scalar("modfile", p.Modfile)
+	e.sequenceHeader(key, nodeComments{}, func() {
+		for _, p := range sorted {
+			e.mapItem(nodeComments{}, func() {
+				e.scalar("path", p.Path, nodeComments{})
+				e.scalar("version", p.Version, nodeComments{})
+				e.scalar("digest", p.Digest, nodeComments{})
+				if p.Modfile != "" {
+					e.scalar("modfile", p.Modfile, nodeComments{})
+				}
+				writeProvenanceRecord(e, p.Provenance)
+			})
 		}
-		writeProvenanceRecord(w, p.Provenance)
 	})
 }
 
-func writeProvenanceRecord(w *Writer, pr ProvenanceRecord) {
+func writeProvenanceRecord(e *yamlEmitter, pr ProvenanceRecord) {
 	if pr.Type == "" || pr.Type == ProvNone {
-		w.Scalar("provenance", ProvNone)
+		e.scalar("provenance", ProvNone, nodeComments{})
 		return
 	}
-	w.Mapping("provenance", func() {
-		w.Scalar("type", pr.Type)
+	e.mapping("provenance", nodeComments{}, func() {
+		e.scalar("type", pr.Type, nodeComments{})
 		if pr.ObjectFormat != "" {
-			w.Scalar("objectFormat", pr.ObjectFormat)
+			e.scalar("objectFormat", pr.ObjectFormat, nodeComments{})
 		}
 		if pr.Object != "" {
-			w.Scalar("object", pr.Object)
+			e.scalar("object", pr.Object, nodeComments{})
 		}
 		if pr.Repo != "" {
-			w.Scalar("repo", pr.Repo)
+			e.scalar("repo", pr.Repo, nodeComments{})
 		}
 		if pr.Subtree != "" {
-			w.Scalar("subtree", pr.Subtree)
+			e.scalar("subtree", pr.Subtree, nodeComments{})
 		}
 		if pr.Root != "" {
-			w.Scalar("root", pr.Root)
+			e.scalar("root", pr.Root, nodeComments{})
 		}
 		if pr.Identity != nil {
-			w.Mapping("identity", func() {
-				w.Scalar("issuer", pr.Identity.Issuer)
-				w.Scalar("san", pr.Identity.SAN)
+			e.mapping("identity", nodeComments{}, func() {
+				e.scalar("issuer", pr.Identity.Issuer, nodeComments{})
+				e.scalar("san", pr.Identity.SAN, nodeComments{})
 			})
 		}
 		if pr.Key != nil {
-			w.Mapping("key", func() {
-				w.Scalar("kind", pr.Key.Kind)
-				w.Scalar("fingerprint", pr.Key.Fingerprint)
+			e.mapping("key", nodeComments{}, func() {
+				e.scalar("kind", pr.Key.Kind, nodeComments{})
+				e.scalar("fingerprint", pr.Key.Fingerprint, nodeComments{})
 			})
 		}
 	})

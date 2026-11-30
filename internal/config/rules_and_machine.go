@@ -1,12 +1,12 @@
 package config
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
-	"reflect"
 	"runtime"
 	"slices"
 	"strings"
@@ -84,12 +84,18 @@ type RuleFile struct {
 
 // ParseRuleFile parses and validates a `*.rules.yaml` file.
 func ParseRuleFile(data []byte) (*RuleFile, error) {
+	rf, _, err := ParseRuleFileWithDoc(data)
+	return rf, err
+}
+
+// ParseRuleFileWithDoc parses and validates a `*.rules.yaml` file and returns its AST root mapping.
+func ParseRuleFileWithDoc(data []byte) (*RuleFile, *ast.MappingNode, error) {
 	doc, err := Doc(data)
 	if err != nil {
-		return nil, fmt.Errorf("rules file: %w", err)
+		return nil, nil, fmt.Errorf("rules file: %w", err)
 	}
 	if doc == nil {
-		return nil, fmt.Errorf("%w: rules file: missing required key(s): celEnv, rules", ErrInvalidSchema)
+		return nil, nil, fmt.Errorf("%w: rules file: missing required key(s): celEnv, rules", ErrInvalidSchema)
 	}
 	rf := &RuleFile{}
 	err = WalkMapping(doc, "rules file", nil,
@@ -130,9 +136,9 @@ func ParseRuleFile(data []byte) (*RuleFile, error) {
 		}},
 	)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	return rf, nil
+	return rf, doc, nil
 }
 
 func parseFunctionSpecs(n ast.Node) ([]FunctionSpec, error) {
@@ -438,67 +444,16 @@ func FormatRuleFile(rf *RuleFile) ([]byte, error) {
 			}
 		}
 	}
-	out := formatRuleFileRaw(rf)
-	reparsed, err := ParseRuleFile(out)
+	out := emitRuleFile(rf, nil, nil)
+	reparsed, _, err := ParseRuleFileWithDoc(out)
 	if err != nil {
 		return nil, err
 	}
-	out2 := formatRuleFileRaw(reparsed)
-	if !reflect.DeepEqual(out, out2) {
+	out2 := emitRuleFile(reparsed, nil, nil)
+	if !bytes.Equal(out, out2) {
 		return nil, fmt.Errorf("%w: rule file emission is not idempotent", ErrInvalidSchema)
 	}
 	return out, nil
-}
-
-func formatRuleFileRaw(rf *RuleFile) []byte {
-	var w Writer
-	w.Literal("celEnv", "1")
-	writeRulesetImports(&w, "imports", rf.Imports)
-	if len(rf.Functions) > 0 {
-		w.Sequence("functions", len(rf.Functions), func(i int) {
-			fn := rf.Functions[i]
-			w.Scalar("name", fn.Name)
-			if len(fn.Params) > 0 {
-				w.Sequence("params", len(fn.Params), func(j int) {
-					w.Scalar("name", fn.Params[j].Name)
-					w.Scalar("type", fn.Params[j].Type)
-				})
-			}
-			w.Scalar("returns", fn.Returns)
-			w.Scalar("cel", fn.CEL)
-		})
-	}
-	w.Sequence("rules", len(rf.Rules), func(i int) {
-		r := rf.Rules[i]
-		w.Scalar("id", r.ID)
-		w.Scalar("kind", r.Kind)
-		w.Scalar("target", r.Target)
-		w.Scalar("severity", r.Severity)
-		if len(r.Tags) > 0 {
-			w.StringList("tags", r.Tags)
-		}
-		if len(r.Params) > 0 {
-			w.Sequence("params", len(r.Params), func(j int) {
-				w.Scalar("name", r.Params[j].Name)
-				w.Scalar("type", r.Params[j].Type)
-				w.Param("default", r.Params[j].Default)
-			})
-		}
-		w.Scalar("cel", r.CEL)
-		if r.Message.CEL != "" {
-			w.Mapping("message", func() {
-				w.Scalar("cel", r.Message.CEL)
-			})
-		} else {
-			w.Scalar("message", r.Message.Text)
-		}
-		if r.Fix != nil {
-			w.Mapping("fix", func() {
-				w.Scalar("replacement_cel", r.Fix.ReplacementCEL)
-			})
-		}
-	})
-	return w.Bytes()
 }
 
 // MachineSettingKey names a machine-scoped configuration setting (`REQ-cfg-machine-settings`).
@@ -663,6 +618,23 @@ func DefaultCacheDir(goos string, getenv func(string) string) (string, error) {
 		}
 		return filepath.Join(home, ".cache", "pb"), nil
 	}
+}
+
+// ResolveCacheDir resolves the effective pb cache directory (`PBCACHE > pb/config.yaml > DefaultCacheDir`)
+// for the given OS and environment reader (`REQ-cfg-machine-settings`).
+func ResolveCacheDir(goos string, getenv func(string) string) (string, error) {
+	ms, err := LoadMachineSettingsWithEnv(goos, getenv)
+	if err != nil {
+		return "", err
+	}
+	rs, err := ms.Resolve(KeyCache, "", false)
+	if err != nil {
+		return "", err
+	}
+	if rs.Value != "" {
+		return rs.Value, nil
+	}
+	return DefaultCacheDir(goos, getenv)
 }
 
 // LoadMachineSettingsWithEnv loads machine settings using an explicit GOOS and environment reader.

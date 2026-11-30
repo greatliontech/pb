@@ -3,12 +3,8 @@ package check
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"errors"
 	"fmt"
-	"net/http"
-	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"slices"
@@ -33,7 +29,6 @@ import (
 
 	"github.com/greatliontech/pb/internal/config"
 	"github.com/greatliontech/pb/internal/fetch"
-	"github.com/greatliontech/pb/internal/mod"
 	"github.com/greatliontech/pb/internal/pbtest"
 	"github.com/greatliontech/pb/internal/pbtest/gittest"
 	"github.com/greatliontech/pb/internal/schema"
@@ -1109,8 +1104,7 @@ func TestRulesetLoadingExternalCacheProvenanceAndMVSIndependence(t *testing.T) {
 	// 2. External `path@version` ruleset served over a stateless HTTPS module proxy with `provenance`
 	// policy evaluation + `pb.lock` `rulesets` pin, WITHOUT entering `.proto` MVS `BuildList`!
 	const extModPath = "example.com/org/style-rules"
-	modYAML := []byte("module: " + extModPath + "\n")
-	ruleYAML := []byte(`celEnv: 1
+	ruleYAML := `celEnv: 1
 rules:
   - id: REQUIRE_SYNTAX_PROTO3
     kind: lint
@@ -1118,32 +1112,16 @@ rules:
     severity: error
     cel: syntax(file) == "proto3"
     message: file must use proto3 syntax
-`)
-	var zipBuf bytes.Buffer
-	h1Digest, err := mod.WriteZip(&zipBuf, []mod.ArchiveFile{
-		{Path: "pb.yaml", Kind: mod.KindFile, Data: modYAML},
-		{Path: "style.rules.yaml", Kind: mod.KindFile, Data: ruleYAML},
-	}, ".")
-	if err != nil {
-		t.Fatalf("WriteZip: %v", err)
+`
+	styleSpec := pbtest.ModuleSpec{
+		Path:    extModPath,
+		Version: "v1.0.0",
+		Files: map[string]string{
+			"style.rules.yaml": ruleYAML,
+		},
 	}
-	zipBytes := zipBuf.Bytes()
-
-	proxyMux := http.NewServeMux()
-	proxyMux.HandleFunc("/example.com/org/style-rules/@v/v1.0.0.info", func(w http.ResponseWriter, _ *http.Request) {
-		_, _ = w.Write([]byte(`{"Version":"v1.0.0","Time":"2026-01-01T00:00:00Z"}`))
-	})
-	proxyMux.HandleFunc("/example.com/org/style-rules/@v/v1.0.0.mod", func(w http.ResponseWriter, _ *http.Request) {
-		_, _ = w.Write(modYAML)
-	})
-	proxyMux.HandleFunc("/example.com/org/style-rules/@v/v1.0.0.zip", func(w http.ResponseWriter, _ *http.Request) {
-		_, _ = w.Write(zipBytes)
-	})
-	proxyMux.HandleFunc("/example.com/org/style-rules/@v/v1.0.0.prov", func(w http.ResponseWriter, _ *http.Request) {
-		http.NotFound(w, nil)
-	})
-	proxySrv := httptest.NewTLSServer(proxyMux)
-	defer proxySrv.Close()
+	h1Digest := pbtest.BuildModule(t, styleSpec).Digest
+	proxySrv := pbtest.NewProxyServer(t, styleSpec)
 
 	cache, err := fetch.NewCache(t.TempDir())
 	if err != nil {
@@ -1165,11 +1143,8 @@ trust:
 		t.Fatal(err)
 	}
 
-	clientOpts := &fetch.ClientOptions{
-		Cache:        cache,
-		ProxySources: []fetch.ProxySource{{Kind: fetch.ProxyHTTPS, BaseURL: proxySrv.URL}},
-		HTTPClient:   proxySrv.Client(),
-	}
+	clientOpts := proxySrv.ClientOptions(t)
+	clientOpts.Cache = cache
 
 	// Under `--locked` before `pb.lock` exists, `Lint` MUST fail closed (`fetch.ErrLockedDrift`)!
 	_, err = Lint(ctx, LintOptions{
@@ -1872,38 +1847,24 @@ breaking:
 	assertExpectedBreaking("descriptor-set", repBinpb)
 
 	// Form 2: Remote module release (`example.com/acme/orders@v1.0.0` AND `pinned` from `pb.lock`)!
-	var modZip bytes.Buffer
-	modDigest, err := mod.WriteZip(&modZip, []mod.ArchiveFile{
-		{Path: "pb.yaml", Kind: mod.KindFile, Data: []byte("module: example.com/acme/orders\nroot: proto\n")},
-		{Path: "proto/acme/v1/order.proto", Kind: mod.KindFile, Data: []byte(oldV1Proto)},
-		{Path: "proto/acme/v1/legacy.proto", Kind: mod.KindFile, Data: []byte(oldDeletedProto)},
-	}, "proto")
-	if err != nil {
-		t.Fatal(err)
+	ordersSpec := pbtest.ModuleSpec{
+		Path:    "example.com/acme/orders",
+		Version: "v1.0.0",
+		Root:    "proto",
+		Files: map[string]string{
+			"proto/acme/v1/order.proto":  oldV1Proto,
+			"proto/acme/v1/legacy.proto": oldDeletedProto,
+		},
 	}
-	modSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case "/example.com/acme/orders/@v/v1.0.0.info":
-			_, _ = w.Write([]byte(`{"Version":"v1.0.0","Time":"2026-01-01T00:00:00Z"}`))
-		case "/example.com/acme/orders/@v/v1.0.0.mod":
-			_, _ = w.Write([]byte("module: example.com/acme/orders\nroot: proto\n"))
-		case "/example.com/acme/orders/@v/v1.0.0.zip":
-			_, _ = w.Write(modZip.Bytes())
-		default:
-			http.NotFound(w, r)
-		}
-	}))
-	defer modSrv.Close()
+	builtOrders := pbtest.BuildModule(t, ordersSpec)
+	modSrv := pbtest.NewProxyServer(t, ordersSpec)
 
 	cache, err := fetch.NewCache(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}
-	cOpts := &fetch.ClientOptions{
-		Cache:        cache,
-		ProxySources: []fetch.ProxySource{{Kind: fetch.ProxyHTTPS, BaseURL: modSrv.URL}},
-		HTTPClient:   modSrv.Client(),
-	}
+	cOpts := modSrv.ClientOptions(t)
+	cOpts.Cache = cache
 	// Set `trust: allow-unsigned` on `repoDir/pb.yaml` and write `pb.lock` for `pinned` test!
 	if err := os.WriteFile(filepath.Join(repoDir, "pb.yaml"), fmt.Appendf(nil, `module: example.com/acme/orders
 root: proto
@@ -1916,23 +1877,7 @@ trust:
 `, filepath.ToSlash(rulesDir)), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	modSum := sha256.Sum256([]byte("module: example.com/acme/orders\nroot: proto\n"))
-	lockBytes, err := config.FormatLock(&config.LockFile{
-		Version: 1,
-		Modules: []config.ModulePin{{
-			Path:       "example.com/acme/orders",
-			Version:    "v1.0.0",
-			Digest:     modDigest,
-			Modfile:    "sha256:" + hex.EncodeToString(modSum[:]),
-			Provenance: config.ProvenanceRecord{Type: config.ProvNone},
-		}},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(repoDir, "pb.lock"), lockBytes, 0o644); err != nil {
-		t.Fatal(err)
-	}
+	pbtest.WriteLockFile(t, filepath.Join(repoDir, "pb.lock"), builtOrders.Pin)
 
 	for _, against := range []string{"example.com/acme/orders@v1.0.0", "pinned"} {
 		repMod, mErr := Breaking(ctx, BreakingOptions{
@@ -2767,8 +2712,7 @@ func TestLockedRulesetDriftExternalRootAndPinSliceIsolation(t *testing.T) {
 	ctx := context.Background()
 
 	const extModPath = "example.com/org/rooted-rules"
-	modYAML := []byte("module: " + extModPath + "\nroot: rules\n")
-	insideRuleYAML := []byte(`celEnv: 1
+	insideRuleYAML := `celEnv: 1
 rules:
   - id: INSIDE_ROOT_RULE
     kind: lint
@@ -2776,41 +2720,24 @@ rules:
     severity: error
     cel: "true"
     message: ok
-`)
-	var zipBuf bytes.Buffer
-	h1Digest, err := mod.WriteZip(&zipBuf, []mod.ArchiveFile{
-		{Path: "pb.yaml", Kind: mod.KindFile, Data: modYAML},
-		{Path: "rules/inside.rules.yaml", Kind: mod.KindFile, Data: insideRuleYAML},
-	}, "rules")
-	if err != nil {
-		t.Fatalf("WriteZip: %v", err)
+`
+	rootedSpec := pbtest.ModuleSpec{
+		Path:    extModPath,
+		Version: "v1.0.0",
+		Root:    "rules",
+		Files: map[string]string{
+			"rules/inside.rules.yaml": insideRuleYAML,
+		},
 	}
-	zipBytes := zipBuf.Bytes()
-	modSum := sha256.Sum256(modYAML)
-	_ = h1Digest
-
-	proxyMux := http.NewServeMux()
-	proxyMux.HandleFunc("/example.com/org/rooted-rules/@v/v1.0.0.info", func(w http.ResponseWriter, _ *http.Request) {
-		_, _ = w.Write([]byte(`{"Version":"v1.0.0","Time":"2026-01-01T00:00:00Z"}`))
-	})
-	proxyMux.HandleFunc("/example.com/org/rooted-rules/@v/v1.0.0.mod", func(w http.ResponseWriter, _ *http.Request) {
-		_, _ = w.Write(modYAML)
-	})
-	proxyMux.HandleFunc("/example.com/org/rooted-rules/@v/v1.0.0.zip", func(w http.ResponseWriter, _ *http.Request) {
-		_, _ = w.Write(zipBytes)
-	})
-	srv := httptest.NewTLSServer(proxyMux)
-	defer srv.Close()
+	builtRooted := pbtest.BuildModule(t, rootedSpec)
+	srv := pbtest.NewProxyServer(t, rootedSpec)
 
 	cache, err := fetch.NewCache(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}
-	clientOpts := &fetch.ClientOptions{
-		Cache:        cache,
-		ProxySources: []fetch.ProxySource{{Kind: fetch.ProxyHTTPS, BaseURL: srv.URL}},
-		HTTPClient:   srv.Client(),
-	}
+	clientOpts := srv.ClientOptions(t)
+	clientOpts.Cache = cache
 	client, err := fetch.NewClient(*clientOpts)
 	if err != nil {
 		t.Fatal(err)
@@ -2841,7 +2768,7 @@ lint:
 				Path:       "example.com/org/stale-unused",
 				Version:    "v0.9.0",
 				Digest:     "h1:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
-				Modfile:    "sha256:" + hex.EncodeToString(modSum[:]),
+				Modfile:    builtRooted.ModfileHash,
 				Provenance: config.ProvenanceRecord{Type: config.ProvNone},
 			},
 		},
@@ -3144,40 +3071,23 @@ func TestBaselineTransitiveReplaceRemoteShortSHAUncommittedRootAndTargetNarrowin
 		t.Fatal(err)
 	}
 
-	apiModYAML := []byte("module: example.com/service/api\ndeps:\n  example.com/common/types: v1.0.0\n")
 	apiProto := []byte("syntax = \"proto3\";\npackage service.v1;\nimport \"common.proto\";\nmessage Req { common.v1.Base base = 1; }\n")
-	var zipBuf bytes.Buffer
-	if _, err := mod.WriteZip(&zipBuf, []mod.ArchiveFile{
-		{Path: "pb.yaml", Kind: mod.KindFile, Data: apiModYAML},
-		{Path: "service.proto", Kind: mod.KindFile, Data: apiProto},
-	}, "."); err != nil {
-		t.Fatal(err)
-	}
-	zipBytes := zipBuf.Bytes()
-
 	// Proxy serves ONLY `example.com/service/api@v1.0.0` (NOT `example.com/common/types@v1.0.0`, which MUST resolve via local `replace`!).
-	proxyMux := http.NewServeMux()
-	proxyMux.HandleFunc("/example.com/service/api/@v/v1.0.0.info", func(w http.ResponseWriter, _ *http.Request) {
-		_, _ = w.Write([]byte(`{"Version":"v1.0.0","Time":"2026-01-01T00:00:00Z"}`))
+	srv := pbtest.NewProxyServer(t, pbtest.ModuleSpec{
+		Path:    "example.com/service/api",
+		Version: "v1.0.0",
+		Deps:    map[string]string{"example.com/common/types": "v1.0.0"},
+		Files: map[string]string{
+			"service.proto": string(apiProto),
+		},
 	})
-	proxyMux.HandleFunc("/example.com/service/api/@v/v1.0.0.mod", func(w http.ResponseWriter, _ *http.Request) {
-		_, _ = w.Write(apiModYAML)
-	})
-	proxyMux.HandleFunc("/example.com/service/api/@v/v1.0.0.zip", func(w http.ResponseWriter, _ *http.Request) {
-		_, _ = w.Write(zipBytes)
-	})
-	srv := httptest.NewTLSServer(proxyMux)
-	defer srv.Close()
 
 	cache, err := fetch.NewCache(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}
-	clientOpts := &fetch.ClientOptions{
-		Cache:        cache,
-		ProxySources: []fetch.ProxySource{{Kind: fetch.ProxyHTTPS, BaseURL: srv.URL}},
-		HTTPClient:   srv.Client(),
-	}
+	clientOpts := srv.ClientOptions(t)
+	clientOpts.Cache = cache
 	client, err := fetch.NewClient(*clientOpts)
 	if err != nil {
 		t.Fatal(err)
@@ -4316,5 +4226,155 @@ rules:
 	}
 	if string(afterBytes) != "syntax = \"proto3\";\npackage packages.v1;\nmessage GoodName {}\n" {
 		t.Fatalf("unexpected fixed file:\n%s", string(afterBytes))
+	}
+}
+
+func TestExtraModuleNestedRuleFileRelativeImports(t *testing.T) {
+	ctx := context.Background()
+	sb := pbtest.NewSandbox(t)
+	sb.WriteFiles(t, map[string]string{
+		"pb.yaml":               "module: example.com/acme/api\nroot: proto\n",
+		"proto/acme/v1/a.proto": "syntax = \"proto3\";\npackage acme.v1;\nmessage Good {}\n",
+		"rules/sub/helper/h.rules.yaml": `celEnv: 1
+functions:
+  - name: isGoodName
+    params:
+      - name: s
+        type: string
+    returns: bool
+    cel: s == "Good"
+rules: []
+`,
+		"rules/sub/a.rules.yaml": `celEnv: 1
+imports:
+  - alias: h
+    path: ./helper
+rules:
+  - id: ONLY_GOOD_MESSAGE
+    kind: lint
+    target: message
+    severity: error
+    cel: h.isGoodName(message.name)
+    message: message must be named Good
+`,
+		"rules/sub/a.test.yaml": `cases:
+  - name: good_passes
+    files:
+      x.proto: |
+        syntax = "proto3";
+        message Good {}
+  - name: bad_fails
+    files:
+      x.proto: |
+        syntax = "proto3";
+        message Bad {}
+    want:
+      - rule: ONLY_GOOD_MESSAGE
+        path: x.proto
+        line: 2
+        message: message must be named Good
+`,
+	})
+	summary, err := RunTests(ctx, TestOptions{
+		WorkingDir: sb.WorkDir,
+		Cache:      sb.Cache,
+		Getenv:     sb.Getenv,
+	})
+	if err != nil {
+		t.Fatalf("RunTests failed to resolve ./helper relative to rules/sub: %v", err)
+	}
+	if summary.Passed != 2 || summary.Failed != 0 {
+		t.Fatalf("unexpected summary: %+v", summary)
+	}
+}
+
+func TestCheckWithPreloadedWorldAndConfigOverride(t *testing.T) {
+	ctx := context.Background()
+	sb := pbtest.NewSandbox(t)
+
+	proxy := pbtest.NewProxyServer(t,
+		pbtest.ModuleSpec{
+			Path:    "example.com/acme/base",
+			Version: "v1.0.0",
+			Deps: map[string]string{
+				"example.com/ext/localdep": "v1.0.0",
+			},
+			Files: map[string]string{
+				"acme/v1/item.proto": "syntax = \"proto3\";\npackage acme.v1;\nimport \"local/v1/local.proto\";\nmessage Item { local.v1.Loc loc = 1; }\nmessage DeletedInHead {}\n",
+			},
+		},
+		pbtest.ModuleSpec{
+			Path:    "example.com/rules/remote",
+			Version: "v1.0.0",
+			Files: map[string]string{
+				"r.rules.yaml": `celEnv: 1
+rules:
+  - id: NO_MSG_DEL
+    kind: breaking
+    target: message
+    severity: error
+    cel: new != null
+    message: message deleted
+`,
+			},
+		},
+	)
+	clientOpts := pbtest.NewProxyChain(t, true, proxy)
+
+	localDepDir := filepath.Join(sb.BaseDir, "local_dep")
+	pbtest.WriteFilesIn(t, localDepDir, map[string]string{
+		"pb.yaml":              "module: example.com/ext/localdep\n",
+		"local/v1/local.proto": "syntax = \"proto3\";\npackage local.v1;\nmessage Loc { int32 id = 1; }\n",
+	})
+	pbtest.WriteFilesIn(t, sb.WorkDir, map[string]string{
+		"acme/v1/item.proto": "syntax = \"proto3\";\npackage acme.v1;\nimport \"local/v1/local.proto\";\nmessage Item { local.v1.Loc loc = 1; }\n",
+	})
+
+	// Pre-load a manifest-free world WITHOUT `ConfigOverride` (`world.EffectiveTrust == nil`, `world.Replacements == nil`).
+	world, err := schema.LoadWorld(ctx, schema.WorldOptions{
+		WorkingDir:        sb.WorkDir,
+		IncludeDirs:       []string{sb.WorkDir, localDepDir},
+		ForceManifestFree: true,
+		Cache:             sb.Cache,
+		Getenv:            sb.Getenv,
+	})
+	if err != nil {
+		t.Fatalf("LoadWorld: %v", err)
+	}
+
+	cfgDir := filepath.Join(sb.BaseDir, "cfg")
+	if err := os.MkdirAll(cfgDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	override, err := config.ParseManifest([]byte(`replace:
+  example.com/ext/localdep: ../local_dep
+  example.com/rules/alias: example.com/rules/remote@v1.0.0
+trust:
+  posture: allow-unsigned
+breaking:
+  against: example.com/acme/base@v1.0.0
+  rulesets:
+    - alias: r
+      path: example.com/rules/alias
+      version: v1.0.0
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	rep, err := Check(ctx, CheckOptions{
+		World:          world,
+		IncludeDirs:    []string{sb.WorkDir, localDepDir},
+		ConfigOverride: override,
+		ConfigDir:      cfgDir,
+		Cache:          sb.Cache,
+		ClientOptions:  clientOpts,
+		Getenv:         sb.Getenv,
+	})
+	if err != nil {
+		t.Fatalf("Check with preloaded World + ConfigOverride failed: %v", err)
+	}
+	if len(rep.Findings) != 1 || rep.Findings[0].Rule != "r:NO_MSG_DEL" {
+		t.Fatalf("expected 1 r:NO_MSG_DEL finding, got %+v", rep.Findings)
 	}
 }

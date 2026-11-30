@@ -35,6 +35,35 @@ func mustVer(t testing.TB, s string) mod.Version {
 	return v
 }
 
+func unescapePathOracle(escaped string) (string, error) {
+	if escaped == "" {
+		return "", errors.New("empty escaped path")
+	}
+	var b strings.Builder
+	b.Grow(len(escaped))
+	for i := 0; i < len(escaped); i++ {
+		c := escaped[i]
+		if c >= 'A' && c <= 'Z' {
+			return "", fmt.Errorf("unescaped uppercase byte %q in %q", c, escaped)
+		}
+		if c != '!' {
+			b.WriteByte(c)
+			continue
+		}
+		i++
+		if i >= len(escaped) {
+			return "", fmt.Errorf("trailing '!' in %q", escaped)
+		}
+		next := escaped[i]
+		if next >= 'a' && next <= 'z' {
+			b.WriteByte(next - ('a' - 'A'))
+		} else {
+			return "", fmt.Errorf("invalid escape '!%c' in %q", next, escaped)
+		}
+	}
+	return b.String(), nil
+}
+
 func TestPathSyntaxAndEscapeProperty(t *testing.T) {
 	// REQ-mod-path-syntax: /v2, /v3, etc. are valid ordinary segments; uppercase hosts, ports, schemes, leading/trailing dots rejected.
 	for _, valid := range []string{
@@ -58,8 +87,8 @@ func TestPathSyntaxAndEscapeProperty(t *testing.T) {
 	if _, err := mod.EscapePath("github.com/acme!bad/a"); err == nil {
 		t.Fatal("EscapePath accepted '!'")
 	}
-	if _, err := mod.UnescapePath("github.com/acme!!bad/a"); err == nil {
-		t.Fatal("UnescapePath accepted '!!'")
+	if _, err := unescapePathOracle("github.com/acme!!bad/a"); err == nil {
+		t.Fatal("unescapePathOracle accepted '!!'")
 	}
 	// SafeCacheDigest must be lowercase-only and remain distinct under case folding even when Base64 differs only by ASCII case.
 	dUpper := "h1:" + strings.Repeat("B", 42) + "A="
@@ -100,9 +129,9 @@ func TestPathSyntaxAndEscapeProperty(t *testing.T) {
 		if strings.ToLower(esc) != esc {
 			rt.Fatalf("EscapePath(%q) = %q contains uppercase", seg, esc)
 		}
-		round, err := mod.UnescapePath(esc)
+		round, err := unescapePathOracle(esc)
 		if err != nil || round != seg {
-			rt.Fatalf("UnescapePath(%q) = %q, %v; want %q", esc, round, err, seg)
+			rt.Fatalf("unescapePathOracle(%q) = %q, %v; want %q", esc, round, err, seg)
 		}
 	})
 }

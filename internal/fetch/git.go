@@ -657,14 +657,14 @@ func (s *DirectGitSource) FetchModule(ctx context.Context, req DirectFetchReques
 	if err != nil {
 		return nil, err
 	}
-	var evidence []GitEvidence
+	var evidence []gitEvidence
 	if tagObj != nil {
 		rawTagBytes, tErr := object.ReadAll(ctx, tagObj)
 		if tErr != nil {
 			return nil, tErr
 		}
 		if hasCandidateTagSignature(rawTagBytes) {
-			evidence = append(evidence, GitEvidence{
+			evidence = append(evidence, gitEvidence{
 				Type:         EvidenceGitSignedTag,
 				ObjectFormat: modFmt,
 				Tag:          rawTagBytes,
@@ -674,7 +674,7 @@ func (s *DirectGitSource) FetchModule(ctx context.Context, req DirectFetchReques
 		}
 	}
 	if hasCandidateCommitSignature(listRes.Format, rawCommitBytes) {
-		evidence = append(evidence, GitEvidence{
+		evidence = append(evidence, gitEvidence{
 			Type:         EvidenceGitSignedCommit,
 			ObjectFormat: modFmt,
 			Commit:       rawCommitBytes,
@@ -854,7 +854,7 @@ func (s *DirectGitSource) FetchModule(ctx context.Context, req DirectFetchReques
 	}
 
 	// Verify provenance end-to-end against active trust policy (`REQ-trust-merkle-skeleton`, `REQ-trust-existential`).
-	provRec, err := VerifyGitProvenance(ctx, GitVerifySubject{
+	provRec, err := verifyGitProvenance(ctx, gitVerifySubject{
 		ModulePath:       req.ModulePath,
 		Version:          req.Version,
 		CanonicalRepoURL: req.Origin.CanonicalRepoURL,
@@ -869,7 +869,7 @@ func (s *DirectGitSource) FetchModule(ctx context.Context, req DirectFetchReques
 
 	var provBytes []byte
 	if len(evidence) > 0 {
-		provBytes, err = FormatProvenanceEnvelope(evidence)
+		provBytes, err = formatProvenanceEnvelope(evidence)
 		if err != nil {
 			return nil, err
 		}

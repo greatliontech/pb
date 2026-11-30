@@ -102,7 +102,7 @@ func TestSpecTablesAndRulesetCorpusSync(t *testing.T) {
 	specText := strings.ReplaceAll(string(specBytes), "\r\n", "\n")
 
 	// 1. Verify 12-entry BSR dependency table (`REQ-mig-deps`).
-	wantDeps := make(map[string]DepEntry)
+	wantDeps := make(map[string]depEntry)
 	depRowRE := regexp.MustCompile("^\\| `(buf\\.build/[^`]+)` \\| ([^|]+) \\|([^|]*)\\|$")
 	codeSpanRE := regexp.MustCompile("`([^`]+)`")
 	for _, line := range strings.Split(specText, "\n") {
@@ -113,7 +113,7 @@ func TestSpecTablesAndRulesetCorpusSync(t *testing.T) {
 		bsrName := m[1]
 		modCell := strings.TrimSpace(m[2])
 		impCell := strings.TrimSpace(m[3])
-		var entry DepEntry
+		var entry depEntry
 		if strings.HasPrefix(modCell, "`") && strings.HasSuffix(modCell, "`") {
 			entry.Path = strings.Trim(modCell, "`")
 		}
@@ -222,7 +222,7 @@ func TestSpecTablesAndRulesetCorpusSync(t *testing.T) {
 // Witnesses: REQ-mig-invocation
 func TestBufConfigVersionsAndValidation(t *testing.T) {
 	// 1. Buf `v1beta1`, `v1`, and `v2` parsing across `buf.yaml`, `buf.work.yaml`, `buf.lock`, and `buf.gen.yaml`.
-	fBetaSingle, err := ParseBufFile([]byte(`version: v1beta1
+	fBetaSingle, err := parseBufFile([]byte(`version: v1beta1
 name: buf.build/acme/orders
 build:
   roots:
@@ -248,7 +248,7 @@ breaking:
 		t.Fatalf("unexpected unmodeled keys: %v", fBetaSingle.Unmodeled)
 	}
 
-	fBetaMulti, err := ParseBufFile([]byte(`version: v1beta1
+	fBetaMulti, err := parseBufFile([]byte(`version: v1beta1
 name: buf.build/acme/shared
 build:
   roots: [apis/a, apis/b]
@@ -260,12 +260,12 @@ build:
 		t.Fatalf("unexpected v1beta1 multi-root parse: %+v", fBetaMulti)
 	}
 
-	wBeta, err := ParseBufWork([]byte("version: v1beta1\ndirectories:\n  - proto\n"))
+	wBeta, err := parseBufWork([]byte("version: v1beta1\ndirectories:\n  - proto\n"))
 	if err != nil || wBeta.Version != "v1beta1" || !slices.Equal(wBeta.Directories, []string{"proto"}) {
 		t.Fatalf("ParseBufWork(v1beta1): %v %+v", err, wBeta)
 	}
 
-	lBeta, err := ParseBufLock([]byte(`version: v1beta1
+	lBeta, err := parseBufLock([]byte(`version: v1beta1
 deps:
   - remote: buf.build
     owner: googleapis
@@ -277,7 +277,7 @@ deps:
 		t.Fatalf("ParseBufLock(v1beta1): %v %+v", err, lBeta)
 	}
 
-	gBeta, err := ParseBufGenNamed([]byte(`version: v1beta1
+	gBeta, err := parseBufGenNamed([]byte(`version: v1beta1
 managed:
   enabled: true
   go_package_prefix:
@@ -303,14 +303,14 @@ plugins:
 		[]byte("version: v2\nmodules:\n  - path: ../escape\n"),                   // escaping path
 	}
 	for i, bad := range badInputs {
-		if _, err := ParseBufFile(bad); !errors.Is(err, ErrInvalidBuf) {
+		if _, err := parseBufFile(bad); !errors.Is(err, ErrInvalidBuf) {
 			t.Fatalf("case %d: expected ErrInvalidBuf, got %v", i, err)
 		}
 	}
-	if _, err := ParseBufWork([]byte("version: v1\ndirectories: [.]\n")); !errors.Is(err, ErrInvalidBuf) {
+	if _, err := parseBufWork([]byte("version: v1\ndirectories: [.]\n")); !errors.Is(err, ErrInvalidBuf) {
 		t.Fatalf("expected ErrInvalidBuf for '.' in buf.work.yaml, got %v", err)
 	}
-	if _, err := ParseBufWork([]byte("version: v1\ndirectories: [a, a/b]\n")); !errors.Is(err, ErrInvalidBuf) {
+	if _, err := parseBufWork([]byte("version: v1\ndirectories: [a, a/b]\n")); !errors.Is(err, ErrInvalidBuf) {
 		t.Fatalf("expected ErrInvalidBuf for nested directories in buf.work.yaml, got %v", err)
 	}
 }
@@ -355,7 +355,7 @@ func TestSingleModuleTopologiesOriginAndRemoveBuf(t *testing.T) {
 		{"https://GitHub.com/acme/payments.git/", "github.com/acme/payments"},
 		{"ssh://git@gitlab.com/org/team/apis.git", "gitlab.com/org/team/apis"},
 	} {
-		got, err := SpellOrigin(tc.raw)
+		got, err := fetch.SpellOrigin(tc.raw)
 		if err != nil || got != tc.want {
 			t.Fatalf("SpellOrigin(%q) = (%q, %v), want %q", tc.raw, got, err, tc.want)
 		}
@@ -366,11 +366,11 @@ func TestSingleModuleTopologiesOriginAndRemoveBuf(t *testing.T) {
 		"https://github.com/acme/repo#main",
 		"not-a-url",
 	} {
-		if _, err := SpellOrigin(badURL); err == nil {
+		if _, err := fetch.SpellOrigin(badURL); err == nil {
 			t.Fatalf("expected SpellOrigin(%q) to fail", badURL)
 		}
 	}
-	if _, err := OriginPath(ctx, t.TempDir(), func(string) string { return "" }); !errors.Is(err, ErrNoModulePath) {
+	if _, err := fetch.OriginPath(ctx, t.TempDir(), func(string) string { return "" }); !errors.Is(err, ErrNoModulePath) {
 		t.Fatalf("expected ErrNoModulePath outside git repo, got %v", err)
 	}
 
@@ -1000,7 +1000,7 @@ message bad_name {}
 
 	// Verify `v1` `allow_comment_ignores: false` -> `lint.disallow_comment_ignores: true` + comments untouched,
 	// and `RewriteComments` edge cases (inert trailing/breaking, block comment, displaced, unplaced, unknown).
-	rc := RewriteComments([]byte(`// buf:lint:ignore FILE_LOWER_SNAKE_CASE
+	rc := rewriteComments([]byte(`// buf:lint:ignore FILE_LOWER_SNAKE_CASE
 syntax = "proto3";
 package acme.v1; // buf:lint:ignore PACKAGE_DEFINED
 
@@ -1524,11 +1524,11 @@ func TestPropertyOneLineAndRewriteComments(t *testing.T) {
 			"  MY_ENUM_UNSPECIFIED = 0;" + nl +
 			"}" + nl
 
-		r1 := RewriteComments([]byte(src))
+		r1 := rewriteComments([]byte(src))
 		if r1.Rewritten != len(ids) || len(r1.Unknown) != 0 {
 			rt.Fatalf("first RewriteComments(%q) = %+v", src, r1)
 		}
-		r2 := RewriteComments(r1.Text)
+		r2 := rewriteComments(r1.Text)
 		if r2.Rewritten != 0 || !bytes.Equal(r2.Text, r1.Text) {
 			rt.Fatalf("RewriteComments is not idempotent:\nr1=%q\nr2=%q", string(r1.Text), string(r2.Text))
 		}
@@ -1972,7 +1972,7 @@ func TestOriginPathIgnoresAmbientGitDirHookEnv(t *testing.T) {
 	if err := os.MkdirAll(subMod, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	gotPath, err := OriginPath(context.Background(), subMod, func(k string) string {
+	gotPath, err := fetch.OriginPath(context.Background(), subMod, func(k string) string {
 		if k == "GIT_DIR" {
 			return ".git"
 		}

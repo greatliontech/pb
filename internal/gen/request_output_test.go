@@ -357,19 +357,6 @@ func TestMain(m *testing.M) {
 	os.Exit(code)
 }
 
-func writeTestFiles(t testing.TB, root string, files map[string]string) {
-	t.Helper()
-	for rel, content := range files {
-		full := filepath.Join(root, filepath.FromSlash(rel))
-		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
-			t.Fatal(err)
-		}
-	}
-}
-
 // --- `REQ-codegen-inputs`: Unified Generation Inputs, Jobs & Consumer Manifests ---
 
 func TestUnifiedGenerationInputsAndJobs(t *testing.T) {
@@ -379,7 +366,7 @@ func TestUnifiedGenerationInputsAndJobs(t *testing.T) {
 
 	// 1. `.proto`-less consumer manifest without `module` and without `inputs` MUST fail closed.
 	badDir := t.TempDir()
-	writeTestFiles(t, badDir, map[string]string{
+	pbtest.WriteFilesIn(t, badDir, map[string]string{
 		"pb.yaml": "module: github.com/acme/temp\n",
 	})
 	badWorld, err := schema.LoadWorld(ctx, schema.WorldOptions{WorkingDir: badDir})
@@ -407,7 +394,7 @@ func TestUnifiedGenerationInputsAndJobs(t *testing.T) {
 	wsDir := t.TempDir()
 	// First build a real `.binpb` descriptor_set for `legacy/v1/old.proto`.
 	legacyTmp := t.TempDir()
-	writeTestFiles(t, legacyTmp, map[string]string{
+	pbtest.WriteFilesIn(t, legacyTmp, map[string]string{
 		"legacy/v1/old.proto": `edition = "2023";
 package legacy.v1;
 message LegacyItem {
@@ -431,7 +418,7 @@ message LegacyItem {
 		t.Fatal(err)
 	}
 
-	writeTestFiles(t, wsDir, map[string]string{
+	pbtest.WriteFilesIn(t, wsDir, map[string]string{
 		"pb.work": `use:
   - apis
   - sdk
@@ -579,7 +566,7 @@ func TestDeclarativeAndDerivedFileOptionOverridesAndRequestWire(t *testing.T) {
 	ctx := context.Background()
 
 	projDir := t.TempDir()
-	writeTestFiles(t, projDir, map[string]string{
+	pbtest.WriteFilesIn(t, projDir, map[string]string{
 		"pb.work": `use:
   - mainmod
   - depmod
@@ -866,7 +853,7 @@ message Payload {
 	//    - `files` narrowing restricts `proto_file` strictly to the reachable closure in topological order
 	//    - source-retention options (`RETENTION_SOURCE`) and `SourceCodeInfo` preserved
 	//    - `compiler_version == nil` and byte-for-bit determinism across repeated builds!
-	if _, err := BuildCodeGeneratorRequest(inputs, config.PluginSpec{
+	if _, err := buildCodeGeneratorRequest(inputs, config.PluginSpec{
 		Ref:        "ghcr.io/acme/p:v1",
 		Out:        "gen",
 		IncludeWKT: true,
@@ -882,11 +869,11 @@ message Payload {
 		IncludeImports: true,
 		IncludeWKT:     false,
 	}
-	req1, err := BuildCodeGeneratorRequest(inputs, pluginSpec)
+	req1, err := buildCodeGeneratorRequest(inputs, pluginSpec)
 	if err != nil {
 		t.Fatalf("BuildCodeGeneratorRequest failed: %v", err)
 	}
-	req2, err := BuildCodeGeneratorRequest(inputs, pluginSpec)
+	req2, err := buildCodeGeneratorRequest(inputs, pluginSpec)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -967,7 +954,7 @@ message Payload {
 	// `source_file_descriptors` and MUST retain its `RETENTION_SOURCE` options in `proto_file`!
 	noImpSpec := pluginSpec
 	noImpSpec.IncludeImports = false
-	reqNoImp, err := BuildCodeGeneratorRequest(inputs, noImpSpec)
+	reqNoImp, err := buildCodeGeneratorRequest(inputs, noImpSpec)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -994,7 +981,7 @@ message Payload {
 
 	// With `include_wkt: true`, WKTs enter `file_to_generate` too!
 	pluginSpec.IncludeWKT = true
-	reqWKT, err := BuildCodeGeneratorRequest(inputs, pluginSpec)
+	reqWKT, err := buildCodeGeneratorRequest(inputs, pluginSpec)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1009,7 +996,7 @@ func TestOutputStagingCleanAndSymlinkGuards(t *testing.T) {
 	t.Parallel()
 
 	baseDir := t.TempDir()
-	writeTestFiles(t, baseDir, map[string]string{
+	pbtest.WriteFilesIn(t, baseDir, map[string]string{
 		"pb.yaml":                  "module: github.com/acme/demo\nroot: proto\n",
 		"proto/acme/v1/api.proto":  "edition = \"2023\";\npackage acme.v1;\n",
 		"rules/custom.rules.yaml":  "celEnv: 1\nrules: []\n",
@@ -1020,7 +1007,7 @@ func TestOutputStagingCleanAndSymlinkGuards(t *testing.T) {
 	_ = os.MkdirAll(filepath.Join(baseDir, "dir_with_sym"), 0o755)
 	_ = os.Symlink(outsideDir, filepath.Join(baseDir, "dir_with_sym", "escape"))
 
-	guards := OutputSafetyGuards{
+	guards := outputSafetyGuards{
 		BaseDir:         baseDir,
 		ResolutionRoots: []string{baseDir},
 		SubtreeRoots:    []string{filepath.Join(baseDir, "proto")},
@@ -1081,7 +1068,7 @@ func TestOutputStagingCleanAndSymlinkGuards(t *testing.T) {
 	}
 
 	for _, tc := range forbiddenCases {
-		if _, err := NewOutputStaging(guards, tc.jobClean, tc.plugins); !errors.Is(err, ErrOutput) {
+		if _, err := newOutputStaging(guards, tc.jobClean, tc.plugins); !errors.Is(err, ErrOutput) {
 			t.Errorf("%s: expected ErrOutput, got %v", tc.name, err)
 		}
 	}
@@ -1092,8 +1079,8 @@ func TestOutputStagingCleanAndSymlinkGuards(t *testing.T) {
 		if err := os.MkdirAll(filepath.Join(caseDir, "Gen"), 0o755); err != nil {
 			t.Fatal(err)
 		}
-		st, err := NewOutputStaging(
-			OutputSafetyGuards{BaseDir: caseDir, ResolutionRoots: []string{caseDir}},
+		st, err := newOutputStaging(
+			outputSafetyGuards{BaseDir: caseDir, ResolutionRoots: []string{caseDir}},
 			cleanMode,
 			[]config.PluginSpec{{Ref: "ghcr.io/a/b:v1", Out: "gen", Clean: cleanMode}},
 		)
@@ -1118,12 +1105,12 @@ func TestOutputStagingCleanAndSymlinkGuards(t *testing.T) {
 	// and overwrites an existing loose file, then unit 1 fails on a non-regular target -> unit 0 MUST
 	// roll back completely without leaving `.pb-old-*` directories behind!
 	unit0Dir := t.TempDir()
-	writeTestFiles(t, unit0Dir, map[string]string{
+	pbtest.WriteFilesIn(t, unit0Dir, map[string]string{
 		"clean_out/keep_old.txt": "original-clean\n",
 		"loose_out/existing.txt": "original-loose\n",
 	})
-	st0, err := NewOutputStaging(
-		OutputSafetyGuards{BaseDir: unit0Dir, ResolutionRoots: []string{unit0Dir}},
+	st0, err := newOutputStaging(
+		outputSafetyGuards{BaseDir: unit0Dir, ResolutionRoots: []string{unit0Dir}},
 		false,
 		[]config.PluginSpec{
 			{Ref: "ghcr.io/a/b:v1", Out: "clean_out", Clean: true},
@@ -1150,8 +1137,8 @@ func TestOutputStagingCleanAndSymlinkGuards(t *testing.T) {
 	}
 
 	unit1Dir := t.TempDir()
-	st1, err := NewOutputStaging(
-		OutputSafetyGuards{BaseDir: unit1Dir, ResolutionRoots: []string{unit1Dir}},
+	st1, err := newOutputStaging(
+		outputSafetyGuards{BaseDir: unit1Dir, ResolutionRoots: []string{unit1Dir}},
 		false,
 		[]config.PluginSpec{{Ref: "ghcr.io/a/d:v1", Out: "gen", Clean: false}},
 	)
@@ -1169,7 +1156,7 @@ func TestOutputStagingCleanAndSymlinkGuards(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if _, err := CommitAllStagings([]*OutputStaging{st0, st1}); !errors.Is(err, ErrOutput) {
+	if _, err := commitAllStagings([]*outputStaging{st0, st1}); !errors.Is(err, ErrOutput) {
 		t.Fatalf("expected CommitAllStagings failure on unit 1, got %v", err)
 	}
 	// Verify unit 0 was completely rolled back!
@@ -1210,7 +1197,7 @@ func TestPropertyAtomicOutputInsertionPointsCleanAndRootConfinement(t *testing.T
 			"gen/stale.txt":    "stale-before-run\n",
 			"gen/existing.txt": "line0\n" + indent + "// @@protoc_insertion_point(disk_hook)\nline_end\n",
 		}
-		writeTestFiles(t, baseDir, initialDisk)
+		pbtest.WriteFilesIn(t, baseDir, initialDisk)
 
 		snapshotTree := func() map[string]string {
 			snap := make(map[string]string)
@@ -1248,11 +1235,11 @@ func TestPropertyAtomicOutputInsertionPointsCleanAndRootConfinement(t *testing.T
 			{Ref: "ghcr.io/acme/p1:v1", Out: "gen", Clean: cleanOut},
 			{Ref: "ghcr.io/acme/p2:v1", Out: "gen", Clean: cleanOut},
 		}
-		guards := OutputSafetyGuards{
+		guards := outputSafetyGuards{
 			BaseDir:         baseDir,
 			ResolutionRoots: []string{baseDir},
 		}
-		staging, err := NewOutputStaging(guards, false, plugins)
+		staging, err := newOutputStaging(guards, false, plugins)
 		if err != nil {
 			rt.Fatalf("NewOutputStaging failed: %v", err)
 		}
@@ -1584,7 +1571,7 @@ func TestDaemonlessPluginBuildAndPushReproducibility(t *testing.T) {
 		plats := map[string]string{}
 		for _, p := range []string{"windows/amd64", "linux/arm64", "linux/amd64", "darwin/arm64"} {
 			dir := filepath.Join(root, strings.ReplaceAll(p, "/", "_"))
-			writeTestFiles(t, dir, map[string]string{
+			pbtest.WriteFilesIn(t, dir, map[string]string{
 				"bin/protoc-gen-demo": "binary-payload-" + p,
 				"bin/helper":          "helper-payload-" + p,
 				"etc/config.json":     `{"plugin":"demo"}`,
@@ -1688,7 +1675,7 @@ func TestDaemonlessPluginBuildAndPushReproducibility(t *testing.T) {
 
 	// Symlink in platform tree MUST be rejected!
 	symTree := t.TempDir()
-	writeTestFiles(t, symTree, map[string]string{"bin/protoc-gen-demo": "x"})
+	pbtest.WriteFilesIn(t, symTree, map[string]string{"bin/protoc-gen-demo": "x"})
 	_ = os.Symlink("protoc-gen-demo", filepath.Join(symTree, "bin", "link"))
 	if _, err := BuildPlugin(ctx, BuildPluginOptions{
 		OutDir:     filepath.Join(t.TempDir(), "bad-sym"),
@@ -1852,7 +1839,7 @@ func TestMixedProtoDescriptorInputsPHPReservedAndWorkspaceGuards(t *testing.T) {
 	//    Verify: embedded WKT remains authoritative (`go_package == "google.golang.org/protobuf/types/known/timestamppb"`,
 	//    non-nil `SourceCodeInfo`), zero false WKT conflict, and `.proto` -> `.binpb` linking succeeds!
 	extSrcDir := t.TempDir()
-	writeTestFiles(t, extSrcDir, map[string]string{
+	pbtest.WriteFilesIn(t, extSrcDir, map[string]string{
 		"pb.yaml": "module: github.com/acme/binpbdep\n",
 		"common/v1/shared.proto": `edition = "2023";
 package common.v1;
@@ -1914,7 +1901,7 @@ message VendorExtra {
 	}
 
 	mixDir := t.TempDir()
-	writeTestFiles(t, mixDir, map[string]string{
+	pbtest.WriteFilesIn(t, mixDir, map[string]string{
 		"pb.yaml": "module: github.com/acme/mixapp\n",
 		"common/v1/shared.proto": `edition = "2023";
 package common.v1;
@@ -1974,7 +1961,7 @@ message Consumer {
 
 	// Verify field-type conflict (`int64` -> `string`) on `common/v1/shared.proto` between `.proto` and `.binpb` fails closed!
 	conflictDir := t.TempDir()
-	writeTestFiles(t, conflictDir, map[string]string{
+	pbtest.WriteFilesIn(t, conflictDir, map[string]string{
 		"pb.yaml": "module: github.com/acme/conflictapp\n",
 		"common/v1/shared.proto": `edition = "2023";
 package common.v1;
@@ -2011,7 +1998,7 @@ message Consumer { vendor.v1.VendorPayload payload = 1; }
 
 	// 3a. Cross-unit `clean` overlap (`.` `out: sub/gen` vs `sub` `out: gen, clean: true`).
 	wsOverlap := t.TempDir()
-	writeTestFiles(t, wsOverlap, map[string]string{
+	pbtest.WriteFilesIn(t, wsOverlap, map[string]string{
 		"pb.work":               "use:\n  - .\n  - sub\ntrust:\n  allow_local: true\n",
 		"pb.yaml":               fmt.Sprintf("module: github.com/acme/root\nroot: proto\ngenerate:\n  plugins:\n    - local: %q\n      out: sub/gen\n", pluginBin),
 		"proto/root/v1/r.proto": "edition = \"2023\";\npackage root.v1;\nmessage R {}\n",
@@ -2024,7 +2011,7 @@ message Consumer { vendor.v1.VendorPayload payload = 1; }
 
 	// 3b. Cross-unit case-folding collision (`.` writes `sub/gen/summary.json`, `sub` writes `Gen/other.json`).
 	wsCase := t.TempDir()
-	writeTestFiles(t, wsCase, map[string]string{
+	pbtest.WriteFilesIn(t, wsCase, map[string]string{
 		"pb.work":               "use:\n  - .\n  - sub\ntrust:\n  allow_local: true\n",
 		"pb.yaml":               fmt.Sprintf("module: github.com/acme/root\nroot: proto\ngenerate:\n  plugins:\n    - local: %q\n      out: sub/gen\n      opt: out_file=summary.json\n", pluginBin),
 		"proto/root/v1/r.proto": "edition = \"2023\";\npackage root.v1;\nmessage R {}\n",
@@ -2037,7 +2024,7 @@ message Consumer { vendor.v1.VendorPayload payload = 1; }
 
 	// 3c. Multi-unit CLI target scoping across `use: [apis, billing, sdk]`:
 	wsCLI := t.TempDir()
-	writeTestFiles(t, wsCLI, map[string]string{
+	pbtest.WriteFilesIn(t, wsCLI, map[string]string{
 		"pb.work":                 "use:\n  - apis\n  - billing\n  - sdk\ntrust:\n  allow_local: true\n",
 		"apis/pb.yaml":            fmt.Sprintf("module: github.com/acme/apis\ngenerate:\n  plugins:\n    - local: %q\n      out: gen\n      opt: out_file=apis.json\n", pluginBin),
 		"apis/acme/v1/a.proto":    "edition = \"2023\";\npackage acme.v1;\nmessage A {}\n",
@@ -2101,7 +2088,7 @@ message Consumer { vendor.v1.VendorPayload payload = 1; }
 	// Per-plugin `files` glob under CLI target narrowing: targeting `acme/model/user.proto`
 	// MUST skip Plugin 1 (`files: ["acme/rpc/**"], clean: true`) without failing or wiping `gen/connect/keep.txt`!
 	partialDir := t.TempDir()
-	writeTestFiles(t, partialDir, map[string]string{
+	pbtest.WriteFilesIn(t, partialDir, map[string]string{
 		"pb.yaml": fmt.Sprintf(`module: github.com/acme/partial
 trust:
   allow_local: true
@@ -2138,13 +2125,13 @@ generate:
 
 	// Verify `ValidateCrossUnitOutputs` succeeds when `workspaceRoot == ""` across disjoint absolute temp dirs!
 	disjointA, disjointB := t.TempDir(), t.TempDir()
-	stDisA, _ := NewOutputStaging(OutputSafetyGuards{BaseDir: disjointA, ResolutionRoots: []string{disjointA}}, false, []config.PluginSpec{{Ref: "ghcr.io/a/b:v1", Out: "gen"}})
-	stDisB, _ := NewOutputStaging(OutputSafetyGuards{BaseDir: disjointB, ResolutionRoots: []string{disjointB}}, false, []config.PluginSpec{{Ref: "ghcr.io/a/c:v1", Out: "gen"}})
+	stDisA, _ := newOutputStaging(outputSafetyGuards{BaseDir: disjointA, ResolutionRoots: []string{disjointA}}, false, []config.PluginSpec{{Ref: "ghcr.io/a/b:v1", Out: "gen"}})
+	stDisB, _ := newOutputStaging(outputSafetyGuards{BaseDir: disjointB, ResolutionRoots: []string{disjointB}}, false, []config.PluginSpec{{Ref: "ghcr.io/a/c:v1", Out: "gen"}})
 	rawOne, _ := proto.Marshal(&pluginpb.CodeGeneratorResponse{File: []*pluginpb.CodeGeneratorResponse_File{{Name: proto.String("x.go"), Content: proto.String("package gen\n")}}})
 	_ = stDisA.RecordPluginResponse(0, "pA", nil, rawOne)
 	_ = stDisB.RecordPluginResponse(0, "pB", nil, rawOne)
-	if err := ValidateCrossUnitOutputs("", []*OutputStaging{stDisA, stDisB}); err != nil {
-		t.Fatalf("ValidateCrossUnitOutputs with empty workspaceRoot failed on disjoint dirs: %v", err)
+	if err := validateCrossUnitOutputs([]*outputStaging{stDisA, stDisB}); err != nil {
+		t.Fatalf("ValidateCrossUnitOutputs failed on disjoint dirs: %v", err)
 	}
 
 	// Targeting a nonexistent path MUST fail closed with `ErrConfig`!

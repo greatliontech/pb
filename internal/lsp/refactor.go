@@ -578,7 +578,7 @@ func (s *Server) CodeAction(ctx context.Context, params *protocol.CodeActionPara
 
 	// (4) Next available field-number assignment (`REQ-editor-refactoring-and-actions`).
 	if allowsKind(qfKind) || allowsKind(refactorKind) {
-		if fnAction := computeNextFieldNumberAction(cu, raw, mapper, params.Range, qfKind, refactorKind, allowsKind); fnAction != nil {
+		if fnAction := s.computeNextFieldNumberAction(snap, cu, raw, mapper, params.Range, qfKind, refactorKind, allowsKind); fnAction != nil {
 			actions = append(actions, fnAction)
 		}
 	}
@@ -670,7 +670,8 @@ func fullLineDeleteBounds(raw []byte, startB, endB int) (int, int) {
 	return ls, le
 }
 
-func computeNextFieldNumberAction(
+func (s *Server) computeNextFieldNumberAction(
+	snap *Snapshot,
 	cu uri.URI,
 	raw []byte,
 	mapper *protocol.Mapper,
@@ -679,7 +680,17 @@ func computeNextFieldNumberAction(
 	allowsKind func(protocol.CodeActionKind) bool,
 ) *protocol.CodeAction {
 	cursorOffset := mapper.PositionOffset(reqRange.Start)
-	sug, ok := workspace.SuggestFieldNumberInSource(string(cu), raw, cursorOffset)
+	var sug workspace.FieldNumberSuggestion
+	var ok bool
+	if pctx, f := s.resolveFileContext(snap, cu); pctx != nil && pctx.wsSnap != nil && f != nil && s.isUnmodifiedInSnapshot(snap, f) {
+		var err error
+		sug, ok, err = pctx.wsSnap.SuggestFieldNumber(f.importPath, cursorOffset)
+		if err != nil {
+			ok = false
+		}
+	} else {
+		sug, ok = workspace.SuggestFieldNumberInSource(string(cu), raw, cursorOffset)
+	}
 	if !ok {
 		return nil
 	}
@@ -894,9 +905,9 @@ func (s *Server) ExecuteCommand(ctx context.Context, params *protocol.ExecuteCom
 			RuleIDs:           ruleIDs,
 			Overlay:           overlay,
 			Cache:             s.modCache,
-			ClientOptions:     s.opts.ClientOptions,
 			TrustedRoot:       s.trustedRoot,
 			OfflineOnly:       true,
+			Getenv:            s.getenv,
 		})
 		if runErr != nil && errors.Is(runErr, check.ErrTestFailure) && summary == nil && workDir != fileDir {
 			// If `<ws>/shared_rules` was not imported by any `use` member, run `fileDir` standalone.
@@ -910,9 +921,9 @@ func (s *Server) ExecuteCommand(ctx context.Context, params *protocol.ExecuteCom
 				RuleIDs:           ruleIDs,
 				Overlay:           overlay,
 				Cache:             s.modCache,
-				ClientOptions:     s.opts.ClientOptions,
 				TrustedRoot:       s.trustedRoot,
 				OfflineOnly:       true,
+				Getenv:            s.getenv,
 			})
 		}
 		if runErr != nil && (summary == nil || !errors.Is(runErr, check.ErrTestFailure)) {

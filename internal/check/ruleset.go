@@ -1,14 +1,13 @@
 package check
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
-	"io/fs"
 	"maps"
 	"os"
 	"path/filepath"
-	"runtime"
 	"slices"
 	"strings"
 
@@ -263,6 +262,7 @@ type RulesetLoadOptions struct {
 	Locked               bool
 	OfflineOnly          bool
 	UpdateLock           bool // when true (and !Locked && !OfflineOnly), persists newly resolved ruleset pins into LockPath
+	Getenv               func(string) string
 }
 
 func overridesFromManifest(cfg *config.Manifest, cfgDir string) (*config.TrustConfig, map[string]mod.ResolvedReplace, error) {
@@ -332,79 +332,97 @@ func LoadRulesets(ctx context.Context, opts RulesetLoadOptions, imports []config
 			lockPinsByKey[p.Path+"@"+p.Version] = p
 		}
 	} else if lockPath != "" {
-		raw, exists, isSym, err := overlay.ReadRegularFile(lockPath)
+		lf, _, _, err := schema.ReadProjectLock(lockPath, overlay, opts.Locked, true)
 		if err != nil {
-			return nil, nil, fmt.Errorf("reading %s: %w", lockPath, err)
+			return nil, nil, err
 		}
-		if isSym {
-			return nil, nil, fmt.Errorf("%s must be a regular file, not a symbolic link", lockPath)
-		}
-		if exists {
-			lf, pErr := config.ParseLock(raw)
-			if pErr != nil {
-				if opts.Locked {
-					return nil, nil, fmt.Errorf("%w: %v", fetch.ErrLockedDrift, pErr)
-				}
-				return nil, nil, pErr
-			}
+		if lf != nil {
 			existingLock = lf
 			for _, p := range lf.Rulesets {
 				lockPinsByKey[p.Path+"@"+p.Version] = p
 			}
-		} else if opts.Locked {
-			return nil, nil, fmt.Errorf("%w: %s does not exist (--locked requires an up-to-date lockfile)", fetch.ErrLockedDrift, lockPath)
 		}
 	}
 
 	cache := opts.Cache
 	client := opts.Client
 	tr := opts.TrustedRoot
-	if tr == nil {
-		var err error
-		tr, err = fetch.EmbeddedTrustedRoot()
-		if err != nil {
-			return nil, nil, err
+	var boot *fetch.BootstrappedEnv
+	ensureBootstrap := func() (*fetch.BootstrappedEnv, error) {
+		if boot != nil {
+			return boot, nil
 		}
+		b, bErr := fetch.BootstrapEnv(fetch.BootstrapOptions{
+			TrustedRoot: tr,
+			Cache:       cache,
+			Getenv:      opts.Getenv,
+		})
+		if bErr != nil {
+			return nil, bErr
+		}
+		boot = b
+		cache = b.Cache
+		tr = b.TrustedRoot
+		return boot, nil
 	}
-
 	ensureCache := func() (*fetch.Cache, error) {
-		if cache != nil {
+		if cache != nil && tr != nil {
 			return cache, nil
 		}
-		defDir, err := config.DefaultCacheDir(runtime.GOOS, os.Getenv)
-		if err != nil {
-			return nil, err
+		if cache != nil && tr == nil {
+			if opts.Getenv != nil {
+				if b, bErr := ensureBootstrap(); bErr == nil {
+					return b.Cache, nil
+				}
+			}
+			var tErr error
+			tr, tErr = fetch.EmbeddedTrustedRoot()
+			if tErr != nil {
+				return nil, tErr
+			}
+			return cache, nil
 		}
-		c, err := fetch.NewCache(defDir)
-		if err != nil {
-			return nil, err
+		b, bErr := ensureBootstrap()
+		if bErr != nil {
+			return nil, bErr
 		}
-		cache = c
-		return cache, nil
+		return b.Cache, nil
 	}
 	ensureClient := func() (*fetch.Client, error) {
 		if client != nil {
 			return client, nil
 		}
-		c, err := ensureCache()
-		if err != nil {
-			return nil, err
+		if opts.ClientOptions != nil && cache != nil {
+			co := *opts.ClientOptions
+			co.Cache = cache
+			if co.TrustedRoot == nil {
+				if tr == nil {
+					var tErr error
+					tr, tErr = fetch.EmbeddedTrustedRoot()
+					if tErr != nil {
+						return nil, tErr
+					}
+				}
+				co.TrustedRoot = tr
+			}
+			if co.TrustConfig == nil {
+				co.TrustConfig = effectiveTrust
+			}
+			if co.Replacements == nil {
+				co.Replacements = replacements
+			}
+			cl, err := fetch.NewClient(co)
+			if err != nil {
+				return nil, err
+			}
+			client = cl
+			return client, nil
 		}
-		var co fetch.ClientOptions
-		if opts.ClientOptions != nil {
-			co = *opts.ClientOptions
+		b, bErr := ensureBootstrap()
+		if bErr != nil {
+			return nil, bErr
 		}
-		co.Cache = c
-		if co.TrustedRoot == nil {
-			co.TrustedRoot = tr
-		}
-		if co.TrustConfig == nil {
-			co.TrustConfig = effectiveTrust
-		}
-		if co.Replacements == nil {
-			co.Replacements = replacements
-		}
-		cl, err := fetch.NewClient(co)
+		cl, err := fetch.NewClientFromSettings(b.MachineSettings, b.Cache, b.TrustedRoot, effectiveTrust, replacements, opts.ClientOptions, opts.Getenv)
 		if err != nil {
 			return nil, err
 		}
@@ -585,7 +603,11 @@ func LoadRulesets(ctx context.Context, opts RulesetLoadOptions, imports []config
 		var art *fetch.FetchedArtifact
 		var extractDir string
 		var finalPin config.ModulePin
-		if opts.OfflineOnly || (opts.Locked && existingPin != nil) {
+		origArg := ""
+		if origModPath != fetchModPath {
+			origArg = origModPath
+		}
+		if opts.OfflineOnly {
 			if existingPin == nil {
 				return nil, fmt.Errorf("%w: ruleset %s is unpinned in offline mode", ErrRuleset, idKey)
 			}
@@ -593,49 +615,20 @@ func LoadRulesets(ctx context.Context, opts RulesetLoadOptions, imports []config
 			if cErr != nil {
 				return nil, cErr
 			}
-			origArg := ""
-			if origModPath != fetchModPath {
-				origArg = origModPath
-			}
 			lArt, dir, lErr := c.LoadVerified(ctx, origArg, *existingPin, effectiveTrust, tr, fetch.ReplacedOriginalPaths(replacements, *existingPin)...)
 			if lErr != nil {
-				if opts.OfflineOnly && errors.Is(lErr, os.ErrNotExist) {
+				if errors.Is(lErr, os.ErrNotExist) {
 					return nil, fmt.Errorf("%w: ruleset %s is not cached in offline mode: %w", ErrRuleset, idKey, lErr)
 				}
-				if !opts.OfflineOnly && errors.Is(lErr, os.ErrNotExist) {
-					// Under --locked when cache is cold, fetch from origin/proxy and verify against existingPin.
-					cl, clErr := ensureClient()
-					if clErr != nil {
-						return nil, clErr
-					}
-					fArt, fDir, fPin, fErr := cl.Fetch(ctx, fetch.FetchRequest{
-						ModulePath:         fetchModPath,
-						OriginalModulePath: origArg,
-						Version:            ver,
-						ExistingPin:        existingPin,
-					})
-					if fErr != nil {
-						return nil, fErr
-					}
-					art = fArt
-					extractDir = fDir
-					finalPin = fPin
-				} else {
-					return nil, lErr
-				}
-			} else {
-				art = lArt
-				extractDir = dir
-				finalPin = *existingPin
+				return nil, lErr
 			}
+			art = lArt
+			extractDir = dir
+			finalPin = *existingPin
 		} else {
 			cl, clErr := ensureClient()
 			if clErr != nil {
 				return nil, clErr
-			}
-			origArg := ""
-			if origModPath != fetchModPath {
-				origArg = origModPath
 			}
 			fArt, dir, fPin, fErr := cl.Fetch(ctx, fetch.FetchRequest{
 				ModulePath:         fetchModPath,
@@ -736,127 +729,127 @@ func LoadRulesets(ctx context.Context, opts RulesetLoadOptions, imports []config
 // verifyProjectLockedRulesets enforces `--locked` drift checks against the `rulesets` section of
 // `pb.lock` across all owned manifests (`lint.rulesets`, `breaking.rulesets`, and local `.rules.yaml`
 // `imports`), failing with `fetch.ErrLockedDrift` if any pin is missing, modified, or stale (`REQ-mod-proxy-protocol`).
-func verifyProjectLockedRulesets(ctx context.Context, world *schema.World, opts RulesetLoadOptions) error {
-	if world == nil || world.Mode == schema.ModeManifestFree || world.LockPath == "" {
+func verifyProjectLockedRulesets(
+	ctx context.Context,
+	world *schema.World,
+	opts RulesetLoadOptions,
+	cfgOverride *config.Manifest,
+	cfgDir string,
+) error {
+	if world == nil || world.LockPath == "" {
 		return nil
 	}
-	raw, exists, isSym, err := opts.Overlay.ReadRegularFile(world.LockPath)
+	onDiskLock, raw, exists, err := schema.ReadProjectLock(world.LockPath, opts.Overlay, true, true)
 	if err != nil {
-		return fmt.Errorf("reading %s: %w", world.LockPath, err)
-	}
-	if isSym {
-		return fmt.Errorf("%s must be a regular file, not a symbolic link", world.LockPath)
-	}
-	if !exists {
-		return fmt.Errorf("%w: %s does not exist (--locked requires an up-to-date lockfile)", fetch.ErrLockedDrift, world.LockPath)
-	}
-	onDiskLock, err := config.ParseLock(raw)
-	if err != nil {
-		return fmt.Errorf("%w: %v", fetch.ErrLockedDrift, err)
+		return err
 	}
 
 	expectedByKey := make(map[string]config.ModulePin)
-	for _, src := range world.Sources {
-		if !src.IsOwned() {
-			continue
-		}
-		collectPins := func(imps []config.RulesetImport, baseDir string) error {
-			if len(imps) == 0 {
-				return nil
-			}
-			subOpts := opts
-			subOpts.World = world
-			subOpts.BaseDir = baseDir
-			subOpts.Locked = true
-			subOpts.UpdateLock = false
-			_, pins, lErr := LoadRulesets(ctx, subOpts, imps)
-			if lErr != nil {
-				return lErr
-			}
-			for _, p := range pins {
-				expectedByKey[p.Path+"@"+p.Version] = p
-			}
+	collectPins := func(imps []config.RulesetImport, baseDir string) error {
+		if len(imps) == 0 {
 			return nil
 		}
-		coveredLocalDirs := make(map[string]bool)
-		noteLocalRulesetDirs := func(imps []config.RulesetImport) {
-			for _, imp := range imps {
-				if !config.IsLocalOrAbsPath(imp.Path) {
-					continue
-				}
-				absDir := imp.Path
-				if !filepath.IsAbs(absDir) {
-					absDir = filepath.Join(src.ModuleDir, filepath.FromSlash(imp.Path))
-				}
-				c := filepath.Clean(absDir)
-				if eval, eErr := config.EvalExistingPath(c); eErr == nil {
-					c = eval
-				}
-				coveredLocalDirs[c] = true
-			}
+		subOpts := opts
+		subOpts.World = world
+		subOpts.BaseDir = baseDir
+		subOpts.Locked = true
+		subOpts.UpdateLock = false
+		_, pins, lErr := LoadRulesets(ctx, subOpts, imps)
+		if lErr != nil {
+			return lErr
 		}
-		if src.Manifest != nil {
-			if src.Manifest.Lint != nil {
-				noteLocalRulesetDirs(src.Manifest.Lint.Rulesets)
-				if err := collectPins(src.Manifest.Lint.Rulesets, src.ModuleDir); err != nil {
-					return err
-				}
-			}
-			if src.Manifest.Breaking != nil {
-				noteLocalRulesetDirs(src.Manifest.Breaking.Rulesets)
-				if err := collectPins(src.Manifest.Breaking.Rulesets, src.ModuleDir); err != nil {
-					return err
-				}
-			}
+		for _, p := range pins {
+			expectedByKey[p.Path+"@"+p.Version] = p
 		}
+		return nil
+	}
 
-		// Also verify `imports` declared inside owned `*.rules.yaml` files (`REQ-rule-ruleset-loading`, `REQ-mod-minimal-deps`).
-		for _, relRule := range slices.Sorted(maps.Keys(src.RuleFiles)) {
-			rf, pErr := config.ParseRuleFile(src.RuleFiles[relRule])
-			if pErr != nil {
-				return fmt.Errorf("%w: %s: %w", ErrRuleset, relRule, pErr)
-			}
-			if err := collectPins(rf.Imports, src.ModuleDir); err != nil {
+	if cfgOverride != nil {
+		cfgBase := cmp.Or(cfgDir, filepath.Dir(world.LockPath), world.WorkingDir)
+		if cfgOverride.Lint != nil {
+			if err := collectPins(cfgOverride.Lint.Rulesets, cfgBase); err != nil {
 				return err
 			}
 		}
-		if filepath.Clean(src.ModuleDir) != filepath.Clean(src.IncludeDir) {
-			incClean := filepath.Clean(src.IncludeDir)
-			if eval, eErr := config.EvalExistingPath(incClean); eErr == nil {
-				incClean = eval
+		if cfgOverride.Breaking != nil {
+			if err := collectPins(cfgOverride.Breaking.Rulesets, cfgBase); err != nil {
+				return err
 			}
-			extraWalked, wErr := opts.Overlay.WalkRegularFiles(src.ModuleDir, func(absSubdir, _ string) (bool, error) {
-				b := filepath.Base(absSubdir)
-				if b == ".git" || b == "@v" {
-					return true, nil
-				}
-				subClean := filepath.Clean(absSubdir)
-				if eval, eErr := config.EvalExistingPath(subClean); eErr == nil {
-					subClean = eval
-				}
-				if subClean == incClean || coveredLocalDirs[subClean] {
-					return true, nil
-				}
-				subM := filepath.Join(absSubdir, config.ManifestFileName)
-				_, hasSub, subSym, sErr := opts.Overlay.ReadRegularFile(subM)
-				if sErr != nil {
-					return false, sErr
-				}
-				return hasSub || subSym, nil
-			})
-			if wErr != nil {
-				return wErr
+		}
+		tree, incDir, sErr := schema.ScanModuleTree(cfgBase, schema.ScanOptions{
+			RootSubdir:          cmp.Or(cfgOverride.Root, "."),
+			SkipNestedManifests: cfgOverride.Module == "",
+			SkipAtV:             true,
+			AllowMissingDir:     true,
+			Overlay:             opts.Overlay,
+		})
+		if sErr != nil {
+			return sErr
+		}
+		excluded := schema.DeclaredLocalRulesetDirs(cfgOverride, cfgBase, incDir)
+		rootRules, _ := schema.FilterRootRuleFiles(incDir, tree.RuleFiles, tree.RuleHostPath, excluded)
+		for _, relRule := range slices.Sorted(maps.Keys(rootRules)) {
+			rf, pErr := config.ParseRuleFile(rootRules[relRule])
+			if pErr != nil {
+				return fmt.Errorf("%w: %s: %w", ErrRuleset, relRule, pErr)
 			}
-			for _, rel := range slices.Sorted(maps.Keys(extraWalked)) {
-				leaf := filepath.Base(filepath.FromSlash(rel))
-				if !strings.HasSuffix(leaf, ".rules.yaml") || len(leaf) <= len(".rules.yaml") {
-					continue
+			if err := collectPins(rf.Imports, cfgBase); err != nil {
+				return err
+			}
+		}
+		extraRules, eErr := schema.DiscoverExtraModuleRuleFiles(cfgBase, incDir, cfgOverride, cfgBase, opts.Overlay)
+		if eErr != nil {
+			return eErr
+		}
+		for _, er := range extraRules {
+			rf, pErr := config.ParseRuleFile(er.Data)
+			if pErr != nil {
+				return fmt.Errorf("%w: %s: %w", ErrRuleset, er.RelPath, pErr)
+			}
+			if err := collectPins(rf.Imports, er.BaseDir); err != nil {
+				return err
+			}
+		}
+	} else {
+		for _, src := range world.Sources {
+			if src.Kind != schema.SourceOwned {
+				continue
+			}
+			if src.Manifest != nil {
+				if src.Manifest.Lint != nil {
+					if err := collectPins(src.Manifest.Lint.Rulesets, src.ModuleDir); err != nil {
+						return err
+					}
 				}
-				rf, pErr := config.ParseRuleFile(extraWalked[rel].Data)
+				if src.Manifest.Breaking != nil {
+					if err := collectPins(src.Manifest.Breaking.Rulesets, src.ModuleDir); err != nil {
+						return err
+					}
+				}
+			}
+
+			// Also verify `imports` declared inside owned `*.rules.yaml` files (`REQ-rule-ruleset-loading`, `REQ-mod-minimal-deps`).
+			excluded := schema.DeclaredLocalRulesetDirs(src.Manifest, src.ModuleDir, src.IncludeDir)
+			rootRules, _ := schema.FilterRootRuleFiles(src.IncludeDir, src.RuleFiles, src.RuleHostPath, excluded)
+			for _, relRule := range slices.Sorted(maps.Keys(rootRules)) {
+				rf, pErr := config.ParseRuleFile(rootRules[relRule])
 				if pErr != nil {
-					return fmt.Errorf("%w: %s: %w", ErrRuleset, rel, pErr)
+					return fmt.Errorf("%w: %s: %w", ErrRuleset, relRule, pErr)
 				}
-				if err := collectPins(rf.Imports, filepath.Dir(extraWalked[rel].HostPath)); err != nil {
+				if err := collectPins(rf.Imports, src.ModuleDir); err != nil {
+					return err
+				}
+			}
+			extraRules, eErr := schema.DiscoverExtraModuleRuleFiles(src.ModuleDir, src.IncludeDir, src.Manifest, src.ModuleDir, opts.Overlay)
+			if eErr != nil {
+				return eErr
+			}
+			for _, er := range extraRules {
+				rf, pErr := config.ParseRuleFile(er.Data)
+				if pErr != nil {
+					return fmt.Errorf("%w: %s: %w", ErrRuleset, er.RelPath, pErr)
+				}
+				if err := collectPins(rf.Imports, er.BaseDir); err != nil {
 					return err
 				}
 			}
@@ -879,104 +872,24 @@ func verifyProjectLockedRulesets(ctx context.Context, world *schema.World, opts 
 }
 
 func readLocalRulesetDir(absModuleDir string, overlay *schema.Overlay) (map[string][]byte, string, error) {
-	st, err := os.Stat(absModuleDir)
-	if err != nil {
-		if !(errors.Is(err, fs.ErrNotExist) && overlay.HasOverlayFilesUnder(absModuleDir)) {
-			return nil, "", err
-		}
-	} else if !st.IsDir() {
-		return nil, "", fmt.Errorf("%s is not a directory", absModuleDir)
-	}
-
-	normRoot := "."
-	manifestPath := filepath.Join(absModuleDir, config.ManifestFileName)
-	mb, hasManifest, isSym, err := overlay.ReadRegularFile(manifestPath)
-	if err != nil {
-		return nil, "", err
-	}
-	if isSym {
-		return nil, "", fmt.Errorf("%s must not be a symbolic link", manifestPath)
-	}
-	if hasManifest {
-		ext, pErr := config.ParseExternalManifest(mb)
-		if pErr != nil {
-			return nil, "", pErr
-		}
-		normRoot = ext.Root
-	}
-
-	incDir := absModuleDir
-	if normRoot != "." {
-		incDir = filepath.Join(absModuleDir, filepath.FromSlash(normRoot))
-	}
-	walked, err := overlay.WalkRegularFiles(incDir, func(absSubdir, _ string) (bool, error) {
-		base := filepath.Base(absSubdir)
-		if base == ".git" || base == "@v" {
-			return true, nil
-		}
-		subM := filepath.Join(absSubdir, config.ManifestFileName)
-		_, hasSub, subSym, sErr := overlay.ReadRegularFile(subM)
-		if sErr != nil {
-			return false, sErr
-		}
-		return hasSub || subSym, nil
+	res, err := schema.ReadLocalDir(absModuleDir, schema.LocalDirOptions{
+		Overlay: overlay,
 	})
 	if err != nil {
 		return nil, "", err
 	}
-
-	rules := make(map[string][]byte)
-	for relSlash, f := range walked {
-		leaf := filepath.Base(filepath.FromSlash(relSlash))
-		if strings.HasSuffix(leaf, ".rules.yaml") && len(leaf) > len(".rules.yaml") {
-			rules[relSlash] = f.Data
-		}
-	}
-	return rules, absModuleDir, nil
+	return res.Tree.RuleFiles, res.ModuleDir, nil
 }
 
 func readCachedRulesetDir(extractDir, normRoot string) (map[string][]byte, error) {
-	scanDir := extractDir
-	if normRoot != "" && normRoot != "." {
-		scanDir = filepath.Join(extractDir, filepath.FromSlash(normRoot))
-	}
-	rules := make(map[string][]byte)
-	if st, err := os.Stat(scanDir); err != nil {
-		if errors.Is(err, fs.ErrNotExist) {
-			return rules, nil
-		}
-		return nil, err
-	} else if !st.IsDir() {
-		return nil, fmt.Errorf("ruleset root %s is not a directory", normRoot)
-	}
-	err := filepath.WalkDir(scanDir, func(p string, d fs.DirEntry, wErr error) error {
-		if wErr != nil {
-			return wErr
-		}
-		if d.IsDir() {
-			return nil
-		}
-		if !d.Type().IsRegular() {
-			return nil
-		}
-		leaf := d.Name()
-		if strings.HasSuffix(leaf, ".rules.yaml") && len(leaf) > len(".rules.yaml") {
-			rel, err := filepath.Rel(scanDir, p)
-			if err != nil {
-				return err
-			}
-			raw, err := os.ReadFile(p)
-			if err != nil {
-				return err
-			}
-			rules[filepath.ToSlash(rel)] = raw
-		}
-		return nil
+	tree, _, err := schema.ScanModuleTree(extractDir, schema.ScanOptions{
+		RootSubdir:      normRoot,
+		AllowMissingDir: true,
 	})
 	if err != nil {
 		return nil, err
 	}
-	return rules, nil
+	return tree.RuleFiles, nil
 }
 
 // --- Rule Selection, Severity Overrides & Typed `params` Resolution ---

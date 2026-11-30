@@ -167,10 +167,11 @@ func (s *Server) runEvaluation(ctx context.Context, gen uint64, snap *Snapshot) 
 	dc := newDiagCollector(snap)
 
 	var cfgOverride *config.Manifest
-	var cfgDir string
+	var cfgPath, cfgDir string
 	if strings.TrimSpace(snap.configPath) != "" {
 		absCfg, cErr := canonicalFilePath(snap.configPath)
 		if cErr == nil {
+			cfgPath = absCfg
 			cfgDir = filepath.Dir(absCfg)
 			if raw, exists, _, rErr := overlay.ReadRegularFile(absCfg); rErr == nil && exists {
 				m, pErr := config.ParseManifest(raw)
@@ -183,6 +184,7 @@ func (s *Server) runEvaluation(ctx context.Context, gen uint64, snap *Snapshot) 
 							Source:   protocol.NewOptional("pb config"),
 							Message:  protocol.String(msg),
 						},
+						projectRoot: cfgDir,
 					})
 				} else {
 					cfgOverride = m
@@ -220,7 +222,7 @@ func (s *Server) runEvaluation(ctx context.Context, gen uint64, snap *Snapshot) 
 		if ctx.Err() != nil {
 			return
 		}
-		cs := s.loadContextWorld(ctx, overlay, spec, prevContexts[spec.key()], dc)
+		cs := s.loadContextWorld(ctx, overlay, spec, prevContexts[spec.key()], cfgOverride, cfgPath, cfgDir, dc)
 		if cs != nil && cs.world != nil {
 			isExplicit := explicitRoots[canonicalDirPath(spec.rootDir)]
 			for _, src := range cs.world.Sources {
@@ -254,7 +256,7 @@ func (s *Server) runEvaluation(ctx context.Context, gen uint64, snap *Snapshot) 
 		if ctx.Err() != nil {
 			return
 		}
-		cs := s.evaluateLoadedContext(ctx, snap, overlay, item.cs, prevContexts[item.spec.key()], editableHostPaths, cfgOverride, cfgDir, dc, checkedRuleFiles)
+		cs := s.evaluateLoadedContext(ctx, snap, overlay, item.cs, prevContexts[item.spec.key()], editableHostPaths, cfgOverride, cfgPath, cfgDir, dc, checkedRuleFiles)
 		if cs != nil {
 			nextContexts[item.spec.key()] = cs
 		}
@@ -355,6 +357,9 @@ func (s *Server) loadContextWorld(
 	overlay *schema.Overlay,
 	spec evalContextSpec,
 	prev *contextState,
+	cfgOverride *config.Manifest,
+	cfgPath string,
+	cfgDir string,
 	dc *diagCollector,
 ) *contextState {
 	cs := &contextState{
@@ -365,25 +370,26 @@ func (s *Server) loadContextWorld(
 		cs.lastCompiling = prev.lastCompiling
 	}
 
-	// Pre-validate `pb.work`, `pb.yaml`, and `pb.lock` in project contexts so syntax/schema errors
-	// on multiple config files are reported directly on their exact files!
-	if spec.kind == ctxProject {
-		s.validateProjectConfigFiles(spec.rootDir, overlay, dc)
-	}
-
 	wOpts := schema.WorldOptions{
 		WorkingDir:        spec.rootDir,
 		IncludeDirs:       spec.includeDirs,
 		ForceManifestFree: spec.kind == ctxManifestFree,
+		ConfigOverride:    cfgOverride,
+		ConfigDir:         cfgDir,
 		Overlay:           overlay,
 		Cache:             s.modCache,
-		ClientOptions:     s.opts.ClientOptions,
 		TrustedRoot:       s.trustedRoot,
 		OfflineOnly:       true,
+		Getenv:            s.getenv,
 	}
 	world, err := schema.LoadWorld(ctx, wOpts)
 	if err != nil {
-		s.recordWorldLoadError(spec.rootDir, overlay, err, dc)
+		// Validate `pb.work`, `pb.yaml`, and `pb.lock` directly so syntax/schema errors on multiple
+		// config files are reported on their exact files without double-parsing valid manifests.
+		if spec.kind == ctxProject {
+			s.validateProjectConfigFiles(spec.rootDir, overlay, dc)
+		}
+		s.recordWorldLoadError(spec.rootDir, cfgPath, cfgDir, overlay, err, dc)
 		return cs
 	}
 	cs.world = world
@@ -398,6 +404,7 @@ func (s *Server) evaluateLoadedContext(
 	prev *contextState,
 	editableHostPaths map[string]bool,
 	cfgOverride *config.Manifest,
+	cfgPath string,
 	cfgDir string,
 	dc *diagCollector,
 	checkedRuleFiles map[string]bool,
@@ -427,9 +434,9 @@ func (s *Server) evaluateLoadedContext(
 		}
 	}
 
-	// Surface `unpinned` diagnostics on `pb.yaml` (or `pb.work`) when declared requirements lack `pb.lock` / cache entries (`REQ-editor-snapshot-overlays`).
+	// Surface `unpinned` diagnostics on `pb.yaml` (or `pb.work` / `--config`) when declared requirements lack `pb.lock` / cache entries (`REQ-editor-snapshot-overlays`).
 	for _, unp := range world.Unpinned {
-		targetAbs := s.findDeclaringConfigForDep(world, unp.Path)
+		targetAbs := s.findDeclaringConfigForDep(world, cfgPath, unp.Path)
 		raw, _, _, _ := overlay.ReadRegularFile(targetAbs)
 		msg := fmt.Sprintf("dependency %s@%s is not pinned in pb.lock or cached locally (run `pb dep tidy` or `pb dep download`)", unp.Path, unp.Version)
 		dc.add(filePathToURI(targetAbs), publishedDiagnostic{
@@ -441,7 +448,7 @@ func (s *Server) evaluateLoadedContext(
 				Message:  protocol.String(msg),
 			},
 			rule:        "unpinned",
-			projectRoot: world.RootDir,
+			projectRoot: cmp.Or(world.RootDir, cfgDir),
 		})
 	}
 
@@ -499,14 +506,14 @@ func (s *Server) evaluateLoadedContext(
 	if len(entries) == 0 {
 		cs.latest = cs.current
 		cs.lastCompiling = cs.current
-		s.validateWorldManifestOverridesCEL(ctx, snap, world, overlay, snap.enc, dc)
+		s.validateWorldManifestOverridesCEL(ctx, world, overlay, cfgOverride, cfgPath, cfgDir, snap.enc, dc)
 		s.runLiveLint(ctx, world, overlay, cfgOverride, cfgDir, providers, snap.enc, dc)
 		return cs
 	}
 
 	_, compileOK := s.compileEntriesForDiagnostics(ctx, world, wsSnap, descSet, providers, entries, snap.enc, dc)
 	if !compileOK {
-		s.validateWorldManifestOverridesCEL(ctx, snap, world, overlay, snap.enc, dc)
+		s.validateWorldManifestOverridesCEL(ctx, world, overlay, cfgOverride, cfgPath, cfgDir, snap.enc, dc)
 		if world.Mode == schema.ModeWorkspace && cfgOverride == nil {
 			s.runLiveLint(ctx, world, overlay, cfgOverride, cfgDir, providers, snap.enc, dc)
 		}
@@ -516,7 +523,7 @@ func (s *Server) evaluateLoadedContext(
 	cs.latest = cs.current
 	cs.lastCompiling = cs.current
 
-	s.validateWorldManifestOverridesCEL(ctx, snap, world, overlay, snap.enc, dc)
+	s.validateWorldManifestOverridesCEL(ctx, world, overlay, cfgOverride, cfgPath, cfgDir, snap.enc, dc)
 
 	// Run live `pb lint` over the compiled world (`REQ-editor-diagnostics`).
 	s.runLiveLint(ctx, world, overlay, cfgOverride, cfgDir, providers, snap.enc, dc)
@@ -596,9 +603,11 @@ func (s *Server) validateProjectConfigFiles(rootDir string, overlay *schema.Over
 
 func (s *Server) validateWorldManifestOverridesCEL(
 	ctx context.Context,
-	snap *Snapshot,
 	world *schema.World,
 	overlay *schema.Overlay,
+	cfgOverride *config.Manifest,
+	cfgPath string,
+	cfgDir string,
 	enc protocol.PositionEncodingKind,
 	dc *diagCollector,
 ) {
@@ -608,6 +617,7 @@ func (s *Server) validateWorldManifestOverridesCEL(
 	type manifestUnit struct {
 		absPath        string
 		baseDir        string
+		manifest       *config.Manifest
 		ownedRelDir    string
 		hasOwnedRelDir bool
 		multiUnit      bool
@@ -627,13 +637,20 @@ func (s *Server) validateWorldManifestOverridesCEL(
 		units = append(units, u)
 	}
 
-	if world.Mode != schema.ModeManifestFree {
+	if cfgPath != "" {
+		addUnit(manifestUnit{
+			absPath:  cfgPath,
+			baseDir:  cmp.Or(cfgDir, filepath.Dir(cfgPath)),
+			manifest: cfgOverride,
+		})
+	} else if world.Mode != schema.ModeManifestFree {
 		isWS := world.Mode == schema.ModeWorkspace
 		for _, src := range world.Sources {
 			if src.Kind == schema.SourceOwned && src.ModuleDir != "" {
 				addUnit(manifestUnit{
 					absPath:        filepath.Join(src.ModuleDir, config.ManifestFileName),
 					baseDir:        src.ModuleDir,
+					manifest:       src.Manifest,
 					ownedRelDir:    src.RelDir,
 					hasOwnedRelDir: isWS,
 					multiUnit:      isWS,
@@ -648,14 +665,6 @@ func (s *Server) validateWorldManifestOverridesCEL(
 			})
 		}
 	}
-	if snap != nil && strings.TrimSpace(snap.configPath) != "" {
-		if absCfg, err := canonicalFilePath(snap.configPath); err == nil {
-			addUnit(manifestUnit{
-				absPath: absCfg,
-				baseDir: filepath.Dir(absCfg),
-			})
-		}
-	}
 
 	hasCELOverride := func(overrides []config.OverrideSpec) bool {
 		for _, ov := range overrides {
@@ -667,12 +676,21 @@ func (s *Server) validateWorldManifestOverridesCEL(
 	}
 
 	for _, u := range units {
-		raw, exists, _, err := overlay.ReadRegularFile(u.absPath)
-		if err != nil || !exists {
-			continue
+		m := u.manifest
+		var raw []byte
+		if m == nil {
+			rBytes, exists, _, err := overlay.ReadRegularFile(u.absPath)
+			if err != nil || !exists {
+				continue
+			}
+			parsedM, pErr := config.ParseManifest(rBytes)
+			if pErr != nil || parsedM == nil {
+				continue
+			}
+			m = parsedM
+			raw = rBytes
 		}
-		m, pErr := config.ParseManifest(raw)
-		if pErr != nil || m == nil || m.Generate == nil {
+		if m.Generate == nil {
 			continue
 		}
 		checkJob := func(where string, job config.GenerateJob) {
@@ -697,6 +715,9 @@ func (s *Server) validateWorldManifestOverridesCEL(
 			errs := gen.ValidateOverridesCEL(compIn, job.Overrides)
 			if len(errs) == 0 {
 				return
+			}
+			if raw == nil {
+				raw, _, _, _ = overlay.ReadRegularFile(u.absPath)
 			}
 			projRoot := world.RootDir
 			if projRoot == "" {
@@ -729,13 +750,21 @@ func (s *Server) validateWorldManifestOverridesCEL(
 	}
 }
 
-func (s *Server) recordWorldLoadError(rootDir string, overlay *schema.Overlay, err error, dc *diagCollector) {
+func (s *Server) recordWorldLoadError(rootDir, cfgPath, cfgDir string, overlay *schema.Overlay, err error, dc *diagCollector) {
 	// If `validateProjectConfigFiles` already attached the exact YAML parse error, avoid duplicating on a fallback URI unless needed.
-	candidates := []string{
+	projRoot := cmp.Or(cfgDir, rootDir)
+	var candidates []string
+	if cfgPath != "" {
+		if cfgDir != "" {
+			candidates = append(candidates, filepath.Join(cfgDir, config.LockFileName))
+		}
+		candidates = append(candidates, cfgPath)
+	}
+	candidates = append(candidates,
 		filepath.Join(rootDir, config.WorkFileName),
 		filepath.Join(rootDir, config.ManifestFileName),
 		filepath.Join(rootDir, config.LockFileName),
-	}
+	)
 	errStr := err.Error()
 	for _, cand := range candidates {
 		if strings.Contains(errStr, cand) {
@@ -751,7 +780,25 @@ func (s *Server) recordWorldLoadError(rootDir string, overlay *schema.Overlay, e
 					Source:   protocol.NewOptional("pb config"),
 					Message:  protocol.String(msg),
 				},
-				projectRoot: rootDir,
+				projectRoot: projRoot,
+			})
+			return
+		}
+	}
+	if cfgPath != "" {
+		if len(dc.diags[filePathToURI(cfgPath)]) > 0 {
+			return
+		}
+		if raw, exists, _, rErr := overlay.ReadRegularFile(cfgPath); rErr == nil && exists {
+			l1, c1, msg := cleanYAMLDiagnosticMessage(err)
+			dc.add(filePathToURI(cfgPath), publishedDiagnostic{
+				diag: protocol.Diagnostic{
+					Range:    rangeFrom1BasedUTF32(raw, l1, c1, 0, 0, dc.enc),
+					Severity: protocol.DiagnosticSeverityError,
+					Source:   protocol.NewOptional("pb config"),
+					Message:  protocol.String(msg),
+				},
+				projectRoot: projRoot,
 			})
 			return
 		}
@@ -769,14 +816,17 @@ func (s *Server) recordWorldLoadError(rootDir string, overlay *schema.Overlay, e
 					Source:   protocol.NewOptional("pb config"),
 					Message:  protocol.String(msg),
 				},
-				projectRoot: rootDir,
+				projectRoot: projRoot,
 			})
 			return
 		}
 	}
 }
 
-func (s *Server) findDeclaringConfigForDep(world *schema.World, modPath string) string {
+func (s *Server) findDeclaringConfigForDep(world *schema.World, cfgPath, modPath string) string {
+	if cfgPath != "" {
+		return cfgPath
+	}
 	for _, src := range world.Sources {
 		if !src.IsOwned() || src.Manifest == nil {
 			continue
@@ -788,7 +838,7 @@ func (s *Server) findDeclaringConfigForDep(world *schema.World, modPath string) 
 	for _, src := range world.Sources {
 		if src.IsOwned() {
 			p := filepath.Join(src.ModuleDir, config.ManifestFileName)
-			if exists, _ := worldOverlayRegularExists(world, p); exists {
+			if worldOverlayRegularExists(world, p) {
 				return p
 			}
 		}
@@ -799,16 +849,16 @@ func (s *Server) findDeclaringConfigForDep(world *schema.World, modPath string) 
 	return filepath.Join(world.RootDir, config.ManifestFileName)
 }
 
-func worldOverlayRegularExists(world *schema.World, absPath string) (bool, error) {
+func worldOverlayRegularExists(world *schema.World, absPath string) bool {
 	if world == nil {
-		return false, nil
+		return false
 	}
 	for _, src := range world.Sources {
 		if filepath.Join(src.ModuleDir, config.ManifestFileName) == absPath && src.Manifest != nil && !src.Synthesized {
-			return true, nil
+			return true
 		}
 	}
-	return false, nil
+	return false
 }
 
 func (s *Server) validateWorldRuleFiles(
@@ -821,50 +871,78 @@ func (s *Server) validateWorldRuleFiles(
 	dc *diagCollector,
 	checkedRuleFiles map[string]bool,
 ) {
-	for _, src := range world.Sources {
-		if !src.IsOwned() {
-			continue
-		}
-		ruleBytes := maps.Clone(src.RuleFiles)
-		ruleHosts := maps.Clone(src.RuleHostPath)
-		if ruleBytes == nil {
-			ruleBytes = make(map[string][]byte)
-		}
-		if ruleHosts == nil {
-			ruleHosts = make(map[string]string)
-		}
-		// If `root` is a subdirectory of `ModuleDir`, also pick up local `*.rules.yaml` directories under `ModuleDir` (e.g. `./rules`).
-		if filepath.Clean(src.ModuleDir) != filepath.Clean(src.IncludeDir) {
-			if walked, wErr := overlay.WalkRegularFiles(src.ModuleDir, func(absSub, _ string) (bool, error) {
-				b := filepath.Base(absSub)
-				if b == ".git" || b == "@v" {
-					return true, nil
-				}
-				if canonicalDirPath(absSub) == canonicalDirPath(src.IncludeDir) {
-					return true, nil
-				}
-				_, hasSub, _, _ := overlay.ReadRegularFile(filepath.Join(absSub, config.ManifestFileName))
-				return hasSub, nil
-			}); wErr == nil {
-				for rel, of := range walked {
-					leaf := filepath.Base(filepath.FromSlash(rel))
-					if strings.HasSuffix(leaf, ".rules.yaml") && len(leaf) > len(".rules.yaml") {
-						key := "extra/" + rel
-						ruleBytes[key] = of.Data
-						ruleHosts[key] = of.HostPath
-					}
-				}
-			}
-		}
-		if len(ruleBytes) == 0 {
-			continue
-		}
+	seenLocalRulesetDirs := make(map[string]bool)
+	markChecked := func(ruleHosts map[string]string) {
 		for _, hp := range ruleHosts {
 			if clean, err := canonicalFilePath(hp); err == nil {
 				checkedRuleFiles[clean] = true
 			}
 		}
-		s.validateRuleFileSet(ctx, world, src.ModuleDir, src.Label, ruleBytes, ruleHosts, overlay, cfgOverride, cfgDir, enc, dc)
+	}
+
+	for _, src := range world.Sources {
+		if !src.IsOwned() {
+			continue
+		}
+		effManifest := src.Manifest
+		effModDir := src.ModuleDir
+		if cfgOverride != nil {
+			effManifest = cfgOverride
+			effModDir = cmp.Or(cfgDir, src.ModuleDir)
+		}
+
+		declaredLocalDirs := schema.DeclaredLocalRulesetDirs(effManifest, effModDir, src.IncludeDir)
+
+		// 1. Validate the module's own `<root>` rule files (excluding any nested local ruleset directories).
+		if len(src.RuleFiles) > 0 {
+			ruleBytes, ruleHosts := schema.FilterRootRuleFiles(src.IncludeDir, src.RuleFiles, src.RuleHostPath, declaredLocalDirs)
+			if len(ruleBytes) > 0 {
+				markChecked(ruleHosts)
+				s.validateRuleFileSet(ctx, world, src.ModuleDir, src.Label, false, ruleBytes, ruleHosts, overlay, cfgOverride, cfgDir, enc, dc)
+			}
+		}
+
+		// 2. Validate each declared local ruleset directory (`lint.rulesets` / `breaking.rulesets`) in its own scope.
+		for _, absDir := range declaredLocalDirs {
+			if seenLocalRulesetDirs[absDir] {
+				continue
+			}
+			seenLocalRulesetDirs[absDir] = true
+			res, rErr := schema.ReadLocalDir(absDir, schema.LocalDirOptions{Overlay: overlay})
+			if rErr != nil || res == nil || len(res.Tree.RuleFiles) == 0 {
+				continue
+			}
+			markChecked(res.Tree.RuleHostPath)
+			s.validateRuleFileSet(ctx, world, res.ModuleDir, res.ModuleDir, false, res.Tree.RuleFiles, res.Tree.RuleHostPath, overlay, cfgOverride, cfgDir, enc, dc)
+		}
+
+		// 3. Validate extra-module `*.rules.yaml` files outside `<root>` grouped by directory (`perFileBaseDir = true`).
+		if extraRules, eErr := schema.DiscoverExtraModuleRuleFiles(src.ModuleDir, src.IncludeDir, effManifest, effModDir, overlay); eErr == nil && len(extraRules) > 0 {
+			type dirRules struct {
+				bytes map[string][]byte
+				hosts map[string]string
+			}
+			byDir := make(map[string]*dirRules)
+			for _, er := range extraRules {
+				dir := canonicalDirPath(er.BaseDir)
+				dr := byDir[dir]
+				if dr == nil {
+					dr = &dirRules{
+						bytes: make(map[string][]byte),
+						hosts: make(map[string]string),
+					}
+					byDir[dir] = dr
+				}
+				leaf := filepath.Base(er.HostPath)
+				dr.bytes[leaf] = er.Data
+				dr.hosts[leaf] = er.HostPath
+			}
+			for _, dir := range slices.Sorted(maps.Keys(byDir)) {
+				dr := byDir[dir]
+				markChecked(dr.hosts)
+				s.validateRuleFileSet(ctx, world, dir, dir, true, dr.bytes, dr.hosts, overlay, cfgOverride, cfgDir, enc, dc)
+			}
+		}
 	}
 }
 
@@ -884,7 +962,7 @@ func (s *Server) checkStandaloneRuleFiles(
 			return
 		}
 		leaf := filepath.Base(clean)
-		if !strings.HasSuffix(leaf, ".rules.yaml") || len(leaf) <= len(".rules.yaml") {
+		if !config.IsRuleFileName(leaf) {
 			return
 		}
 		dir := canonicalDirPath(filepath.Dir(clean))
@@ -905,8 +983,7 @@ func (s *Server) checkStandaloneRuleFiles(
 			return b == ".git" || b == "@v" || b == "node_modules", nil
 		}); err == nil {
 			for rel, of := range walked {
-				leaf := filepath.Base(filepath.FromSlash(rel))
-				if strings.HasSuffix(leaf, ".rules.yaml") && len(leaf) > len(".rules.yaml") {
+				if config.IsRuleFileName(rel) {
 					addCandidate(of.HostPath)
 				}
 			}
@@ -924,7 +1001,7 @@ func (s *Server) checkStandaloneRuleFiles(
 			}
 		}
 		if len(ruleBytes) > 0 {
-			s.validateRuleFileSet(ctx, nil, dir, dir, ruleBytes, ruleHosts, overlay, cfgOverride, cfgDir, snap.enc, dc)
+			s.validateRuleFileSet(ctx, nil, dir, dir, true, ruleBytes, ruleHosts, overlay, cfgOverride, cfgDir, snap.enc, dc)
 		}
 	}
 }
@@ -934,6 +1011,7 @@ func (s *Server) validateRuleFileSet(
 	world *schema.World,
 	baseDir string,
 	label string,
+	perFileBaseDir bool,
 	ruleBytes map[string][]byte,
 	ruleHosts map[string]string,
 	overlay *schema.Overlay,
@@ -942,7 +1020,7 @@ func (s *Server) validateRuleFileSet(
 	enc protocol.PositionEncodingKind,
 	dc *diagCollector,
 ) {
-	projRoot := baseDir
+	projRoot := cmp.Or(cfgDir, baseDir)
 	if world != nil && world.RootDir != "" {
 		projRoot = world.RootDir
 	}
@@ -1025,17 +1103,21 @@ func (s *Server) validateRuleFileSet(
 	}
 	var unpinnedFromFile string
 	ruleset, bErr := check.BuildRulesetFromFiles("lsp:"+baseDir, label, validBytes, func(imp config.RulesetImport, fromFile string) (*check.RulesetScope, error) {
+		impBaseDir := baseDir
+		if perFileBaseDir && ruleHosts[fromFile] != "" {
+			impBaseDir = filepath.Dir(ruleHosts[fromFile])
+		}
 		loaded, _, lErr := check.LoadRulesets(ctx, check.RulesetLoadOptions{
 			World:                world,
-			BaseDir:              baseDir,
+			BaseDir:              impBaseDir,
 			TrustOverride:        trustOv,
 			ReplacementsOverride: repOv,
 			Overlay:              overlay,
 			Cache:                s.modCache,
-			ClientOptions:        s.opts.ClientOptions,
 			TrustedRoot:          s.trustedRoot,
 			OfflineOnly:          true,
 			UpdateLock:           false,
+			Getenv:               s.getenv,
 		}, []config.RulesetImport{imp})
 		if lErr != nil {
 			unpinnedFromFile = fromFile
@@ -1407,10 +1489,10 @@ func (s *Server) runLiveLint(
 			ConfigDir:      cfgDir,
 			Overlay:        overlay,
 			Cache:          s.modCache,
-			ClientOptions:  s.opts.ClientOptions,
 			TrustedRoot:    s.trustedRoot,
 			OfflineOnly:    true,
 			UpdateLock:     false,
+			Getenv:         s.getenv,
 		})
 		if err != nil {
 			var compErr *compile.Error
@@ -1436,7 +1518,7 @@ func (s *Server) runLiveLint(
 							Message:  protocol.String(err.Error()),
 						},
 						rule:        ruleStr,
-						projectRoot: world.RootDir,
+						projectRoot: cmp.Or(world.RootDir, cfgDir),
 					})
 				}
 			}
@@ -1497,7 +1579,7 @@ func (s *Server) runLiveLint(
 				},
 				rule:                   f.Rule,
 				fix:                    fixCopy,
-				projectRoot:            world.RootDir,
+				projectRoot:            cmp.Or(world.RootDir, cfgDir),
 				disallowCommentIgnores: disallow,
 			})
 		}

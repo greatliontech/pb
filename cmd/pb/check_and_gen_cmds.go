@@ -12,7 +12,6 @@ import (
 
 	"github.com/greatliontech/pb/internal/check"
 	"github.com/greatliontech/pb/internal/gen"
-	"github.com/greatliontech/pb/internal/schema"
 )
 
 type jsonFinding struct {
@@ -76,22 +75,11 @@ func lintCmd(env *cliEnv) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			cfgOverride, cfgDir, err := loadConfigOverride(mc.workDir, configPath)
+			_, cfgOverride, cfgDir, err := mc.worldOptions(env, includeDirs, configPath, args, locked)
 			if err != nil {
 				return err
 			}
-			var world *schema.World
-			if cfgOverride != nil && len(includeDirs) == 0 {
-				wo := mc.worldOptions(nil, locked)
-				wo.ForceManifestFree = true
-				wo.Targets = args
-				world, err = schema.LoadWorld(c.Context(), wo)
-				if err != nil {
-					return err
-				}
-			}
 			rep, err := check.Lint(c.Context(), check.LintOptions{
-				World:          world,
 				WorkingDir:     mc.workDir,
 				IncludeDirs:    includeDirs,
 				Targets:        args,
@@ -103,6 +91,7 @@ func lintCmd(env *cliEnv) *cobra.Command {
 				TrustedRoot:    mc.trustedRoot,
 				Locked:         locked,
 				UpdateLock:     !locked && cfgOverride == nil,
+				Getenv:         env.envFunc(),
 			})
 			if err != nil {
 				return err
@@ -134,22 +123,11 @@ func breakingCmd(env *cliEnv) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			cfgOverride, cfgDir, err := loadConfigOverride(mc.workDir, configPath)
+			_, cfgOverride, cfgDir, err := mc.worldOptions(env, includeDirs, configPath, args, locked)
 			if err != nil {
 				return err
 			}
-			var world *schema.World
-			if cfgOverride != nil && len(includeDirs) == 0 {
-				wo := mc.worldOptions(nil, locked)
-				wo.ForceManifestFree = true
-				wo.Targets = args
-				world, err = schema.LoadWorld(c.Context(), wo)
-				if err != nil {
-					return err
-				}
-			}
 			rep, err := check.Breaking(c.Context(), check.BreakingOptions{
-				World:          world,
 				WorkingDir:     mc.workDir,
 				IncludeDirs:    includeDirs,
 				Targets:        args,
@@ -193,22 +171,11 @@ func checkCmd(env *cliEnv) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			cfgOverride, cfgDir, err := loadConfigOverride(mc.workDir, configPath)
+			_, cfgOverride, cfgDir, err := mc.worldOptions(env, includeDirs, configPath, args, locked)
 			if err != nil {
 				return err
 			}
-			var world *schema.World
-			if cfgOverride != nil && len(includeDirs) == 0 {
-				wo := mc.worldOptions(nil, locked)
-				wo.ForceManifestFree = true
-				wo.Targets = args
-				world, err = schema.LoadWorld(c.Context(), wo)
-				if err != nil {
-					return err
-				}
-			}
 			rep, err := check.Check(c.Context(), check.CheckOptions{
-				World:          world,
 				WorkingDir:     mc.workDir,
 				IncludeDirs:    includeDirs,
 				Targets:        args,
@@ -249,22 +216,22 @@ func testCmd(env *cliEnv) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			cfgOverride, cfgDir, err := loadConfigOverride(mc.workDir, configPath)
+			_, cfgOverride, cfgDir, err := mc.worldOptions(env, includeDirs, configPath, args, locked)
 			if err != nil {
 				return err
 			}
 			summary, runErr := check.RunTests(c.Context(), check.TestOptions{
-				WorkingDir:        mc.workDir,
-				IncludeDirs:       includeDirs,
-				ForceManifestFree: configPath != "" && len(includeDirs) == 0,
-				ConfigOverride:    cfgOverride,
-				ConfigDir:         cfgDir,
-				Targets:           args,
-				RuleIDs:           ruleIDs,
-				Cache:             mc.cache,
-				ClientOptions:     mc.clientOpts,
-				TrustedRoot:       mc.trustedRoot,
-				Locked:            locked,
+				WorkingDir:     mc.workDir,
+				IncludeDirs:    includeDirs,
+				ConfigOverride: cfgOverride,
+				ConfigDir:      cfgDir,
+				Targets:        args,
+				RuleIDs:        ruleIDs,
+				Cache:          mc.cache,
+				ClientOptions:  mc.clientOpts,
+				TrustedRoot:    mc.trustedRoot,
+				Locked:         locked,
+				Getenv:         env.envFunc(),
 			})
 			if runErr != nil {
 				if summary != nil && errors.Is(runErr, check.ErrTestFailure) {
@@ -297,7 +264,7 @@ func generateCmd(env *cliEnv) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			cfgOverride, cfgDir, err := loadConfigOverride(mc.workDir, configPath)
+			_, cfgOverride, cfgDir, err := mc.worldOptions(env, includeDirs, configPath, args, locked)
 			if err != nil {
 				return err
 			}
@@ -315,19 +282,7 @@ func generateCmd(env *cliEnv) *cobra.Command {
 				overrideMap[strings.TrimSpace(ref)] = absTarget
 			}
 
-			var world *schema.World
-			if cfgOverride != nil && len(includeDirs) == 0 {
-				wo := mc.worldOptions(nil, locked)
-				wo.ForceManifestFree = true
-				wo.Targets = args
-				world, err = schema.LoadWorld(c.Context(), wo)
-				if err != nil {
-					return err
-				}
-			}
-
 			_, err = gen.Generate(c.Context(), gen.GenerateOptions{
-				World:           world,
 				WorkingDir:      mc.workDir,
 				IncludeDirs:     includeDirs,
 				Targets:         args,

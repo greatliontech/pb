@@ -213,8 +213,8 @@ func discoverEvalContexts(snap *Snapshot, overlay *schema.Overlay, cacheRoot str
 		return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
 	}
 
-	// If explicit `-I` include roots were passed to `pb lsp`, serve manifest-free contexts per folder.
-	if len(snap.includeDirs) > 0 {
+	// If explicit `-I` include roots or `--config` were passed to `pb lsp`, serve manifest-free/override contexts per folder.
+	if len(snap.includeDirs) > 0 || strings.TrimSpace(snap.configPath) != "" {
 		folders := snap.workspaceFolders
 		if len(folders) == 0 {
 			for _, doc := range snap.openDocs {

@@ -1,20 +1,19 @@
 package migrate
 
 import (
-	"bytes"
 	"errors"
 	"fmt"
 	"path"
 	"slices"
 	"sort"
 	"strings"
-	"unicode/utf8"
 
 	"github.com/goccy/go-yaml/ast"
-	"github.com/goccy/go-yaml/parser"
 	"github.com/goccy/go-yaml/token"
 	"github.com/greatliontech/glob"
 	"golang.org/x/mod/semver"
+
+	"github.com/greatliontech/pb/internal/config"
 )
 
 // Buf configuration filenames (`REQ-mig-invocation`, `REQ-mig-generation`).
@@ -49,8 +48,8 @@ func isBufV1Family(version string) bool {
 	return version == "v1" || version == "v1beta1"
 }
 
-// BufSection models a `lint` or `breaking` block in `buf.yaml`.
-type BufSection struct {
+// bufSection models a `lint` or `breaking` block in `buf.yaml`.
+type bufSection struct {
 	Use        []string
 	Except     []string
 	Ignore     []string
@@ -58,38 +57,38 @@ type BufSection struct {
 	Options    map[string]string
 }
 
-// BufModule models one module entry in `buf.yaml`.
-type BufModule struct {
+// bufModule models one module entry in `buf.yaml`.
+type bufModule struct {
 	Path        string
 	SpelledPath string
 	Name        string
-	Lint        *BufSection
-	Breaking    *BufSection
+	Lint        *bufSection
+	Breaking    *bufSection
 	Excludes    []string
 	Includes    []string
 	FromKey     string // optional override key (e.g. "buf.yaml build.roots[0]" in v1beta1)
 }
 
-// BufFile models a parsed `buf.yaml` (`v1beta1`, `v1`, or `v2`).
-type BufFile struct {
+// bufFile models a parsed `buf.yaml` (`v1beta1`, `v1`, or `v2`).
+type bufFile struct {
 	Version    string
-	Modules    []BufModule
+	Modules    []bufModule
 	SharedName string // set only when v1beta1 declares both `name` and >1 `build.roots`
 	Deps       []string
-	Lint       *BufSection
-	Breaking   *BufSection
+	Lint       *bufSection
+	Breaking   *bufSection
 	Unmodeled  []string
 }
 
-// BufWork models a parsed `buf.work.yaml` (`v1beta1` or `v1`).
-type BufWork struct {
+// bufWork models a parsed `buf.work.yaml` (`v1beta1` or `v1`).
+type bufWork struct {
 	Version     string
 	Directories []string
 	Unmodeled   []string
 }
 
-// BufPlugin models one `plugins` entry in `buf.gen.yaml` or `buf.gen.<name>.yaml`.
-type BufPlugin struct {
+// bufPlugin models one `plugins` entry in `buf.gen.yaml` or `buf.gen.<name>.yaml`.
+type bufPlugin struct {
 	Remote         string
 	Local          []string
 	ProtocBuiltin  string
@@ -100,8 +99,8 @@ type BufPlugin struct {
 	Unmodeled      []string
 }
 
-// BufInput models one `v2` `inputs` entry in `buf.gen.yaml`.
-type BufInput struct {
+// bufInput models one `v2` `inputs` entry in `buf.gen.yaml`.
+type bufInput struct {
 	Kind         string
 	Value        string
 	Paths        []string
@@ -109,8 +108,8 @@ type BufInput struct {
 	Unmodeled    []string
 }
 
-// BufOverride models one declarative `managed.override` entry.
-type BufOverride struct {
+// bufOverride models one declarative `managed.override` entry.
+type bufOverride struct {
 	FileOption  string
 	FieldOption string
 	Value       string
@@ -119,16 +118,16 @@ type BufOverride struct {
 	Field       string
 }
 
-// BufForm models a `v1`/`v1beta1` managed-mode option form (`go_package_prefix`, `optimize_for`, etc.).
-type BufForm struct {
+// bufForm models a `v1`/`v1beta1` managed-mode option form (`go_package_prefix`, `optimize_for`, etc.).
+type bufForm struct {
 	Option   string
 	Default  string
 	Except   []string
 	Override map[string]string
 }
 
-// BufDisable models a `v2` `managed.disable` entry.
-type BufDisable struct {
+// bufDisable models a `v2` `managed.disable` entry.
+type bufDisable struct {
 	FileOption  string
 	FieldOption string
 	Module      string
@@ -137,35 +136,35 @@ type BufDisable struct {
 	Spelled     string
 }
 
-// BufManaged models `managed` mode in `buf.gen.yaml`.
-type BufManaged struct {
+// bufManaged models `managed` mode in `buf.gen.yaml`.
+type bufManaged struct {
 	Enabled   bool
-	Overrides []BufOverride
-	Disables  []BufDisable
-	Forms     []BufForm
+	Overrides []bufOverride
+	Disables  []bufDisable
+	Forms     []bufForm
 }
 
-// BufGen models a parsed `buf.gen.yaml` or `buf.gen.<name>.yaml`.
-type BufGen struct {
+// bufGen models a parsed `buf.gen.yaml` or `buf.gen.<name>.yaml`.
+type bufGen struct {
 	Version   string
-	Plugins   []BufPlugin
-	Managed   *BufManaged
-	Inputs    []BufInput
+	Plugins   []bufPlugin
+	Managed   *bufManaged
+	Inputs    []bufInput
 	Clean     bool
 	Unmodeled []string
 }
 
-// BufLockDep models one `deps` entry in `buf.lock`.
-type BufLockDep struct {
+// bufLockDep models one `deps` entry in `buf.lock`.
+type bufLockDep struct {
 	Name   string
 	Commit string
 	Digest string
 }
 
-// BufLock models a parsed `buf.lock` (`v1beta1`, `v1`, or `v2`).
-type BufLock struct {
+// bufLock models a parsed `buf.lock` (`v1beta1`, `v1`, or `v2`).
+type bufLock struct {
 	Version   string
-	Deps      []BufLockDep
+	Deps      []bufLockDep
 	Unmodeled []string
 }
 
@@ -225,26 +224,12 @@ type bufReader struct {
 }
 
 func openBufDoc(data []byte, file string, allowedVersions ...string) (*bufReader, *ast.MappingNode, error) {
-	if !utf8.Valid(data) {
-		return nil, nil, fmt.Errorf("%w: %s: input is not valid UTF-8", ErrInvalidBuf, file)
-	}
-	if bytes.IndexByte(data, 0) >= 0 {
-		return nil, nil, fmt.Errorf("%w: %s: input contains NUL byte", ErrInvalidBuf, file)
-	}
-	parsed, err := parser.ParseBytes(data, 0, parser.AllowDuplicateMapKey())
+	m, err := config.DocWithOptions(data, true)
 	if err != nil {
 		return nil, nil, fmt.Errorf("%w: %s: %v", ErrInvalidBuf, file, err)
 	}
-	if len(parsed.Docs) != 1 || parsed.Docs[0].Body == nil {
+	if m == nil {
 		return nil, nil, fmt.Errorf("%w: %s: expected a single non-empty YAML document", ErrInvalidBuf, file)
-	}
-	body := parsed.Docs[0].Body
-	if err := checkBufAST(body); err != nil {
-		return nil, nil, fmt.Errorf("%w: %s: %v", ErrInvalidBuf, file, err)
-	}
-	m, ok := body.(*ast.MappingNode)
-	if !ok {
-		return nil, nil, fmt.Errorf("%w: %s: top-level YAML node must be a mapping", ErrInvalidBuf, file)
 	}
 	r := &bufReader{file: file}
 	for _, kv := range m.Values {
@@ -265,110 +250,16 @@ func openBufDoc(data []byte, file string, allowedVersions ...string) (*bufReader
 	return r, m, nil
 }
 
-func checkBufAST(node ast.Node) error {
-	switch n := node.(type) {
-	case nil, *ast.NullNode:
-		return nil
-	case *ast.MergeKeyNode:
-		return errors.New("merge keys (<<) are forbidden")
-	case *ast.AnchorNode:
-		return errors.New("anchors (&) are forbidden")
-	case *ast.AliasNode:
-		return errors.New("aliases (*) are forbidden")
-	case *ast.TagNode:
-		return errors.New("explicit tags (!) are forbidden")
-	case *ast.MappingNode:
-		seen := make(map[string]bool, len(n.Values))
-		for _, kv := range n.Values {
-			if err := checkBufAST(kv.Key); err != nil {
-				return err
-			}
-			ks, ok := kv.Key.(*ast.StringNode)
-			if !ok {
-				return errors.New("mapping keys must be strings")
-			}
-			if ks.GetToken() != nil && isUnquotedNullToken(ks.GetToken()) {
-				return fmt.Errorf("unquoted null mapping key %q is forbidden", ks.Value)
-			}
-			if strings.IndexByte(ks.Value, 0) >= 0 {
-				return errors.New("mapping key contains NUL byte")
-			}
-			if seen[ks.Value] {
-				return fmt.Errorf("duplicate mapping key %q", ks.Value)
-			}
-			seen[ks.Value] = true
-			if err := checkBufAST(kv.Value); err != nil {
-				return err
-			}
-		}
-	case *ast.SequenceNode:
-		for _, item := range n.Values {
-			if err := checkBufAST(item); err != nil {
-				return err
-			}
-		}
-	case *ast.StringNode:
-		if strings.IndexByte(n.Value, 0) >= 0 {
-			return errors.New("string contains NUL byte")
-		}
-	case *ast.LiteralNode:
-		if n.Value != nil && strings.IndexByte(n.Value.Value, 0) >= 0 {
-			return errors.New("block scalar contains NUL byte")
-		}
-	}
-	return nil
-}
-
-func isUnquotedNullToken(tok *token.Token) bool {
-	if tok.Type == token.DoubleQuoteType || tok.Type == token.SingleQuoteType {
-		return false
-	}
-	switch tok.Value {
-	case "null", "Null", "NULL", "~":
-		return true
-	}
-	return false
-}
-
 func isBufNullNode(n ast.Node) bool {
-	if n == nil {
-		return true
-	}
-	if _, ok := n.(*ast.NullNode); ok {
-		return true
-	}
-	if sn, ok := n.(*ast.StringNode); ok && sn.GetToken() != nil && isUnquotedNullToken(sn.GetToken()) {
-		return true
-	}
-	return false
-}
-
-func bufStringScalar(n ast.Node) (string, bool) {
-	if isBufNullNode(n) {
-		return "", false
-	}
-	switch v := n.(type) {
-	case *ast.StringNode:
-		return v.Value, true
-	case *ast.LiteralNode:
-		return v.Value.Value, true
-	}
-	return "", false
+	return config.IsUnquotedNullNode(n)
 }
 
 func bufAnyScalar(n ast.Node) (string, bool) {
-	if s, ok := bufStringScalar(n); ok {
-		return s, true
-	}
-	switch n.(type) {
-	case *ast.IntegerNode, *ast.FloatNode, *ast.BoolNode, *ast.InfinityNode, *ast.NanNode:
-		return n.GetToken().Value, true
-	}
-	return "", false
+	return config.TextScalar(n, true)
 }
 
 func bufLineScalar(n ast.Node) (string, bool) {
-	s, ok := bufStringScalar(n)
+	s, ok := config.TextScalar(n, false)
 	if !ok {
 		return "", false
 	}
@@ -523,8 +414,8 @@ var (
 	}
 )
 
-func (r *bufReader) section(n ast.Node, where string, into **BufSection, optionNames []string) error {
-	s := &BufSection{}
+func (r *bufReader) section(n ast.Node, where string, into **bufSection, optionNames []string) error {
+	s := &bufSection{}
 	fields := []bufField{
 		{Name: "use", Read: func(v ast.Node) error { return r.strings(v, where+".use", &s.Use) }},
 		{Name: "except", Read: func(v ast.Node) error { return r.strings(v, where+".except", &s.Except) }},
@@ -599,13 +490,13 @@ func checkBufDirectories(entries []string, noun, twice, root string, forbidNesti
 	return nil
 }
 
-// ParseBufFile parses `buf.yaml` (`v1beta1`, `v1`, or `v2`) (`REQ-mig-invocation`).
-func ParseBufFile(data []byte) (*BufFile, error) {
+// parseBufFile parses `buf.yaml` (`v1beta1`, `v1`, or `v2`) (`REQ-mig-invocation`).
+func parseBufFile(data []byte) (*bufFile, error) {
 	r, m, err := openBufDoc(data, BufFileName, "v1beta1", "v1", "v2")
 	if err != nil {
 		return nil, err
 	}
-	f := &BufFile{Version: r.version}
+	f := &bufFile{Version: r.version}
 	fields := []bufField{
 		{Name: "version"},
 		{Name: "deps", Read: func(n ast.Node) error { return r.strings(n, "deps", &f.Deps) }},
@@ -614,7 +505,7 @@ func ParseBufFile(data []byte) (*BufFile, error) {
 	}
 
 	if isBufV1Family(r.version) {
-		one := BufModule{Path: ".", SpelledPath: "."}
+		one := bufModule{Path: ".", SpelledPath: "."}
 		var v1beta1Roots []string
 		fields = append(fields,
 			bufField{Name: "name", Read: func(n ast.Node) error { return r.line(n, "name", &one.Name) }},
@@ -642,11 +533,11 @@ func ParseBufFile(data []byte) (*BufFile, error) {
 				one.Path = v1beta1Roots[0]
 				one.SpelledPath = v1beta1Roots[0]
 				one.FromKey = "buf.yaml build.roots[0]"
-				f.Modules = []BufModule{one}
+				f.Modules = []bufModule{one}
 			} else {
 				f.SharedName = one.Name
 				for i, rt := range v1beta1Roots {
-					f.Modules = append(f.Modules, BufModule{
+					f.Modules = append(f.Modules, bufModule{
 						Path:        rt,
 						SpelledPath: rt,
 						Excludes:    slices.Clone(one.Excludes),
@@ -655,7 +546,7 @@ func ParseBufFile(data []byte) (*BufFile, error) {
 				}
 			}
 		} else {
-			f.Modules = []BufModule{one}
+			f.Modules = []bufModule{one}
 		}
 	} else {
 		var v2TopName string
@@ -666,7 +557,7 @@ func ParseBufFile(data []byte) (*BufFile, error) {
 				sawModules = true
 				return walkSequence(n, "modules", func(i int, item ast.Node) error {
 					where := fmt.Sprintf("modules[%d]", i)
-					var mod BufModule
+					var mod bufModule
 					err := r.walk(item, where,
 						bufField{Name: "path", Required: true, Read: func(v ast.Node) error { return r.line(v, where+".path", &mod.Path) }},
 						bufField{Name: "name", Read: func(v ast.Node) error { return r.line(v, where+".name", &mod.Name) }},
@@ -698,7 +589,7 @@ func ParseBufFile(data []byte) (*BufFile, error) {
 			return nil, r.named(fmt.Errorf("%w: top-level name cannot be combined with modules in v2", ErrInvalidBuf))
 		}
 		if len(f.Modules) == 0 {
-			f.Modules = []BufModule{{Path: ".", SpelledPath: ".", Name: v2TopName, FromKey: BufFileName}}
+			f.Modules = []bufModule{{Path: ".", SpelledPath: ".", Name: v2TopName, FromKey: BufFileName}}
 		}
 		dirs := make([]string, len(f.Modules))
 		for i, mod := range f.Modules {
@@ -721,13 +612,13 @@ func ParseBufFile(data []byte) (*BufFile, error) {
 	return f, nil
 }
 
-// ParseBufWork parses `buf.work.yaml` (`v1beta1` or `v1`) (`REQ-mig-invocation`).
-func ParseBufWork(data []byte) (*BufWork, error) {
+// parseBufWork parses `buf.work.yaml` (`v1beta1` or `v1`) (`REQ-mig-invocation`).
+func parseBufWork(data []byte) (*bufWork, error) {
 	r, m, err := openBufDoc(data, BufWorkFileName, "v1beta1", "v1")
 	if err != nil {
 		return nil, err
 	}
-	w := &BufWork{Version: r.version}
+	w := &bufWork{Version: r.version}
 	err = r.walk(m, "",
 		bufField{Name: "version"},
 		bufField{Name: "directories", Required: true, Read: func(n ast.Node) error {
@@ -747,19 +638,19 @@ func ParseBufWork(data []byte) (*BufWork, error) {
 	return w, nil
 }
 
-// ParseBufLock parses `buf.lock` (`v1beta1`, `v1`, or `v2`) (`REQ-mig-deps`).
-func ParseBufLock(data []byte) (*BufLock, error) {
+// parseBufLock parses `buf.lock` (`v1beta1`, `v1`, or `v2`) (`REQ-mig-deps`).
+func parseBufLock(data []byte) (*bufLock, error) {
 	r, m, err := openBufDoc(data, BufLockFileName, "v1beta1", "v1", "v2")
 	if err != nil {
 		return nil, err
 	}
-	l := &BufLock{Version: r.version}
+	l := &bufLock{Version: r.version}
 	err = r.walk(m, "",
 		bufField{Name: "version"},
 		bufField{Name: "deps", Read: func(n ast.Node) error {
 			return walkSequence(n, "deps", func(i int, item ast.Node) error {
 				where := fmt.Sprintf("deps[%d]", i)
-				var d BufLockDep
+				var d bufLockDep
 				var remote, owner, repository string
 				fields := []bufField{
 					{Name: "commit", Read: func(v ast.Node) error { return r.line(v, where+".commit", &d.Commit) }},
@@ -792,13 +683,13 @@ func ParseBufLock(data []byte) (*BufLock, error) {
 	return l, nil
 }
 
-// ParseBufGenNamed parses a Buf generation template naming `fileName` in diagnostics.
-func ParseBufGenNamed(data []byte, fileName string) (*BufGen, error) {
+// parseBufGenNamed parses a Buf generation template naming `fileName` in diagnostics.
+func parseBufGenNamed(data []byte, fileName string) (*bufGen, error) {
 	r, m, err := openBufDoc(data, fileName, "v1beta1", "v1", "v2")
 	if err != nil {
 		return nil, err
 	}
-	g := &BufGen{Version: r.version}
+	g := &bufGen{Version: r.version}
 	fields := []bufField{
 		{Name: "version"},
 		{Name: "plugins", Read: func(n ast.Node) error {
@@ -820,7 +711,7 @@ func ParseBufGenNamed(data []byte, fileName string) (*BufGen, error) {
 	if r.version == "v2" {
 		fields = append(fields,
 			bufField{Name: "inputs", Read: func(n ast.Node) error {
-				g.Inputs = []BufInput{}
+				g.Inputs = []bufInput{}
 				return walkSequence(n, "inputs", func(i int, item ast.Node) error {
 					in, iErr := r.readInput(item, fmt.Sprintf("inputs[%d]", i))
 					if iErr != nil {
@@ -875,8 +766,8 @@ var (
 	}
 )
 
-func (r *bufReader) readInput(n ast.Node, where string) (BufInput, error) {
-	var in BufInput
+func (r *bufReader) readInput(n ast.Node, where string) (bufInput, error) {
+	var in bufInput
 	forms := 0
 	fields := []bufField{
 		{Name: "paths", Read: func(v ast.Node) error { return r.strings(v, where+".paths", &in.Paths) }},
@@ -942,8 +833,8 @@ func isV1PluginRef(s string) bool {
 	return true
 }
 
-func (r *bufReader) readPlugin(n ast.Node, where string) (BufPlugin, error) {
-	var p BufPlugin
+func (r *bufReader) readPlugin(n ast.Node, where string) (bufPlugin, error) {
+	var p bufPlugin
 	var opts, cmdPath []string
 	before := len(r.unmodeled)
 	forms := 0
@@ -1103,8 +994,8 @@ func (r *bufReader) readOptionName(n ast.Node, where string, known map[string]bo
 	return err
 }
 
-func (r *bufReader) readManaged(n ast.Node, where string) (*BufManaged, error) {
-	mg := &BufManaged{}
+func (r *bufReader) readManaged(n ast.Node, where string) (*bufManaged, error) {
+	mg := &bufManaged{}
 	enabled := bufField{Name: "enabled", Read: func(v ast.Node) error {
 		b, err := bufBoolScalar(v, where+".enabled")
 		mg.Enabled = b == "true"
@@ -1115,7 +1006,7 @@ func (r *bufReader) readManaged(n ast.Node, where string) (*BufManaged, error) {
 			bufField{Name: "override", Read: func(v ast.Node) error {
 				return walkSequence(v, where+".override", func(i int, item ast.Node) error {
 					w := fmt.Sprintf("%s.override[%d]", where, i)
-					var o BufOverride
+					var o bufOverride
 					valued := false
 					err := r.walk(item, w,
 						bufField{Name: "file_option", Read: func(x ast.Node) error { return r.readOptionName(x, w+".file_option", bufFileOptions, &o.FileOption) }},
@@ -1152,7 +1043,7 @@ func (r *bufReader) readManaged(n ast.Node, where string) (*BufManaged, error) {
 			bufField{Name: "disable", Read: func(v ast.Node) error {
 				return walkSequence(v, where+".disable", func(i int, item ast.Node) error {
 					w := fmt.Sprintf("%s.disable[%d]", where, i)
-					var d BufDisable
+					var d bufDisable
 					var parts []string
 					has := make(map[string]bool)
 					named := func(k string, known map[string]bool, into *string) bufField {
@@ -1204,7 +1095,7 @@ func (r *bufReader) readManaged(n ast.Node, where string) (*BufManaged, error) {
 	fields := []bufField{enabled}
 	type perFile struct {
 		key string
-		o   BufOverride
+		o   bufOverride
 	}
 	var perFiles []perFile
 	for _, opt := range v1BoolOptions {
@@ -1214,7 +1105,7 @@ func (r *bufReader) readManaged(n ast.Node, where string) (*BufManaged, error) {
 			if err != nil {
 				return err
 			}
-			mg.Overrides = append(mg.Overrides, BufOverride{FileOption: option, Value: b})
+			mg.Overrides = append(mg.Overrides, bufOverride{FileOption: option, Value: b})
 			return nil
 		}})
 	}
@@ -1222,7 +1113,7 @@ func (r *bufReader) readManaged(n ast.Node, where string) (*BufManaged, error) {
 		form := form
 		fields = append(fields, bufField{Name: form.key, Read: func(v ast.Node) error {
 			w := where + "." + form.key
-			f := BufForm{Option: form.key}
+			f := bufForm{Option: form.key}
 			if s, ok := bufLineScalar(v); ok && form.scalar {
 				f.Default = s
 				mg.Forms = append(mg.Forms, f)
@@ -1281,7 +1172,7 @@ func (r *bufReader) readManaged(n ast.Node, where string) (*BufManaged, error) {
 				}
 				perFiles = append(perFiles, perFile{
 					key: rawOpt,
-					o:   BufOverride{FileOption: option, Value: val, Path: fkv.Key.(*ast.StringNode).Value},
+					o:   bufOverride{FileOption: option, Value: val, Path: fkv.Key.(*ast.StringNode).Value},
 				})
 			}
 		}

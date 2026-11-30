@@ -1,8 +1,8 @@
 package config
 
 import (
+	"bytes"
 	"fmt"
-	"reflect"
 	"slices"
 
 	"github.com/goccy/go-yaml/ast"
@@ -17,12 +17,18 @@ type WorkFile struct {
 
 // ParseWork parses and validates `pb.work`.
 func ParseWork(data []byte) (*WorkFile, error) {
+	wf, _, err := ParseWorkWithDoc(data)
+	return wf, err
+}
+
+// ParseWorkWithDoc parses and validates `pb.work` and returns its AST root mapping.
+func ParseWorkWithDoc(data []byte) (*WorkFile, *ast.MappingNode, error) {
 	doc, err := Doc(data)
 	if err != nil {
-		return nil, fmt.Errorf("pb.work: %w", err)
+		return nil, nil, fmt.Errorf("pb.work: %w", err)
 	}
 	if doc == nil {
-		return nil, fmt.Errorf("%w: pb.work: missing required key(s): use", ErrInvalidSchema)
+		return nil, nil, fmt.Errorf("%w: pb.work: missing required key(s): use", ErrInvalidSchema)
 	}
 	wf := &WorkFile{}
 	err = WalkMapping(doc, "pb.work", nil,
@@ -63,9 +69,9 @@ func ParseWork(data []byte) (*WorkFile, error) {
 		}},
 	)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	return wf, nil
+	return wf, doc, nil
 }
 
 // FormatWork emits `pb.work` canonically and verifies round-trip idempotence.
@@ -73,30 +79,16 @@ func FormatWork(wf *WorkFile) ([]byte, error) {
 	if wf == nil {
 		return nil, fmt.Errorf("%w: nil work file", ErrInvalidSchema)
 	}
-	out := formatWorkRaw(wf)
-	reparsed, err := ParseWork(out)
+	out := emitWork(wf, nil, nil)
+	reparsed, _, err := ParseWorkWithDoc(out)
 	if err != nil {
 		return nil, err
 	}
-	out2 := formatWorkRaw(reparsed)
-	if !reflect.DeepEqual(out, out2) {
+	out2 := emitWork(reparsed, nil, nil)
+	if !bytes.Equal(out, out2) {
 		return nil, fmt.Errorf("%w: pb.work emission is not idempotent", ErrInvalidSchema)
 	}
 	return out, nil
-}
-
-func formatWorkRaw(wf *WorkFile) []byte {
-	var w Writer
-	sortedUse := slices.Clone(wf.Use)
-	slices.Sort(sortedUse)
-	w.StringList("use", sortedUse)
-	if len(wf.Replace) > 0 {
-		writeReplaceMap(&w, wf.Replace)
-	}
-	if wf.Trust != nil {
-		w.Mapping("trust", func() { writeTrustConfig(&w, wf.Trust) })
-	}
-	return w.Bytes()
 }
 
 // MemberManifest pairs a workspace `use` directory (`"."` or clean subpath) with its parsed Manifest.

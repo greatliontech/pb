@@ -506,7 +506,7 @@ func MaterializeReadOnly(r io.ReaderAt, size int64, expectedDigest, destDir stri
 	slices.Sort(keys)
 	for _, rel := range keys {
 		if dir := pathParent(rel); dir != "" {
-			if err := mkdirAllInRoot(root, dir); err != nil {
+			if err := MkdirAllInRoot(root, dir); err != nil {
 				return err
 			}
 		}
@@ -526,7 +526,9 @@ func MaterializeReadOnly(r io.ReaderAt, size int64, expectedDigest, destDir stri
 	return nil
 }
 
-func mkdirAllInRoot(root *os.Root, slashDir string) error {
+// MkdirAllInRoot creates `slashDir` (a forward-slash relative directory path) and all
+// missing parent directories confined within `root` with mode 0755.
+func MkdirAllInRoot(root *os.Root, slashDir string) error {
 	var cur string
 	for seg := range strings.SplitSeq(slashDir, "/") {
 		if cur == "" {

@@ -5,9 +5,7 @@ package dep
 
 import (
 	"context"
-	"errors"
 	"fmt"
-	"io/fs"
 	"maps"
 	"net/http"
 	"os"
@@ -20,7 +18,6 @@ import (
 
 	"github.com/greatliontech/pb/internal/config"
 	"github.com/greatliontech/pb/internal/fetch"
-	"github.com/greatliontech/pb/internal/gen"
 	"github.com/greatliontech/pb/internal/mod"
 	"github.com/greatliontech/pb/internal/schema"
 )
@@ -157,7 +154,7 @@ func TidyProject(ctx context.Context, opts TidyOptions) (*config.LockFile, error
 			continue
 		}
 		ownedModules[u.manifest.Module] = true
-		protos, _, sErr := scanModuleDir(u.manifestDir, u.manifest.Root, true, true, false)
+		protos, _, sErr := scanModuleDir(u.manifestDir, u.manifest.Root, true, true, false, true)
 		if sErr != nil {
 			return nil, fmt.Errorf("%s: %w", u.manifest.Module, sErr)
 		}
@@ -180,13 +177,9 @@ func TidyProject(ctx context.Context, opts TidyOptions) (*config.LockFile, error
 			if name == "" {
 				name = u.useDir
 			}
-			var reqs []mod.Requirement
-			for p, vStr := range u.manifest.Deps {
-				v, vErr := mod.ParseVersion(vStr)
-				if vErr != nil {
-					return nil, fmt.Errorf("%s deps.%s: %w", u.manifestPath, p, vErr)
-				}
-				reqs = append(reqs, mod.Requirement{Path: p, Version: v})
+			reqs, vErr := mod.DepsToRequirements(u.manifest.Deps)
+			if vErr != nil {
+				return nil, fmt.Errorf("%s: %w", u.manifestPath, vErr)
 			}
 			roots = append(roots, mod.RootModule{Name: name, Requirements: reqs})
 		}
@@ -478,36 +471,19 @@ func TidyProject(ctx context.Context, opts TidyOptions) (*config.LockFile, error
 	}
 
 	for _, u := range units {
-		coveredLocalDirs := make(map[string]bool)
-		noteLocalDir := func(imp config.RulesetImport) {
-			if !config.IsLocalOrAbsPath(imp.Path) {
-				return
-			}
-			absDir := imp.Path
-			if !filepath.IsAbs(absDir) {
-				absDir = filepath.Join(u.manifestDir, filepath.FromSlash(imp.Path))
-			}
-			clean := filepath.Clean(absDir)
-			if eval, eErr := config.EvalExistingPath(clean); eErr == nil {
-				clean = eval
-			}
-			coveredLocalDirs[clean] = true
-		}
 		if u.manifest.Lint != nil {
 			for _, rs := range u.manifest.Lint.Rulesets {
-				noteLocalDir(rs)
 				enqueueRS(rs, u.manifestDir)
 			}
 		}
 		if u.manifest.Breaking != nil {
 			for _, rs := range u.manifest.Breaking.Rulesets {
-				noteLocalDir(rs)
 				enqueueRS(rs, u.manifestDir)
 			}
 		}
-		// Also scan owned `*.rules.yaml` files inside `<manifestDir>/<root>` and standalone
-		// `*.rules.yaml` files in `manifestDir` outside `<root>` (`REQ-mod-minimal-deps`, parity with `check`).
-		ownRules, rErr := scanLocalRulesFiles(u.manifestDir, u.manifest.Root)
+		// Also scan owned `*.rules.yaml` files inside `<manifestDir>/<root>` (excluding nested declared local
+		// ruleset directories) and standalone `*.rules.yaml` files in `manifestDir` outside `<root>` (`REQ-mod-minimal-deps`, parity with `check`).
+		ownRules, incDir, rErr := scanLocalRulesFiles(u.manifestDir, u.manifest.Root, u.manifest)
 		if rErr != nil {
 			return nil, rErr
 		}
@@ -516,15 +492,17 @@ func TidyProject(ctx context.Context, opts TidyOptions) (*config.LockFile, error
 				enqueueRS(imp, u.manifestDir)
 			}
 		}
-		if u.manifest.Root != "" && u.manifest.Root != "." {
-			extraRules, eErr := scanExtraModuleDirRulesFiles(u.manifestDir, u.manifest.Root, coveredLocalDirs)
-			if eErr != nil {
-				return nil, eErr
+		extraRules, eErr := schema.DiscoverExtraModuleRuleFiles(u.manifestDir, incDir, u.manifest, u.manifestDir, nil)
+		if eErr != nil {
+			return nil, eErr
+		}
+		for _, er := range extraRules {
+			rf, pErr := config.ParseRuleFile(er.Data)
+			if pErr != nil {
+				return nil, fmt.Errorf("%s: %w", er.RelPath, pErr)
 			}
-			for _, er := range extraRules {
-				for _, imp := range er.rf.Imports {
-					enqueueRS(imp, er.dir)
-				}
+			for _, imp := range rf.Imports {
+				enqueueRS(imp, er.BaseDir)
 			}
 		}
 	}
@@ -558,7 +536,7 @@ func TidyProject(ctx context.Context, opts TidyOptions) (*config.LockFile, error
 		if ownedModules[cur.path] {
 			for _, u := range units {
 				if u.manifest.Module == cur.path {
-					rfs, lErr := scanLocalRulesFiles(u.manifestDir, u.manifest.Root)
+					rfs, _, lErr := scanLocalRulesFiles(u.manifestDir, u.manifest.Root, u.manifest)
 					if lErr != nil {
 						return nil, lErr
 					}
@@ -645,33 +623,35 @@ func TidyProject(ctx context.Context, opts TidyOptions) (*config.LockFile, error
 		if pErr != nil {
 			return nil, pErr
 		}
-		pullPolicy, pErr := gen.ParsePullPolicy(pullRes.Value)
+		pullPolicy, pErr := fetch.ParsePullPolicy(pullRes.Value)
 		if pErr != nil {
 			return nil, pErr
 		}
-		acquirer, aErr := gen.NewAcquirer(gen.AcquirerOptions{
+		acquirer, aErr := fetch.NewAcquirer(fetch.AcquirerOptions{
 			CacheDir:    cacheDir,
 			PullPolicy:  pullPolicy,
 			TrustConfig: layout.EffectiveTrust,
 			TrustedRoot: tr,
 			Transport:   opts.OCITransport,
 			Auth:        opts.OCIAuth,
+			Getenv:      getenv,
 		})
 		if aErr != nil {
 			return nil, aErr
 		}
 		defer func() { _ = acquirer.Close() }()
 
-		var refreshAcquirer *gen.Acquirer
+		var refreshAcquirer *fetch.Acquirer
 		if len(opts.RefreshPlugins) > 0 {
-			alwaysPol, _ := gen.ParsePullPolicy("always")
-			refreshAcquirer, aErr = gen.NewAcquirer(gen.AcquirerOptions{
+			alwaysPol, _ := fetch.ParsePullPolicy("always")
+			refreshAcquirer, aErr = fetch.NewAcquirer(fetch.AcquirerOptions{
 				CacheDir:    cacheDir,
 				PullPolicy:  alwaysPol,
 				TrustConfig: layout.EffectiveTrust,
 				TrustedRoot: tr,
 				Transport:   opts.OCITransport,
 				Auth:        opts.OCIAuth,
+				Getenv:      getenv,
 			})
 			if aErr != nil {
 				return nil, aErr
@@ -815,17 +795,12 @@ func (l *moduleLoader) load(modPath string, ver mod.Version) (*cachedExtMod, err
 	if fErr != nil {
 		return nil, fErr
 	}
-	var reqs []mod.Requirement
-	for depPath, depVerStr := range art.Deps {
-		dv, vErr := mod.ParseVersion(depVerStr)
-		if vErr != nil {
-			return nil, fmt.Errorf("%s@%s deps.%s: %w", fetchModPath, fetchVer, depPath, vErr)
-		}
-		reqs = append(reqs, mod.Requirement{Path: depPath, Version: dv})
+	reqs, vErr := mod.DepsToRequirements(art.Deps)
+	if vErr != nil {
+		return nil, fmt.Errorf("%s@%s: %w", fetchModPath, fetchVer, vErr)
 	}
-	slices.SortFunc(reqs, func(a, b mod.Requirement) int { return strings.Compare(a.Path, b.Path) })
 
-	protos, rules, sErr := scanModuleDir(extractedDir, art.Root, art.HasModfile, false, l.parseRules)
+	protos, rules, sErr := scanModuleDir(extractedDir, art.Root, art.HasModfile, false, l.parseRules, false)
 	if sErr != nil {
 		return nil, fmt.Errorf("%s@%s: %w", fetchModPath, fetchVer, sErr)
 	}
@@ -849,347 +824,109 @@ func (l *moduleLoader) mvsLoad(modPath string, ver mod.Version) ([]mod.Requireme
 }
 
 func readLocalDirModule(absDir string, parseRules bool) (*cachedExtMod, error) {
-	resolvedDir, err := config.EvalExistingPath(absDir)
+	res, err := schema.ReadLocalDir(absDir, schema.LocalDirOptions{
+		CollectProtos:       true,
+		ValidatePaths:       true,
+		StrictNestedAlways:  true,
+		AllowMissingRootSub: true,
+	})
 	if err != nil {
 		return nil, err
 	}
-	dirInfo, err := os.Stat(resolvedDir)
-	if err != nil {
-		return nil, err
-	}
-	if !dirInfo.IsDir() {
-		return nil, fmt.Errorf("%s is not a directory", resolvedDir)
-	}
-
-	normRoot := "."
-	hasManifest := false
-	var reqs []mod.Requirement
-	manifestPath := filepath.Join(resolvedDir, config.ManifestFileName)
-	if st, stErr := os.Lstat(manifestPath); stErr == nil {
-		if st.Mode()&fs.ModeSymlink != 0 {
-			return nil, fmt.Errorf("%w: %s", config.ErrSymlinkTarget, manifestPath)
-		}
-		if !st.Mode().IsRegular() {
-			return nil, fmt.Errorf("%w: %s", config.ErrNotRegularFile, manifestPath)
-		}
-		mb, err := os.ReadFile(manifestPath)
-		if err != nil {
-			return nil, err
-		}
-		hasManifest = true
-		ext, pErr := config.ParseExternalManifest(mb)
-		if pErr != nil {
-			return nil, pErr
-		}
-		normRoot = ext.Root
-		for depPath, depVer := range ext.Deps {
-			v, vErr := mod.ParseVersion(depVer)
-			if vErr != nil {
-				return nil, vErr
-			}
-			reqs = append(reqs, mod.Requirement{Path: depPath, Version: v})
-		}
-		slices.SortFunc(reqs, func(a, b mod.Requirement) int { return strings.Compare(a.Path, b.Path) })
-	} else if !errors.Is(stErr, fs.ErrNotExist) {
-		return nil, stErr
-	}
-	protos, rules, err := scanModuleDir(resolvedDir, normRoot, hasManifest, false, parseRules)
+	protos, rules, err := parseScannedTree(res.Tree, false, parseRules)
 	if err != nil {
 		return nil, err
 	}
 	return &cachedExtMod{
-		reqs:        reqs,
+		reqs:        res.Requirements,
 		protos:      protos,
 		rules:       rules,
-		resolvedDir: resolvedDir,
+		resolvedDir: res.ModuleDir,
 		isLocal:     true,
 	}, nil
 }
 
 func readLocalRulesetDir(absDir string) (map[string]*config.RuleFile, string, error) {
-	resolvedDir, err := config.EvalExistingPath(absDir)
+	res, err := schema.ReadLocalDir(absDir, schema.LocalDirOptions{
+		AllowMissingRootSub: true,
+	})
 	if err != nil {
 		return nil, "", err
 	}
-	st, err := os.Stat(resolvedDir)
+	_, rules, err := parseScannedTree(res.Tree, false, true)
 	if err != nil {
 		return nil, "", err
 	}
-	if !st.IsDir() {
-		return nil, "", fmt.Errorf("%s is not a directory", resolvedDir)
-	}
-	normRoot := "."
-	manifestPath := filepath.Join(resolvedDir, config.ManifestFileName)
-	if mst, mErr := os.Lstat(manifestPath); mErr == nil {
-		if mst.Mode()&fs.ModeSymlink != 0 {
-			return nil, "", fmt.Errorf("%w: %s", config.ErrSymlinkTarget, manifestPath)
-		}
-		if !mst.Mode().IsRegular() {
-			return nil, "", fmt.Errorf("%w: %s", config.ErrNotRegularFile, manifestPath)
-		}
-		mb, rErr := os.ReadFile(manifestPath)
-		if rErr != nil {
-			return nil, "", rErr
-		}
-		ext, pErr := config.ParseExternalManifest(mb)
-		if pErr != nil {
-			return nil, "", pErr
-		}
-		normRoot = ext.Root
-	} else if !errors.Is(mErr, fs.ErrNotExist) {
-		return nil, "", mErr
-	}
-	rules, err := scanLocalRulesFiles(resolvedDir, normRoot)
-	if err != nil {
-		return nil, "", err
-	}
-	return rules, resolvedDir, nil
+	return rules, res.ModuleDir, nil
 }
 
-// scanModuleDir walks `<baseDir>/<rootSubdir>` respecting `.git`, `@v`, and nested
-// `pb.yaml` module boundaries (`REQ-mod-include-root`): when `declaredManifest` is
-// true, any nested `pb.yaml` strictly below `<baseDir>/<rootSubdir>` fails with
-// `mod.ErrNestedManifest`; when `declaredManifest` is false (synthesized include
-// roots without a root `pb.yaml`), nested `pb.yaml` subdirectories are skipped.
 func scanModuleDir(
 	baseDir, rootSubdir string,
-	declaredManifest, strictProtoParse, parseRules bool,
+	declaredManifest, strictProtoParse, parseRules, skipAtV bool,
 ) (map[string][]string, map[string]*config.RuleFile, error) {
-	scanDir := baseDir
-	normRoot := rootSubdir
-	if normRoot == "" {
-		normRoot = "."
-	}
-	if normRoot != "." {
-		scanDir = filepath.Join(baseDir, filepath.FromSlash(normRoot))
-	}
-	protos := make(map[string][]string)
-	rules := make(map[string]*config.RuleFile)
-	resolvedScan, err := config.EvalExistingPath(scanDir)
+	tree, _, err := schema.ScanModuleTree(baseDir, schema.ScanOptions{
+		RootSubdir:          rootSubdir,
+		DeclaredManifest:    declaredManifest,
+		SkipNestedManifests: !declaredManifest,
+		ValidatePaths:       declaredManifest,
+		CollectProtos:       true,
+		SkipAtV:             skipAtV,
+		AllowMissingDir:     true,
+	})
 	if err != nil {
-		if errors.Is(err, fs.ErrNotExist) {
-			return protos, rules, nil
-		}
 		return nil, nil, err
 	}
-	st, err := os.Stat(resolvedScan)
+	return parseScannedTree(tree, strictProtoParse, parseRules)
+}
+
+func scanLocalRulesFiles(baseDir, rootSubdir string, manifest *config.Manifest) (map[string]*config.RuleFile, string, error) {
+	tree, incDir, err := schema.ScanModuleTree(baseDir, schema.ScanOptions{
+		RootSubdir:          rootSubdir,
+		SkipNestedManifests: true,
+		SkipAtV:             true,
+		AllowMissingDir:     true,
+	})
 	if err != nil {
-		if errors.Is(err, fs.ErrNotExist) {
-			return protos, rules, nil
-		}
-		return nil, nil, err
+		return nil, "", err
 	}
-	if !st.IsDir() {
-		return nil, nil, fmt.Errorf("%s is not a directory", resolvedScan)
+	excludedDirs := schema.DeclaredLocalRulesetDirs(manifest, baseDir, incDir)
+	tree.RuleFiles, tree.RuleHostPath = schema.FilterRootRuleFiles(incDir, tree.RuleFiles, tree.RuleHostPath, excludedDirs)
+	_, rules, err := parseScannedTree(tree, false, true)
+	if err != nil {
+		return nil, "", err
 	}
-	err = filepath.WalkDir(resolvedScan, func(p string, d fs.DirEntry, wErr error) error {
-		if wErr != nil {
-			return wErr
+	return rules, incDir, nil
+}
+
+func parseScannedTree(
+	tree *schema.ScannedTree,
+	strictProtoParse, parseRules bool,
+) (map[string][]string, map[string]*config.RuleFile, error) {
+	protos := make(map[string][]string, len(tree.ProtoFiles))
+	for _, rel := range slices.Sorted(maps.Keys(tree.ProtoFiles)) {
+		imps, pErr := schema.ParseProtoImports(rel, tree.ProtoFiles[rel])
+		if pErr != nil {
+			if strictProtoParse {
+				return nil, nil, fmt.Errorf("(%s): %w", rel, pErr)
+			}
+			// External unimported broken `.proto` files must not fail MVS/tidy (`REQ-schema-closure-compile`).
+			protos[rel] = nil
+			continue
 		}
-		if d.IsDir() {
-			base := d.Name()
-			if base == ".git" || base == "@v" {
-				return filepath.SkipDir
-			}
-			if p != resolvedScan {
-				if strings.EqualFold(base, config.ManifestFileName) {
-					if declaredManifest {
-						return fmt.Errorf("%w: directory %q inside %s collides with %s", mod.ErrNestedManifest, base, resolvedScan, config.ManifestFileName)
-					}
-					return filepath.SkipDir
-				}
-				if _, subErr := os.Lstat(filepath.Join(p, config.ManifestFileName)); subErr == nil {
-					if declaredManifest {
-						return fmt.Errorf("%w: nested %s inside %s", mod.ErrNestedManifest, config.ManifestFileName, resolvedScan)
-					}
-					return filepath.SkipDir
-				}
-			}
-			return nil
-		}
-		relOS, rErr := filepath.Rel(resolvedScan, p)
-		if rErr != nil {
-			return rErr
-		}
-		rel := filepath.ToSlash(relOS)
-		if strings.EqualFold(d.Name(), config.ManifestFileName) {
-			if !strings.Contains(rel, "/") && normRoot == "." {
-				if declaredManifest && d.Name() != config.ManifestFileName {
-					return fmt.Errorf("%w: manifest must be lowercase %s, got %q", mod.ErrArchiveEntry, config.ManifestFileName, d.Name())
-				}
-				return nil
-			}
-			if declaredManifest {
-				return fmt.Errorf("%w: nested %q inside %s", mod.ErrNestedManifest, rel, resolvedScan)
-			}
-			return nil
-		}
-		if !d.Type().IsRegular() {
-			return nil
-		}
-		switch {
-		case strings.HasSuffix(d.Name(), ".proto") && len(d.Name()) > len(".proto"):
-			if schema.IsWellKnownImport(rel) {
-				return nil
-			}
-			raw, readErr := os.ReadFile(p)
-			if readErr != nil {
-				return readErr
-			}
-			imps, pErr := schema.ParseProtoImports(rel, raw)
+		protos[rel] = imps
+	}
+	var rules map[string]*config.RuleFile
+	if parseRules {
+		rules = make(map[string]*config.RuleFile, len(tree.RuleFiles))
+		for _, rel := range slices.Sorted(maps.Keys(tree.RuleFiles)) {
+			rf, pErr := config.ParseRuleFile(tree.RuleFiles[rel])
 			if pErr != nil {
-				if strictProtoParse {
-					return fmt.Errorf("(%s): %w", rel, pErr)
-				}
-				// External unimported broken `.proto` files must not fail MVS/tidy (`REQ-schema-closure-compile`).
-				protos[rel] = nil
-				return nil
-			}
-			protos[rel] = imps
-		case parseRules && strings.HasSuffix(d.Name(), ".rules.yaml") && len(d.Name()) > len(".rules.yaml"):
-			raw, readErr := os.ReadFile(p)
-			if readErr != nil {
-				return readErr
-			}
-			rf, pErr := config.ParseRuleFile(raw)
-			if pErr != nil {
-				return fmt.Errorf("%s: %w", rel, pErr)
+				return nil, nil, fmt.Errorf("%s: %w", rel, pErr)
 			}
 			rules[rel] = rf
 		}
-		return nil
-	})
-	if err != nil {
-		return nil, nil, err
 	}
 	return protos, rules, nil
-}
-
-func scanLocalRulesFiles(baseDir, rootSubdir string) (map[string]*config.RuleFile, error) {
-	scanDir := baseDir
-	if rootSubdir != "" && rootSubdir != "." {
-		scanDir = filepath.Join(baseDir, filepath.FromSlash(rootSubdir))
-	}
-	rules := make(map[string]*config.RuleFile)
-	resolvedScan, err := config.EvalExistingPath(scanDir)
-	if err != nil {
-		if errors.Is(err, fs.ErrNotExist) {
-			return rules, nil
-		}
-		return nil, err
-	}
-	st, err := os.Stat(resolvedScan)
-	if err != nil {
-		if errors.Is(err, fs.ErrNotExist) {
-			return rules, nil
-		}
-		return nil, err
-	}
-	if !st.IsDir() {
-		return nil, fmt.Errorf("%s is not a directory", resolvedScan)
-	}
-	err = filepath.WalkDir(resolvedScan, func(p string, d fs.DirEntry, wErr error) error {
-		if wErr != nil {
-			return wErr
-		}
-		if d.IsDir() {
-			if d.Name() == ".git" || d.Name() == "@v" {
-				return filepath.SkipDir
-			}
-			if p != resolvedScan {
-				if _, subErr := os.Lstat(filepath.Join(p, config.ManifestFileName)); subErr == nil {
-					return filepath.SkipDir
-				}
-			}
-			return nil
-		}
-		if !d.Type().IsRegular() || !strings.HasSuffix(d.Name(), ".rules.yaml") || len(d.Name()) <= len(".rules.yaml") {
-			return nil
-		}
-		relOS, rErr := filepath.Rel(resolvedScan, p)
-		if rErr != nil {
-			return rErr
-		}
-		rel := filepath.ToSlash(relOS)
-		raw, readErr := os.ReadFile(p)
-		if readErr != nil {
-			return readErr
-		}
-		rf, pErr := config.ParseRuleFile(raw)
-		if pErr != nil {
-			return fmt.Errorf("%s: %w", rel, pErr)
-		}
-		rules[rel] = rf
-		return nil
-	})
-	if err != nil {
-		return nil, err
-	}
-	return rules, nil
-}
-
-type extraRuleEntry struct {
-	dir string
-	rf  *config.RuleFile
-}
-
-func scanExtraModuleDirRulesFiles(manifestDir, rootSubdir string, coveredLocalDirs map[string]bool) ([]extraRuleEntry, error) {
-	resolvedManifestDir, err := config.EvalExistingPath(manifestDir)
-	if err != nil {
-		if errors.Is(err, fs.ErrNotExist) {
-			return nil, nil
-		}
-		return nil, err
-	}
-	incClean := filepath.Clean(filepath.Join(resolvedManifestDir, filepath.FromSlash(rootSubdir)))
-	if eval, eErr := config.EvalExistingPath(incClean); eErr == nil {
-		incClean = eval
-	}
-	var out []extraRuleEntry
-	err = filepath.WalkDir(resolvedManifestDir, func(p string, d fs.DirEntry, wErr error) error {
-		if wErr != nil {
-			return wErr
-		}
-		if d.IsDir() {
-			if d.Name() == ".git" || d.Name() == "@v" {
-				return filepath.SkipDir
-			}
-			if p != resolvedManifestDir {
-				subClean := filepath.Clean(p)
-				if eval, eErr := config.EvalExistingPath(subClean); eErr == nil {
-					subClean = eval
-				}
-				if subClean == incClean || coveredLocalDirs[subClean] {
-					return filepath.SkipDir
-				}
-				if _, subErr := os.Lstat(filepath.Join(p, config.ManifestFileName)); subErr == nil {
-					return filepath.SkipDir
-				}
-			}
-			return nil
-		}
-		if !d.Type().IsRegular() || !strings.HasSuffix(d.Name(), ".rules.yaml") || len(d.Name()) <= len(".rules.yaml") {
-			return nil
-		}
-		relOS, rErr := filepath.Rel(resolvedManifestDir, p)
-		if rErr != nil {
-			return rErr
-		}
-		raw, readErr := os.ReadFile(p)
-		if readErr != nil {
-			return readErr
-		}
-		rf, pErr := config.ParseRuleFile(raw)
-		if pErr != nil {
-			return fmt.Errorf("%s: %w", filepath.ToSlash(relOS), pErr)
-		}
-		out = append(out, extraRuleEntry{dir: filepath.Dir(p), rf: rf})
-		return nil
-	})
-	if err != nil {
-		return nil, err
-	}
-	return out, nil
 }
 
 func pruneOverrideSlice(in []config.OverrideSpec, active map[string]bool) ([]config.OverrideSpec, bool) {

@@ -968,3 +968,106 @@ func TestDiamondMVSGraphPinsAllVisitedNodesForLockedAndOfflineLoads(t *testing.T
 		t.Fatalf("LoadWorld(OfflineOnly: true): err=%v unpinned=%v", err, offWorld.Unpinned)
 	}
 }
+
+func TestTidyRejectsCaseCollidingAndReservedOwnedPaths(t *testing.T) {
+	ctx := context.Background()
+	sb := pbtest.NewSandbox(t)
+	sb.WriteFiles(t, map[string]string{
+		"pb.yaml":   "module: example.com/acme/reserved\n",
+		"CON.proto": "syntax = \"proto3\";\npackage acme.v1;\nmessage Con {}\n",
+	})
+	_, err := TidyProject(ctx, TidyOptions{
+		WorkingDir: sb.WorkDir,
+		Cache:      sb.Cache,
+		Getenv:     sb.Getenv,
+	})
+	if !errors.Is(err, mod.ErrArchivePath) {
+		t.Fatalf("expected TidyProject to reject Windows-reserved CON.proto with mod.ErrArchivePath, got %v", err)
+	}
+}
+
+func TestTidyNestedLocalRulesetWithDefaultRootAndRelativeImport(t *testing.T) {
+	ctx := context.Background()
+	sb := pbtest.NewSandbox(t)
+
+	extRuleSpec := pbtest.ModuleSpec{
+		Path:    "example.com/rules/ext",
+		Version: "v1.0.0",
+		Files: map[string]string{
+			"ext.rules.yaml": "celEnv: 1\nrules: []\n",
+		},
+	}
+	proxy := pbtest.NewProxyServer(t, extRuleSpec)
+	clientOpts := pbtest.NewProxyChain(t, true, proxy)
+
+	// Default `root: .` with `lint.rulesets: [{alias: r, path: ./rules}]` where `rules/a.rules.yaml`
+	// imports `./helper` (`rules/helper/h.rules.yaml`), which in turn imports `example.com/rules/ext@v1.0.0`.
+	sb.WriteFiles(t, map[string]string{
+		"pb.yaml": `module: example.com/acme/defaultroot
+trust:
+  posture: allow-unsigned
+lint:
+  rulesets:
+    - alias: r
+      path: ./rules
+`,
+		"acme/v1/item.proto": "syntax = \"proto3\";\npackage acme.v1;\nmessage Item { int32 id = 1; }\n",
+		"rules/helper/h.rules.yaml": `celEnv: 1
+imports:
+  - alias: ext
+    path: example.com/rules/ext
+    version: v1.0.0
+functions:
+  - name: okName
+    params:
+      - name: s
+        type: string
+    returns: bool
+    cel: s != ""
+rules: []
+`,
+		"rules/a.rules.yaml": `celEnv: 1
+imports:
+  - alias: h
+    path: ./helper
+rules:
+  - id: NON_EMPTY_MSG
+    kind: lint
+    target: message
+    severity: error
+    cel: h.okName(message.name)
+    message: bad
+`,
+	})
+
+	if _, err := TidyProject(ctx, TidyOptions{
+		WorkingDir:    sb.WorkDir,
+		Cache:         sb.Cache,
+		ClientOptions: clientOpts,
+		Getenv:        sb.Getenv,
+	}); err != nil {
+		t.Fatalf("TidyProject failed on nested local ruleset under root: .: %v", err)
+	}
+
+	rawLock, err := os.ReadFile(filepath.Join(sb.WorkDir, "pb.lock"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	lf, err := config.ParseLock(rawLock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(lf.Rulesets) != 1 || lf.Rulesets[0].Path != "example.com/rules/ext" || lf.Rulesets[0].Version != "v1.0.0" {
+		t.Fatalf("expected pb.lock rulesets to pin example.com/rules/ext@v1.0.0, got %+v", lf.Rulesets)
+	}
+
+	if _, err := check.Lint(ctx, check.LintOptions{
+		WorkingDir:    sb.WorkDir,
+		Cache:         sb.Cache,
+		ClientOptions: clientOpts,
+		Locked:        true,
+		Getenv:        sb.Getenv,
+	}); err != nil {
+		t.Fatalf("check.Lint(Locked: true) failed on nested local ruleset under root: .: %v", err)
+	}
+}

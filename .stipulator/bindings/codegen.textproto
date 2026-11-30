@@ -76,9 +76,9 @@ bindings {
   content_hash: "db7005cd9929050267e52a971328e774fe5490b091dbe2f69c9ce2b5312f1997"
   source_hash: "560164964ffb19331b256eed5570b2df4d21a9f4e8b94dce8193b5d2a9c1b50a"
   backend: "go"
-  symbol: "github.com/greatliontech/pb/internal/gen.BuildCodeGeneratorRequest"
+  symbol: "github.com/greatliontech/pb/internal/gen.buildCodeGeneratorRequest"
   role: BINDING_ROLE_IMPLEMENTS
-  shape_hash: "564b4ec8ab9bd1a33825c314991ea7bd07ddacb0916e63a9f17f5045d83ce0a3"
+  shape_hash: "54adcf11ca301b48ab18d33663fb8830268911ff3febb7bf7d30dde00eb8347e"
 }
 
 bindings {
@@ -96,9 +96,9 @@ bindings {
   content_hash: "7203b7a5ca6ecbdb1aecbaa3a165e119b3b914ddd8d01a7d0259e38415474a01"
   source_hash: "7097d128f5796126f4b8eb0fc58873cfc5cf19e9d4d33015c0985853a8444a28"
   backend: "go"
-  symbol: "github.com/greatliontech/pb/internal/gen.Acquirer.ResolvePlugin"
+  symbol: "github.com/greatliontech/pb/internal/fetch.Acquirer.ResolvePlugin"
   role: BINDING_ROLE_IMPLEMENTS
-  shape_hash: "4b5520f2ef7e6c4fc5128fdcbacb68842a87b215b7b742d0b83f614a2133694a"
+  shape_hash: "260e2932f2e41baf30b682005d57af07e7de5d0fc0c6fa9ec58835efb1a006e1"
 }
 
 bindings {
@@ -106,9 +106,9 @@ bindings {
   content_hash: "7203b7a5ca6ecbdb1aecbaa3a165e119b3b914ddd8d01a7d0259e38415474a01"
   source_hash: "7097d128f5796126f4b8eb0fc58873cfc5cf19e9d4d33015c0985853a8444a28"
   backend: "go"
-  symbol: "github.com/greatliontech/pb/internal/gen.Acquirer.MaterializeOCIPlugin"
+  symbol: "github.com/greatliontech/pb/internal/fetch.Acquirer.MaterializeOCIPlugin"
   role: BINDING_ROLE_IMPLEMENTS
-  shape_hash: "ff870371b28f0e7e562ca33423da764725bb19f73b92d54b3949ae1e8492aec5"
+  shape_hash: "f051dfb0ae4803d69b397abeaa949bf56bd7e98789a635b5d232ffec15d1fa7a"
 }
 
 bindings {
@@ -116,9 +116,9 @@ bindings {
   content_hash: "7203b7a5ca6ecbdb1aecbaa3a165e119b3b914ddd8d01a7d0259e38415474a01"
   source_hash: "7097d128f5796126f4b8eb0fc58873cfc5cf19e9d4d33015c0985853a8444a28"
   backend: "go"
-  symbol: "github.com/greatliontech/pb/internal/gen.LoadPluginOverride"
+  symbol: "github.com/greatliontech/pb/internal/gen.loadPluginOverride"
   role: BINDING_ROLE_IMPLEMENTS
-  shape_hash: "ab5449d443c960bfa4526b715784ed90f2c97633ae3df586b66b13edf75730fc"
+  shape_hash: "9d77e190123a738503ba15643e7bf21a86f878371f8a1d635c4627b5114f1205"
 }
 
 bindings {
@@ -146,9 +146,9 @@ bindings {
   content_hash: "ceb009391397d2d2ef05f1a696d86b532206a8b45a98b0f40b731a74ecbf4cca"
   source_hash: "eb16366184e8114e7178aba9b72a212a1f79865d705eea73911c93af489886a3"
   backend: "go"
-  symbol: "github.com/greatliontech/pb/internal/gen.ResolveRunnerMode"
+  symbol: "github.com/greatliontech/pb/internal/gen.resolveRunnerMode"
   role: BINDING_ROLE_IMPLEMENTS
-  shape_hash: "6b3b22d2aff7ea95e21b6961d0e8db21bbf379e8640bf28ad0808cc6fbbdb0ff"
+  shape_hash: "64ac82e3148f7429bdc119bc0c20e7a5dca0b4e06d8f0b149d8cc3aaf8bc367b"
 }
 
 bindings {
@@ -156,9 +156,9 @@ bindings {
   content_hash: "ceb009391397d2d2ef05f1a696d86b532206a8b45a98b0f40b731a74ecbf4cca"
   source_hash: "eb16366184e8114e7178aba9b72a212a1f79865d705eea73911c93af489886a3"
   backend: "go"
-  symbol: "github.com/greatliontech/pb/internal/gen.ParseMinTier"
+  symbol: "github.com/greatliontech/pb/internal/gen.parseMinTier"
   role: BINDING_ROLE_IMPLEMENTS
-  shape_hash: "2ee0b1214d05e50670c33c7f89f183de2ff39cda5e1ca1ecf0e4186f315e85f1"
+  shape_hash: "dfcdf54947d551f3e98761a22102fa4ca267518cd26432d4966703478c000be3"
 }
 
 bindings {
@@ -166,9 +166,9 @@ bindings {
   content_hash: "ceb009391397d2d2ef05f1a696d86b532206a8b45a98b0f40b731a74ecbf4cca"
   source_hash: "eb16366184e8114e7178aba9b72a212a1f79865d705eea73911c93af489886a3"
   backend: "go"
-  symbol: "github.com/greatliontech/pb/internal/gen.SandboxRunner.RunOCI"
+  symbol: "github.com/greatliontech/pb/internal/gen.sandboxRunner.RunOCI"
   role: BINDING_ROLE_IMPLEMENTS
-  shape_hash: "415f7e49cc1fee85b19cd56393cf35fbcaaf6dd0cc5a4a250e128afab69fdd41"
+  shape_hash: "f64dc5e05e8600c68e2a66ab2d42de2271121a33ed95bbbe6c214c904eb4bdd9"
 }
 
 bindings {
@@ -186,9 +186,9 @@ bindings {
   content_hash: "c0c09fdf8dc08dc553c2e7b45c6953c6a37acba258f2dacc108ee0425507869c"
   source_hash: "7cea4a7c13d1b64f8d51858ee43dd04914cfac698fe40e2b23208cf204499b65"
   backend: "go"
-  symbol: "github.com/greatliontech/pb/internal/gen.ContainerRunner.Probe"
+  symbol: "github.com/greatliontech/pb/internal/gen.containerRunner.Probe"
   role: BINDING_ROLE_IMPLEMENTS
-  shape_hash: "175006759cd4f6791be07beab2a4b4520513f81cb821f7db7b1379dc99bc78bb"
+  shape_hash: "e48daf44800f139479777208644cc21743c6952368a827b0e692fce0db6c3e0f"
 }
 
 bindings {
@@ -196,9 +196,9 @@ bindings {
   content_hash: "c0c09fdf8dc08dc553c2e7b45c6953c6a37acba258f2dacc108ee0425507869c"
   source_hash: "7cea4a7c13d1b64f8d51858ee43dd04914cfac698fe40e2b23208cf204499b65"
   backend: "go"
-  symbol: "github.com/greatliontech/pb/internal/gen.ContainerRunner.RunOCI"
+  symbol: "github.com/greatliontech/pb/internal/gen.containerRunner.RunOCI"
   role: BINDING_ROLE_IMPLEMENTS
-  shape_hash: "b47277e3f03604244b9ae578dc5f1ee894949b80df42771f65013214425203dd"
+  shape_hash: "7ee4ce22c6a109994989384ebcc6d61b302edc43e16375558bffad4368b26ba2"
 }
 
 bindings {
@@ -206,9 +206,9 @@ bindings {
   content_hash: "c0c09fdf8dc08dc553c2e7b45c6953c6a37acba258f2dacc108ee0425507869c"
   source_hash: "7cea4a7c13d1b64f8d51858ee43dd04914cfac698fe40e2b23208cf204499b65"
   backend: "go"
-  symbol: "github.com/greatliontech/pb/internal/gen.SandboxRunner.RunLocal"
+  symbol: "github.com/greatliontech/pb/internal/gen.sandboxRunner.RunLocal"
   role: BINDING_ROLE_IMPLEMENTS
-  shape_hash: "8d2bca9efd2e3dd5673039914b11223ea4d2106a7330efef69b3b1b7d0de8ce3"
+  shape_hash: "4c5c3d2c0c3afd35c5d611b8ac6c65b7c96605dc1a8aee97256ed2d70e2ca3c8"
 }
 
 bindings {
@@ -226,9 +226,9 @@ bindings {
   content_hash: "26e9789ccb198ea6d3de383ebf635f9467361aa345cf13da95f0f8291f5c5c41"
   source_hash: "6e1f953818ebfb78aefb09b3c303ff8193c6576a07fed06903ceda76e22c720b"
   backend: "go"
-  symbol: "github.com/greatliontech/pb/internal/gen.NewOutputStaging"
+  symbol: "github.com/greatliontech/pb/internal/gen.newOutputStaging"
   role: BINDING_ROLE_IMPLEMENTS
-  shape_hash: "0f581f425738a5a7a9e8f2b62def1ee56c79b8dea9c5d7719331df2f491b3a64"
+  shape_hash: "afaf25df1053c5907ccb9ba0d58bcc07600ce9b52c45cb2eaff372aea3d785af"
 }
 
 bindings {
@@ -236,9 +236,9 @@ bindings {
   content_hash: "26e9789ccb198ea6d3de383ebf635f9467361aa345cf13da95f0f8291f5c5c41"
   source_hash: "6e1f953818ebfb78aefb09b3c303ff8193c6576a07fed06903ceda76e22c720b"
   backend: "go"
-  symbol: "github.com/greatliontech/pb/internal/gen.OutputStaging.RecordPluginResponse"
+  symbol: "github.com/greatliontech/pb/internal/gen.outputStaging.RecordPluginResponse"
   role: BINDING_ROLE_IMPLEMENTS
-  shape_hash: "1c4381fbaa9469e62afe202beed8bf8f70b8d05d323a0af657917e3fbe256dc8"
+  shape_hash: "dce7fbb70cbba4fab6f83bb79336ac824544ac5a43749cd60c059397195654c3"
 }
 
 bindings {
@@ -246,9 +246,9 @@ bindings {
   content_hash: "26e9789ccb198ea6d3de383ebf635f9467361aa345cf13da95f0f8291f5c5c41"
   source_hash: "6e1f953818ebfb78aefb09b3c303ff8193c6576a07fed06903ceda76e22c720b"
   backend: "go"
-  symbol: "github.com/greatliontech/pb/internal/gen.OutputStaging.Commit"
+  symbol: "github.com/greatliontech/pb/internal/gen.outputStaging.Commit"
   role: BINDING_ROLE_IMPLEMENTS
-  shape_hash: "5856ad983d3ecd6fce02d4b731b1df937c25628b23c30c55a47ff17ccb7ec7f4"
+  shape_hash: "74306dbb00f53df90fbef42a74056cc1da443adbebb6ddbc8a2402c34cf94664"
 }
 
 bindings {
@@ -256,9 +256,9 @@ bindings {
   content_hash: "26e9789ccb198ea6d3de383ebf635f9467361aa345cf13da95f0f8291f5c5c41"
   source_hash: "6e1f953818ebfb78aefb09b3c303ff8193c6576a07fed06903ceda76e22c720b"
   backend: "go"
-  symbol: "github.com/greatliontech/pb/internal/gen.ValidateCrossUnitStaging"
+  symbol: "github.com/greatliontech/pb/internal/gen.validateCrossUnitStaging"
   role: BINDING_ROLE_IMPLEMENTS
-  shape_hash: "a9f6a9407800b0a8476bacdb1597dc73061dea8b677b8d5fadab80af8e554f90"
+  shape_hash: "cc80b9b1b09a376f2348c1b0364a6052504452614f6e523fb82913160eb3859e"
 }
 
 bindings {
@@ -266,9 +266,9 @@ bindings {
   content_hash: "26e9789ccb198ea6d3de383ebf635f9467361aa345cf13da95f0f8291f5c5c41"
   source_hash: "6e1f953818ebfb78aefb09b3c303ff8193c6576a07fed06903ceda76e22c720b"
   backend: "go"
-  symbol: "github.com/greatliontech/pb/internal/gen.ValidateCrossUnitOutputs"
+  symbol: "github.com/greatliontech/pb/internal/gen.validateCrossUnitOutputs"
   role: BINDING_ROLE_IMPLEMENTS
-  shape_hash: "40b2bb100b17b46e2ccddefef95d99b6552069e1a32bf2471b534625040b082d"
+  shape_hash: "1a04434bd32f41cf7ba9503aff81024cba85cce517f02eff4c1d32e700c82dbe"
 }
 
 bindings {
@@ -276,9 +276,9 @@ bindings {
   content_hash: "26e9789ccb198ea6d3de383ebf635f9467361aa345cf13da95f0f8291f5c5c41"
   source_hash: "6e1f953818ebfb78aefb09b3c303ff8193c6576a07fed06903ceda76e22c720b"
   backend: "go"
-  symbol: "github.com/greatliontech/pb/internal/gen.CommitAllStagings"
+  symbol: "github.com/greatliontech/pb/internal/gen.commitAllStagings"
   role: BINDING_ROLE_IMPLEMENTS
-  shape_hash: "4b681c381ad9a9a1de2c1deea3a7b3bf97d9102050358e25df68a0ad044d1006"
+  shape_hash: "7afd87aa83a168b615d92bf81b5c284f0bae820bf4c055b9bb5786928d37bd07"
 }
 
 bindings {

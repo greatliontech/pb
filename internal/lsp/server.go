@@ -26,7 +26,6 @@ type Options struct {
 	ConfigPath      string
 	CacheDir        string
 	Cache           *fetch.Cache
-	ClientOptions   *fetch.ClientOptions
 	MachineSettings *config.MachineSettings
 	TrustedRoot     *provenance.TrustedRoot
 	Logger          *slog.Logger
@@ -100,7 +99,6 @@ type Server struct {
 	opts        Options
 	cacheDir    string
 	modCache    *fetch.Cache
-	ms          *config.MachineSettings
 	trustedRoot *provenance.TrustedRoot
 	wkt         *wktBundle
 	wktWS       *workspace.Workspace
@@ -164,7 +162,6 @@ func New(opts Options) (*Server, error) {
 	if err != nil {
 		return nil, err
 	}
-	ms := env.MachineSettings
 	tr := env.TrustedRoot
 	modCache := env.Cache
 	wkt, err := materializeWKTs(modCache.Root())
@@ -183,7 +180,6 @@ func New(opts Options) (*Server, error) {
 		opts:        opts,
 		cacheDir:    modCache.Root(),
 		modCache:    modCache,
-		ms:          ms,
 		trustedRoot: tr,
 		wkt:         wkt,
 		wktWS:       wktWS,

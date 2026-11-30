@@ -282,10 +282,8 @@ func collectCacheRoots(explicitCacheDir string) []string {
 	add(explicitCacheDir)
 	add(os.Getenv("PBCACHE"))
 	if explicitCacheDir == "" {
-		if ms, err := config.LoadMachineSettingsWithEnv(runtime.GOOS, os.Getenv); err == nil {
-			if rs, rErr := ms.Resolve(config.KeyCache, "", false); rErr == nil && rs.Value != "" {
-				add(rs.Value)
-			}
+		if resolved, err := config.ResolveCacheDir(runtime.GOOS, os.Getenv); err == nil {
+			add(resolved)
 		}
 	}
 	if def, err := config.DefaultCacheDir(runtime.GOOS, os.Getenv); err == nil {

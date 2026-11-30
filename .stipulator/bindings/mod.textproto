@@ -226,9 +226,9 @@ bindings {
   content_hash: "393bc85392c17ecbac6cd1c7215a1c3656d94f1b7e67edc7593dedf8367acf2a"
   source_hash: "2fca0229d2e58bc904897837e6d4cc730a50d6d0261871db578d5be75347ed18"
   backend: "go"
-  symbol: "github.com/greatliontech/pb/internal/fetch.DiscoverOrigin"
+  symbol: "github.com/greatliontech/pb/internal/fetch.discoverOrigin"
   role: BINDING_ROLE_IMPLEMENTS
-  shape_hash: "56525d34d6c4274c03eec760ab39c539e91a63fded606dd7b1abfbb5af5151f2"
+  shape_hash: "1208c3ce66c8206453dc344ffb87ad5dff627a1d9edd94de1d08843aa88230c5"
 }
 
 bindings {
@@ -306,9 +306,9 @@ bindings {
   content_hash: "471597bd72bd8933d174cc8429ba4b22a8601010b3d612b24645281a09fd6ef0"
   source_hash: "1df5daec6af2cb3486ae03addc254f292f4e68e2d5c007cdd5900d870b18c7c6"
   backend: "go"
-  symbol: "github.com/greatliontech/pb/internal/fetch.HTTPProxyClient"
+  symbol: "github.com/greatliontech/pb/internal/fetch.httpProxyClient"
   role: BINDING_ROLE_IMPLEMENTS
-  shape_hash: "301c1d1060872b1c7fe5516a9f94c5a3e223c6b8e3bd73e528853d12f4c91a75"
+  shape_hash: "e69aa29af9783ba1be6ec5ed9f85d2c7654e0ef5ceacde706daf9f84f845e778"
 }
 
 bindings {

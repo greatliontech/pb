@@ -190,214 +190,53 @@ func resolveInputPopulationScoped(
 	}
 
 	// Explicit `inputs` population (`REQ-rule-selection-and-inputs`, matching `generate.inputs`).
-	baseProviders, err := world.Providers()
-	if err != nil {
-		return nil, err
-	}
-	sourceBytes := make(map[string][]byte, len(baseProviders))
-	sourceLabels := make(map[string]string, len(baseProviders))
-	sourceHosts := make(map[string]string, len(baseProviders))
-	for p, idx := range baseProviders {
-		src := world.Sources[idx]
-		sourceBytes[p] = src.ProtoFiles[p]
-		sourceLabels[p] = src.Label
-		if hp := src.ProtoHostPath[p]; hp != "" {
-			sourceHosts[p] = filepath.Clean(hp)
-		}
-	}
-
-	var protoEntries []string
-	seenProtoEntry := make(map[string]bool)
-	hostByImport := make(map[string]string)
-
-	var descSets []*descriptorpb.FileDescriptorSet
-	var descChecked []string
-	seenDescChecked := make(map[string]bool)
-
-	for i, in := range inputs {
-		where := fmt.Sprintf("inputs[%d]", i)
-		switch {
-		case in.Module != "":
-			foundIdx := -1
-			for idx, src := range world.Sources {
-				if src.Module == in.Module {
-					foundIdx = idx
-					break
-				}
-			}
-			if foundIdx < 0 {
-				return nil, fmt.Errorf("%w: %s: module %q is not in the workspace or dependencies", ErrConfig, where, in.Module)
-			}
-			src := world.Sources[foundIdx]
-			matched, fErr := filterInputFiles(src.SortedProtos(), in.Files, where)
-			if fErr != nil {
-				return nil, fErr
-			}
-			for _, imp := range matched {
-				if !seenProtoEntry[imp] {
-					seenProtoEntry[imp] = true
-					protoEntries = append(protoEntries, imp)
-				}
-				if src.IsOwned() {
-					if hp := src.ProtoHostPath[imp]; hp != "" {
-						hostByImport[imp] = filepath.Clean(hp)
-					}
-				}
-			}
-
-		case in.Path != "":
-			absPath := in.Path
-			if !filepath.IsAbs(absPath) {
-				absPath = filepath.Join(baseDir, filepath.FromSlash(in.Path))
-			}
-			loaded, pErr := schema.LoadExplicitPathInput(absPath, in.Path, world, baseProviders, overlay)
-			if pErr != nil {
-				return nil, fmt.Errorf("%w: %s: %v", ErrConfig, where, pErr)
-			}
-			matched, fErr := filterInputFiles(loaded.Candidates, in.Files, where)
-			if fErr != nil {
-				return nil, fErr
-			}
-			for imp, raw := range loaded.Protos {
-				if prevLabel, exists := sourceLabels[imp]; exists {
-					// Permit identical physical host file when `path` points inside an already-loaded root;
-					// otherwise reject ambiguous non-WKT import paths (`REQ-schema-closure-compile`).
-					samePhysical := sourceHosts[imp] != "" && loaded.Hosts[imp] != "" &&
-						filepath.Clean(sourceHosts[imp]) == filepath.Clean(loaded.Hosts[imp])
-					if !samePhysical {
-						return nil, &schema.AmbiguousImportError{
-							Paths: []schema.AmbiguousImport{{
-								Path:      imp,
-								Providers: []string{prevLabel, in.Path},
-							}},
-						}
-					}
-				} else {
-					sourceBytes[imp] = raw
-					sourceLabels[imp] = in.Path
-					if hp := loaded.Hosts[imp]; hp != "" {
-						sourceHosts[imp] = filepath.Clean(hp)
-					}
-				}
-			}
-			for _, imp := range matched {
-				if !seenProtoEntry[imp] {
-					seenProtoEntry[imp] = true
-					protoEntries = append(protoEntries, imp)
-				}
-				if hp := loaded.Hosts[imp]; hp != "" {
-					hostByImport[imp] = filepath.Clean(hp)
-				}
-			}
-
-		case in.DescriptorSet != "":
-			dsPath := in.DescriptorSet
-			if !filepath.IsAbs(dsPath) {
-				dsPath = filepath.Join(baseDir, filepath.FromSlash(in.DescriptorSet))
-			}
-			raw, exists, isSym, rErr := overlay.ReadRegularFile(dsPath)
-			if rErr != nil {
-				return nil, fmt.Errorf("%w: %s: %v", ErrConfig, where, rErr)
-			}
-			if isSym {
-				return nil, fmt.Errorf("%w: %s: descriptor_set %q must not be a symbolic link", ErrConfig, where, in.DescriptorSet)
-			}
-			if !exists {
-				return nil, fmt.Errorf("%w: %s: descriptor_set %q: %v", ErrConfig, where, in.DescriptorSet, fs.ErrNotExist)
-			}
-			fds, uErr := schema.UnmarshalIsolatedDescriptorSet(raw)
-			if uErr != nil {
-				return nil, fmt.Errorf("%w: %s: decoding %q: %v", ErrConfig, where, in.DescriptorSet, uErr)
-			}
-			var dsFiles []string
-			for _, fp := range fds.GetFile() {
-				if p := fp.GetName(); p != "" && !schema.IsWellKnownImport(p) {
-					dsFiles = append(dsFiles, p)
-				}
-			}
-			sort.Strings(dsFiles)
-			matched, fErr := filterInputFiles(dsFiles, in.Files, where)
-			if fErr != nil {
-				return nil, fErr
-			}
-			descSets = append(descSets, fds)
-			for _, p := range matched {
-				if !seenDescChecked[p] {
-					seenDescChecked[p] = true
-					descChecked = append(descChecked, p)
-				}
-			}
-
-		default:
-			return nil, fmt.Errorf("%w: %s must set one of module, path, or descriptor_set", ErrConfig, where)
-		}
-	}
-
-	allChecked := make([]string, 0, len(protoEntries)+len(descChecked))
-	seenAll := make(map[string]bool, len(protoEntries)+len(descChecked))
-	for _, p := range protoEntries {
-		if !seenAll[p] {
-			seenAll[p] = true
-			allChecked = append(allChecked, p)
-		}
-	}
-	for _, p := range descChecked {
-		if !seenAll[p] {
-			seenAll[p] = true
-			allChecked = append(allChecked, p)
-		}
-	}
-
-	set, err := compileCombinedInputs(ctx, sourceBytes, protoEntries, descSets, allChecked)
+	resolved, err := schema.ResolveInputSpecs(schema.InputSpecOptions{
+		World:     world,
+		BaseDir:   baseDir,
+		Overlay:   overlay,
+		Inputs:    inputs,
+		ConfigErr: ErrConfig,
+	})
 	if err != nil {
 		return nil, err
 	}
 
+	set, err := compileCombinedInputs(ctx, resolved.SourceBytes, resolved.ProtoTargets, resolved.DescSets, resolved.AllTargets)
+	if err != nil {
+		return nil, err
+	}
+
+	allChecked := slices.Clone(resolved.AllTargets)
 	sort.Strings(allChecked)
 
 	if len(cliTargets) > 0 {
-		allChecked, err = narrowCheckedByTargets(allChecked, hostByImport, world.WorkingDir, cliTargets)
+		allChecked, _, err = schema.NarrowInputTargets(
+			allChecked,
+			resolved.HostByImport,
+			baseDir,
+			world.WorkingDir,
+			overlay,
+			cliTargets,
+			false,
+			nil,
+		)
 		if err != nil {
 			return nil, err
 		}
+		sort.Strings(allChecked)
 	}
 
 	return &Population{
 		Set:          set,
 		CheckedPaths: allChecked,
 		SrcLookup: func(p string) ([]byte, error) {
-			if raw, ok := sourceBytes[p]; ok {
+			if raw, ok := resolved.SourceBytes[p]; ok {
 				return raw, nil
 			}
 			return nil, fs.ErrNotExist
 		},
-		HostByImport: hostByImport,
+		HostByImport: resolved.HostByImport,
 	}, nil
-}
-
-func filterInputFiles(candidates []string, patterns []string, where string) ([]string, error) {
-	if len(patterns) == 0 {
-		return slices.Clone(candidates), nil
-	}
-	matchedSet := make(map[string]bool)
-	for _, rawPat := range patterns {
-		clean := strings.TrimPrefix(strings.TrimSpace(rawPat), "./")
-		m, err := glob.Compile(clean)
-		if err != nil {
-			return nil, fmt.Errorf("%w: %s.files: invalid glob %q: %v", ErrConfig, where, rawPat, err)
-		}
-		hits := 0
-		for _, c := range candidates {
-			if m.Match(c) {
-				matchedSet[c] = true
-				hits++
-			}
-		}
-		if hits == 0 {
-			return nil, fmt.Errorf("%w: %s.files: pattern %q matched zero files", ErrConfig, where, rawPat)
-		}
-	}
-	return slices.Sorted(maps.Keys(matchedSet)), nil
 }
 
 func compileCombinedInputs(
@@ -449,40 +288,6 @@ func compileProtoByteMap(ctx context.Context, sourceBytes map[string][]byte, ent
 		return nil, err
 	}
 	return res.Set(), nil
-}
-
-func narrowCheckedByTargets(checked []string, hostByImport map[string]string, workDir string, targets []string) ([]string, error) {
-	var out []string
-	seen := make(map[string]bool)
-	sep := string(filepath.Separator)
-	for _, rawT := range targets {
-		tAbs := rawT
-		if !filepath.IsAbs(tAbs) {
-			tAbs = filepath.Join(workDir, tAbs)
-		}
-		tClean := filepath.Clean(tAbs)
-		if eval, err := config.EvalExistingPath(tClean); err == nil {
-			tClean = eval
-		}
-		slashT := strings.TrimPrefix(filepath.ToSlash(rawT), "./")
-		matched := false
-		for _, imp := range checked {
-			hp := hostByImport[imp]
-			if imp == slashT || strings.HasPrefix(imp, strings.TrimSuffix(slashT, "/")+"/") ||
-				(hp != "" && (hp == tClean || strings.HasPrefix(hp, tClean+sep))) {
-				matched = true
-				if !seen[imp] {
-					seen[imp] = true
-					out = append(out, imp)
-				}
-			}
-		}
-		if !matched {
-			return nil, fmt.Errorf("target %q matched zero files in the configured inputs population", rawT)
-		}
-	}
-	sort.Strings(out)
-	return out, nil
 }
 
 // --- Baseline Materialization (`REQ-rule-breaking-alignment`) ---
@@ -807,20 +612,11 @@ func materializeDescriptorSetBaseline(raw, baseDir string, opts BaselineOptions)
 func materializeRemoteModuleBaseline(ctx context.Context, raw string, opts BaselineOptions) (*Population, error) {
 	var lf *config.LockFile
 	if opts.World != nil && opts.World.LockPath != "" {
-		lb, exists, isSym, rErr := opts.Overlay.ReadRegularFile(opts.World.LockPath)
-		if rErr != nil {
-			return nil, fmt.Errorf("%w: reading %s: %v", ErrBaseline, opts.World.LockPath, rErr)
+		parsedLF, _, _, lErr := schema.ReadProjectLock(opts.World.LockPath, opts.Overlay, false, false)
+		if lErr != nil {
+			return nil, fmt.Errorf("%w: %v", ErrBaseline, lErr)
 		}
-		if isSym {
-			return nil, fmt.Errorf("%w: %s must not be a symbolic link", ErrBaseline, opts.World.LockPath)
-		}
-		if exists {
-			parsedLF, pErr := config.ParseLock(lb)
-			if pErr != nil {
-				return nil, fmt.Errorf("%w: parsing %s: %v", ErrBaseline, opts.World.LockPath, pErr)
-			}
-			lf = parsedLF
-		}
+		lf = parsedLF
 	}
 	if lf == nil && opts.World != nil {
 		lf = opts.World.Lock
@@ -877,26 +673,49 @@ func materializeRemoteModuleBaseline(ctx context.Context, raw string, opts Basel
 	synthManifest := &config.Manifest{
 		Deps: map[string]string{modPath: verStr},
 	}
+	var effTrust *config.TrustConfig
+	var mergedReps map[string]mod.ResolvedReplace
 	if opts.World != nil {
-		if opts.World.EffectiveTrust != nil {
-			cpTrust := *opts.World.EffectiveTrust
-			synthManifest.Trust = &cpTrust
-		}
+		effTrust = opts.World.EffectiveTrust
 		if len(opts.World.Replacements) > 0 {
-			reps := make(map[string]config.ReplaceTarget)
-			for orig, rr := range opts.World.Replacements {
-				if orig == modPath {
-					continue
-				}
-				if rr.IsDir() {
-					reps[orig] = config.ReplaceTarget{Dir: rr.AbsDir}
-				} else {
-					reps[orig] = config.ReplaceTarget{Module: rr.Module, Version: rr.Version.String()}
-				}
+			mergedReps = maps.Clone(opts.World.Replacements)
+		}
+	}
+	overrideBaseDir := opts.BaseDir
+	if overrideBaseDir == "" && opts.World != nil {
+		overrideBaseDir = opts.World.WorkingDir
+	}
+	if trustOv, repOv, oErr := overridesFromManifest(opts.Manifest, overrideBaseDir); oErr != nil {
+		return nil, fmt.Errorf("%w: %v", ErrBaseline, oErr)
+	} else {
+		if trustOv != nil {
+			effTrust = trustOv
+		}
+		if len(repOv) > 0 {
+			if mergedReps == nil {
+				mergedReps = make(map[string]mod.ResolvedReplace, len(repOv))
 			}
-			if len(reps) > 0 {
-				synthManifest.Replace = reps
+			maps.Copy(mergedReps, repOv)
+		}
+	}
+	if effTrust != nil {
+		cpTrust := *effTrust
+		synthManifest.Trust = &cpTrust
+	}
+	if len(mergedReps) > 0 {
+		reps := make(map[string]config.ReplaceTarget)
+		for orig, rr := range mergedReps {
+			if orig == modPath {
+				continue
 			}
+			if rr.IsDir() {
+				reps[orig] = config.ReplaceTarget{Dir: rr.AbsDir}
+			} else {
+				reps[orig] = config.ReplaceTarget{Module: rr.Module, Version: rr.Version.String()}
+			}
+		}
+		if len(reps) > 0 {
+			synthManifest.Replace = reps
 		}
 	}
 	if rawManifest, fErr := config.FormatManifest(synthManifest); fErr != nil {
@@ -919,6 +738,7 @@ func materializeRemoteModuleBaseline(ctx context.Context, raw string, opts Basel
 		ClientOptions: opts.ClientOptions,
 		TrustedRoot:   opts.TrustedRoot,
 		OfflineOnly:   opts.OfflineOnly,
+		Getenv:        opts.Getenv,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("%w: resolving %s@%s: %v", ErrBaseline, modPath, verStr, err)
@@ -1311,10 +1131,8 @@ func collectSchemaBlobIDs(ctx context.Context, r object.Reader, tr object.Tree) 
 }
 
 func isHistoricalSchemaFilename(name string) bool {
-	return name == config.ManifestFileName ||
-		name == config.WorkFileName ||
-		name == config.LockFileName ||
-		(strings.HasSuffix(name, ".proto") && len(name) > len(".proto")) ||
+	return config.IsConfigFileName(name) ||
+		config.IsProtoFileName(name) ||
 		(strings.HasSuffix(name, ".binpb") && len(name) > len(".binpb"))
 }
 
@@ -1352,7 +1170,7 @@ func materializeTreeFSBaseline(ctx context.Context, treeFS *object.TreeFS, relSu
 			return nil
 		}
 		if d.Type()&fs.ModeSymlink != 0 {
-			if name == config.ManifestFileName || name == config.WorkFileName || name == config.LockFileName {
+			if config.IsConfigFileName(name) {
 				return fmt.Errorf("historical %s at %s must not be a symbolic link", name, p)
 			}
 			return nil
@@ -1503,6 +1321,7 @@ type LintOptions struct {
 	Locked         bool
 	OfflineOnly    bool
 	UpdateLock     bool
+	Getenv         func(string) string
 }
 
 // BreakingOptions configures `Breaking` (`pb breaking [--against <ref>]`).
@@ -1561,16 +1380,24 @@ func resolveCheckUnits(world *schema.World, override *config.Manifest, overrideD
 		if dir == "" {
 			dir = world.WorkingDir
 		}
+		dirClean := filepath.Clean(dir)
+		if eval, err := config.EvalExistingPath(dirClean); err == nil {
+			dirClean = eval
+		}
 		var ownedRel string
 		hasRel := false
 		for _, s := range world.Sources {
-			if s.IsOwned() && filepath.Clean(s.ModuleDir) == filepath.Clean(dir) {
+			modClean := filepath.Clean(s.ModuleDir)
+			if eval, err := config.EvalExistingPath(modClean); err == nil {
+				modClean = eval
+			}
+			if s.IsOwned() && modClean == dirClean {
 				ownedRel = s.RelDir
 				hasRel = true
 				break
 			}
 		}
-		return []checkUnit{{baseDir: dir, manifest: override, targets: cliTargets, ownedRelDir: ownedRel, hasOwnedRelDir: hasRel}}, nil
+		return []checkUnit{{baseDir: dirClean, manifest: override, targets: cliTargets, ownedRelDir: ownedRel, hasOwnedRelDir: hasRel}}, nil
 	}
 	if world.Mode == schema.ModeManifestFree {
 		return []checkUnit{{baseDir: world.WorkingDir, manifest: &config.Manifest{}, targets: cliTargets}}, nil
@@ -1741,32 +1568,42 @@ func Lint(ctx context.Context, opts LintOptions) (*Report, error) {
 	if world == nil {
 		var err error
 		world, err = schema.LoadWorld(ctx, schema.WorldOptions{
-			WorkingDir:    opts.WorkingDir,
-			IncludeDirs:   opts.IncludeDirs,
-			Targets:       opts.Targets,
-			Overlay:       opts.Overlay,
-			Cache:         opts.Cache,
-			Client:        opts.Client,
-			ClientOptions: opts.ClientOptions,
-			TrustedRoot:   opts.TrustedRoot,
-			Locked:        opts.Locked,
-			OfflineOnly:   opts.OfflineOnly,
+			WorkingDir:     opts.WorkingDir,
+			IncludeDirs:    opts.IncludeDirs,
+			ConfigOverride: opts.ConfigOverride,
+			ConfigDir:      opts.ConfigDir,
+			Targets:        opts.Targets,
+			Overlay:        opts.Overlay,
+			Cache:          opts.Cache,
+			Client:         opts.Client,
+			ClientOptions:  opts.ClientOptions,
+			TrustedRoot:    opts.TrustedRoot,
+			Locked:         opts.Locked,
+			OfflineOnly:    opts.OfflineOnly,
+			Getenv:         opts.Getenv,
 		})
 		if err != nil {
 			return nil, err
 		}
 	}
-	if opts.Locked && opts.ConfigOverride == nil {
+	if opts.Locked {
+		trustOv, repOv, oErr := overridesFromManifest(opts.ConfigOverride, cmp.Or(opts.ConfigDir, world.WorkingDir))
+		if oErr != nil {
+			return nil, oErr
+		}
 		if err := verifyProjectLockedRulesets(ctx, world, RulesetLoadOptions{
-			World:         world,
-			Overlay:       opts.Overlay,
-			Cache:         opts.Cache,
-			Client:        opts.Client,
-			ClientOptions: opts.ClientOptions,
-			TrustedRoot:   opts.TrustedRoot,
-			Locked:        true,
-			OfflineOnly:   opts.OfflineOnly,
-		}); err != nil {
+			World:                world,
+			TrustOverride:        trustOv,
+			ReplacementsOverride: repOv,
+			Overlay:              opts.Overlay,
+			Cache:                opts.Cache,
+			Client:               opts.Client,
+			ClientOptions:        opts.ClientOptions,
+			TrustedRoot:          opts.TrustedRoot,
+			Locked:               true,
+			OfflineOnly:          opts.OfflineOnly,
+			Getenv:               opts.Getenv,
+		}, opts.ConfigOverride, opts.ConfigDir); err != nil {
 			return nil, err
 		}
 	}
@@ -1849,6 +1686,7 @@ func runLintPass(ctx context.Context, world *schema.World, opts LintOptions) (*R
 			Locked:               opts.Locked,
 			OfflineOnly:          opts.OfflineOnly,
 			UpdateLock:           opts.UpdateLock,
+			Getenv:               opts.Getenv,
 		}, lintCfg.Rulesets)
 		if rErr != nil {
 			return nil, nil, nil, rErr
@@ -1937,32 +1775,42 @@ func Breaking(ctx context.Context, opts BreakingOptions) (*Report, error) {
 	if world == nil {
 		var err error
 		world, err = schema.LoadWorld(ctx, schema.WorldOptions{
-			WorkingDir:    opts.WorkingDir,
-			IncludeDirs:   opts.IncludeDirs,
-			Targets:       opts.Targets,
-			Overlay:       opts.Overlay,
-			Cache:         opts.Cache,
-			Client:        opts.Client,
-			ClientOptions: opts.ClientOptions,
-			TrustedRoot:   opts.TrustedRoot,
-			Locked:        opts.Locked,
-			OfflineOnly:   opts.OfflineOnly,
+			WorkingDir:     opts.WorkingDir,
+			IncludeDirs:    opts.IncludeDirs,
+			ConfigOverride: opts.ConfigOverride,
+			ConfigDir:      opts.ConfigDir,
+			Targets:        opts.Targets,
+			Overlay:        opts.Overlay,
+			Cache:          opts.Cache,
+			Client:         opts.Client,
+			ClientOptions:  opts.ClientOptions,
+			TrustedRoot:    opts.TrustedRoot,
+			Locked:         opts.Locked,
+			OfflineOnly:    opts.OfflineOnly,
+			Getenv:         opts.Getenv,
 		})
 		if err != nil {
 			return nil, err
 		}
 	}
-	if opts.Locked && opts.ConfigOverride == nil {
+	if opts.Locked {
+		trustOv, repOv, oErr := overridesFromManifest(opts.ConfigOverride, cmp.Or(opts.ConfigDir, world.WorkingDir))
+		if oErr != nil {
+			return nil, oErr
+		}
 		if err := verifyProjectLockedRulesets(ctx, world, RulesetLoadOptions{
-			World:         world,
-			Overlay:       opts.Overlay,
-			Cache:         opts.Cache,
-			Client:        opts.Client,
-			ClientOptions: opts.ClientOptions,
-			TrustedRoot:   opts.TrustedRoot,
-			Locked:        true,
-			OfflineOnly:   opts.OfflineOnly,
-		}); err != nil {
+			World:                world,
+			TrustOverride:        trustOv,
+			ReplacementsOverride: repOv,
+			Overlay:              opts.Overlay,
+			Cache:                opts.Cache,
+			Client:               opts.Client,
+			ClientOptions:        opts.ClientOptions,
+			TrustedRoot:          opts.TrustedRoot,
+			Locked:               true,
+			OfflineOnly:          opts.OfflineOnly,
+			Getenv:               opts.Getenv,
+		}, opts.ConfigOverride, opts.ConfigDir); err != nil {
 			return nil, err
 		}
 	}
@@ -2060,6 +1908,7 @@ func runBreakingUnit(
 		Locked:               opts.Locked,
 		OfflineOnly:          opts.OfflineOnly,
 		UpdateLock:           opts.UpdateLock,
+		Getenv:               opts.Getenv,
 	}, brkCfg.Rulesets)
 	if rErr != nil {
 		return nil, rErr
@@ -2096,16 +1945,19 @@ func Check(ctx context.Context, opts CheckOptions) (*Report, error) {
 	if world == nil {
 		var err error
 		world, err = schema.LoadWorld(ctx, schema.WorldOptions{
-			WorkingDir:    opts.WorkingDir,
-			IncludeDirs:   opts.IncludeDirs,
-			Targets:       opts.Targets,
-			Overlay:       opts.Overlay,
-			Cache:         opts.Cache,
-			Client:        opts.Client,
-			ClientOptions: opts.ClientOptions,
-			TrustedRoot:   opts.TrustedRoot,
-			Locked:        opts.Locked,
-			OfflineOnly:   opts.OfflineOnly,
+			WorkingDir:     opts.WorkingDir,
+			IncludeDirs:    opts.IncludeDirs,
+			ConfigOverride: opts.ConfigOverride,
+			ConfigDir:      opts.ConfigDir,
+			Targets:        opts.Targets,
+			Overlay:        opts.Overlay,
+			Cache:          opts.Cache,
+			Client:         opts.Client,
+			ClientOptions:  opts.ClientOptions,
+			TrustedRoot:    opts.TrustedRoot,
+			Locked:         opts.Locked,
+			OfflineOnly:    opts.OfflineOnly,
+			Getenv:         opts.Getenv,
 		})
 		if err != nil {
 			return nil, err
@@ -2125,6 +1977,7 @@ func Check(ctx context.Context, opts CheckOptions) (*Report, error) {
 		Locked:         opts.Locked,
 		OfflineOnly:    opts.OfflineOnly,
 		UpdateLock:     opts.UpdateLock,
+		Getenv:         opts.Getenv,
 	})
 	if err != nil {
 		return nil, err
@@ -2148,18 +2001,20 @@ func Check(ctx context.Context, opts CheckOptions) (*Report, error) {
 			continue
 		}
 		brkRep, bErr := runBreakingUnit(ctx, world, u, against, BreakingOptions{
-			World:         world,
-			IncludeDirs:   opts.IncludeDirs,
-			Overlay:       opts.Overlay,
-			Cache:         opts.Cache,
-			Client:        opts.Client,
-			ClientOptions: opts.ClientOptions,
-			TrustedRoot:   opts.TrustedRoot,
-			Locked:        opts.Locked,
-			OfflineOnly:   opts.OfflineOnly,
-			UpdateLock:    opts.UpdateLock,
-			Getenv:        opts.Getenv,
-			RemoteGitDial: opts.RemoteGitDial,
+			World:          world,
+			IncludeDirs:    opts.IncludeDirs,
+			ConfigOverride: opts.ConfigOverride,
+			ConfigDir:      opts.ConfigDir,
+			Overlay:        opts.Overlay,
+			Cache:          opts.Cache,
+			Client:         opts.Client,
+			ClientOptions:  opts.ClientOptions,
+			TrustedRoot:    opts.TrustedRoot,
+			Locked:         opts.Locked,
+			OfflineOnly:    opts.OfflineOnly,
+			UpdateLock:     opts.UpdateLock,
+			Getenv:         opts.Getenv,
+			RemoteGitDial:  opts.RemoteGitDial,
 		})
 		if bErr != nil {
 			return nil, bErr

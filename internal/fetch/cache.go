@@ -18,6 +18,7 @@ import (
 	"strings"
 
 	"github.com/greatliontech/git-go/transport"
+	"github.com/greatliontech/ocifs"
 	"github.com/greatliontech/pb/internal/config"
 	"github.com/greatliontech/pb/internal/mod"
 	"github.com/greatliontech/provenance"
@@ -314,7 +315,7 @@ func (c *Cache) LoadVerified(
 		if err != nil {
 			return nil, "", fmt.Errorf("%w: cached provenance envelope missing for %s@%s: %w", ErrProvenanceRejected, pin.Path, pin.Version, err)
 		}
-		evList, pErr := ParseProvenanceEnvelope(provRaw)
+		evList, pErr := parseProvenanceEnvelope(provRaw)
 		if pErr != nil {
 			return nil, "", pErr
 		}
@@ -332,7 +333,7 @@ func (c *Cache) LoadVerified(
 		}
 		strictRule := rule
 		strictRule.Posture = config.PostureRequireProvenance
-		reverified, vErr := VerifyGitProvenance(ctx, GitVerifySubject{
+		reverified, vErr := verifyGitProvenance(ctx, gitVerifySubject{
 			ModulePath:       pin.Path,
 			Version:          ver,
 			CanonicalRepoURL: pin.Provenance.Repo,
@@ -400,7 +401,7 @@ func writeAtomicFile(destPath string, data []byte) error {
 
 func chmodWritableAll(root string) error {
 	return filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
-		if err != nil {
+		if err != nil || d.Type()&fs.ModeSymlink != 0 {
 			return nil
 		}
 		if d.IsDir() {
@@ -410,6 +411,65 @@ func chmodWritableAll(root string) error {
 		}
 		return nil
 	})
+}
+
+// CleanOptions selects which cache subtrees `(*Cache).Clean` evicts.
+// When both ModCache and PluginCache are false, both subtrees are cleaned.
+type CleanOptions struct {
+	ModCache    bool
+	PluginCache bool
+}
+
+// Clean removes cached module artifacts and/or OCI plugin images and carrier
+// evidence under `c.root` while respecting active `ocifs` holds and `.lock` files (`REQ-cli-command-surface`).
+func (c *Cache) Clean(ctx context.Context, opts CleanOptions) error {
+	if c == nil || c.root == "" {
+		return nil
+	}
+	cleanMod := opts.ModCache || (!opts.ModCache && !opts.PluginCache)
+	cleanPlugins := opts.PluginCache || (!opts.ModCache && !opts.PluginCache)
+
+	if cleanPlugins {
+		keptPlugins := false
+		pluginRoot := filepath.Join(c.root, "plugins")
+		ociDir := filepath.Join(pluginRoot, "oci")
+		if st, stErr := os.Stat(ociDir); stErr == nil && st.IsDir() {
+			ofs, oErr := ocifs.New(ocifs.WithWorkDir(ociDir))
+			if oErr != nil {
+				return fmt.Errorf("opening plugin cache: %w", oErr)
+			}
+			kept, rErr := ofs.RemoveAll(ctx)
+			_ = ofs.Close()
+			if rErr != nil {
+				return fmt.Errorf("cleaning plugin cache: %w", rErr)
+			}
+			keptPlugins = len(kept) > 0
+		}
+		if !keptPlugins {
+			_ = chmodWritableAll(pluginRoot)
+			if err := os.RemoveAll(pluginRoot); err != nil && !errors.Is(err, fs.ErrNotExist) {
+				return err
+			}
+		}
+	}
+
+	if cleanMod {
+		entries, rErr := os.ReadDir(c.root)
+		if rErr != nil && !errors.Is(rErr, fs.ErrNotExist) {
+			return rErr
+		}
+		for _, ent := range entries {
+			if ent.Name() == "plugins" || strings.HasSuffix(ent.Name(), ".lock") {
+				continue
+			}
+			target := filepath.Join(c.root, ent.Name())
+			_ = chmodWritableAll(target)
+			if err := os.RemoveAll(target); err != nil && !errors.Is(err, fs.ErrNotExist) {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 // ClientOptions configures `Client`.
@@ -549,7 +609,7 @@ func BootstrapEnv(opts BootstrapOptions) (*BootstrappedEnv, error) {
 		if tErr != nil {
 			return nil, tErr
 		}
-		tr, err = LoadTrustedRoot(trRes.Value)
+		tr, err = loadTrustedRoot(trRes.Value)
 		if err != nil {
 			return nil, err
 		}
@@ -703,7 +763,7 @@ func (c *Client) effectiveSources(modulePath string) []ProxySource {
 }
 
 func (c *Client) discoverOrigin(ctx context.Context, modulePath string) (Origin, error) {
-	return DiscoverOrigin(ctx, modulePath, OriginDiscoveryOptions{
+	return discoverOrigin(ctx, modulePath, originDiscoveryOptions{
 		HTTPClient:    c.httpClient,
 		TLSRootCAs:    c.tlsConfig,
 		Netrc:         c.netrc,
@@ -724,7 +784,7 @@ func (c *Client) ListVersions(ctx context.Context, modulePath string) ([]mod.Ver
 		case ProxyOff:
 			return nil, fmt.Errorf("%w: cannot list %s", ErrProxyOff, modulePath)
 		case ProxyHTTPS:
-			pc := NewHTTPProxyClient(src.BaseURL, HTTPProxyOptions{
+			pc := newHTTPProxyClient(src.BaseURL, httpProxyOptions{
 				HTTPClient: c.httpClient,
 				TLSConfig:  c.tlsConfig,
 				Netrc:      c.netrc,
@@ -755,7 +815,7 @@ func (c *Client) Latest(ctx context.Context, modulePath string) (VersionInfo, er
 		case ProxyOff:
 			return VersionInfo{}, fmt.Errorf("%w: cannot resolve @latest for %s", ErrProxyOff, modulePath)
 		case ProxyHTTPS:
-			pc := NewHTTPProxyClient(src.BaseURL, HTTPProxyOptions{
+			pc := newHTTPProxyClient(src.BaseURL, httpProxyOptions{
 				HTTPClient: c.httpClient,
 				TLSConfig:  c.tlsConfig,
 				Netrc:      c.netrc,
@@ -794,7 +854,7 @@ func (c *Client) ResolveQuery(ctx context.Context, modulePath, query string) (Ve
 		case ProxyOff:
 			return VersionInfo{}, fmt.Errorf("%w: cannot resolve %s@%s", ErrProxyOff, modulePath, q)
 		case ProxyHTTPS:
-			pc := NewHTTPProxyClient(src.BaseURL, HTTPProxyOptions{
+			pc := newHTTPProxyClient(src.BaseURL, httpProxyOptions{
 				HTTPClient: c.httpClient,
 				TLSConfig:  c.tlsConfig,
 				Netrc:      c.netrc,
@@ -863,7 +923,7 @@ func (c *Client) resolveProxyKnownOrigin(ctx context.Context, req FetchRequest) 
 	}
 	hasOff := slices.ContainsFunc(c.sources, func(s ProxySource) bool { return s.Kind == ProxyOff })
 	if !hasOff || c.metaURLMapper != nil {
-		orig, ok, metaErr := discoverViaMetaTag(ctx, req.ModulePath, OriginDiscoveryOptions{
+		orig, ok, metaErr := discoverViaMetaTag(ctx, req.ModulePath, originDiscoveryOptions{
 			HTTPClient:    c.httpClient,
 			TLSRootCAs:    c.tlsConfig,
 			Netrc:         c.netrc,
@@ -878,31 +938,11 @@ func (c *Client) resolveProxyKnownOrigin(ctx context.Context, req FetchRequest) 
 		return nil, nil
 	}
 	// Air-gapped proxy mode (`proxy=...,off` with no outbound meta discovery): consult `ExistingPin.Provenance.Repo`
-	// only after validating canonical HTTPS syntax and GitLab path consistency.
+	// only after validating canonical HTTPS syntax and deterministic/GitLab path consistency.
 	if req.ExistingPin != nil && !req.AllowPinUpdate && req.ExistingPin.Provenance.Repo != "" {
-		canURL, dialURL, host, rPath, dPath, err := ParseCanonicalRepoURL(req.ExistingPin.Provenance.Repo)
-		if err != nil || canURL != req.ExistingPin.Provenance.Repo {
-			return nil, fmt.Errorf("%w: %s@%s has non-canonical provenance repo URL %q",
-				ErrTrustPolicy, req.ModulePath, req.Version, req.ExistingPin.Provenance.Repo)
-		}
-		sub := req.ExistingPin.Provenance.Subtree
-		if strings.HasPrefix(req.ModulePath, "gitlab.com/") {
-			joined := canURL
-			if sub != "" {
-				joined = canURL + "/" + sub
-			}
-			if !strings.HasPrefix(canURL, "https://gitlab.com/") || joined != "https://"+req.ModulePath {
-				return nil, fmt.Errorf("%w: %s@%s provenance origin (%s, subtree %q) does not match GitLab module path",
-					ErrTrustPolicy, req.ModulePath, req.Version, canURL, sub)
-			}
-		}
-		orig := Origin{
-			CanonicalRepoURL: canURL,
-			HTTPSDialURL:     dialURL,
-			Host:             host,
-			RepoPath:         rPath,
-			DialRepoPath:     dPath,
-			Subpath:          sub,
+		orig, err := validateProvenanceOrigin(req.ModulePath, req.Version.String(), req.ExistingPin.Provenance.Repo, req.ExistingPin.Provenance.Subtree)
+		if err != nil {
+			return nil, err
 		}
 		return &orig, nil
 	}
@@ -940,7 +980,7 @@ func (c *Client) Fetch(ctx context.Context, req FetchRequest) (*FetchedArtifact,
 		case ProxyOff:
 			return nil, "", config.ModulePin{}, fmt.Errorf("%w: %s@%s is not in local cache and proxy=off", ErrProxyOff, req.ModulePath, req.Version)
 		case ProxyHTTPS:
-			pc := NewHTTPProxyClient(src.BaseURL, HTTPProxyOptions{
+			pc := newHTTPProxyClient(src.BaseURL, httpProxyOptions{
 				HTTPClient: c.httpClient,
 				TLSConfig:  c.tlsConfig,
 				Netrc:      c.netrc,
@@ -949,7 +989,7 @@ func (c *Client) Fetch(ctx context.Context, req FetchRequest) (*FetchedArtifact,
 			if kErr != nil {
 				return nil, "", config.ModulePin{}, kErr
 			}
-			art, err := pc.FetchModule(ctx, ProxyFetchRequest{
+			art, err := pc.FetchModule(ctx, proxyFetchRequest{
 				ModulePath:         req.ModulePath,
 				OriginalModulePath: req.OriginalModulePath,
 				Version:            req.Version,

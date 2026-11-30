@@ -460,7 +460,7 @@ func materializeExportDirAtomically(destDir string, existingEmpty fs.FileInfo, s
 		defer root.Close()
 		for _, relSlash := range sortedPaths {
 			if idx := strings.LastIndexByte(relSlash, '/'); idx >= 0 {
-				if err := mkdirAllRoot(root, relSlash[:idx]); err != nil {
+				if err := mod.MkdirAllInRoot(root, relSlash[:idx]); err != nil {
 					return err
 				}
 			}
@@ -496,21 +496,6 @@ func materializeExportDirAtomically(destDir string, existingEmpty fs.FileInfo, s
 			_ = os.Mkdir(destDir, existingEmpty.Mode().Perm())
 		}
 		return err
-	}
-	return nil
-}
-
-func mkdirAllRoot(root *os.Root, slashDir string) error {
-	var cur string
-	for seg := range strings.SplitSeq(slashDir, "/") {
-		if cur == "" {
-			cur = seg
-		} else {
-			cur = cur + "/" + seg
-		}
-		if err := root.Mkdir(cur, 0o755); err != nil && !errors.Is(err, fs.ErrExist) {
-			return err
-		}
 	}
 	return nil
 }

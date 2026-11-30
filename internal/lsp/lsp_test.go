@@ -219,19 +219,6 @@ func (s *lspSession) cleanShutdown(t pbtest.T) {
 	}
 }
 
-func writeFiles(t *testing.T, root string, files map[string]string) {
-	t.Helper()
-	for rel, content := range files {
-		abs := filepath.Join(root, filepath.FromSlash(rel))
-		if err := os.MkdirAll(filepath.Dir(abs), 0o755); err != nil {
-			t.Fatalf("MkdirAll(%s): %v", abs, err)
-		}
-		if err := os.WriteFile(abs, []byte(content), 0o644); err != nil {
-			t.Fatalf("WriteFile(%s): %v", abs, err)
-		}
-	}
-}
-
 func fileURI(absPath string) uri.URI {
 	return uri.Canonicalize(string(uri.File(absPath)))
 }
@@ -293,7 +280,7 @@ func TestPositionEncodingAndMultiContextSession(t *testing.T) {
 		// Monorepo contains:
 		// 1) a `pb.work` workspace at `monorepo/work` with two members
 		// 2) an independent standalone `pb.yaml` module at `monorepo/standalone`
-		writeFiles(t, monorepo, map[string]string{
+		pbtest.WriteFilesIn(t, monorepo, map[string]string{
 			"work/pb.work":                   "use:\n  - common\n  - api\n",
 			"work/common/pb.yaml":            "module: github.com/acme/common\n",
 			"work/common/common/v1/id.proto": "edition = \"2023\";\npackage common.v1;\n\nmessage ResourceId {\n  string value = 1;\n}\n",
@@ -304,12 +291,12 @@ func TestPositionEncodingAndMultiContextSession(t *testing.T) {
 		})
 
 		// Manifest-free directory with zero `pb.yaml` or `pb.work`.
-		writeFiles(t, freeFolder, map[string]string{
+		pbtest.WriteFilesIn(t, freeFolder, map[string]string{
 			"free.proto": "syntax = \"proto3\";\npackage free.v1;\n\nmessage Ping {\n  string payload = 1;\n}\n",
 		})
 
 		// Third folder added dynamically via `didChangeWorkspaceFolders`.
-		writeFiles(t, addedFolder, map[string]string{
+		pbtest.WriteFilesIn(t, addedFolder, map[string]string{
 			"pb.yaml":     "module: github.com/acme/added\n",
 			"added.proto": "syntax = \"proto3\";\npackage added.v1;\n\nmessage SyntaxBroken {\n  string x =\n}\n",
 		})
@@ -730,7 +717,7 @@ func sampleValidContentForRel(rt *rapid.T, rel string, salt int) string {
 //   - Cleared files are withdrawn with `[]`
 func TestLiveDiagnosticsAndSupersededTurnDropping(t *testing.T) {
 	tmp := t.TempDir()
-	writeFiles(t, tmp, map[string]string{
+	pbtest.WriteFilesIn(t, tmp, map[string]string{
 		"pb.yaml": `module: github.com/acme/diag
 lint:
   rulesets:
@@ -912,7 +899,7 @@ message Money {
 
 	projDir := filepath.Join(tmp, "proj")
 	localRepDir := filepath.Join(tmp, "local_rep")
-	writeFiles(t, localRepDir, map[string]string{
+	pbtest.WriteFilesIn(t, localRepDir, map[string]string{
 		"pb.yaml": "module: github.com/acme/rep\n",
 		"rep/v1/tag.proto": `edition = "2023";
 package rep.v1;
@@ -962,7 +949,7 @@ message OrderBatch {
   repeated Order orders = 1;
 }
 `
-	writeFiles(t, projDir, map[string]string{
+	pbtest.WriteFilesIn(t, projDir, map[string]string{
 		"pb.yaml": `module: github.com/acme/shop
 deps:
   github.com/ext/types: v1.0.0
@@ -1303,7 +1290,7 @@ rules:
 //   - `CodeLens` + `ExecuteCommand` (`pb.test`, `pb.test.rule`) running `pb test` read-only over snapshot overlay
 func TestRefactoringCodeActionsAndCodeLens(t *testing.T) {
 	tmp := t.TempDir()
-	writeFiles(t, tmp, map[string]string{
+	pbtest.WriteFilesIn(t, tmp, map[string]string{
 		"pb.work": "use:\n  - core\n  - edge\n",
 		"core/pb.yaml": `module: github.com/acme/core
 lint:
@@ -1764,7 +1751,7 @@ func TestReplaceIsolationDefaultEnumGroupRenameAndSiblingLint(t *testing.T) {
 	extRepDir := filepath.Join(baseTmp, "local_rep")
 	wsDir := filepath.Join(baseTmp, "ws")
 
-	writeFiles(t, extRepDir, map[string]string{
+	pbtest.WriteFilesIn(t, extRepDir, map[string]string{
 		"pb.yaml": "module: github.com/acme/rep\nlint:\n  rulesets:\n    - alias: r\n      path: ./rules\n",
 		"rules/rep.rules.yaml": `celEnv: 1
 rules:
@@ -1783,7 +1770,7 @@ message Tag {
 `,
 	})
 
-	writeFiles(t, wsDir, map[string]string{
+	pbtest.WriteFilesIn(t, wsDir, map[string]string{
 		"pb.work": "use:\n  - app\n  - sibling\n  - consumer\nreplace:\n  github.com/acme/rep: ../local_rep\n",
 		"shared_rules/org.rules.yaml": `celEnv: 1
 rules:
@@ -2130,7 +2117,7 @@ export message Receipt {
   Invoice invoice = 1;
 }
 `
-	writeFiles(t, tmp, map[string]string{
+	pbtest.WriteFilesIn(t, tmp, map[string]string{
 		"pb.yaml":                  "module: github.com/acme/billing\n",
 		"opt/v1/trace.proto":       optProto,
 		"opt/v1/unused.proto":      unusedOptProto,
@@ -2355,7 +2342,7 @@ message ServiceRecordUpperLit {
   };
 }
 `
-	writeFiles(t, tmp, map[string]string{
+	pbtest.WriteFilesIn(t, tmp, map[string]string{
 		"pb.yaml":           "module: github.com/acme/grp\n",
 		"opt/v1/opts.proto": optProto,
 		"app/v1/app.proto":  appProto,
@@ -2651,7 +2638,7 @@ message SharedCurrency {
   SharedMoney unit = 3;
 }
 `
-	writeFiles(t, vendorSrcDir, map[string]string{
+	pbtest.WriteFilesIn(t, vendorSrcDir, map[string]string{
 		"pb.yaml":                  "module: github.com/acme/vendor\n",
 		"shared/v1/money.proto":    sharedMoneyProto,
 		"shared/v1/iso.proto":      sharedIsoProto,
@@ -2731,7 +2718,7 @@ message Consumer {
   shared.v1.SharedMoney balance = 3;
 }
 `
-	writeFiles(t, tmp, map[string]string{
+	pbtest.WriteFilesIn(t, tmp, map[string]string{
 		"pb.yaml": `module: github.com/acme/consumer
 lint:
   inputs:
@@ -2899,7 +2886,7 @@ lint:
 	if err := os.WriteFile(filepath.Join(tmpInitBroken, "slim.binpb"), slimBytes, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	writeFiles(t, tmpInitBroken, map[string]string{
+	pbtest.WriteFilesIn(t, tmpInitBroken, map[string]string{
 		"pb.yaml": `module: github.com/acme/consumer2
 lint:
   inputs:
@@ -3042,12 +3029,12 @@ message Basket {
   Item primary = 1;
 }
 `
-	writeFiles(t, libDir, map[string]string{
+	pbtest.WriteFilesIn(t, libDir, map[string]string{
 		"pb.yaml":             "module: github.com/acme/lib\n",
 		"lib/v1/item.proto":   libProto,
 		"lib/v1/basket.proto": libUseProto,
 	})
-	writeFiles(t, consumerDir, map[string]string{
+	pbtest.WriteFilesIn(t, consumerDir, map[string]string{
 		"pb.yaml": "module: github.com/acme/consumer\ndeps:\n  github.com/acme/lib: v1.0.0\ntrust:\n  posture: allow-unsigned\n",
 		"pb.lock": string(lockBytes),
 		"consumer/v1/use.proto": `syntax = "proto3";
@@ -3060,7 +3047,7 @@ message UseItem {
 }
 `,
 	})
-	writeFiles(t, unrelatedDir, map[string]string{
+	pbtest.WriteFilesIn(t, unrelatedDir, map[string]string{
 		"pb.yaml": "module: github.com/acme/unrelated\n",
 		"other/v1/secret.proto": `syntax = "proto3";
 package acme.lib.v1;
@@ -3318,7 +3305,7 @@ func TestQuotedImportsRuleFileDoesNotCacheStaleRuleMemo(t *testing.T) {
 	rulesDir := filepath.Join(projDir, "rules")
 	mainRulesPath := filepath.Join(rulesDir, "main.rules.yaml")
 	helperRulesPath := filepath.Join(projDir, "helper", "base.rules.yaml")
-	writeFiles(t, projDir, map[string]string{
+	pbtest.WriteFilesIn(t, projDir, map[string]string{
 		// Standalone `rules/main.rules.yaml` (no `pb.yaml`, workspace folder == `rulesDir`) so `ruleBytes`
 		// hashes ONLY `main.rules.yaml`, while quoted `"imports" : [{"path": "../helper"}]` points outside `rulesDir`!
 		"rules/main.rules.yaml": `{
@@ -3390,4 +3377,160 @@ rules: []
 		t.Fatalf("stale ruleMemo diagnostics lingered on %s after helper fix: %+v", mainURI, afterDiags)
 	}
 	sess.cleanShutdown(t)
+}
+
+func TestLSPExtraModuleRulesetsAndConfigOverrideDiagnostics(t *testing.T) {
+	// 1. Project with `root: proto`, two separate declared local ruleset directories (`./rules_a`, `./rules_b`)
+	// defining identically named helper functions + rule IDs, AND a nested extra-module ruleset
+	// (`rules_extra/sub/a.rules.yaml`) importing `./helper` (`rules_extra/sub/helper/h.rules.yaml`).
+	projDir := t.TempDir()
+	pbtest.WriteFilesIn(t, projDir, map[string]string{
+		"pb.yaml": `module: example.com/acme/rulesproj
+root: proto
+lint:
+  rulesets:
+    - alias: ra
+      path: ./rules_a
+    - alias: rb
+      path: ./rules_b
+`,
+		"proto/acme/v1/ok.proto": "syntax = \"proto3\";\npackage acme.v1;\nmessage Good { int32 id = 1; }\n",
+		"rules_a/a.rules.yaml": `celEnv: 1
+functions:
+  - name: checkMsg
+    params:
+      - name: s
+        type: string
+    returns: bool
+    cel: s != ""
+rules:
+  - id: SAME_RULE_ID
+    kind: lint
+    target: message
+    severity: error
+    cel: checkMsg(message.name)
+    message: bad a
+`,
+		"rules_b/b.rules.yaml": `celEnv: 1
+functions:
+  - name: checkMsg
+    params:
+      - name: s
+        type: string
+    returns: bool
+    cel: s == "Good"
+rules:
+  - id: SAME_RULE_ID
+    kind: lint
+    target: message
+    severity: error
+    cel: checkMsg(message.name)
+    message: bad b
+`,
+		"rules_extra/sub/helper/h.rules.yaml": `celEnv: 1
+functions:
+  - name: isGood
+    params:
+      - name: s
+        type: string
+    returns: bool
+    cel: s == "Good"
+rules: []
+`,
+		"rules_extra/sub/nested.rules.yaml": `celEnv: 1
+imports:
+  - alias: h
+    path: ./helper
+rules:
+  - id: NESTED_CHECK
+    kind: lint
+    target: message
+    severity: error
+    cel: h.isGood(message.name)
+    message: must be Good
+`,
+	})
+
+	sess1 := startSession(t, lsp.Options{})
+	if _, err := sess1.peer.Initialize(sess1.ctx, &protocol.InitializeParams{
+		WorkspaceFoldersInitializeParams: protocol.WorkspaceFoldersInitializeParams{
+			WorkspaceFolders: protocol.NewNullable([]protocol.WorkspaceFolder{{URI: fileURI(projDir), Name: "proj"}}),
+		},
+	}); err != nil {
+		t.Fatalf("Initialize(sess1): %v", err)
+	}
+	if err := sess1.peer.Initialized(sess1.ctx, &protocol.InitializedParams{}); err != nil {
+		t.Fatalf("Initialized(sess1): %v", err)
+	}
+	sess1.waitEval(t)
+
+	for _, rel := range []string{
+		"rules_a/a.rules.yaml",
+		"rules_b/b.rules.yaml",
+		"rules_extra/sub/helper/h.rules.yaml",
+		"rules_extra/sub/nested.rules.yaml",
+		"proto/acme/v1/ok.proto",
+	} {
+		u := fileURI(filepath.Join(projDir, filepath.FromSlash(rel)))
+		if diags := sess1.client.diagsFor(u); len(diags) != 0 {
+			t.Fatalf("unexpected false-positive diagnostics on %s: %+v", rel, diags)
+		}
+	}
+	sess1.cleanShutdown(t)
+
+	// 2. `pb lsp --config <absCfg>` with a module-less `consumer.pb.yaml` outside the workspace folder:
+	//    - An unpinned `deps:` entry MUST publish `unpinned` on `consumer.pb.yaml` (NOT `<cwd>/pb.yaml`)!
+	//    - An invalid `replace:` target causing `LoadWorld` to fail MUST publish `pb config` on `consumer.pb.yaml`!
+	wsFolder := t.TempDir()
+	pbtest.WriteFilesIn(t, wsFolder, map[string]string{
+		"item.proto": "syntax = \"proto3\";\npackage item.v1;\nmessage Item { int32 id = 1; }\n",
+	})
+	cfgHolder := t.TempDir()
+	consumerCfg := filepath.Join(cfgHolder, "consumer.pb.yaml")
+	pbtest.WriteFilesIn(t, cfgHolder, map[string]string{
+		"consumer.pb.yaml": `deps:
+  example.com/missing/unpinned: v1.2.3
+`,
+	})
+
+	sess2 := startSession(t, lsp.Options{ConfigPath: consumerCfg})
+	if _, err := sess2.peer.Initialize(sess2.ctx, &protocol.InitializeParams{
+		WorkspaceFoldersInitializeParams: protocol.WorkspaceFoldersInitializeParams{
+			WorkspaceFolders: protocol.NewNullable([]protocol.WorkspaceFolder{{URI: fileURI(wsFolder), Name: "ws"}}),
+		},
+	}); err != nil {
+		t.Fatalf("Initialize(sess2): %v", err)
+	}
+	if err := sess2.peer.Initialized(sess2.ctx, &protocol.InitializedParams{}); err != nil {
+		t.Fatalf("Initialized(sess2): %v", err)
+	}
+	sess2.waitEval(t)
+
+	consumerURI := fileURI(consumerCfg)
+	unpDiags := sess2.client.diagsFor(consumerURI)
+	if len(unpDiags) != 1 || !strings.Contains(fmt.Sprint(unpDiags[0].Message), "example.com/missing/unpinned@v1.2.3") {
+		t.Fatalf("expected unpinned diagnostic routed to %s, got %+v", consumerURI, unpDiags)
+	}
+
+	// Now write an invalid `replace:` target in `consumer.pb.yaml` so `LoadWorld` fails, and verify the error attaches to `consumer.pb.yaml`!
+	if err := os.WriteFile(consumerCfg, []byte(`replace:
+  example.com/bad/target: invalid-not-a-dir-or-modver
+`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := sess2.peer.DidChangeWatchedFiles(sess2.ctx, &protocol.DidChangeWatchedFilesParams{
+		Changes: []protocol.FileEvent{{
+			URI:  consumerURI,
+			Type: protocol.FileChangeTypeChanged,
+		}},
+	}); err != nil {
+		t.Fatalf("DidChangeWatchedFiles(sess2): %v", err)
+	}
+	sess2.waitEval(t)
+
+	loadErrDiags := sess2.client.diagsFor(consumerURI)
+	if len(loadErrDiags) == 0 {
+		t.Fatalf("expected LoadWorld failure diagnostic attached to %s, got none", consumerURI)
+	}
+	sess2.cleanShutdown(t)
 }

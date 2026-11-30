@@ -42,7 +42,7 @@ func isYAML11False(v string) bool {
 	return false
 }
 
-func honorsComments(version string, sec *BufSection) bool {
+func honorsComments(version string, sec *bufSection) bool {
 	if isBufV1Family(version) {
 		return sec != nil && isYAML11True(sec.Options["allow_comment_ignores"])
 	}
@@ -72,14 +72,14 @@ func defaultNote(raw string) string {
 
 type kindGovernance struct {
 	kind    check.Kind
-	sec     *BufSection
+	sec     *bufSection
 	from    string
 	version string
 	dir     string // module directory relative to `cfgDir` ("." for v1/v1beta1 member files)
 	own     bool
 }
 
-func isEmptyBufSection(s *BufSection) bool {
+func isEmptyBufSection(s *bufSection) bool {
 	if s == nil {
 		return true
 	}
@@ -94,7 +94,7 @@ func isEmptyBufSection(s *BufSection) bool {
 	return true
 }
 
-func sectionOfKind(f *BufFile, kind check.Kind) *BufSection {
+func sectionOfKind(f *bufFile, kind check.Kind) *bufSection {
 	if f == nil {
 		return nil
 	}
@@ -510,7 +510,7 @@ func translateIgnoresForModule(g kindGovernance, d declaredModule) (ignore []con
 // resolveRules populates `Lint` and `Breaking` on every declared module's `config.Manifest` in `l`,
 // importing `github.com/greatliontech/buf-rules` as `buf` and mapping 100% of Buf's rule options
 // onto typed rule `params` (`REQ-mig-rules-and-comments`).
-func resolveRules(src *Source, l *Layout) ([]Fact, error) {
+func resolveRules(src *bufSource, l *migLayout) ([]Fact, error) {
 	decls, err := src.declarations()
 	if err != nil {
 		return nil, err
@@ -690,8 +690,8 @@ const (
 	pbIgnoreForm          = "pb:ignore"
 )
 
-// CommentRewrite summarizes the deterministic rewrite of a `.proto` file's Buf suppression comments.
-type CommentRewrite struct {
+// commentRewrite summarizes the deterministic rewrite of a `.proto` file's Buf suppression comments.
+type commentRewrite struct {
 	Text      []byte
 	Rewritten int
 	Displaced []int // 1-based lines of rewritten directives in displaced comment positions
@@ -701,10 +701,10 @@ type CommentRewrite struct {
 	Inert     int   // count of trailing/orphaned/breaking directives Buf itself never honored
 }
 
-// RewriteComments rewrites Buf-honored `// buf:lint:ignore <ID>` leading comments in `src`
+// rewriteComments rewrites Buf-honored `// buf:lint:ignore <ID>` leading comments in `src`
 // to `// pb:ignore buf:<ID>` (`DEFAULT` -> `buf:STANDARD`) using `check.ScanProtoLines`
 // (`REQ-mig-rules-and-comments`).
-func RewriteComments(src []byte) CommentRewrite {
+func rewriteComments(src []byte) commentRewrite {
 	scanned := check.ScanProtoLines(src)
 	firstCode := -1
 	for k, ln := range scanned {
@@ -716,7 +716,7 @@ func RewriteComments(src []byte) CommentRewrite {
 
 	var out bytes.Buffer
 	out.Grow(len(src))
-	var res CommentRewrite
+	var res commentRewrite
 	prev := 0
 
 	i := 0

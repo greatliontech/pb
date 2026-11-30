@@ -411,3 +411,73 @@ func redrawSpaces(rt *rapid.T, s string) string {
 	})
 	return b.String()
 }
+
+func TestFormatYAMLCommentBlankLineInvariance(t *testing.T) {
+	cases := []struct {
+		name string
+		raw  string
+	}{
+		{
+			name: "pb.yaml",
+			raw:  "module: example.com/acme/api\n\n\nroot: proto\n\n\ndeps:\n  example.com/ext/common: v1.0.0\n",
+		},
+		{
+			name: "pb.work",
+			raw:  "use:\n  - .\n\n\nreplace:\n  example.com/ext/common: ../common\n",
+		},
+		{
+			name: "style.rules.yaml",
+			raw:  "celEnv: 1\n\n\nrules:\n  - id: R1\n    kind: lint\n    target: file\n    severity: error\n    cel: \"true\"\n    message: ok\n",
+		},
+	}
+
+	for _, tc := range cases {
+		withoutComment, err := FormatFile(tc.name, []byte(tc.raw))
+		if err != nil {
+			t.Fatalf("%s (no comment): %v", tc.name, err)
+		}
+		withHeaderComment, err := FormatFile(tc.name, []byte("# header\n"+tc.raw))
+		if err != nil {
+			t.Fatalf("%s (with header comment): %v", tc.name, err)
+		}
+		stripped := strings.TrimPrefix(string(withHeaderComment), "# header\n")
+		if stripped != string(withoutComment) {
+			t.Fatalf("%s blank-line drift when header comment is added:\n--- without comment ---\n%s--- with header comment (stripped) ---\n%s",
+				tc.name, withoutComment, stripped)
+		}
+	}
+
+	// Verify blank line immediately preceding an actual `# comment` IS preserved (collapsed to 1 blank line).
+	withSectionComment, err := FormatFile("pb.yaml", []byte("module: example.com/acme/api\n\n\n# section\nroot: proto\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantSection := "module: example.com/acme/api\n\n# section\nroot: proto\n"
+	if string(withSectionComment) != wantSection {
+		t.Fatalf("got:\n%s\nwant:\n%s", withSectionComment, wantSection)
+	}
+
+	// Verify a `# comment` WITHOUT a preceding blank line stays tight (no spurious blank line inserted).
+	withTightComment, err := FormatFile("pb.yaml", []byte("module: example.com/acme/api\n# tight-comment\nroot: proto\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantTight := "module: example.com/acme/api\n# tight-comment\nroot: proto\n"
+	if string(withTightComment) != wantTight {
+		t.Fatalf("got:\n%s\nwant:\n%s", withTightComment, wantTight)
+	}
+
+	// Verify comment-only `pb.yaml` keeps leading header comments ABOVE `{}`.
+	commentOnly, err := FormatFile("pb.yaml", []byte("# project header\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantCommentOnly := "# project header\n{}\n"
+	if string(commentOnly) != wantCommentOnly {
+		t.Fatalf("comment-only pb.yaml got:\n%s\nwant:\n%s", commentOnly, wantCommentOnly)
+	}
+	commentOnlyAgain, err := FormatFile("pb.yaml", commentOnly)
+	if err != nil || string(commentOnlyAgain) != wantCommentOnly {
+		t.Fatalf("comment-only pb.yaml not idempotent: %q (err=%v)", commentOnlyAgain, err)
+	}
+}

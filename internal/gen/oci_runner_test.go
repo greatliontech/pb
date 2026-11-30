@@ -37,6 +37,7 @@ import (
 
 	"github.com/greatliontech/pb/internal/config"
 	"github.com/greatliontech/pb/internal/fetch"
+	"github.com/greatliontech/pb/internal/pbtest"
 	"github.com/greatliontech/pb/internal/pbtest/ocitest"
 )
 
@@ -152,7 +153,7 @@ func TestOCIPluginProvenanceCarriersAndOfflineEvidenceStore(t *testing.T) {
 	}
 
 	cacheDir := t.TempDir()
-	acqOnline, err := NewAcquirer(AcquirerOptions{
+	acqOnline, err := fetch.NewAcquirer(fetch.AcquirerOptions{
 		CacheDir:    cacheDir,
 		PullPolicy:  ocifs.PullIfNotPresent,
 		TrustConfig: trustCfg,
@@ -204,7 +205,7 @@ func TestOCIPluginProvenanceCarriersAndOfflineEvidenceStore(t *testing.T) {
 	// 4. Cut the network completely (`rt.SetOffline(true)` + `PullNever`) and verify BOTH plugins
 	//    re-verify 100% offline from `<cache>/plugins/evidence` (`REQ-trust-oci-evidence`, `REQ-trust-offline-root`)!
 	rt.SetOffline(true)
-	acqOffline, err := NewAcquirer(AcquirerOptions{
+	acqOffline, err := fetch.NewAcquirer(fetch.AcquirerOptions{
 		CacheDir:    cacheDir,
 		PullPolicy:  ocifs.PullNever,
 		TrustConfig: trustCfg,
@@ -235,7 +236,7 @@ func TestOCIPluginProvenanceCarriersAndOfflineEvidenceStore(t *testing.T) {
 	// both with `existingPin != nil` AND with `existingPin == nil` (exercising EvidenceStore.Load -> VerifyOCIPluginProvenance)!
 	// First materialise `refKeyless` by tag into `ocifs` reference cache while online, or resolve by tag!
 	// Note: `acqOnline.MaterializeOCIPlugin` already pulled `refKeyless` by tag, so `refKeyless` is in `ocifs` refs!
-	acqWrongSAN, err := NewAcquirer(AcquirerOptions{
+	acqWrongSAN, err := fetch.NewAcquirer(fetch.AcquirerOptions{
 		CacheDir:   cacheDir,
 		PullPolicy: ocifs.PullNever,
 		TrustConfig: &config.TrustConfig{
@@ -295,12 +296,13 @@ func TestOCIPluginProvenanceCarriersAndOfflineEvidenceStore(t *testing.T) {
 	}
 
 	// Verify `EvidenceStore.Load` rejects trailing garbage bytes!
-	evTmp := NewEvidenceStore(t.TempDir())
+	evDirTmp := t.TempDir()
+	evTmp := fetch.NewEvidenceStore(evDirTmp)
 	validDigest := "sha256:" + strings.Repeat("c", 64)
 	if err := evTmp.Save(validDigest, []ocifs.Carrier{{Kind: ocifs.CarrierSigstoreBundle, BundleJSON: []byte(`{}`)}}); err != nil {
 		t.Fatal(err)
 	}
-	evFile := filepath.Join(evTmp.root, "sha256", strings.Repeat("c", 64)+".json")
+	evFile := filepath.Join(evDirTmp, "sha256", strings.Repeat("c", 64)+".json")
 	fAppend, err := os.OpenFile(evFile, os.O_WRONLY|os.O_APPEND, 0o644)
 	if err != nil {
 		t.Fatal(err)
@@ -331,7 +333,7 @@ func TestOCIPluginHoldExportVerifiedLockAndOverride(t *testing.T) {
 
 	projDir := t.TempDir()
 	cacheDir := t.TempDir()
-	writeTestFiles(t, projDir, map[string]string{
+	pbtest.WriteFilesIn(t, projDir, map[string]string{
 		"pb.yaml": fmt.Sprintf(`module: github.com/acme/ociverify
 generate:
   plugins:
@@ -377,7 +379,7 @@ message Item { string id = 1; }
 		entryName += ".exe"
 	}
 	treeDir := t.TempDir()
-	writeTestFiles(t, treeDir, map[string]string{strings.TrimPrefix(entryName, "/"): string(binBytes)})
+	pbtest.WriteFilesIn(t, treeDir, map[string]string{strings.TrimPrefix(entryName, "/"): string(binBytes)})
 	if _, err := BuildPlugin(ctx, BuildPluginOptions{
 		OutDir:     layoutDir,
 		Entrypoint: []string{entryName},
@@ -435,7 +437,7 @@ message Item { string id = 1; }
 
 	// 1E. Verify `ocifs.Hold` protects active layers against concurrent `RemoveAll` + `GC(GCIgnoreGrace())`,
 	//     AND `ExportVerified` heals dirtied cached exports and rejects corrupted CAS blobs with `ocifs.ErrIntegrity`!
-	acq, err := NewAcquirer(AcquirerOptions{
+	acq, err := fetch.NewAcquirer(fetch.AcquirerOptions{
 		CacheDir:   cacheDir,
 		PullPolicy: ocifs.PullNever,
 		Transport:  rt,
@@ -540,7 +542,7 @@ func TestPropertyOCIPluginVerificationAndExportIntegrity(t *testing.T) {
 			if err := remote.WriteIndex(tag, idx, remote.WithTransport(tr)); err != nil {
 				rt.Fatal(err)
 			}
-			acq, err := NewAcquirer(AcquirerOptions{
+			acq, err := fetch.NewAcquirer(fetch.AcquirerOptions{
 				CacheDir:   t.TempDir(),
 				PullPolicy: ocifs.PullIfNotPresent,
 				Transport:  tr,
@@ -580,7 +582,7 @@ func TestPropertyOCIPluginVerificationAndExportIntegrity(t *testing.T) {
 			if err := remote.WriteIndex(tag, idx, remote.WithTransport(tr)); err != nil {
 				rt.Fatal(err)
 			}
-			acq, err := NewAcquirer(AcquirerOptions{
+			acq, err := fetch.NewAcquirer(fetch.AcquirerOptions{
 				CacheDir:   t.TempDir(),
 				PullPolicy: ocifs.PullIfNotPresent,
 				Transport:  tr,
@@ -603,7 +605,7 @@ func TestPropertyOCIPluginVerificationAndExportIntegrity(t *testing.T) {
 			// `plugin_pull: never` on an uncached plugin MUST fail closed with zero network traffic!
 			tr := newHostBoundTransport("prop.pb.invalid", newReferrersTestRegistry())
 			tr.SetOffline(true)
-			acq, err := NewAcquirer(AcquirerOptions{
+			acq, err := fetch.NewAcquirer(fetch.AcquirerOptions{
 				CacheDir:   t.TempDir(),
 				PullPolicy: ocifs.PullNever,
 				Transport:  tr,
@@ -630,7 +632,7 @@ func TestPropertyOCIPluginVerificationAndExportIntegrity(t *testing.T) {
 			if err := remote.WriteIndex(tag, idx1, remote.WithTransport(tr)); err != nil {
 				rt.Fatal(err)
 			}
-			acq, err := NewAcquirer(AcquirerOptions{
+			acq, err := fetch.NewAcquirer(fetch.AcquirerOptions{
 				CacheDir:   t.TempDir(),
 				PullPolicy: ocifs.PullAlways,
 				Transport:  tr,
@@ -705,7 +707,7 @@ func TestSandboxRunnerIsolationEnvNetworkAndResourceBounds(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if mode, err := ResolveRunnerMode(msFileOnly, "", false); err != nil || mode != RunnerPodman {
+	if mode, err := resolveRunnerMode(msFileOnly, "", false); err != nil || mode != runnerPodman {
 		t.Fatalf("expected config.yaml runner=podman, got %q (%v)", mode, err)
 	}
 	msWithEnv, err := config.LoadMachineSettingsFile(cfgFile, func(k string) string {
@@ -717,10 +719,10 @@ func TestSandboxRunnerIsolationEnvNetworkAndResourceBounds(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if mode, err := ResolveRunnerMode(msWithEnv, "", false); err != nil || mode != RunnerDocker {
+	if mode, err := resolveRunnerMode(msWithEnv, "", false); err != nil || mode != runnerDocker {
 		t.Fatalf("expected PBRUNNER=docker to beat config.yaml, got %q (%v)", mode, err)
 	}
-	if mode, err := ResolveRunnerMode(msWithEnv, "native", true); err != nil || mode != RunnerNative {
+	if mode, err := resolveRunnerMode(msWithEnv, "native", true); err != nil || mode != runnerNative {
 		t.Fatalf("expected --runner=native to beat PBRUNNER and config.yaml, got %q (%v)", mode, err)
 	}
 
@@ -743,7 +745,7 @@ func TestSandboxRunnerIsolationEnvNetworkAndResourceBounds(t *testing.T) {
 	if err := os.WriteFile(secretFile, []byte("super-secret"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	writeTestFiles(t, projDir, map[string]string{
+	pbtest.WriteFilesIn(t, projDir, map[string]string{
 		"pb.yaml": fmt.Sprintf(`module: github.com/acme/sandboxtest
 generate:
   plugins:
@@ -809,7 +811,7 @@ message Msg { string id = 1; }
 
 	// 3. Enforce wall-clock timeout (`ErrBoundExceeded`) and `sandbox.KillExitCode` (`137`) recognition!
 	timeoutDir := t.TempDir()
-	writeTestFiles(t, timeoutDir, map[string]string{
+	pbtest.WriteFilesIn(t, timeoutDir, map[string]string{
 		"pb.yaml": fmt.Sprintf(`module: github.com/acme/timeout
 generate:
   plugins:
@@ -825,7 +827,7 @@ generate:
 		OCITransport:  rt,
 		RunnerFlag:    "native",
 		RunnerFlagSet: true,
-		Limits: PluginLimits{
+		limits: pluginLimits{
 			Timeout:     150 * time.Millisecond,
 			MemoryBytes: 2 << 30,
 			CPUSeconds:  30,
@@ -837,7 +839,7 @@ generate:
 	}
 
 	// Also verify synthetic `sandbox.KillExitCode` (137) + `MemoryKills` / `trust.min_tier: Strong` refusal on `OS` row!
-	fakeSB := &SandboxRunner{
+	fakeSB := &sandboxRunner{
 		Reach: func(context.Context, sandbox.Spec) (sandbox.Isolation, []string, error) {
 			return sandbox.OS, []string{"userns disabled"}, nil
 		},
@@ -853,7 +855,7 @@ generate:
 			}, nil
 		},
 	}
-	acq, err := NewAcquirer(AcquirerOptions{
+	acq, err := fetch.NewAcquirer(fetch.AcquirerOptions{
 		CacheDir:   cacheDir,
 		PullPolicy: ocifs.PullNever,
 		Transport:  rt,
@@ -872,10 +874,10 @@ generate:
 	}
 	defer img.Release(ctx)
 
-	if _, err := fakeSB.RunOCI(ctx, img, sandbox.OS, DefaultPluginLimits(), nil); !errors.Is(err, ErrBoundExceeded) {
+	if _, err := fakeSB.RunOCI(ctx, img, sandbox.OS, defaultPluginLimits(), nil); !errors.Is(err, ErrBoundExceeded) {
 		t.Fatalf("expected KillExitCode + MemoryKills=1 to return ErrBoundExceeded, got %v", err)
 	}
-	if _, err := fakeSB.RunOCI(ctx, img, sandbox.Strong, DefaultPluginLimits(), nil); !errors.Is(err, sandbox.ErrWeakerThanRequired) {
+	if _, err := fakeSB.RunOCI(ctx, img, sandbox.Strong, defaultPluginLimits(), nil); !errors.Is(err, sandbox.ErrWeakerThanRequired) {
 		t.Fatalf("expected OS host under min_tier=Strong to fail with ErrWeakerThanRequired, got %v", err)
 	}
 }
@@ -918,8 +920,8 @@ func TestContainerRunnerFallbackAndSandboxedLocalPlugins(t *testing.T) {
 	_ = pushTestPluginImage(t, rt, linuxOnlyRef, pluginBin, "linux/amd64", "linux/arm64")
 
 	// Build a mock zero-SDK container CLI recorder verifying exact security & resource flags!
-	makeMockContainerRunner := func(engine RunnerMode, arch string, containerdStore bool, recordedRuns *[][]string) *ContainerRunner {
-		return &ContainerRunner{
+	makeMockContainerRunner := func(engine runnerMode, arch string, containerdStore bool, recordedRuns *[][]string) *containerRunner {
+		return &containerRunner{
 			Engine: engine,
 			LookPath: func(name string) (string, error) {
 				return "/usr/bin/" + name, nil
@@ -993,9 +995,9 @@ func TestContainerRunnerFallbackAndSandboxedLocalPlugins(t *testing.T) {
 	}
 
 	// 1. Explicit `--runner docker` (classic store) and `--runner podman`!
-	for _, eng := range []RunnerMode{RunnerDocker, RunnerPodman} {
+	for _, eng := range []runnerMode{runnerDocker, runnerPodman} {
 		projDir := t.TempDir()
-		writeTestFiles(t, projDir, map[string]string{
+		pbtest.WriteFilesIn(t, projDir, map[string]string{
 			"pb.yaml": fmt.Sprintf(`module: github.com/acme/cont
 generate:
   plugins:
@@ -1005,7 +1007,7 @@ generate:
 			"acme/v1/a.proto": "edition = \"2023\";\npackage acme.v1;\nmessage A {}\n",
 		})
 		var runs [][]string
-		mockEng := makeMockContainerRunner(eng, runtime.GOARCH, eng == RunnerDocker, &runs)
+		mockEng := makeMockContainerRunner(eng, runtime.GOARCH, eng == runnerDocker, &runs)
 		opts := GenerateOptions{
 			WorkingDir:    projDir,
 			CacheDir:      t.TempDir(),
@@ -1014,10 +1016,10 @@ generate:
 			RunnerFlagSet: true,
 			UpdateLock:    true,
 		}
-		if eng == RunnerDocker {
-			opts.DockerRunner = mockEng
+		if eng == runnerDocker {
+			opts.dockerRunner = mockEng
 		} else {
-			opts.PodmanRunner = mockEng
+			opts.podmanRunner = mockEng
 		}
 		if _, err := Generate(ctx, opts); err != nil {
 			t.Fatalf("explicit --runner %s failed: %v", eng, err)
@@ -1033,7 +1035,7 @@ generate:
 
 	// 2. `auto` fallback #1: `darwin/arm64` host where image publishes `linux/*` entries ONLY and `docker` is reachable!
 	darwinDir := t.TempDir()
-	writeTestFiles(t, darwinDir, map[string]string{
+	pbtest.WriteFilesIn(t, darwinDir, map[string]string{
 		"pb.yaml": fmt.Sprintf(`module: github.com/acme/darwinfallback
 generate:
   plugins:
@@ -1049,7 +1051,7 @@ generate:
 		OCITransport: rt,
 		HostOS:       "darwin",
 		HostArch:     "arm64",
-		DockerRunner: makeMockContainerRunner(RunnerDocker, "arm64", false, &darwinDockerRuns),
+		dockerRunner: makeMockContainerRunner(runnerDocker, "arm64", false, &darwinDockerRuns),
 		UpdateLock:   true,
 	}); err != nil {
 		t.Fatalf("darwin/arm64 auto fallback to docker failed: %v", err)
@@ -1062,7 +1064,7 @@ generate:
 	// 3. `auto` fallback #2: `linux` host where user namespaces are disabled (`reached == sandbox.OS`)
 	//    and the image requires a `/` rootfs (`sandbox.ErrUndeliverable` -> falls back to `podman` when `docker` is absent)!
 	linuxOSDir := t.TempDir()
-	writeTestFiles(t, linuxOSDir, map[string]string{
+	pbtest.WriteFilesIn(t, linuxOSDir, map[string]string{
 		"pb.yaml": fmt.Sprintf(`module: github.com/acme/linuxosfallback
 generate:
   plugins:
@@ -1072,7 +1074,7 @@ generate:
 		"acme/v1/l.proto": "edition = \"2023\";\npackage acme.v1;\nmessage L {}\n",
 	})
 	var podmanFallbackRuns [][]string
-	osRowDynamicRefusalSB := &SandboxRunner{
+	osRowDynamicRefusalSB := &sandboxRunner{
 		Reach: func(context.Context, sandbox.Spec) (sandbox.Isolation, []string, error) {
 			return sandbox.OS, []string{"userns disabled"}, nil
 		},
@@ -1084,8 +1086,8 @@ generate:
 			}, nil
 		},
 	}
-	unreachableDocker := &ContainerRunner{
-		Engine: RunnerDocker,
+	unreachableDocker := &containerRunner{
+		Engine: runnerDocker,
 		LookPath: func(string) (string, error) {
 			return "", errors.New("docker not installed")
 		},
@@ -1096,9 +1098,9 @@ generate:
 		OCITransport:  rt,
 		HostOS:        "linux",
 		HostArch:      runtime.GOARCH,
-		SandboxRunner: osRowDynamicRefusalSB,
-		DockerRunner:  unreachableDocker,
-		PodmanRunner:  makeMockContainerRunner(RunnerPodman, runtime.GOARCH, false, &podmanFallbackRuns),
+		sandboxRunner: osRowDynamicRefusalSB,
+		dockerRunner:  unreachableDocker,
+		podmanRunner:  makeMockContainerRunner(runnerPodman, runtime.GOARCH, false, &podmanFallbackRuns),
 		UpdateLock:    true,
 	}); err != nil {
 		t.Fatalf("linux OS-row auto fallback to podman failed: %v", err)
@@ -1120,7 +1122,7 @@ generate:
 		t.Fatal(err)
 	}
 	singleMacDir := t.TempDir()
-	writeTestFiles(t, singleMacDir, map[string]string{
+	pbtest.WriteFilesIn(t, singleMacDir, map[string]string{
 		"pb.yaml":         fmt.Sprintf("module: github.com/acme/singlemanifest\ngenerate:\n  plugins:\n    - ref: %s\n      out: gen\n", singleLinuxRef),
 		"acme/v1/m.proto": "edition = \"2023\";\npackage acme.v1;\nmessage M {}\n",
 	})
@@ -1131,7 +1133,7 @@ generate:
 		OCITransport: rt,
 		HostOS:       "darwin",
 		HostArch:     runtime.GOARCH,
-		DockerRunner: makeMockContainerRunner(RunnerDocker, runtime.GOARCH, false, &singleManifestRuns),
+		dockerRunner: makeMockContainerRunner(runnerDocker, runtime.GOARCH, false, &singleManifestRuns),
 		UpdateLock:   true,
 	}); err != nil {
 		t.Fatalf("single-manifest linux/<arch> auto fallback on darwin failed: %v", err)
@@ -1152,7 +1154,7 @@ generate:
 	defer ln.Close()
 
 	localDeniedDir := t.TempDir()
-	writeTestFiles(t, localDeniedDir, map[string]string{
+	pbtest.WriteFilesIn(t, localDeniedDir, map[string]string{
 		"pb.yaml": fmt.Sprintf(`module: github.com/acme/localdenied
 generate:
   plugins:
@@ -1170,7 +1172,7 @@ generate:
 	}
 
 	localAllowedDir := t.TempDir()
-	writeTestFiles(t, localAllowedDir, map[string]string{
+	pbtest.WriteFilesIn(t, localAllowedDir, map[string]string{
 		"pb.yaml": fmt.Sprintf(`module: github.com/acme/localallowed
 trust:
   allow_local: true
@@ -1288,7 +1290,7 @@ func TestLiveRunnerArms(t *testing.T) {
 		}
 	}
 
-	dockerRunner := &ContainerRunner{Engine: RunnerDocker}
+	dockerRunner := &containerRunner{Engine: runnerDocker}
 	if _, probeErr := dockerRunner.Probe(ctx, runtime.GOARCH); probeErr != nil {
 		if os.Getenv("PB_TEST_REQUIRE_DOCKER") == "1" {
 			t.Fatalf("PB_TEST_REQUIRE_DOCKER=1 but live docker engine probe failed: %v", probeErr)
@@ -1310,7 +1312,7 @@ func TestLiveRunnerArms(t *testing.T) {
 	_ = pushTestPluginImage(t, rt, ref, linuxBin, "linux/"+runtime.GOARCH)
 
 	projDir := t.TempDir()
-	writeTestFiles(t, projDir, map[string]string{
+	pbtest.WriteFilesIn(t, projDir, map[string]string{
 		"pb.yaml": fmt.Sprintf(`module: github.com/acme/livedocker
 generate:
   plugins:
@@ -1379,7 +1381,7 @@ func TestRunOnOSRow(t *testing.T) {
 	if err := os.WriteFile(secretFile, []byte("secret"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	writeTestFiles(t, projDir, map[string]string{
+	pbtest.WriteFilesIn(t, projDir, map[string]string{
 		"pb.yaml": fmt.Sprintf(`module: github.com/acme/osrow
 generate:
   plugins:

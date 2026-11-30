@@ -16,7 +16,6 @@ import (
 
 	"github.com/greatliontech/pb/internal/config"
 	"github.com/greatliontech/pb/internal/fetch"
-	"github.com/greatliontech/pb/internal/gen"
 	"github.com/greatliontech/pb/internal/mod"
 	"github.com/greatliontech/pb/internal/schema"
 )
@@ -34,6 +33,41 @@ type Options struct {
 	OCITransport    http.RoundTripper
 	OCIAuth         map[string]authn.AuthConfig
 	Getenv          func(string) string
+}
+
+// InitManifest initializes a canonical `pb.yaml` inside `dir` using `explicitModule`
+// (or deriving the module path from the enclosing Git repository's `origin` remote when
+// `explicitModule` is empty), refusing to overwrite an existing `pb.yaml` (`REQ-cli-command-surface`).
+func InitManifest(ctx context.Context, dir, explicitModule string, getenv func(string) string) (string, error) {
+	dest := filepath.Join(dir, config.ManifestFileName)
+	if _, stErr := os.Lstat(dest); stErr == nil {
+		return "", fmt.Errorf("%s already exists in %s", config.ManifestFileName, dir)
+	} else if !errors.Is(stErr, os.ErrNotExist) {
+		return "", stErr
+	}
+
+	var modPath string
+	if strings.TrimSpace(explicitModule) != "" {
+		modPath = strings.TrimSpace(explicitModule)
+		if err := config.ValidateModulePath(modPath); err != nil {
+			return "", err
+		}
+	} else {
+		var err error
+		modPath, err = fetch.OriginPath(ctx, dir, getenv)
+		if err != nil {
+			return "", fmt.Errorf("cannot derive module path from Git origin (pass `pb init <module-path>` explicitly): %w", err)
+		}
+	}
+
+	formatted, err := config.FormatManifest(&config.Manifest{Module: modPath})
+	if err != nil {
+		return "", err
+	}
+	if err := config.WriteAtomicRegularFileMkdir(dest, formatted, 0o644); err != nil {
+		return "", err
+	}
+	return modPath, nil
 }
 
 func resolveEnvAndLayout(opts Options) (*fetch.BootstrappedEnv, *config.ProjectLayout, func(string) string, string, error) {
@@ -104,13 +138,14 @@ func Verify(ctx context.Context, opts Options) error {
 	}
 
 	if len(lf.Plugins) > 0 {
-		acq, aErr := gen.NewAcquirer(gen.AcquirerOptions{
+		acq, aErr := fetch.NewAcquirer(fetch.AcquirerOptions{
 			CacheDir:    env.CacheDir,
 			PullPolicy:  ocifs.PullNever,
 			TrustConfig: layout.EffectiveTrust,
 			TrustedRoot: env.TrustedRoot,
 			Transport:   opts.OCITransport,
 			Auth:        opts.OCIAuth,
+			Getenv:      getenv,
 		})
 		if aErr != nil {
 			return aErr
@@ -248,13 +283,9 @@ func Get(ctx context.Context, opts Options, args []string) error {
 	loader := newModuleLoader(ctx, client, replacements, existingModPins, existingRulePins, nil, false)
 	mvsLoad := loader.mvsLoad
 
-	var currentReqs []mod.Requirement
-	for p, vStr := range targetManifest.Deps {
-		v, vErr := mod.ParseVersion(vStr)
-		if vErr != nil {
-			return fmt.Errorf("%s deps.%s: %w", targetManifestPath, p, vErr)
-		}
-		currentReqs = append(currentReqs, mod.Requirement{Path: p, Version: v})
+	currentReqs, err := mod.DepsToRequirements(targetManifest.Deps)
+	if err != nil {
+		return fmt.Errorf("%s: %w", targetManifestPath, err)
 	}
 
 	ownerName := targetManifest.Module
@@ -678,7 +709,7 @@ func computeDirectUsedModules(
 		return directUsed, nil
 	}
 
-	ownProtos, _, err := scanModuleDir(moduleDir, m.Root, true, true, false)
+	ownProtos, _, err := scanModuleDir(moduleDir, m.Root, true, true, false, true)
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", m.Module, err)
 	}
@@ -729,7 +760,7 @@ func computeDirectUsedModules(
 			continue
 		}
 		sibDir := filepath.Join(rootDir, filepath.FromSlash(mm.UseDir))
-		sibProtos, _, sErr := scanModuleDir(sibDir, mm.Manifest.Root, true, false, false)
+		sibProtos, _, sErr := scanModuleDir(sibDir, mm.Manifest.Root, true, false, false, true)
 		if sErr != nil {
 			return nil, fmt.Errorf("%s: %w", mm.Manifest.Module, sErr)
 		}

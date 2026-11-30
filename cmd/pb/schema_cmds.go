@@ -21,12 +21,9 @@ func buildCmd(env *cliEnv) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			if _, _, err := loadConfigOverride(mc.workDir, configPath); err != nil {
+			wo, _, _, err := mc.worldOptions(env, includeDirs, configPath, args, locked)
+			if err != nil {
 				return err
-			}
-			wo := mc.worldOptions(includeDirs, locked)
-			if configPath != "" && len(includeDirs) == 0 {
-				wo.ForceManifestFree = true
 			}
 			_, err = schema.Build(c.Context(), schema.BuildOptions{
 				World:             wo,
@@ -64,12 +61,9 @@ func exportCmd(env *cliEnv) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			if _, _, err := loadConfigOverride(mc.workDir, configPath); err != nil {
+			wo, _, _, err := mc.worldOptions(env, includeDirs, configPath, args[1:], locked)
+			if err != nil {
 				return err
-			}
-			wo := mc.worldOptions(includeDirs, locked)
-			if configPath != "" && len(includeDirs) == 0 {
-				wo.ForceManifestFree = true
 			}
 			_, err = schema.Export(c.Context(), schema.ExportOptions{
 				World:     wo,
@@ -102,12 +96,9 @@ func convertCmd(env *cliEnv) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			if _, _, err := loadConfigOverride(mc.workDir, configPath); err != nil {
+			wo, _, _, err := mc.worldOptions(env, includeDirs, configPath, args, locked)
+			if err != nil {
 				return err
-			}
-			wo := mc.worldOptions(includeDirs, locked)
-			if configPath != "" && len(includeDirs) == 0 {
-				wo.ForceManifestFree = true
 			}
 			return schema.Convert(c.Context(), schema.ConvertOptions{
 				World:         wo,
@@ -153,12 +144,9 @@ func lsFilesCmd(env *cliEnv) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			if _, _, err := loadConfigOverride(mc.workDir, configPath); err != nil {
+			wo, _, _, err := mc.worldOptions(env, includeDirs, configPath, args, locked)
+			if err != nil {
 				return err
-			}
-			wo := mc.worldOptions(includeDirs, locked)
-			if configPath != "" && len(includeDirs) == 0 {
-				wo.ForceManifestFree = true
 			}
 			_, err = schema.ListFiles(c.Context(), schema.ListFilesOptions{
 				World:   wo,

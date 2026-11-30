@@ -62,9 +62,9 @@ func EmbeddedTrustedRoot() (*provenance.TrustedRoot, error) {
 	return loadEmbeddedRootOnce()
 }
 
-// LoadTrustedRoot returns EmbeddedTrustedRoot when overridePath is empty, or
+// loadTrustedRoot returns EmbeddedTrustedRoot when overridePath is empty, or
 // parses the override file at overridePath failing closed if unreadable or malformed (`REQ-trust-offline-root`).
-func LoadTrustedRoot(overridePath string) (*provenance.TrustedRoot, error) {
+func loadTrustedRoot(overridePath string) (*provenance.TrustedRoot, error) {
 	if overridePath == "" {
 		return EmbeddedTrustedRoot()
 	}
@@ -75,9 +75,9 @@ func LoadTrustedRoot(overridePath string) (*provenance.TrustedRoot, error) {
 	return tr, nil
 }
 
-// GitEvidence represents one decoded `git-signed-tag` or `git-signed-commit`
+// gitEvidence represents one decoded `git-signed-tag` or `git-signed-commit`
 // entry from a provenance envelope or direct `git-go` fetch (`REQ-trust-git-evidence`).
-type GitEvidence struct {
+type gitEvidence struct {
 	Type         string           // EvidenceGitSignedTag or EvidenceGitSignedCommit
 	ObjectFormat mod.ObjectFormat // mod.ObjectSHA1 or mod.ObjectSHA256
 	Tag          []byte           // populated for EvidenceGitSignedTag only
@@ -105,10 +105,10 @@ type gitSignedCommitWire struct {
 	TreePath     *[]string `json:"treePath"`
 }
 
-// ParseProvenanceEnvelope strictly decodes a `formatVersion: 1` provenance envelope,
+// parseProvenanceEnvelope strictly decodes a `formatVersion: 1` provenance envelope,
 // ignoring unrecognized `evidence[].type` strings while rejecting unknown fields,
 // missing required fields, or non-canonical standard Base64 (`REQ-trust-git-evidence`).
-func ParseProvenanceEnvelope(data []byte) ([]GitEvidence, error) {
+func parseProvenanceEnvelope(data []byte) ([]gitEvidence, error) {
 	dec := json.NewDecoder(bytes.NewReader(data))
 	dec.DisallowUnknownFields()
 	var env envelopeWire
@@ -128,7 +128,7 @@ func ParseProvenanceEnvelope(data []byte) ([]GitEvidence, error) {
 		return nil, fmt.Errorf("%w: missing evidence array", ErrProvenanceEnvelope)
 	}
 
-	out := make([]GitEvidence, 0, len(env.Evidence))
+	out := make([]gitEvidence, 0, len(env.Evidence))
 	for i, raw := range env.Evidence {
 		var hdr struct {
 			Type *string `json:"type"`
@@ -160,46 +160,46 @@ func ParseProvenanceEnvelope(data []byte) ([]GitEvidence, error) {
 	return out, nil
 }
 
-func decodeSignedTagWire(raw []byte) (GitEvidence, error) {
+func decodeSignedTagWire(raw []byte) (gitEvidence, error) {
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.DisallowUnknownFields()
 	var w gitSignedTagWire
 	if err := dec.Decode(&w); err != nil {
-		return GitEvidence{}, err
+		return gitEvidence{}, err
 	}
 	if err := ensureEOF(dec); err != nil {
-		return GitEvidence{}, err
+		return gitEvidence{}, err
 	}
 	f := mod.ObjectFormat(w.ObjectFormat)
 	if f != mod.ObjectSHA1 && f != mod.ObjectSHA256 {
-		return GitEvidence{}, fmt.Errorf("invalid objectFormat %q", w.ObjectFormat)
+		return gitEvidence{}, fmt.Errorf("invalid objectFormat %q", w.ObjectFormat)
 	}
 	if w.Tag == nil {
-		return GitEvidence{}, errors.New("missing tag")
+		return gitEvidence{}, errors.New("missing tag")
 	}
 	if w.Commit == nil {
-		return GitEvidence{}, errors.New("missing commit")
+		return gitEvidence{}, errors.New("missing commit")
 	}
 	if w.TreePath == nil {
-		return GitEvidence{}, errors.New("missing treePath")
+		return gitEvidence{}, errors.New("missing treePath")
 	}
 	tagBytes, err := decodeCanonicalBase64("tag", *w.Tag, false)
 	if err != nil {
-		return GitEvidence{}, err
+		return gitEvidence{}, err
 	}
 	commitBytes, err := decodeCanonicalBase64("commit", *w.Commit, false)
 	if err != nil {
-		return GitEvidence{}, err
+		return gitEvidence{}, err
 	}
 	trees := make([][]byte, len(*w.TreePath))
 	for i, s := range *w.TreePath {
 		tb, err := decodeCanonicalBase64(fmt.Sprintf("treePath[%d]", i), s, true)
 		if err != nil {
-			return GitEvidence{}, err
+			return gitEvidence{}, err
 		}
 		trees[i] = tb
 	}
-	return GitEvidence{
+	return gitEvidence{
 		Type:         EvidenceGitSignedTag,
 		ObjectFormat: f,
 		Tag:          tagBytes,
@@ -208,39 +208,39 @@ func decodeSignedTagWire(raw []byte) (GitEvidence, error) {
 	}, nil
 }
 
-func decodeSignedCommitWire(raw []byte) (GitEvidence, error) {
+func decodeSignedCommitWire(raw []byte) (gitEvidence, error) {
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.DisallowUnknownFields()
 	var w gitSignedCommitWire
 	if err := dec.Decode(&w); err != nil {
-		return GitEvidence{}, err
+		return gitEvidence{}, err
 	}
 	if err := ensureEOF(dec); err != nil {
-		return GitEvidence{}, err
+		return gitEvidence{}, err
 	}
 	f := mod.ObjectFormat(w.ObjectFormat)
 	if f != mod.ObjectSHA1 && f != mod.ObjectSHA256 {
-		return GitEvidence{}, fmt.Errorf("invalid objectFormat %q", w.ObjectFormat)
+		return gitEvidence{}, fmt.Errorf("invalid objectFormat %q", w.ObjectFormat)
 	}
 	if w.Commit == nil {
-		return GitEvidence{}, errors.New("missing commit")
+		return gitEvidence{}, errors.New("missing commit")
 	}
 	if w.TreePath == nil {
-		return GitEvidence{}, errors.New("missing treePath")
+		return gitEvidence{}, errors.New("missing treePath")
 	}
 	commitBytes, err := decodeCanonicalBase64("commit", *w.Commit, false)
 	if err != nil {
-		return GitEvidence{}, err
+		return gitEvidence{}, err
 	}
 	trees := make([][]byte, len(*w.TreePath))
 	for i, s := range *w.TreePath {
 		tb, err := decodeCanonicalBase64(fmt.Sprintf("treePath[%d]", i), s, true)
 		if err != nil {
-			return GitEvidence{}, err
+			return gitEvidence{}, err
 		}
 		trees[i] = tb
 	}
-	return GitEvidence{
+	return gitEvidence{
 		Type:         EvidenceGitSignedCommit,
 		ObjectFormat: f,
 		Commit:       commitBytes,
@@ -273,8 +273,8 @@ func ensureEOF(dec *json.Decoder) error {
 	return nil
 }
 
-// FormatProvenanceEnvelope encodes `items` into canonical `application/vnd.pb.provenance.v1+json` bytes.
-func FormatProvenanceEnvelope(items []GitEvidence) ([]byte, error) {
+// formatProvenanceEnvelope encodes `items` into canonical `application/vnd.pb.provenance.v1+json` bytes.
+func formatProvenanceEnvelope(items []gitEvidence) ([]byte, error) {
 	rawItems := make([]json.RawMessage, 0, len(items))
 	for i, ev := range items {
 		if ev.ObjectFormat != mod.ObjectSHA1 && ev.ObjectFormat != mod.ObjectSHA256 {
@@ -367,9 +367,9 @@ func matchSegmentPrefix(prefix, subject string) (int, bool) {
 	return 0, false
 }
 
-// DeriveDefaultOIDCIdentity derives the default expected `{issuer, san}` globs from a canonical
+// deriveDefaultOIDCIdentity derives the default expected `{issuer, san}` globs from a canonical
 // GitHub or GitLab origin URL (`REQ-trust-policy-eval`). Returns `ok == false` on other hosts.
-func DeriveDefaultOIDCIdentity(canonicalRepoURL string) (issuerGlob, sanGlob string, ok bool) {
+func deriveDefaultOIDCIdentity(canonicalRepoURL string) (issuerGlob, sanGlob string, ok bool) {
 	u, err := url.Parse(canonicalRepoURL)
 	if err != nil || u.Scheme != "https" || u.User != nil {
 		return "", "", false
@@ -409,22 +409,26 @@ func validateTrustPosture(p config.TrustPosture) error {
 	}
 }
 
-// EvaluateModuleTrustRule resolves the longest-prefix `trust.modules` rule for `modulePath`
-// and `canonicalRepoURL` (`REQ-trust-policy-eval`).
-func EvaluateModuleTrustRule(tc *config.TrustConfig, modulePath, canonicalRepoURL string) (EffectiveTrustRule, error) {
+func evaluateTrustRule(
+	tc *config.TrustConfig,
+	rules []config.TrustRule,
+	section string,
+	matchPrefix func(prefix string) (int, bool),
+	parseKeys func([]string) ([]provenance.PinnedKey, error),
+) (EffectiveTrustRule, bool, error) {
 	posture := config.PostureAllowUnsigned
 	var matched *config.TrustRule
 	bestScore := -1
 	if tc != nil {
 		if tc.Posture != "" {
 			if err := validateTrustPosture(tc.Posture); err != nil {
-				return EffectiveTrustRule{}, err
+				return EffectiveTrustRule{}, false, err
 			}
 			posture = tc.Posture
 		}
-		for i := range tc.Modules {
-			r := &tc.Modules[i]
-			if score, ok := matchSegmentPrefix(r.Prefix, modulePath); ok && score > bestScore {
+		for i := range rules {
+			r := &rules[i]
+			if score, ok := matchPrefix(r.Prefix); ok && score > bestScore {
 				bestScore = score
 				matched = r
 			}
@@ -433,49 +437,68 @@ func EvaluateModuleTrustRule(tc *config.TrustConfig, modulePath, canonicalRepoUR
 	if matched != nil {
 		if matched.Posture != "" {
 			if err := validateTrustPosture(matched.Posture); err != nil {
-				return EffectiveTrustRule{}, err
+				return EffectiveTrustRule{}, false, err
 			}
 			posture = matched.Posture
 		} else {
 			posture = config.PostureRequireProvenance
 		}
 		if (matched.Issuer == "") != (matched.SAN == "") {
-			return EffectiveTrustRule{}, fmt.Errorf("%w: trust.modules rule %q must specify both issuer and san together", ErrTrustPolicy, matched.Prefix)
+			return EffectiveTrustRule{}, false, fmt.Errorf("%w: %s rule %q must specify both issuer and san together", ErrTrustPolicy, section, matched.Prefix)
 		}
 		if len(matched.Keys) > 0 && (matched.Issuer != "" || matched.SAN != "") {
-			return EffectiveTrustRule{}, fmt.Errorf("%w: trust.modules rule %q cannot combine keys with {issuer, san}", ErrTrustPolicy, matched.Prefix)
+			return EffectiveTrustRule{}, false, fmt.Errorf("%w: %s rule %q cannot combine keys with {issuer, san}", ErrTrustPolicy, section, matched.Prefix)
 		}
 		if posture == config.PostureAllowUnsigned && (len(matched.Keys) > 0 || matched.Issuer != "" || matched.SAN != "") {
-			return EffectiveTrustRule{}, fmt.Errorf("%w: trust.modules rule %q with posture %q must not specify keys or {issuer, san}", ErrTrustPolicy, matched.Prefix, posture)
+			return EffectiveTrustRule{}, false, fmt.Errorf("%w: %s rule %q with posture %q must not specify keys or {issuer, san}", ErrTrustPolicy, section, matched.Prefix, posture)
 		}
 	}
 	out := EffectiveTrustRule{Posture: posture}
 	if matched != nil && len(matched.Keys) > 0 {
-		keys, err := parseModulePinnedKeys(matched.Keys)
+		keys, err := parseKeys(matched.Keys)
 		if err != nil {
-			return EffectiveTrustRule{}, err
+			return EffectiveTrustRule{}, false, err
 		}
 		out.Keys = keys
-		return out, nil
+		return out, true, nil
 	}
 	if matched != nil && matched.Issuer != "" && matched.SAN != "" {
 		if _, err := glob.Compile(matched.Issuer); err != nil {
-			return EffectiveTrustRule{}, fmt.Errorf("%w: invalid issuer glob %q: %v", ErrTrustPolicy, matched.Issuer, err)
+			return EffectiveTrustRule{}, false, fmt.Errorf("%w: invalid issuer glob %q: %v", ErrTrustPolicy, matched.Issuer, err)
 		}
 		if _, err := glob.Compile(matched.SAN); err != nil {
-			return EffectiveTrustRule{}, fmt.Errorf("%w: invalid san glob %q: %v", ErrTrustPolicy, matched.SAN, err)
+			return EffectiveTrustRule{}, false, fmt.Errorf("%w: invalid san glob %q: %v", ErrTrustPolicy, matched.SAN, err)
 		}
 		out.IssuerGlob = matched.Issuer
 		out.SANGlob = matched.SAN
-		return out, nil
+		return out, true, nil
 	}
-	// Derive default OIDC identity on GitHub/GitLab when no explicit identity/keys were configured.
-	if iss, san, ok := DeriveDefaultOIDCIdentity(canonicalRepoURL); ok {
+	return out, false, nil
+}
+
+// EvaluateModuleTrustRule resolves the longest-prefix `trust.modules` rule for `modulePath`
+// and `canonicalRepoURL` (`REQ-trust-policy-eval`).
+func EvaluateModuleTrustRule(tc *config.TrustConfig, modulePath, canonicalRepoURL string) (EffectiveTrustRule, error) {
+	var rules []config.TrustRule
+	if tc != nil {
+		rules = tc.Modules
+	}
+	out, explicitVerifier, err := evaluateTrustRule(
+		tc,
+		rules,
+		"trust.modules",
+		func(prefix string) (int, bool) { return matchSegmentPrefix(prefix, modulePath) },
+		parseModulePinnedKeys,
+	)
+	if err != nil || explicitVerifier {
+		return out, err
+	}
+	if iss, san, ok := deriveDefaultOIDCIdentity(canonicalRepoURL); ok {
 		out.IssuerGlob = iss
 		out.SANGlob = san
 		return out, nil
 	}
-	if posture == config.PostureRequireProvenance {
+	if out.Posture == config.PostureRequireProvenance {
 		return EffectiveTrustRule{}, fmt.Errorf("%w: module %q requires provenance under trust policy, and origin %q has no implicit default OIDC identity; configure explicit {issuer, san} or pinned keys", ErrTrustPolicy, modulePath, canonicalRepoURL)
 	}
 	return out, nil
@@ -495,80 +518,44 @@ func OCIRepositoryOf(ref string) string {
 
 // EvaluatePluginTrustRule resolves the longest-prefix `trust.plugins` rule for `pluginRef` (`REQ-trust-policy-eval`).
 func EvaluatePluginTrustRule(tc *config.TrustConfig, pluginRef string) (EffectiveTrustRule, error) {
-	// Strip `@<digest>` before `:tag` so `ghcr.io/org/plugin` matches `ghcr.io/org/plugin:v1.0.0`,
-	// `ghcr.io/org/plugin@sha256:...`, and `ghcr.io/org/plugin:v1.0.0@sha256:...` cleanly.
 	withoutDigest, _, _ := strings.Cut(pluginRef, "@")
 	repoPart := OCIRepositoryOf(pluginRef)
-
-	posture := config.PostureAllowUnsigned
-	var matched *config.TrustRule
-	bestScore := -1
+	var rules []config.TrustRule
 	if tc != nil {
-		if tc.Posture != "" {
-			if err := validateTrustPosture(tc.Posture); err != nil {
-				return EffectiveTrustRule{}, err
-			}
-			posture = tc.Posture
-		}
-		for i := range tc.Plugins {
-			r := &tc.Plugins[i]
-			score, ok := matchSegmentPrefix(r.Prefix, repoPart)
-			if !ok && (pluginRef == r.Prefix || withoutDigest == r.Prefix) {
-				score, ok = len(r.Prefix)+1, true
-			}
-			if ok && score > bestScore {
-				bestScore = score
-				matched = r
-			}
-		}
+		rules = tc.Plugins
 	}
-	if matched != nil {
-		if matched.Posture != "" {
-			if err := validateTrustPosture(matched.Posture); err != nil {
-				return EffectiveTrustRule{}, err
+	out, explicitVerifier, err := evaluateTrustRule(
+		tc,
+		rules,
+		"trust.plugins",
+		func(prefix string) (int, bool) {
+			score, ok := matchSegmentPrefix(prefix, repoPart)
+			if !ok && (pluginRef == prefix || withoutDigest == prefix) {
+				return len(prefix) + 1, true
 			}
-			posture = matched.Posture
-		} else {
-			posture = config.PostureRequireProvenance
-		}
-		if (matched.Issuer == "") != (matched.SAN == "") {
-			return EffectiveTrustRule{}, fmt.Errorf("%w: trust.plugins rule %q must specify both issuer and san together", ErrTrustPolicy, matched.Prefix)
-		}
-		if len(matched.Keys) > 0 && (matched.Issuer != "" || matched.SAN != "") {
-			return EffectiveTrustRule{}, fmt.Errorf("%w: trust.plugins rule %q cannot combine keys with {issuer, san}", ErrTrustPolicy, matched.Prefix)
-		}
-		if posture == config.PostureAllowUnsigned && (len(matched.Keys) > 0 || matched.Issuer != "" || matched.SAN != "") {
-			return EffectiveTrustRule{}, fmt.Errorf("%w: trust.plugins rule %q with posture %q must not specify keys or {issuer, san}", ErrTrustPolicy, matched.Prefix, posture)
-		}
+			return score, ok
+		},
+		parsePluginPinnedKeys,
+	)
+	if err != nil || explicitVerifier {
+		return out, err
 	}
-	out := EffectiveTrustRule{Posture: posture}
-	if matched != nil && len(matched.Keys) > 0 {
-		keys := make([]provenance.PinnedKey, 0, len(matched.Keys))
-		for _, raw := range matched.Keys {
-			pk, err := provenance.ParsePinnedKey(provenance.PKIX, strings.TrimSpace(raw))
-			if err != nil {
-				return EffectiveTrustRule{}, fmt.Errorf("%w: invalid plugin PKIX key: %v", ErrTrustPolicy, err)
-			}
-			keys = append(keys, pk)
-		}
-		out.Keys = keys
-		return out, nil
-	}
-	if matched != nil && matched.Issuer != "" && matched.SAN != "" {
-		if _, err := glob.Compile(matched.Issuer); err != nil {
-			return EffectiveTrustRule{}, fmt.Errorf("%w: invalid issuer glob %q: %v", ErrTrustPolicy, matched.Issuer, err)
-		}
-		if _, err := glob.Compile(matched.SAN); err != nil {
-			return EffectiveTrustRule{}, fmt.Errorf("%w: invalid san glob %q: %v", ErrTrustPolicy, matched.SAN, err)
-		}
-		out.IssuerGlob = matched.Issuer
-		out.SANGlob = matched.SAN
-		return out, nil
-	}
-	if posture == config.PostureRequireProvenance {
+	if out.Posture == config.PostureRequireProvenance {
 		return EffectiveTrustRule{}, fmt.Errorf("%w: OCI plugin %q requires provenance under trust policy, and OCI plugins have no implicit default OIDC identity; configure explicit {issuer, san} or pinned PKIX keys", ErrTrustPolicy, pluginRef)
 	}
 	return out, nil
+}
+
+func parsePluginPinnedKeys(rawKeys []string) ([]provenance.PinnedKey, error) {
+	keys := make([]provenance.PinnedKey, 0, len(rawKeys))
+	for _, raw := range rawKeys {
+		pk, err := provenance.ParsePinnedKey(provenance.PKIX, strings.TrimSpace(raw))
+		if err != nil {
+			return nil, fmt.Errorf("%w: invalid plugin PKIX key: %v", ErrTrustPolicy, err)
+		}
+		keys = append(keys, pk)
+	}
+	return keys, nil
 }
 
 func parseModulePinnedKeys(rawKeys []string) ([]provenance.PinnedKey, error) {
@@ -609,8 +596,8 @@ func (r EffectiveTrustRule) toProvenancePolicy(tr *provenance.TrustedRoot) (prov
 	return provenance.Policy{}, false, nil
 }
 
-// GitVerifySubject describes the exact module coordinate and archive that Git provenance must bind to (`REQ-trust-merkle-skeleton`).
-type GitVerifySubject struct {
+// gitVerifySubject describes the exact module coordinate and archive that Git provenance must bind to (`REQ-trust-merkle-skeleton`).
+type gitVerifySubject struct {
 	ModulePath       string
 	Version          mod.Version
 	CanonicalRepoURL string
@@ -620,13 +607,13 @@ type GitVerifySubject struct {
 	ExpectedCommit   string // optional lowercase hex commit OID when known from origin ref/pseudo-version
 }
 
-// VerifyGitProvenance evaluates `evidence` existentially offline against `rule` and `tr`,
+// verifyGitProvenance evaluates `evidence` existentially offline against `rule` and `tr`,
 // verifying cryptographic signatures (`RequireTransparency: true`) AND end-to-end Merkle
 // tree-skeleton binding to `zipReader` (`REQ-trust-offline-root`, `REQ-trust-merkle-skeleton`, `REQ-trust-existential`).
-func VerifyGitProvenance(
+func verifyGitProvenance(
 	ctx context.Context,
-	sub GitVerifySubject,
-	evidence []GitEvidence,
+	sub gitVerifySubject,
+	evidence []gitEvidence,
 	rule EffectiveTrustRule,
 	tr *provenance.TrustedRoot,
 	zipReader io.ReaderAt,
@@ -682,9 +669,9 @@ func VerifyGitProvenance(
 
 func verifySingleGitEvidence(
 	ctx context.Context,
-	sub GitVerifySubject,
+	sub gitVerifySubject,
 	normRoot string,
-	ev GitEvidence,
+	ev gitEvidence,
 	pol provenance.Policy,
 	zipReader io.ReaderAt,
 	zipSize int64,
@@ -877,6 +864,37 @@ func hasCanonicalIdentitySecondsToken(val string) bool {
 	return true
 }
 
+func validateProvenanceOrigin(modPath, ver, repoURL, subtree string) (Origin, error) {
+	canURL, dialURL, host, rPath, dPath, err := ParseCanonicalRepoURL(repoURL)
+	if err != nil || canURL != repoURL {
+		return Origin{}, fmt.Errorf("%w: %s@%s has non-canonical provenance repo URL %q", ErrTrustPolicy, modPath, ver, repoURL)
+	}
+	if hasDotGitSegment(modPath) || isGitHubTwoSegmentRepoPath(modPath) {
+		detOrigin := fallbackOriginFromModulePath(modPath)
+		if repoURL != detOrigin.CanonicalRepoURL || subtree != detOrigin.Subpath {
+			return Origin{}, fmt.Errorf("%w: %s@%s provenance origin (%s, subtree %q) does not match deterministic module origin (%s, subtree %q)",
+				ErrTrustPolicy, modPath, ver, repoURL, subtree, detOrigin.CanonicalRepoURL, detOrigin.Subpath)
+		}
+	} else if strings.HasPrefix(modPath, "gitlab.com/") {
+		joined := canURL
+		if subtree != "" {
+			joined = canURL + "/" + subtree
+		}
+		if !strings.HasPrefix(canURL, "https://gitlab.com/") || joined != "https://"+modPath {
+			return Origin{}, fmt.Errorf("%w: %s@%s provenance origin (%s, subtree %q) does not match GitLab module path",
+				ErrTrustPolicy, modPath, ver, canURL, subtree)
+		}
+	}
+	return Origin{
+		CanonicalRepoURL: canURL,
+		HTTPSDialURL:     dialURL,
+		Host:             host,
+		RepoPath:         rPath,
+		DialRepoPath:     dPath,
+		Subpath:          subtree,
+	}, nil
+}
+
 // VerifyLockedModulePin re-evaluates a pinned `pb.lock` module or ruleset provenance record
 // against the active `TrustConfig` (`REQ-trust-no-downgrade`).
 func VerifyLockedModulePin(tc *config.TrustConfig, pin config.ModulePin) error {
@@ -885,25 +903,8 @@ func VerifyLockedModulePin(tc *config.TrustConfig, pin config.ModulePin) error {
 		pr.Type = config.ProvNone
 	}
 	if pr.Type != config.ProvNone {
-		canURL, _, _, _, _, cErr := ParseCanonicalRepoURL(pr.Repo)
-		if cErr != nil || canURL != pr.Repo {
-			return fmt.Errorf("%w: %s@%s has non-canonical provenance repo URL %q", ErrTrustPolicy, pin.Path, pin.Version, pr.Repo)
-		}
-		if hasDotGitSegment(pin.Path) || isGitHubTwoSegmentRepoPath(pin.Path) {
-			detOrigin := fallbackOriginFromModulePath(pin.Path)
-			if pr.Repo != detOrigin.CanonicalRepoURL || pr.Subtree != detOrigin.Subpath {
-				return fmt.Errorf("%w: %s@%s provenance origin (%s, subtree %q) does not match deterministic module origin (%s, subtree %q)",
-					ErrTrustPolicy, pin.Path, pin.Version, pr.Repo, pr.Subtree, detOrigin.CanonicalRepoURL, detOrigin.Subpath)
-			}
-		} else if strings.HasPrefix(pin.Path, "gitlab.com/") {
-			joined := pr.Repo
-			if pr.Subtree != "" {
-				joined = pr.Repo + "/" + pr.Subtree
-			}
-			if !strings.HasPrefix(pr.Repo, "https://gitlab.com/") || joined != "https://"+pin.Path {
-				return fmt.Errorf("%w: %s@%s provenance origin (%s, subtree %q) does not match GitLab module path",
-					ErrTrustPolicy, pin.Path, pin.Version, pr.Repo, pr.Subtree)
-			}
+		if _, err := validateProvenanceOrigin(pin.Path, pin.Version, pr.Repo, pr.Subtree); err != nil {
+			return err
 		}
 	}
 	repoURL := pr.Repo

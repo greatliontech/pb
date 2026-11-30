@@ -9,9 +9,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io/fs"
 	"math"
-	"os"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -30,6 +28,7 @@ import (
 
 	"github.com/greatliontech/pb/internal/check"
 	"github.com/greatliontech/pb/internal/config"
+	"github.com/greatliontech/pb/internal/fetch"
 	"github.com/greatliontech/pb/internal/schema"
 )
 
@@ -38,7 +37,7 @@ var (
 	ErrConfig   = errors.New("invalid generation configuration")
 	ErrOverride = errors.New("invalid file-option override")
 	ErrRequest  = errors.New("invalid code generation request")
-	ErrVerify   = errors.New("plugin verification failed")
+	ErrVerify   = fetch.ErrPluginVerify
 	ErrRunner   = errors.New("plugin execution failed")
 	ErrOutput   = errors.New("plugin output rejected")
 	ErrPublish  = errors.New("plugin build or publish failed")
@@ -205,7 +204,7 @@ func resolveDefaultModuleInputs(
 				if eval, eErr := config.EvalExistingPath(tClean); eErr == nil {
 					tClean = eval
 				}
-				if len(unitHostSet) > 0 && pathExistsInOverlayOrHost(opts.Overlay, tClean) && isHostInsideOrEq(cleanBase, tClean) {
+				if len(unitHostSet) > 0 && schema.PathExistsInOverlayOrHost(opts.Overlay, tClean) && isHostInsideOrEq(cleanBase, tClean) {
 					for chp := range unitHostSet {
 						hostSet[chp] = true
 					}
@@ -296,196 +295,32 @@ func resolveExplicitInputs(
 	baseDir string,
 	buildModules map[string]bool,
 ) (*CompiledInputs, error) {
-	baseProviders, err := opts.World.Providers()
+	resolved, err := schema.ResolveInputSpecs(schema.InputSpecOptions{
+		World:     opts.World,
+		BaseDir:   baseDir,
+		Overlay:   opts.Overlay,
+		Inputs:    opts.Inputs,
+		ConfigErr: ErrConfig,
+	})
 	if err != nil {
 		return nil, err
 	}
-	sourceBytes := make(map[string][]byte, len(baseProviders))
-	sourceLabels := make(map[string]string, len(baseProviders))
-	sourceHosts := make(map[string]string, len(baseProviders))
-	fileModule := make(map[string]string, len(baseProviders))
-	hostByImport := make(map[string]string)
 
-	cleanBase := filepath.Clean(baseDir)
-	if eval, eErr := config.EvalExistingPath(cleanBase); eErr == nil {
-		cleanBase = eval
-	}
-
-	for p, idx := range baseProviders {
-		src := opts.World.Sources[idx]
-		sourceBytes[p] = src.ProtoFiles[p]
-		sourceLabels[p] = src.Label
-		if hp := src.ProtoHostPath[p]; hp != "" {
-			sourceHosts[p] = filepath.Clean(hp)
-		}
-		fileModule[p] = src.Module
-	}
-
-	var protoTargets []string
-	seenProtoTarget := make(map[string]bool)
-	var descSets []*descriptorpb.FileDescriptorSet
-	var descTargets []string
-	seenDescTarget := make(map[string]bool)
-	var protected []string
-
-	for i, in := range opts.Inputs {
-		where := fmt.Sprintf("inputs[%d]", i)
-		switch {
-		case in.Module != "":
-			foundIdx := -1
-			for idx, src := range opts.World.Sources {
-				if src.Module == in.Module {
-					foundIdx = idx
-					break
-				}
-			}
-			if foundIdx < 0 {
-				return nil, fmt.Errorf("%w: %s: module %q is not in the workspace or dependencies", ErrConfig, where, in.Module)
-			}
-			src := opts.World.Sources[foundIdx]
-			srcDirClean := ""
-			if src.ModuleDir != "" {
-				srcDirClean = filepath.Clean(src.ModuleDir)
-				if eval, eErr := config.EvalExistingPath(srcDirClean); eErr == nil {
-					srcDirClean = eval
-				}
-			}
-			matched, fErr := selectGlobFiles(src.SortedProtos(), in.Files, where+".files")
-			if fErr != nil {
-				return nil, fErr
-			}
-			for _, imp := range matched {
-				if !seenProtoTarget[imp] {
-					seenProtoTarget[imp] = true
-					protoTargets = append(protoTargets, imp)
-				}
-				if src.IsOwned() && src.ProtoHostPath[imp] != "" {
-					hp := filepath.Clean(src.ProtoHostPath[imp])
-					protected = append(protected, hp)
-					if srcDirClean == cleanBase {
-						hostByImport[imp] = hp
-					}
-				}
-			}
-
-		case in.Path != "":
-			absPath := in.Path
-			if !filepath.IsAbs(absPath) {
-				absPath = filepath.Join(baseDir, filepath.FromSlash(in.Path))
-			}
-			loaded, pErr := schema.LoadExplicitPathInput(absPath, in.Path, opts.World, baseProviders, opts.Overlay)
-			if pErr != nil {
-				return nil, fmt.Errorf("%w: %s: %v", ErrConfig, where, pErr)
-			}
-			if loaded.ProtectedPath != "" {
-				protected = append(protected, loaded.ProtectedPath)
-			}
-			matched, fErr := selectGlobFiles(loaded.Candidates, in.Files, where+".files")
-			if fErr != nil {
-				return nil, fErr
-			}
-			for imp, raw := range loaded.Protos {
-				if prevLabel, exists := sourceLabels[imp]; exists {
-					samePhysical := sourceHosts[imp] != "" && loaded.Hosts[imp] != "" &&
-						filepath.Clean(sourceHosts[imp]) == filepath.Clean(loaded.Hosts[imp])
-					if !samePhysical {
-						return nil, &schema.AmbiguousImportError{
-							Paths: []schema.AmbiguousImport{{
-								Path:      imp,
-								Providers: []string{prevLabel, in.Path},
-							}},
-						}
-					}
-				} else {
-					sourceBytes[imp] = raw
-					sourceLabels[imp] = in.Path
-					if hp := loaded.Hosts[imp]; hp != "" {
-						sourceHosts[imp] = filepath.Clean(hp)
-					}
-					if m := loaded.Modules[imp]; m != "" {
-						fileModule[imp] = m
-					}
-				}
-			}
-			for _, imp := range matched {
-				if !seenProtoTarget[imp] {
-					seenProtoTarget[imp] = true
-					protoTargets = append(protoTargets, imp)
-				}
-				if hp := loaded.Hosts[imp]; hp != "" {
-					cleanHP := filepath.Clean(hp)
-					hostByImport[imp] = cleanHP
-					protected = append(protected, cleanHP)
-				}
-			}
-
-		case in.DescriptorSet != "":
-			dsPath := in.DescriptorSet
-			if !filepath.IsAbs(dsPath) {
-				dsPath = filepath.Join(baseDir, filepath.FromSlash(in.DescriptorSet))
-			}
-			raw, exists, isSym, rErr := opts.Overlay.ReadRegularFile(dsPath)
-			if rErr != nil {
-				return nil, fmt.Errorf("%w: %s: %v", ErrConfig, where, rErr)
-			}
-			if isSym {
-				return nil, fmt.Errorf("%w: %s: descriptor_set %q must not be a symbolic link", ErrConfig, where, in.DescriptorSet)
-			}
-			if !exists {
-				return nil, fmt.Errorf("%w: %s: descriptor_set %q: %v", ErrConfig, where, in.DescriptorSet, fs.ErrNotExist)
-			}
-			cleanDS, _ := config.EvalExistingPath(dsPath)
-			if cleanDS == "" {
-				cleanDS = filepath.Clean(dsPath)
-			}
-			protected = append(protected, cleanDS)
-
-			fds, uErr := schema.UnmarshalIsolatedDescriptorSet(raw)
-			if uErr != nil {
-				return nil, fmt.Errorf("%w: %s: decoding %q: %v", ErrConfig, where, in.DescriptorSet, uErr)
-			}
-			var dsFiles []string
-			for _, fp := range fds.GetFile() {
-				if p := fp.GetName(); p != "" && !schema.IsWellKnownImport(p) {
-					dsFiles = append(dsFiles, p)
-				}
-			}
-			matched, fErr := selectGlobFiles(dsFiles, in.Files, where+".files")
-			if fErr != nil {
-				return nil, fErr
-			}
-			descSets = append(descSets, fds)
-			for _, p := range matched {
-				if !seenDescTarget[p] {
-					seenDescTarget[p] = true
-					descTargets = append(descTargets, p)
-				}
-			}
-
-		default:
-			return nil, fmt.Errorf("%w: %s must set one of module, path, or descriptor_set", ErrConfig, where)
-		}
-	}
-
-	allTargets := make([]string, 0, len(protoTargets)+len(descTargets))
-	seenTarget := make(map[string]bool, len(protoTargets)+len(descTargets))
-	for _, p := range protoTargets {
-		if !seenTarget[p] {
-			seenTarget[p] = true
-			allTargets = append(allTargets, p)
-		}
-	}
-	for _, p := range descTargets {
-		if !seenTarget[p] {
-			seenTarget[p] = true
-			allTargets = append(allTargets, p)
-		}
-	}
-
+	allTargets := resolved.AllTargets
+	protoTargets := resolved.ProtoTargets
 	configuredTargets := slices.Clone(allTargets)
 	var matchedCLI []bool
 	if len(opts.Targets) > 0 {
-		allTargets, matchedCLI, err = narrowTargetsByCLI(allTargets, hostByImport, baseDir, opts.World.WorkingDir, opts.Overlay, opts.Targets, opts.MultiUnitWorkspace)
+		allTargets, matchedCLI, err = schema.NarrowInputTargets(
+			allTargets,
+			resolved.UnitHostByImport,
+			baseDir,
+			opts.World.WorkingDir,
+			opts.Overlay,
+			opts.Targets,
+			opts.MultiUnitWorkspace,
+			ErrConfig,
+		)
 		if err != nil {
 			return nil, err
 		}
@@ -494,7 +329,7 @@ func resolveExplicitInputs(
 				ConfiguredTargets: configuredTargets,
 				CLITargeted:       true,
 				BuildModules:      buildModules,
-				ProtectedPaths:    protected,
+				ProtectedPaths:    resolved.ProtectedPaths,
 				MatchedCLITargets: matchedCLI,
 			}, nil
 		}
@@ -511,218 +346,30 @@ func resolveExplicitInputs(
 		protoTargets = keptProto
 	}
 
-	linked, err := schema.LinkCombinedInputs(ctx, sourceBytes, protoTargets, descSets, allTargets, ErrConfig)
+	linked, err := schema.LinkCombinedInputs(ctx, resolved.SourceBytes, protoTargets, resolved.DescSets, allTargets, ErrConfig)
 	if err != nil {
 		return nil, err
 	}
-	order := linked.Order
-	rawProtos := linked.RawByPath
-	filesReg := linked.FilesReg
-	typesReg := linked.TypesReg
-
-	protos := make(map[string]*descriptorpb.FileDescriptorProto, len(order))
-	for _, p := range order {
-		fdp := proto.Clone(rawProtos[p]).(*descriptorpb.FileDescriptorProto)
-		descriptor.HydrateOptions(fdp, typesReg)
+	protos := make(map[string]*descriptorpb.FileDescriptorProto, len(linked.Order))
+	for _, p := range linked.Order {
+		fdp := proto.Clone(linked.RawByPath[p]).(*descriptorpb.FileDescriptorProto)
+		descriptor.HydrateOptions(fdp, linked.TypesReg)
 		protos[p] = fdp
 	}
 
 	return &CompiledInputs{
-		Order:             order,
+		Order:             linked.Order,
 		Protos:            protos,
 		Targets:           allTargets,
 		ConfiguredTargets: configuredTargets,
 		CLITargeted:       len(opts.Targets) > 0,
-		FilesReg:          filesReg,
-		TypesReg:          typesReg,
-		FileModule:        fileModule,
+		FilesReg:          linked.FilesReg,
+		TypesReg:          linked.TypesReg,
+		FileModule:        resolved.FileModule,
 		BuildModules:      buildModules,
-		ProtectedPaths:    protected,
+		ProtectedPaths:    resolved.ProtectedPaths,
 		MatchedCLITargets: matchedCLI,
 	}, nil
-}
-
-func topologicalProtoOrder(roots []string, pool map[string]*descriptorpb.FileDescriptorProto) ([]string, error) {
-	var order []string
-	seen := make(map[string]bool, len(pool))
-	active := make(map[string]bool, len(pool))
-
-	var visit func(p string) error
-	visit = func(p string) error {
-		if seen[p] {
-			return nil
-		}
-		if active[p] {
-			return fmt.Errorf("%w: import cycle involving %q", ErrConfig, p)
-		}
-		fdp, ok := pool[p]
-		if !ok {
-			if schema.IsWellKnownImport(p) {
-				return nil
-			}
-			return fmt.Errorf("%w: missing dependency %q in descriptor inputs", ErrConfig, p)
-		}
-		active[p] = true
-		for _, dep := range fdp.GetDependency() {
-			if err := visit(dep); err != nil {
-				return err
-			}
-		}
-		for _, odep := range fdp.GetOptionDependency() {
-			if _, inPool := pool[odep]; inPool || schema.IsWellKnownImport(odep) {
-				if err := visit(odep); err != nil {
-					return err
-				}
-			}
-		}
-		delete(active, p)
-		seen[p] = true
-		order = append(order, p)
-		return nil
-	}
-
-	for _, r := range roots {
-		if err := visit(r); err != nil {
-			return nil, err
-		}
-	}
-	return order, nil
-}
-
-func selectGlobFiles(candidates, patterns []string, where string) ([]string, error) {
-	if len(patterns) == 0 {
-		return slices.Clone(candidates), nil
-	}
-	compiled := make([]*glob.Pattern, len(patterns))
-	for i, raw := range patterns {
-		clean := strings.TrimPrefix(strings.TrimSpace(raw), "./")
-		m, err := glob.Compile(clean)
-		if err != nil {
-			return nil, fmt.Errorf("%w: %s: invalid glob %q: %v", ErrConfig, where, raw, err)
-		}
-		compiled[i] = m
-	}
-
-	live := make([]bool, len(compiled))
-	var selected []string
-	for _, c := range candidates {
-		matched := false
-		for i, m := range compiled {
-			if m.Match(c) {
-				matched = true
-				live[i] = true
-			}
-		}
-		if matched {
-			selected = append(selected, c)
-		}
-	}
-	for i, ok := range live {
-		if !ok {
-			return nil, fmt.Errorf("%w: %s: pattern %q matched zero files", ErrConfig, where, patterns[i])
-		}
-	}
-	return selected, nil
-}
-
-func filterGlobFilesAllowEmpty(candidates, patterns []string, where string) ([]string, error) {
-	if len(patterns) == 0 {
-		return slices.Clone(candidates), nil
-	}
-	compiled := make([]*glob.Pattern, len(patterns))
-	for i, raw := range patterns {
-		clean := strings.TrimPrefix(strings.TrimSpace(raw), "./")
-		m, err := glob.Compile(clean)
-		if err != nil {
-			return nil, fmt.Errorf("%w: %s: invalid glob %q: %v", ErrConfig, where, raw, err)
-		}
-		compiled[i] = m
-	}
-	var selected []string
-	for _, c := range candidates {
-		for _, m := range compiled {
-			if m.Match(c) {
-				selected = append(selected, c)
-				break
-			}
-		}
-	}
-	return selected, nil
-}
-
-func pathExistsInOverlayOrHost(overlay *schema.Overlay, absPath string) bool {
-	if ok, err := overlay.RegularFileExists(absPath); err == nil && ok {
-		return true
-	}
-	if overlay.HasOverlayFilesUnder(absPath) {
-		return true
-	}
-	st, err := os.Lstat(absPath)
-	return err == nil && st.Mode()&fs.ModeSymlink == 0 && st.IsDir()
-}
-
-func narrowTargetsByCLI(
-	targets []string,
-	hostByImport map[string]string,
-	baseDir string,
-	workDir string,
-	overlay *schema.Overlay,
-	cliTargets []string,
-	multiUnitWorkspace bool,
-) ([]string, []bool, error) {
-	var out []string
-	seen := make(map[string]bool)
-	matchedCLI := make([]bool, len(cliTargets))
-
-	cleanBase := filepath.Clean(baseDir)
-	if eval, err := config.EvalExistingPath(cleanBase); err == nil {
-		cleanBase = eval
-	}
-
-	for k, rawT := range cliTargets {
-		tAbs := rawT
-		if !filepath.IsAbs(tAbs) {
-			tAbs = filepath.Join(workDir, rawT)
-		}
-		tClean := filepath.Clean(tAbs)
-		if eval, err := config.EvalExistingPath(tClean); err == nil {
-			tClean = eval
-		}
-		existsOnHost := pathExistsInOverlayOrHost(overlay, tClean)
-		slashT := strings.TrimSuffix(strings.TrimPrefix(filepath.ToSlash(rawT), "./"), "/")
-		selectAllInUnit := existsOnHost && len(targets) > 0 && isHostInsideOrEq(cleanBase, tClean)
-
-		matched := false
-		for _, imp := range targets {
-			hp := hostByImport[imp]
-			if multiUnitWorkspace && existsOnHost {
-				// Host-path-first workspace scoping (`REQ-schema-worlds`): an existing host path
-				// scopes to units containing or explicitly referencing that host path, never pulling
-				// in sibling consumer units whose `inputs: [{module: ...}]` came from another directory.
-				if selectAllInUnit || (hp != "" && isHostInsideOrEq(hp, tClean)) {
-					matched = true
-					if !seen[imp] {
-						seen[imp] = true
-						out = append(out, imp)
-					}
-				}
-				continue
-			}
-			if selectAllInUnit || imp == slashT || strings.HasPrefix(imp, slashT+"/") ||
-				(existsOnHost && hp != "" && isHostInsideOrEq(hp, tClean)) {
-				matched = true
-				if !seen[imp] {
-					seen[imp] = true
-					out = append(out, imp)
-				}
-			}
-		}
-		matchedCLI[k] = matched
-		if !matched && !multiUnitWorkspace {
-			return nil, nil, fmt.Errorf("%w: target %q matched zero files in generation inputs", ErrConfig, rawT)
-		}
-	}
-	return out, matchedCLI, nil
 }
 
 // --- Declarative & CEL File-Option Overrides (`REQ-codegen-overrides`) ---
@@ -1433,7 +1080,7 @@ func isQualifiedProtoIdent(s string) bool {
 
 // --- Deterministic `CodeGeneratorRequest` Construction (`REQ-codegen-request`) ---
 
-// BuildCodeGeneratorRequest constructs a deterministic `CodeGeneratorRequest` as
+// buildCodeGeneratorRequest constructs a deterministic `CodeGeneratorRequest` as
 // a pure function of the overridden descriptor set in `inputs` and `plugin`
 // (`REQ-codegen-request`), delegating retention projection to
 // `protoc-go/plugin.BuildRequestFromSet` so `source_file_descriptors` holds full
@@ -1441,7 +1088,7 @@ func isQualifiedProtoIdent(s string) bool {
 // `proto_file` strips `RETENTION_SOURCE` options strictly on `file_to_generate`
 // entries and preserves them on non-generated dependencies, with zero compiler
 // version or host metadata.
-func BuildCodeGeneratorRequest(inputs *CompiledInputs, plugin config.PluginSpec) (*pluginpb.CodeGeneratorRequest, error) {
+func buildCodeGeneratorRequest(inputs *CompiledInputs, plugin config.PluginSpec) (*pluginpb.CodeGeneratorRequest, error) {
 	req, _, err := buildCodeGeneratorRequestAndFiles(inputs, plugin)
 	return req, err
 }
@@ -1470,21 +1117,21 @@ func buildCodeGeneratorRequestAndFiles(inputs *CompiledInputs, plugin config.Plu
 	if inputs.CLITargeted && len(inputs.ConfiguredTargets) > 0 {
 		// Validate that every `plugin.files` glob matches >= 1 configured target in `pb.yaml` (`REQ-codegen-inputs`),
 		// then filter the CLI-narrowed target subset without failing when CLI targets hit a disjoint subset.
-		if _, err := selectGlobFiles(inputs.ConfiguredTargets, plugin.Files, "plugin.files"); err != nil {
+		if _, err := schema.SelectGlobFiles(inputs.ConfiguredTargets, plugin.Files, "plugin.files", ErrConfig); err != nil {
 			return nil, nil, err
 		}
-		selectedTargets, err = filterGlobFilesAllowEmpty(inputs.Targets, plugin.Files, "plugin.files")
+		selectedTargets, err = schema.FilterGlobFilesAllowEmpty(inputs.Targets, plugin.Files, "plugin.files", ErrConfig)
 		if err != nil {
 			return nil, nil, err
 		}
 	} else {
-		selectedTargets, err = selectGlobFiles(inputs.Targets, plugin.Files, "plugin.files")
+		selectedTargets, err = schema.SelectGlobFiles(inputs.Targets, plugin.Files, "plugin.files", ErrConfig)
 		if err != nil {
 			return nil, nil, err
 		}
 	}
 
-	entryOrder, err := topologicalProtoOrder(selectedTargets, inputs.Protos)
+	entryOrder, err := schema.TopologicalProtoOrder(selectedTargets, inputs.Protos, ErrConfig)
 	if err != nil {
 		return nil, nil, err
 	}

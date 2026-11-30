@@ -52,36 +52,6 @@ func EscapePath(s string) (string, error) {
 	return b.String(), nil
 }
 
-// UnescapePath reverses EscapePath, rejecting malformed `!` sequences or unescaped uppercase ASCII.
-func UnescapePath(escaped string) (string, error) {
-	if escaped == "" {
-		return "", fmt.Errorf("%w: empty escaped path", ErrInvalidPath)
-	}
-	var b strings.Builder
-	b.Grow(len(escaped))
-	for i := 0; i < len(escaped); i++ {
-		c := escaped[i]
-		if c >= 'A' && c <= 'Z' {
-			return "", fmt.Errorf("%w: unescaped uppercase byte %q in %q", ErrInvalidPath, c, escaped)
-		}
-		if c != '!' {
-			b.WriteByte(c)
-			continue
-		}
-		i++
-		if i >= len(escaped) {
-			return "", fmt.Errorf("%w: trailing '!' in %q", ErrInvalidPath, escaped)
-		}
-		next := escaped[i]
-		if next >= 'a' && next <= 'z' {
-			b.WriteByte(next - ('a' - 'A'))
-		} else {
-			return "", fmt.Errorf("%w: invalid escape '!%c' in %q", ErrInvalidPath, next, escaped)
-		}
-	}
-	return b.String(), nil
-}
-
 // SafeCacheDigest encodes a canonical `h1:<base64-sha256>` module digest as
 // `"h1-" + <64-lowercase-hex-sha256>`, providing a case-insensitive-safe 1:1
 // filename token for `<cache>/<esc-path>/@v/<esc-ver>.<safe-digest>.<kind>`.

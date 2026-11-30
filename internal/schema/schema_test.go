@@ -49,11 +49,6 @@ func storeExternalModuleInCache(
 	})
 }
 
-func writeLockFile(t testing.TB, lockPath string, pins ...config.ModulePin) {
-	t.Helper()
-	pbtest.WriteLockFile(t, lockPath, pins...)
-}
-
 func TestWorldsAndSnapshotOverlays(t *testing.T) {
 	ctx := context.Background()
 
@@ -198,7 +193,7 @@ message Order {
 		), 0o644); err != nil {
 			t.Fatal(err)
 		}
-		writeLockFile(t, filepath.Join(wsRoot, "pb.lock"), typesPin, auditForkPin)
+		pbtest.WriteLockFile(t, filepath.Join(wsRoot, "pb.lock"), typesPin, auditForkPin)
 
 		// Layer an immutable snapshot overlay:
 		// 1. Delete `stale_broken.proto` (without modifying disk!)
@@ -278,7 +273,7 @@ message OrderBatch { repeated Order orders = 1; }
 		), 0o644); err != nil {
 			t.Fatal(err)
 		}
-		writeLockFile(t, filepath.Join(standaloneDir, "pb.lock"), typesPin)
+		pbtest.WriteLockFile(t, filepath.Join(standaloneDir, "pb.lock"), typesPin)
 
 		sw, err := LoadWorld(ctx, WorldOptions{
 			WorkingDir: standaloneDir,
@@ -476,7 +471,7 @@ message OrderBatch { repeated Order orders = 1; }
 		if err := os.WriteFile(filepath.Join(modDir, "pb.yaml"), []byte("module: github.com/acme/hostfirst\nroot: proto\ndeps:\n  github.com/acme/ext: v1.0.0\n"), 0o644); err != nil {
 			t.Fatal(err)
 		}
-		writeLockFile(t, filepath.Join(modDir, "pb.lock"), extPin)
+		pbtest.WriteLockFile(t, filepath.Join(modDir, "pb.lock"), extPin)
 		if err := os.WriteFile(filepath.Join(modDir, "proto", "foo.proto"), []byte("syntax = \"proto3\";\npackage local;\nmessage LocalFoo {}\n"), 0o644); err != nil {
 			t.Fatal(err)
 		}
@@ -1176,7 +1171,7 @@ replace:
 `), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	writeLockFile(t, filepath.Join(appDir, "pb.lock"), basePin, midPin)
+	pbtest.WriteLockFile(t, filepath.Join(appDir, "pb.lock"), basePin, midPin)
 
 	if err := os.WriteFile(filepath.Join(appDir, "proto", "acme", "app", "v1", "app.proto"), []byte(`syntax = "proto2";
 package acme.app.v1;
@@ -1686,5 +1681,27 @@ func TestCompileEmbeddedWellKnownFilesMapIsolation(t *testing.T) {
 	}
 	if _, poisoned := m2["poison.proto"]; poisoned {
 		t.Fatal("poison.proto leaked across CompileEmbeddedWellKnownFiles calls")
+	}
+}
+
+func TestLocalReplaceRejectsMiscasedManifest(t *testing.T) {
+	ctx := context.Background()
+	sb := pbtest.NewSandbox(t)
+	repDir := filepath.Join(sb.BaseDir, "local_rep")
+	pbtest.WriteFilesIn(t, repDir, map[string]string{
+		"PB.YAML":   "module: example.com/ext/rep\n",
+		"rep.proto": "syntax = \"proto3\";\npackage ext.v1;\nmessage Rep {}\n",
+	})
+	sb.WriteFiles(t, map[string]string{
+		"pb.yaml": "module: example.com/acme/app\ndeps:\n  example.com/ext/rep: v1.0.0\nreplace:\n  example.com/ext/rep: ../local_rep\n",
+		"a.proto": "syntax = \"proto3\";\npackage acme.v1;\nimport \"rep.proto\";\nmessage A { ext.v1.Rep r = 1; }\n",
+	})
+	_, err := LoadWorld(ctx, WorldOptions{
+		WorkingDir: sb.WorkDir,
+		Cache:      sb.Cache,
+		Getenv:     sb.Getenv,
+	})
+	if !errors.Is(err, mod.ErrArchiveEntry) {
+		t.Fatalf("expected LoadWorld to reject PB.YAML in local replace dir with mod.ErrArchiveEntry, got %v", err)
 	}
 }

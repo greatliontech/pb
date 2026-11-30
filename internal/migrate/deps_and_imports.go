@@ -26,15 +26,15 @@ const (
 	csharpFeatures = "buf.build/protocolbuffers/csharpfeatures"
 )
 
-// DepEntry describes one BSR-to-Git entry in `Dependencies` (`REQ-mig-deps`).
-type DepEntry struct {
+// depEntry describes one BSR-to-Git entry in `Dependencies` (`REQ-mig-deps`).
+type depEntry struct {
 	Path string
 	Deps []string
 }
 
 // Dependencies maps known BSR module names to their Git origin module paths and
 // transitive synthesized-module BSR dependencies (`REQ-mig-deps`, verified by `TestSpecTablesAndRulesetCorpusSync`).
-var Dependencies = map[string]DepEntry{
+var Dependencies = map[string]depEntry{
 	"buf.build/bufbuild/protovalidate":         {Path: "github.com/bufbuild/protovalidate/proto/protovalidate"},
 	"buf.build/cncf/xds":                       {Path: "github.com/cncf/xds", Deps: []string{"buf.build/envoyproxy/protoc-gen-validate", "buf.build/google/cel-spec", "buf.build/googleapis/googleapis"}},
 	"buf.build/envoyproxy/envoy":               {Path: "github.com/envoyproxy/envoy/api", Deps: []string{"buf.build/cncf/xds", "buf.build/envoyproxy/protoc-gen-validate", "buf.build/googleapis/googleapis", "buf.build/opencensus/opencensus", "buf.build/opentelemetry/opentelemetry", "buf.build/prometheus/client-model"}},
@@ -56,15 +56,15 @@ func isEmbeddedToolchainBSR(bsrName string) bool {
 	return ok && te.Path == ""
 }
 
-// DepOverride represents a `--dep <bsr>=<path>[@<version>]` override (`REQ-mig-invocation`, `REQ-mig-deps`).
-type DepOverride struct {
+// depOverride represents a `--dep <bsr>=<path>[@<version>]` override (`REQ-mig-invocation`, `REQ-mig-deps`).
+type depOverride struct {
 	Path    string
 	Version string
 }
 
 // Replacements holds invocation `--dep` and `--plugin` overrides (`REQ-mig-invocation`).
 type Replacements struct {
-	Deps    map[string]DepOverride
+	Deps    map[string]depOverride
 	Plugins map[string]string
 }
 
@@ -86,12 +86,12 @@ func (r *Replacements) Replace(flag, value string) error {
 			}
 		}
 		if r.Deps == nil {
-			r.Deps = make(map[string]DepOverride)
+			r.Deps = make(map[string]depOverride)
 		}
 		if _, dup := r.Deps[name]; dup {
 			return fmt.Errorf("--dep %q: %s is specified more than once", value, name)
 		}
-		r.Deps[name] = DepOverride{Path: modPath, Version: verStr}
+		r.Deps[name] = depOverride{Path: modPath, Version: verStr}
 	case "plugin":
 		if err := config.ValidateOCIPluginRef(target); err != nil {
 			return fmt.Errorf("--plugin %q: %v", value, err)
@@ -109,8 +109,8 @@ func (r *Replacements) Replace(flag, value string) error {
 	return nil
 }
 
-// Discovery resolves available and latest versions for a `pb` module path (`REQ-mig-deps`).
-type Discovery interface {
+// discovery resolves available and latest versions for a `pb` module path (`REQ-mig-deps`).
+type discovery interface {
 	Versions(ctx context.Context, modPath string) ([]mod.Version, error)
 	Latest(ctx context.Context, modPath string) (mod.Version, error)
 }
@@ -119,8 +119,8 @@ type clientDiscovery struct {
 	client *fetch.Client
 }
 
-// NewClientDiscovery adapts a `*fetch.Client` to `Discovery`.
-func NewClientDiscovery(client *fetch.Client) Discovery {
+// newClientDiscovery adapts a `*fetch.Client` to `Discovery`.
+func newClientDiscovery(client *fetch.Client) discovery {
 	if client == nil {
 		return nil
 	}
@@ -160,7 +160,7 @@ func unusedReplacements[V any](flag string, repl map[string]V, declared map[stri
 	return nil
 }
 
-func pathKeyedModules(l *Layout) map[string]bool {
+func pathKeyedModules(l *migLayout) map[string]bool {
 	keys := make(map[string]bool)
 	for _, m := range l.Modules {
 		if m.Module != "" {
@@ -172,7 +172,7 @@ func pathKeyedModules(l *Layout) map[string]bool {
 
 // resolveDeps resolves Buf `deps`, `buf.lock`, and generation `inputs[].module` entries across `--dep`,
 // workspace siblings, and `Dependencies` (`REQ-mig-deps`, `REQ-mig-generation`), plus the `buf-rules` ruleset version.
-func resolveDeps(ctx context.Context, d Discovery, src *Source, lock *BufLock, genCfg *BufGen, templates []Template, repl Replacements, l *Layout) ([]Fact, error) {
+func resolveDeps(ctx context.Context, d discovery, src *bufSource, lock *bufLock, genCfg *bufGen, templates []genTemplate, repl Replacements, l *migLayout) ([]Fact, error) {
 	type depSpec struct {
 		raw         string
 		source      string
@@ -200,7 +200,7 @@ func resolveDeps(ctx context.Context, d Discovery, src *Source, lock *BufLock, g
 
 	type lockSpec struct {
 		from      string
-		dep       BufLockDep
+		dep       bufLockDep
 		memberDir string
 	}
 	var locked []lockSpec
@@ -254,7 +254,7 @@ func resolveDeps(ctx context.Context, d Discovery, src *Source, lock *BufLock, g
 
 	// Also collect external BSR modules referenced by `buf.gen.yaml` / `buf.gen.*.yaml` `inputs[].module`
 	// so SDK-consumer templates without `buf.yaml` `deps` resolve cleanly (`REQ-mig-generation`, `REQ-mig-deps`).
-	collectGenModuleInputs := func(fileName string, g *BufGen) {
+	collectGenModuleInputs := func(fileName string, g *bufGen) {
 		if g == nil {
 			return
 		}
@@ -535,7 +535,7 @@ func collectModuleProtoFiles(rootDir, cfgDir string, decl declaredModule) ([]own
 			}
 			return nil
 		}
-		if !d.Type().IsRegular() || !strings.HasSuffix(d.Name(), ".proto") || len(d.Name()) <= len(".proto") {
+		if !d.Type().IsRegular() || !config.IsProtoFileName(d.Name()) {
 			return nil
 		}
 		cfgRelOS, rErr := filepath.Rel(cfgDir, p)
@@ -571,7 +571,7 @@ func collectModuleProtoFiles(rootDir, cfgDir string, decl declaredModule) ([]own
 
 // resolveImplicitImports scans owned `.proto` files and adds cross-workspace sibling modules
 // to the importing module's `deps` (`REQ-mig-imports`).
-func resolveImplicitImports(ctx context.Context, rootDir, cfgDir string, src *Source, d Discovery, repl Replacements, l *Layout) ([]Fact, error) {
+func resolveImplicitImports(ctx context.Context, rootDir, cfgDir string, src *bufSource, d discovery, repl Replacements, l *migLayout) ([]Fact, error) {
 	decls, err := src.declarations()
 	if err != nil {
 		return nil, err

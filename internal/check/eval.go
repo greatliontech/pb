@@ -750,7 +750,8 @@ func ComputeFixedFiles(findings []Finding, srcLookup SourceLookup) (map[string][
 		buf.Write(orig[cursor:])
 		newBytes := buf.Bytes()
 
-		// Verify the patched `.proto` buffer remains syntactically valid before accepting!
+		// Verify the patched `.proto` buffer remains syntactically valid before accepting,
+		// inspecting full `tr.Diagnostics()` (including aggregate-option `{...}` syntax errors).
 		tr := syntax.Parse(newBytes, syntax.Options{File: p})
 		var parseErrs []error
 		for _, d := range tr.Diagnostics() {

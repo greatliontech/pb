@@ -11,6 +11,38 @@ import (
 // ErrInvalidPath wraps module, directory, OCI reference, and digest syntax errors.
 var ErrInvalidPath = errors.New("invalid path or identifier")
 
+func pathLeaf(p string) string {
+	idx := max(strings.LastIndexByte(p, '/'), strings.LastIndexByte(p, '\\'))
+	if idx < 0 {
+		return p
+	}
+	return p[idx+1:]
+}
+
+// IsProtoFileName reports whether name's base filename is a non-empty `.proto` file (`<stem>.proto`).
+func IsProtoFileName(name string) bool {
+	leaf := pathLeaf(name)
+	return len(leaf) > len(".proto") && strings.HasSuffix(leaf, ".proto")
+}
+
+// IsRuleFileName reports whether name's base filename is a non-empty `*.rules.yaml` file (`<stem>.rules.yaml`).
+func IsRuleFileName(name string) bool {
+	leaf := pathLeaf(name)
+	return len(leaf) > len(".rules.yaml") && strings.HasSuffix(leaf, ".rules.yaml")
+}
+
+// IsConfigFileName reports whether name's base filename is one of `pb.yaml`, `pb.work`, or `pb.lock`.
+func IsConfigFileName(name string) bool {
+	leaf := pathLeaf(name)
+	return leaf == ManifestFileName || leaf == WorkFileName || leaf == LockFileName
+}
+
+// IsConfigFileNameFold reports whether name's base filename ASCII-case-insensitively matches `pb.yaml`, `pb.work`, or `pb.lock`.
+func IsConfigFileNameFold(name string) bool {
+	leaf := pathLeaf(name)
+	return strings.EqualFold(leaf, ManifestFileName) || strings.EqualFold(leaf, WorkFileName) || strings.EqualFold(leaf, LockFileName)
+}
+
 // ValidateModulePath validates `<host>/<segments...>` per REQ-mod-path-syntax:
 // a lowercase DNS hostname of >= 2 dot-separated labels followed by one or more
 // `/`-separated segments of `[A-Za-z0-9._~-]` without leading or trailing dots.

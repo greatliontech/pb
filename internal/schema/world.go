@@ -2,6 +2,7 @@ package schema
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -9,7 +10,6 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
-	"runtime"
 	"slices"
 	"strings"
 
@@ -94,12 +94,15 @@ type WorldOptions struct {
 	WorkingDir        string               // defaults to os.Getwd()
 	IncludeDirs       []string             // explicit `-I <dir>` roots; enters ModeManifestFree when non-empty
 	ForceManifestFree bool                 // enter ModeManifestFree even when an ancestor holds pb.yaml/pb.work
+	ConfigOverride    *config.Manifest     // optional `--config <path>` manifest override
+	ConfigDir         string               // directory containing ConfigOverride (defaults to WorkingDir)
 	Targets           []string             // optional target args (used in manifest-free mode without -I)
 	Overlay           *Overlay             // optional immutable editor snapshot overlay
-	Cache             *fetch.Cache         // module cache (defaults to DefaultCacheDir when needed)
+	Cache             *fetch.Cache         // module cache (resolved via BootstrapEnv when needed)
 	Client            *fetch.Client        // optional pre-built fetch client
 	ClientOptions     *fetch.ClientOptions // optional template options cloned per world with TrustConfig + Replacements
 	TrustedRoot       *provenance.TrustedRoot
+	Getenv            func(string) string
 	Locked            bool // --locked: fail closed if pb.lock is missing or out of date
 	OfflineOnly       bool // pb lsp mode: never fetch unpinned modules over network or mutate pb.lock
 	SkipExternalDeps  bool // pb ls-files mode: load owned/include roots only without MVS/network
@@ -111,7 +114,21 @@ func DiscoverWithOverlay(startDir string, overlay *Overlay) (*config.ProjectLayo
 	return config.DiscoverWithReader(startDir, overlay.ReadRegularFile)
 }
 
-// LoadWorld builds the unified source graph across manifest-free (`-I` or target dir),
+func resolveConfigOverrideDir(absWorkDir, rawConfigDir string) (string, error) {
+	if rawConfigDir == "" {
+		return absWorkDir, nil
+	}
+	absCfgDir, err := filepath.Abs(rawConfigDir)
+	if err != nil {
+		return "", err
+	}
+	if eval, eErr := config.EvalExistingPath(absCfgDir); eErr == nil {
+		return eval, nil
+	}
+	return filepath.Clean(absCfgDir), nil
+}
+
+// LoadWorld builds the unified source graph across manifest-free (`-I`, `--config`, or target dir),
 // standalone `pb.yaml`, or `pb.work` workspace modes (`REQ-schema-worlds`).
 func LoadWorld(ctx context.Context, opts WorldOptions) (*World, error) {
 	workDir := opts.WorkingDir
@@ -131,8 +148,27 @@ func LoadWorld(ctx context.Context, opts WorldOptions) (*World, error) {
 		return nil, err
 	}
 
-	if len(opts.IncludeDirs) > 0 || opts.ForceManifestFree {
-		return loadManifestFreeWorld(absWorkDir, opts)
+	if opts.ConfigOverride != nil && len(opts.IncludeDirs) == 0 && opts.ConfigOverride.Module != "" {
+		cfgDir, cErr := resolveConfigOverrideDir(absWorkDir, opts.ConfigDir)
+		if cErr != nil {
+			return nil, cErr
+		}
+		effTrust := opts.ConfigOverride.Trust
+		if effTrust == nil {
+			effTrust = &config.TrustConfig{Posture: config.PostureAllowUnsigned}
+		}
+		return loadProjectWorld(ctx, absWorkDir, &config.ProjectLayout{
+			Mode:           config.ModeStandalone,
+			RootDir:        cfgDir,
+			ActiveMember:   ".",
+			RootManifest:   opts.ConfigOverride,
+			EffectiveTrust: effTrust,
+			LockPath:       filepath.Join(cfgDir, config.LockFileName),
+		}, opts)
+	}
+
+	if len(opts.IncludeDirs) > 0 || opts.ForceManifestFree || opts.ConfigOverride != nil {
+		return loadManifestFreeWorld(ctx, absWorkDir, opts)
 	}
 
 	layout, found, err := DiscoverWithOverlay(absWorkDir, opts.Overlay)
@@ -140,12 +176,12 @@ func LoadWorld(ctx context.Context, opts WorldOptions) (*World, error) {
 		return nil, err
 	}
 	if !found {
-		return loadManifestFreeWorld(absWorkDir, opts)
+		return loadManifestFreeWorld(ctx, absWorkDir, opts)
 	}
 	return loadProjectWorld(ctx, absWorkDir, layout, opts)
 }
 
-func loadManifestFreeWorld(absWorkDir string, opts WorldOptions) (*World, error) {
+func loadManifestFreeWorld(ctx context.Context, absWorkDir string, opts WorldOptions) (*World, error) {
 	w := &World{
 		Mode:                ModeManifestFree,
 		WorkingDir:          absWorkDir,
@@ -175,7 +211,7 @@ func loadManifestFreeWorld(absWorkDir string, opts WorldOptions) (*World, error)
 			}
 			incAbs := rawInc
 			if !filepath.IsAbs(incAbs) {
-				incAbs = filepath.Join(absWorkDir, incAbs)
+				incAbs = filepath.Join(absWorkDir, rawInc)
 			}
 			incAbs, err := config.EvalExistingPath(incAbs)
 			if err != nil {
@@ -192,10 +228,8 @@ func loadManifestFreeWorld(absWorkDir string, opts WorldOptions) (*World, error)
 			addRoot(incAbs, "-I "+filepath.ToSlash(rawInc))
 		}
 	} else if len(opts.Targets) == 0 {
-		// Manifest-free mode with -I omitted and no explicit targets: use WorkingDir directly (zero upward/downward guessing).
 		addRoot(absWorkDir, ".")
 	} else {
-		// Manifest-free mode with -I omitted and explicit targets: use target directory directly (zero upward/downward guessing).
 		var explicitProtoFiles []string
 		for _, rawT := range opts.Targets {
 			slashT := filepath.ToSlash(rawT)
@@ -257,36 +291,48 @@ func loadManifestFreeWorld(absWorkDir string, opts WorldOptions) (*World, error)
 		w.Sources = append(w.Sources, src)
 		w.ProtectedDirs = append(w.ProtectedDirs, sp.absDir)
 	}
+
+	if opts.ConfigOverride != nil {
+		cfgDir, cErr := resolveConfigOverrideDir(absWorkDir, opts.ConfigDir)
+		if cErr != nil {
+			return nil, cErr
+		}
+		effTrust := opts.ConfigOverride.Trust
+		if effTrust == nil {
+			effTrust = &config.TrustConfig{Posture: config.PostureAllowUnsigned}
+		}
+		w.EffectiveTrust = effTrust
+		replacements, rErr := mod.ComposeReplacements(cfgDir, nil, []config.MemberManifest{{
+			UseDir:   ".",
+			Manifest: opts.ConfigOverride,
+		}})
+		if rErr != nil {
+			return nil, rErr
+		}
+		w.Replacements = replacements
+		w.LockPath = filepath.Join(cfgDir, config.LockFileName)
+		if !opts.SkipExternalDeps {
+			reqs, dErr := mod.DepsToRequirements(opts.ConfigOverride.Deps)
+			if dErr != nil {
+				return nil, dErr
+			}
+			if err := resolveExternalModules(ctx, w, []mod.RootModule{{Name: ".", Requirements: reqs}}, nil, effTrust, replacements, w.LockPath, opts); err != nil {
+				return nil, err
+			}
+		}
+	}
 	return w, nil
 }
 
 func loadIncludeRootSource(absDir, label string, overlay *Overlay) (ModuleSource, error) {
-	walked, err := overlay.WalkRegularFiles(absDir, func(_, relSlash string) (bool, error) {
-		base := filepath.Base(filepath.FromSlash(relSlash))
-		if base == ".git" || base == "@v" {
-			return true, nil
-		}
-		return false, nil
+	tree, _, err := ScanModuleTree(absDir, ScanOptions{
+		RootSubdir:    ".",
+		CollectProtos: true,
+		SkipAtV:       true,
+		Overlay:       overlay,
 	})
 	if err != nil {
 		return ModuleSource{}, err
-	}
-	protos := make(map[string][]byte)
-	protoHosts := make(map[string]string)
-	rules := make(map[string][]byte)
-	ruleHosts := make(map[string]string)
-	for relSlash, f := range walked {
-		switch {
-		case strings.HasSuffix(relSlash, ".proto") && len(filepath.Base(relSlash)) > len(".proto"):
-			if IsWellKnownImport(relSlash) {
-				continue // `REQ-schema-wkt-authority`: embedded WKTs cannot be shadowed or rendered ambiguous
-			}
-			protos[relSlash] = f.Data
-			protoHosts[relSlash] = f.HostPath
-		case strings.HasSuffix(relSlash, ".rules.yaml") && len(filepath.Base(relSlash)) > len(".rules.yaml"):
-			rules[relSlash] = f.Data
-			ruleHosts[relSlash] = f.HostPath
-		}
 	}
 	return ModuleSource{
 		Kind:          SourceIncludeRoot,
@@ -294,10 +340,10 @@ func loadIncludeRootSource(absDir, label string, overlay *Overlay) (ModuleSource
 		ModuleDir:     absDir,
 		IncludeDir:    absDir,
 		Root:          ".",
-		ProtoFiles:    protos,
-		ProtoHostPath: protoHosts,
-		RuleFiles:     rules,
-		RuleHostPath:  ruleHosts,
+		ProtoFiles:    tree.ProtoFiles,
+		ProtoHostPath: tree.ProtoHostPath,
+		RuleFiles:     tree.RuleFiles,
+		RuleHostPath:  tree.RuleHostPath,
 	}, nil
 }
 
@@ -306,95 +352,29 @@ func loadOwnedModuleSource(moduleDir, relDir string, m *config.Manifest, overlay
 	if err != nil {
 		return ModuleSource{}, err
 	}
-	includeDir := moduleDir
-	if normRoot != "." {
-		includeDir = filepath.Join(moduleDir, filepath.FromSlash(normRoot))
-	}
 	if resolvedMod, rErr := config.EvalExistingPath(moduleDir); rErr == nil {
 		moduleDir = resolvedMod
 	}
-	if resolvedInc, rErr := config.EvalExistingPath(includeDir); rErr == nil {
-		includeDir = resolvedInc
-	}
-
 	isDeclaredModule := m.Module != ""
-	walked, err := overlay.WalkRegularFiles(includeDir, func(absSubdir, relSlash string) (bool, error) {
-		base := filepath.Base(absSubdir)
-		if base == ".git" || base == "@v" {
-			return true, nil
-		}
-		if strings.EqualFold(base, config.ManifestFileName) {
-			if isDeclaredModule {
-				return false, fmt.Errorf("%w: directory %q inside %s collides with %s",
-					mod.ErrNestedManifest, relSlash, includeDir, config.ManifestFileName)
-			}
-			return true, nil
-		}
-		subManifest := filepath.Join(absSubdir, config.ManifestFileName)
-		_, hasSub, subSym, sErr := overlay.ReadRegularFile(subManifest)
-		if sErr != nil {
-			return false, sErr
-		}
-		if hasSub || subSym {
-			if isDeclaredModule {
-				return false, fmt.Errorf("%w: nested %s at %q lies strictly inside module %s root (%s)",
-					mod.ErrNestedManifest, config.ManifestFileName, relSlash+"/"+config.ManifestFileName, m.Module, normRoot)
-			}
-			// Consumer manifest without `module`: skip nested module directories (e.g. sibling `pb.work` `use` members).
-			return true, nil
-		}
-		return false, nil
+	var modLabel string
+	if isDeclaredModule {
+		modLabel = "module " + m.Module
+	}
+	tree, includeDir, err := ScanModuleTree(moduleDir, ScanOptions{
+		RootSubdir:          normRoot,
+		DeclaredManifest:    isDeclaredModule,
+		SkipNestedManifests: !isDeclaredModule,
+		ValidatePaths:       isDeclaredModule,
+		CollectProtos:       isDeclaredModule,
+		SkipAtV:             true,
+		ModuleLabel:         modLabel,
+		Overlay:             overlay,
 	})
 	if err != nil {
 		return ModuleSource{}, err
 	}
 
-	var relPaths []string
-	protos := make(map[string][]byte)
-	protoHosts := make(map[string]string)
-	rules := make(map[string][]byte)
-	ruleHosts := make(map[string]string)
-
-	for relSlash, f := range walked {
-		segs := strings.Split(relSlash, "/")
-		leaf := segs[len(segs)-1]
-		if strings.EqualFold(leaf, config.ManifestFileName) {
-			if len(segs) == 1 && normRoot == "." {
-				if leaf != config.ManifestFileName {
-					return ModuleSource{}, fmt.Errorf("%w: manifest must be lowercase %s, got %q", mod.ErrArchiveEntry, config.ManifestFileName, leaf)
-				}
-				continue
-			}
-			if isDeclaredModule {
-				return ModuleSource{}, fmt.Errorf("%w: nested %q inside module %s root (%s)", mod.ErrNestedManifest, relSlash, m.Module, normRoot)
-			}
-			continue
-		}
-		if isDeclaredModule {
-			relPaths = append(relPaths, relSlash)
-		}
-		switch {
-		case strings.HasSuffix(leaf, ".proto") && len(leaf) > len(".proto"):
-			if !isDeclaredModule || IsWellKnownImport(relSlash) {
-				continue
-			}
-			protos[relSlash] = f.Data
-			protoHosts[relSlash] = f.HostPath
-		case strings.HasSuffix(leaf, ".rules.yaml") && len(leaf) > len(".rules.yaml"):
-			rules[relSlash] = f.Data
-			ruleHosts[relSlash] = f.HostPath
-		}
-	}
-	if isDeclaredModule && len(relPaths) > 0 {
-		if err := mod.ValidatePaths(relPaths); err != nil {
-			return ModuleSource{}, fmt.Errorf("module %s: %w", m.Module, err)
-		}
-	}
-
-	label := m.Module
-	if label == "" {
-		label = relDir
-	}
+	label := cmp.Or(m.Module, relDir)
 	return ModuleSource{
 		Kind:          SourceOwned,
 		Module:        m.Module,
@@ -404,114 +384,22 @@ func loadOwnedModuleSource(moduleDir, relDir string, m *config.Manifest, overlay
 		IncludeDir:    includeDir,
 		Root:          normRoot,
 		Manifest:      m,
-		ProtoFiles:    protos,
-		ProtoHostPath: protoHosts,
-		RuleFiles:     rules,
-		RuleHostPath:  ruleHosts,
+		ProtoFiles:    tree.ProtoFiles,
+		ProtoHostPath: tree.ProtoHostPath,
+		RuleFiles:     tree.RuleFiles,
+		RuleHostPath:  tree.RuleHostPath,
 	}, nil
 }
 
 func loadLocalReplacedSource(modPath, verStr string, rr mod.ResolvedReplace, overlay *Overlay) (ModuleSource, []mod.Requirement, error) {
-	absReplaceDir, err := config.EvalExistingPath(rr.AbsDir)
-	if err != nil {
-		return ModuleSource{}, nil, fmt.Errorf("replace %s => %s: %w", modPath, rr.RawDir, err)
-	}
-	st, err := os.Stat(absReplaceDir)
-	if err != nil {
-		if !(errors.Is(err, fs.ErrNotExist) && overlay.HasOverlayFilesUnder(absReplaceDir)) {
-			return ModuleSource{}, nil, fmt.Errorf("replace %s => %s: %w", modPath, rr.RawDir, err)
-		}
-	} else if !st.IsDir() {
-		return ModuleSource{}, nil, fmt.Errorf("replace %s => %s: %s is not a directory", modPath, rr.RawDir, absReplaceDir)
-	}
-
-	manifestPath := filepath.Join(absReplaceDir, config.ManifestFileName)
-	mb, hasManifest, isSym, err := overlay.ReadRegularFile(manifestPath)
-	if err != nil {
-		return ModuleSource{}, nil, fmt.Errorf("replace %s => %s: %w", modPath, rr.RawDir, err)
-	}
-	if isSym {
-		return ModuleSource{}, nil, fmt.Errorf("replace %s => %s: %s must not be a symbolic link", modPath, rr.RawDir, config.ManifestFileName)
-	}
-
-	normRoot := "."
-	synthesized := !hasManifest
-	var reqs []mod.Requirement
-	if hasManifest {
-		ext, pErr := config.ParseExternalManifest(mb)
-		if pErr != nil {
-			return ModuleSource{}, nil, fmt.Errorf("replace %s => %s: %w", modPath, rr.RawDir, pErr)
-		}
-		normRoot = ext.Root
-		reqs, pErr = parseDepsMapToRequirements(ext.Deps)
-		if pErr != nil {
-			return ModuleSource{}, nil, fmt.Errorf("replace %s => %s: %w", modPath, rr.RawDir, pErr)
-		}
-	}
-
-	includeDir := absReplaceDir
-	if normRoot != "." {
-		includeDir = filepath.Join(absReplaceDir, filepath.FromSlash(normRoot))
-		if resolvedInc, rErr := config.EvalExistingPath(includeDir); rErr == nil {
-			includeDir = resolvedInc
-		}
-	}
-	walked, err := overlay.WalkRegularFiles(includeDir, func(absSubdir, relSlash string) (bool, error) {
-		base := filepath.Base(absSubdir)
-		if base == ".git" || base == "@v" {
-			return true, nil
-		}
-		subM := filepath.Join(absSubdir, config.ManifestFileName)
-		_, hasSub, subSym, sErr := overlay.ReadRegularFile(subM)
-		if sErr != nil {
-			return false, sErr
-		}
-		if hasSub || subSym {
-			if hasManifest {
-				return false, fmt.Errorf("%w: nested %s inside replaced module %s (%s)", mod.ErrNestedManifest, relSlash+"/"+config.ManifestFileName, modPath, rr.RawDir)
-			}
-			return true, nil
-		}
-		return false, nil
+	res, err := ReadLocalDir(rr.AbsDir, LocalDirOptions{
+		CollectProtos:      true,
+		ValidatePaths:      true,
+		StrictNestedAlways: true,
+		Overlay:            overlay,
 	})
 	if err != nil {
-		return ModuleSource{}, nil, err
-	}
-
-	var relPaths []string
-	protos := make(map[string][]byte)
-	protoHosts := make(map[string]string)
-	rules := make(map[string][]byte)
-	ruleHosts := make(map[string]string)
-	for relSlash, f := range walked {
-		segs := strings.Split(relSlash, "/")
-		leaf := segs[len(segs)-1]
-		if strings.EqualFold(leaf, config.ManifestFileName) {
-			if len(segs) == 1 && normRoot == "." {
-				continue
-			}
-			if hasManifest {
-				return ModuleSource{}, nil, fmt.Errorf("%w: nested %q inside replaced module %s", mod.ErrNestedManifest, relSlash, modPath)
-			}
-			continue
-		}
-		relPaths = append(relPaths, relSlash)
-		switch {
-		case strings.HasSuffix(leaf, ".proto") && len(leaf) > len(".proto"):
-			if IsWellKnownImport(relSlash) {
-				continue
-			}
-			protos[relSlash] = f.Data
-			protoHosts[relSlash] = f.HostPath
-		case strings.HasSuffix(leaf, ".rules.yaml") && len(leaf) > len(".rules.yaml"):
-			rules[relSlash] = f.Data
-			ruleHosts[relSlash] = f.HostPath
-		}
-	}
-	if len(relPaths) > 0 {
-		if err := mod.ValidatePaths(relPaths); err != nil {
-			return ModuleSource{}, nil, fmt.Errorf("replace %s => %s: %w", modPath, rr.RawDir, err)
-		}
+		return ModuleSource{}, nil, fmt.Errorf("replace %s => %s: %w", modPath, rr.RawDir, err)
 	}
 
 	label := modPath + "@" + verStr + " => " + rr.RawDir
@@ -523,31 +411,15 @@ func loadLocalReplacedSource(modPath, verStr string, rr mod.ResolvedReplace, ove
 		Module:        modPath,
 		Version:       verStr,
 		Label:         label,
-		ModuleDir:     absReplaceDir,
-		IncludeDir:    includeDir,
-		Root:          normRoot,
-		Synthesized:   synthesized,
-		ProtoFiles:    protos,
-		ProtoHostPath: protoHosts,
-		RuleFiles:     rules,
-		RuleHostPath:  ruleHosts,
-	}, reqs, nil
-}
-
-func parseDepsMapToRequirements(deps map[string]string) ([]mod.Requirement, error) {
-	if len(deps) == 0 {
-		return nil, nil
-	}
-	out := make([]mod.Requirement, 0, len(deps))
-	for p, vs := range deps {
-		v, err := mod.ParseVersion(vs)
-		if err != nil {
-			return nil, fmt.Errorf("deps[%s]: %w", p, err)
-		}
-		out = append(out, mod.Requirement{Path: p, Version: v})
-	}
-	slices.SortFunc(out, func(a, b mod.Requirement) int { return strings.Compare(a.Path, b.Path) })
-	return out, nil
+		ModuleDir:     res.ModuleDir,
+		IncludeDir:    res.IncludeDir,
+		Root:          res.Root,
+		Synthesized:   !res.HasManifest,
+		ProtoFiles:    res.Tree.ProtoFiles,
+		ProtoHostPath: res.Tree.ProtoHostPath,
+		RuleFiles:     res.Tree.RuleFiles,
+		RuleHostPath:  res.Tree.RuleHostPath,
+	}, res.Requirements, nil
 }
 
 func loadProjectWorld(ctx context.Context, absWorkDir string, layout *config.ProjectLayout, opts WorldOptions) (*World, error) {
@@ -598,14 +470,11 @@ func loadProjectWorld(ctx context.Context, absWorkDir string, layout *config.Pro
 		if mm.Manifest.Module != "" {
 			ownedModules[mm.Manifest.Module] = true
 		}
-		reqs, rErr := parseDepsMapToRequirements(mm.Manifest.Deps)
+		reqs, rErr := mod.DepsToRequirements(mm.Manifest.Deps)
 		if rErr != nil {
 			return nil, fmt.Errorf("member %s: %w", mm.UseDir, rErr)
 		}
-		ownerName := mm.Manifest.Module
-		if ownerName == "" {
-			ownerName = mm.UseDir
-		}
+		ownerName := cmp.Or(mm.Manifest.Module, mm.UseDir)
 		rootModules = append(rootModules, mod.RootModule{
 			Name:         ownerName,
 			Requirements: reqs,
@@ -616,26 +485,29 @@ func loadProjectWorld(ctx context.Context, absWorkDir string, layout *config.Pro
 		return w, nil
 	}
 
-	// Read existing pb.lock if present.
-	var existingLock *config.LockFile
-	lockPinsByKey := make(map[string]config.ModulePin)
-	lockRaw, hasLock, lockSym, err := opts.Overlay.ReadRegularFile(layout.LockPath)
+	if err := resolveExternalModules(ctx, w, rootModules, ownedModules, layout.EffectiveTrust, replacements, layout.LockPath, opts); err != nil {
+		return nil, err
+	}
+	return w, nil
+}
+
+func resolveExternalModules(
+	ctx context.Context,
+	w *World,
+	rootModules []mod.RootModule,
+	ownedModules map[string]bool,
+	effectiveTrust *config.TrustConfig,
+	replacements map[string]mod.ResolvedReplace,
+	lockPath string,
+	opts WorldOptions,
+) error {
+	existingLock, lockRaw, hasLock, err := ReadProjectLock(lockPath, opts.Overlay, opts.Locked, false)
 	if err != nil {
-		return nil, fmt.Errorf("reading %s: %w", layout.LockPath, err)
+		return err
 	}
-	if lockSym {
-		return nil, fmt.Errorf("%s must be a regular file, not a symbolic link", layout.LockPath)
-	}
-	if hasLock {
-		lf, pErr := config.ParseLock(lockRaw)
-		if pErr != nil {
-			if opts.Locked {
-				return nil, fmt.Errorf("%w: %v", fetch.ErrLockedDrift, pErr)
-			}
-			return nil, pErr
-		}
-		existingLock = lf
-		for _, pin := range lf.Modules {
+	lockPinsByKey := make(map[string]config.ModulePin)
+	if existingLock != nil {
+		for _, pin := range existingLock.Modules {
 			lockPinsByKey[pin.Path+"@"+pin.Version] = pin
 		}
 	}
@@ -656,61 +528,93 @@ func loadProjectWorld(ctx context.Context, absWorkDir string, layout *config.Pro
 			expected.Plugins = existingLock.Plugins
 		}
 		if opts.Locked {
-			if err := fetch.CheckLockedBytes(layout.LockPath, lockRaw, hasLock, expected); err != nil {
-				return nil, err
+			if err := fetch.CheckLockedBytes(lockPath, lockRaw, hasLock, expected); err != nil {
+				return err
 			}
 		}
 		w.Lock = expected
-		return w, nil
+		return nil
 	}
 
 	cache := opts.Cache
 	client := opts.Client
 	tr := opts.TrustedRoot
-	if tr == nil {
-		tr, err = fetch.EmbeddedTrustedRoot()
-		if err != nil {
-			return nil, err
+	var boot *fetch.BootstrappedEnv
+	ensureBootstrap := func() (*fetch.BootstrappedEnv, error) {
+		if boot != nil {
+			return boot, nil
 		}
+		b, bErr := fetch.BootstrapEnv(fetch.BootstrapOptions{
+			TrustedRoot: tr,
+			Cache:       cache,
+			Getenv:      opts.Getenv,
+		})
+		if bErr != nil {
+			return nil, bErr
+		}
+		boot = b
+		cache = b.Cache
+		tr = b.TrustedRoot
+		return boot, nil
 	}
 	ensureCache := func() (*fetch.Cache, error) {
-		if cache != nil {
+		if cache != nil && tr != nil {
 			return cache, nil
 		}
-		defDir, dErr := config.DefaultCacheDir(runtime.GOOS, os.Getenv)
-		if dErr != nil {
-			return nil, dErr
+		if cache != nil && tr == nil {
+			if opts.Getenv != nil {
+				if b, bErr := ensureBootstrap(); bErr == nil {
+					return b.Cache, nil
+				}
+			}
+			var tErr error
+			tr, tErr = fetch.EmbeddedTrustedRoot()
+			if tErr != nil {
+				return nil, tErr
+			}
+			return cache, nil
 		}
-		c, cErr := fetch.NewCache(defDir)
-		if cErr != nil {
-			return nil, cErr
+		b, bErr := ensureBootstrap()
+		if bErr != nil {
+			return nil, bErr
 		}
-		cache = c
-		return cache, nil
+		return b.Cache, nil
 	}
 	ensureClient := func() (*fetch.Client, error) {
 		if client != nil {
 			return client, nil
 		}
-		c, cErr := ensureCache()
-		if cErr != nil {
-			return nil, cErr
+		if opts.ClientOptions != nil && cache != nil {
+			co := *opts.ClientOptions
+			co.Cache = cache
+			if co.TrustedRoot == nil {
+				if tr == nil {
+					var tErr error
+					tr, tErr = fetch.EmbeddedTrustedRoot()
+					if tErr != nil {
+						return nil, tErr
+					}
+				}
+				co.TrustedRoot = tr
+			}
+			if co.TrustConfig == nil {
+				co.TrustConfig = effectiveTrust
+			}
+			if co.Replacements == nil {
+				co.Replacements = replacements
+			}
+			cl, nErr := fetch.NewClient(co)
+			if nErr != nil {
+				return nil, nErr
+			}
+			client = cl
+			return client, nil
 		}
-		var co fetch.ClientOptions
-		if opts.ClientOptions != nil {
-			co = *opts.ClientOptions
+		b, bErr := ensureBootstrap()
+		if bErr != nil {
+			return nil, bErr
 		}
-		co.Cache = c
-		if co.TrustedRoot == nil {
-			co.TrustedRoot = tr
-		}
-		if co.TrustConfig == nil {
-			co.TrustConfig = layout.EffectiveTrust
-		}
-		if co.Replacements == nil {
-			co.Replacements = replacements
-		}
-		cl, nErr := fetch.NewClient(co)
+		cl, nErr := fetch.NewClientFromSettings(b.MachineSettings, b.Cache, b.TrustedRoot, effectiveTrust, replacements, opts.ClientOptions, opts.Getenv)
 		if nErr != nil {
 			return nil, nErr
 		}
@@ -732,6 +636,9 @@ func loadProjectWorld(ctx context.Context, absWorkDir string, layout *config.Pro
 			return hit, nil
 		}
 
+		fetchMod := modPath
+		fetchVer := ver
+		origMod := ""
 		if rr, replaced := replacements[modPath]; replaced {
 			if rr.IsDir() {
 				src, reqs, lErr := loadLocalReplacedSource(modPath, ver.String(), rr, opts.Overlay)
@@ -742,86 +649,29 @@ func loadProjectWorld(ctx context.Context, absWorkDir string, layout *config.Pro
 				memo[key] = cn
 				return cn, nil
 			}
-			// `module@version` replacement (`REQ-mod-replacements`).
-			fetchKey := rr.Module + "@" + rr.Version.String()
-			var existingPin *config.ModulePin
-			if p, ok := lockPinsByKey[fetchKey]; ok {
-				pCopy := p
-				existingPin = &pCopy
-			}
-			if opts.Locked && existingPin == nil {
-				return cachedNode{}, fmt.Errorf("%w: %s (replacing %s@%s) is missing from %s",
-					fetch.ErrLockedDrift, fetchKey, modPath, ver, layout.LockPath)
-			}
-			if opts.OfflineOnly {
-				if existingPin == nil {
-					if !unpinnedSeen[fetchKey] {
-						unpinnedSeen[fetchKey] = true
-						w.Unpinned = append(w.Unpinned, mod.Requirement{Path: rr.Module, Version: rr.Version})
-					}
-					return cachedNode{}, nil
-				}
-				c, cErr := ensureCache()
-				if cErr != nil {
-					return cachedNode{}, cErr
-				}
-				art, dir, lErr := c.LoadVerified(ctx, modPath, *existingPin, layout.EffectiveTrust, tr, fetch.ReplacedOriginalPaths(replacements, *existingPin)...)
-				if errors.Is(lErr, os.ErrNotExist) {
-					if !unpinnedSeen[fetchKey] {
-						unpinnedSeen[fetchKey] = true
-						w.Unpinned = append(w.Unpinned, mod.Requirement{Path: rr.Module, Version: rr.Version})
-					}
-					return cachedNode{}, nil
-				}
-				if lErr != nil {
-					return cachedNode{}, lErr
-				}
-				src, reqs, uErr := buildExternalModuleSource(modPath, ver.String(), rr.Module, rr.Version.String(), art, dir)
-				if uErr != nil {
-					return cachedNode{}, uErr
-				}
-				pinCopy := *existingPin
-				cn := cachedNode{src: src, reqs: reqs, pin: &pinCopy}
-				memo[key] = cn
-				return cn, nil
-			}
-
-			cl, clErr := ensureClient()
-			if clErr != nil {
-				return cachedNode{}, clErr
-			}
-			art, dir, pin, fErr := cl.Fetch(ctx, fetch.FetchRequest{
-				ModulePath:         rr.Module,
-				OriginalModulePath: modPath,
-				Version:            rr.Version,
-				ExistingPin:        existingPin,
-			})
-			if fErr != nil {
-				return cachedNode{}, fErr
-			}
-			src, reqs, uErr := buildExternalModuleSource(modPath, ver.String(), rr.Module, rr.Version.String(), art, dir)
-			if uErr != nil {
-				return cachedNode{}, uErr
-			}
-			cn := cachedNode{src: src, reqs: reqs, pin: &pin}
-			memo[key] = cn
-			return cn, nil
+			fetchMod = rr.Module
+			fetchVer = rr.Version
+			origMod = modPath
 		}
 
-		// Standard unreplaced external module.
+		fetchKey := fetchMod + "@" + fetchVer.String()
 		var existingPin *config.ModulePin
-		if p, ok := lockPinsByKey[key]; ok {
+		if p, ok := lockPinsByKey[fetchKey]; ok {
 			pCopy := p
 			existingPin = &pCopy
 		}
 		if opts.Locked && existingPin == nil {
-			return cachedNode{}, fmt.Errorf("%w: %s is missing from %s", fetch.ErrLockedDrift, key, layout.LockPath)
+			if origMod != "" {
+				return cachedNode{}, fmt.Errorf("%w: %s (replacing %s@%s) is missing from %s",
+					fetch.ErrLockedDrift, fetchKey, modPath, ver, lockPath)
+			}
+			return cachedNode{}, fmt.Errorf("%w: %s is missing from %s", fetch.ErrLockedDrift, fetchKey, lockPath)
 		}
 		if opts.OfflineOnly {
 			if existingPin == nil {
-				if !unpinnedSeen[key] {
-					unpinnedSeen[key] = true
-					w.Unpinned = append(w.Unpinned, mod.Requirement{Path: modPath, Version: ver})
+				if !unpinnedSeen[fetchKey] {
+					unpinnedSeen[fetchKey] = true
+					w.Unpinned = append(w.Unpinned, mod.Requirement{Path: fetchMod, Version: fetchVer})
 				}
 				return cachedNode{}, nil
 			}
@@ -829,18 +679,18 @@ func loadProjectWorld(ctx context.Context, absWorkDir string, layout *config.Pro
 			if cErr != nil {
 				return cachedNode{}, cErr
 			}
-			art, dir, lErr := c.LoadVerified(ctx, "", *existingPin, layout.EffectiveTrust, tr, fetch.ReplacedOriginalPaths(replacements, *existingPin)...)
+			art, dir, lErr := c.LoadVerified(ctx, origMod, *existingPin, effectiveTrust, tr, fetch.ReplacedOriginalPaths(replacements, *existingPin)...)
 			if errors.Is(lErr, os.ErrNotExist) {
-				if !unpinnedSeen[key] {
-					unpinnedSeen[key] = true
-					w.Unpinned = append(w.Unpinned, mod.Requirement{Path: modPath, Version: ver})
+				if !unpinnedSeen[fetchKey] {
+					unpinnedSeen[fetchKey] = true
+					w.Unpinned = append(w.Unpinned, mod.Requirement{Path: fetchMod, Version: fetchVer})
 				}
 				return cachedNode{}, nil
 			}
 			if lErr != nil {
 				return cachedNode{}, lErr
 			}
-			src, reqs, uErr := buildExternalModuleSource(modPath, ver.String(), modPath, ver.String(), art, dir)
+			src, reqs, uErr := buildExternalModuleSource(modPath, ver.String(), fetchMod, fetchVer.String(), art, dir)
 			if uErr != nil {
 				return cachedNode{}, uErr
 			}
@@ -855,14 +705,15 @@ func loadProjectWorld(ctx context.Context, absWorkDir string, layout *config.Pro
 			return cachedNode{}, clErr
 		}
 		art, dir, pin, fErr := cl.Fetch(ctx, fetch.FetchRequest{
-			ModulePath:  modPath,
-			Version:     ver,
-			ExistingPin: existingPin,
+			ModulePath:         fetchMod,
+			OriginalModulePath: origMod,
+			Version:            fetchVer,
+			ExistingPin:        existingPin,
 		})
 		if fErr != nil {
 			return cachedNode{}, fErr
 		}
-		src, reqs, uErr := buildExternalModuleSource(modPath, ver.String(), modPath, ver.String(), art, dir)
+		src, reqs, uErr := buildExternalModuleSource(modPath, ver.String(), fetchMod, fetchVer.String(), art, dir)
 		if uErr != nil {
 			return cachedNode{}, uErr
 		}
@@ -879,7 +730,7 @@ func loadProjectWorld(ctx context.Context, absWorkDir string, layout *config.Pro
 		return cn.reqs, nil
 	})
 	if err != nil {
-		return nil, err
+		return err
 	}
 	w.BuildList = buildList
 	w.Edges = edges
@@ -887,7 +738,7 @@ func loadProjectWorld(ctx context.Context, absWorkDir string, layout *config.Pro
 	for _, r := range buildList {
 		cn, lErr := loadNode(r.Path, r.Version)
 		if lErr != nil {
-			return nil, lErr
+			return lErr
 		}
 		if cn.src.Module != "" {
 			w.Sources = append(w.Sources, cn.src)
@@ -901,7 +752,7 @@ func loadProjectWorld(ctx context.Context, absWorkDir string, layout *config.Pro
 		}
 		cn, lErr := loadNode(e.Path, e.Version)
 		if lErr != nil {
-			return nil, lErr
+			return lErr
 		}
 		if cn.pin != nil {
 			pinsByCoord[cn.pin.Path+"@"+cn.pin.Version] = *cn.pin
@@ -923,12 +774,12 @@ func loadProjectWorld(ctx context.Context, absWorkDir string, layout *config.Pro
 		expectedLock.Plugins = existingLock.Plugins
 	}
 	if opts.Locked {
-		if err := fetch.CheckLockedBytes(layout.LockPath, lockRaw, hasLock, expectedLock); err != nil {
-			return nil, err
+		if err := fetch.CheckLockedBytes(lockPath, lockRaw, hasLock, expectedLock); err != nil {
+			return err
 		}
 	}
 	w.Lock = expectedLock
-	return w, nil
+	return nil
 }
 
 func buildExternalModuleSource(
@@ -940,10 +791,7 @@ func buildExternalModuleSource(
 	if err != nil {
 		return ModuleSource{}, nil, err
 	}
-	normRoot := art.Root
-	if normRoot == "" {
-		normRoot = "."
-	}
+	normRoot := cmp.Or(art.Root, ".")
 	includeDir := extractedDir
 	if normRoot != "." {
 		includeDir = filepath.Join(extractedDir, filepath.FromSlash(normRoot))
@@ -967,21 +815,20 @@ func buildExternalModuleSource(
 			relSlash = cut
 		}
 		hostPath := filepath.Join(extractedDir, filepath.FromSlash(zipPath))
-		leaf := filepath.Base(zipPath)
 		switch {
-		case strings.HasSuffix(leaf, ".proto") && len(leaf) > len(".proto"):
+		case config.IsProtoFileName(zipPath):
 			if IsWellKnownImport(relSlash) {
 				continue
 			}
 			protos[relSlash] = data
 			protoHosts[relSlash] = hostPath
-		case strings.HasSuffix(leaf, ".rules.yaml") && len(leaf) > len(".rules.yaml"):
+		case config.IsRuleFileName(zipPath):
 			rules[relSlash] = data
 			ruleHosts[relSlash] = hostPath
 		}
 	}
 
-	reqs, err := parseDepsMapToRequirements(art.Deps)
+	reqs, err := mod.DepsToRequirements(art.Deps)
 	if err != nil {
 		return ModuleSource{}, nil, err
 	}
@@ -1058,7 +905,6 @@ func (w *World) selectTargets(targets []string, ownedOnly bool) ([]selectedTarge
 				return w.mapExplicitHostOrWKTEntries(w.defaultManifestEntries, ownedOnly)
 			}
 			if w.hasExplicitIncludes {
-				// `REQ-cli-default-targets`: absent explicit target args, target `.` under `-I` in manifest-free mode.
 				targets = []string{"."}
 				implicitManifestDot = true
 			}
@@ -1114,9 +960,6 @@ func (w *World) selectTargets(targets []string, ownedOnly bool) ([]selectedTarge
 			tDirClean = filepath.Clean(tAbs)
 		}
 
-		// 1. Check exact host-file match first (owned/include sources before external sources)
-		// so a real file like `proto/acme/v1/foo.proto` under `root: proto` always wins over an
-		// external dependency whose import path happens to be `proto/acme/v1/foo.proto`.
 		matchedFile := false
 		for _, ownedPass := range []bool{true, false} {
 			if !ownedPass && ownedOnly {
@@ -1146,9 +989,6 @@ func (w *World) selectTargets(targets []string, ownedOnly bool) ([]selectedTarge
 			continue
 		}
 
-		// 2. Check directory prefix match over owned/include sources when `tDirClean` exists as a
-		// directory on disk or in the overlay, deduplicating by physical host path (`seenHost`) so
-		// overlapping `-I` roots (`-I . -I ..`) never select the same physical `.proto` file twice.
 		isExistingDir := implicitManifestDot && tDirClean == w.WorkingDir
 		if !isExistingDir {
 			if st, stErr := os.Stat(tDirClean); stErr == nil && st.IsDir() {
@@ -1186,7 +1026,6 @@ func (w *World) selectTargets(targets []string, ownedOnly bool) ([]selectedTarge
 			}
 		}
 
-		// 3. Fallback: direct import-path match (`google/protobuf/*.proto` or `-I` logical import path).
 		slashT := filepath.ToSlash(rawT)
 		if !ownedOnly && IsWellKnownImport(slashT) {
 			addTarget(slashT, "")

@@ -138,7 +138,7 @@ func TestOriginDiscovery(t *testing.T) {
 	// 1. Precedence 1: Explicit `.git` path segment resolves without ANY HTTP `?pb-get=1` or `ls-remote` network calls.
 	metaCalled := false
 	probeCalled := false
-	got, err := DiscoverOrigin(ctx, "git.corp.internal/platform/protos.git/payments/v1", OriginDiscoveryOptions{
+	got, err := discoverOrigin(ctx, "git.corp.internal/platform/protos.git/payments/v1", originDiscoveryOptions{
 		MetaURLMapper: func(string) string {
 			metaCalled = true
 			return "https://127.0.0.1:1/unreachable"
@@ -162,7 +162,7 @@ func TestOriginDiscovery(t *testing.T) {
 	}
 
 	// Root `.git` segment without subpath.
-	gotRootGit, err := DiscoverOrigin(ctx, "git.corp.internal/platform/protos.git", OriginDiscoveryOptions{})
+	gotRootGit, err := discoverOrigin(ctx, "git.corp.internal/platform/protos.git", originDiscoveryOptions{})
 	if err != nil || gotRootGit.Subpath != "" || gotRootGit.CanonicalRepoURL != "https://git.corp.internal/platform/protos" {
 		t.Fatalf("unexpected root .git Origin: %+v, err=%v", gotRootGit, err)
 	}
@@ -217,7 +217,7 @@ func TestOriginDiscovery(t *testing.T) {
 	t.Cleanup(tlsSrv.Close)
 	tlsCfg := &tls.Config{RootCAs: serverRootPool(t, tlsSrv)}
 
-	gotMeta, err := DiscoverOrigin(ctx, "acme.dev/apis/billing/v1", OriginDiscoveryOptions{
+	gotMeta, err := discoverOrigin(ctx, "acme.dev/apis/billing/v1", originDiscoveryOptions{
 		TLSRootCAs: tlsCfg,
 		MetaURLMapper: func(string) string {
 			return tlsSrv.URL + "/vanity-longest?pb-get=1"
@@ -236,7 +236,7 @@ func TestOriginDiscovery(t *testing.T) {
 
 	// Segment-exact boundary: `acme.dev/apis2/foo` must NOT match `acme.dev/apis`!
 	var probed []string
-	_, err = DiscoverOrigin(ctx, "acme.dev/apis2/foo", OriginDiscoveryOptions{
+	_, err = discoverOrigin(ctx, "acme.dev/apis2/foo", originDiscoveryOptions{
 		TLSRootCAs: tlsCfg,
 		MetaURLMapper: func(string) string {
 			return tlsSrv.URL + "/vanity-longest?pb-get=1"
@@ -251,7 +251,7 @@ func TestOriginDiscovery(t *testing.T) {
 	}
 
 	// Redirect over HTTPS with zero cookies.
-	gotRedir, err := DiscoverOrigin(ctx, "vanity.example/pkg/sub", OriginDiscoveryOptions{
+	gotRedir, err := discoverOrigin(ctx, "vanity.example/pkg/sub", originDiscoveryOptions{
 		TLSRootCAs: tlsCfg,
 		MetaURLMapper: func(string) string {
 			return tlsSrv.URL + "/redirect-start?pb-get=1"
@@ -263,7 +263,7 @@ func TestOriginDiscovery(t *testing.T) {
 
 	// Cleartext HTTP redirect and redirect loops in `doBoundedHTTPSGet` fail closed (falling through to ProbeGitRepo, which finds nothing).
 	for _, endpoint := range []string{"/redirect-cleartext", "/redirect-loop"} {
-		if _, err := DiscoverOrigin(ctx, "vanity.example/pkg", OriginDiscoveryOptions{
+		if _, err := discoverOrigin(ctx, "vanity.example/pkg", originDiscoveryOptions{
 			TLSRootCAs:    tlsCfg,
 			MetaURLMapper: func(string) string { return tlsSrv.URL + endpoint },
 		}); !errors.Is(err, ErrOriginNotFound) {
@@ -280,7 +280,7 @@ func TestOriginDiscovery(t *testing.T) {
 		{"acme.dev/svn", "/bad-vcs"},
 		{"acme.dev/http", "/bad-http-repo"},
 	} {
-		if _, err := DiscoverOrigin(ctx, tc.modPath, OriginDiscoveryOptions{
+		if _, err := discoverOrigin(ctx, tc.modPath, originDiscoveryOptions{
 			TLSRootCAs:    tlsCfg,
 			MetaURLMapper: func(string) string { return tlsSrv.URL + tc.endpoint },
 			ProbeGitRepo: func(context.Context, Origin, bool) (bool, error) {
@@ -294,7 +294,7 @@ func TestOriginDiscovery(t *testing.T) {
 
 	// 3. Precedence 3: Increasing-prefix `ls-remote` probing never probes bare hostname and stops at first answering prefix.
 	var lsProbes []string
-	gotPrefix, err := DiscoverOrigin(ctx, "forge.example/team/monorepo/apis/orders/v2", OriginDiscoveryOptions{
+	gotPrefix, err := discoverOrigin(ctx, "forge.example/team/monorepo/apis/orders/v2", originDiscoveryOptions{
 		MetaURLMapper: func(string) string { return "" },
 		ProbeGitRepo: func(_ context.Context, cand Origin, _ bool) (bool, error) {
 			if cand.RepoPath == "" {
@@ -629,7 +629,7 @@ func TestPrivateTransportNetrcAndSSH(t *testing.T) {
 	}
 
 	var hostKeyErr *tssh.HostKeyRejectedError
-	if _, err := DiscoverOrigin(ctx, "github.com/private-org/protos", OriginDiscoveryOptions{
+	if _, err := discoverOrigin(ctx, "github.com/private-org/protos", originDiscoveryOptions{
 		SSHMatchers:   sshMatchers,
 		ProbeGitRepo:  badSSHDirect.ProbeRepo,
 		MetaURLMapper: func(string) string { return "" },
@@ -639,7 +639,7 @@ func TestPrivateTransportNetrcAndSSH(t *testing.T) {
 
 	canceledCtx, cancelNow := context.WithCancel(ctx)
 	cancelNow()
-	if _, err := DiscoverOrigin(canceledCtx, "github.com/private-org/protos", OriginDiscoveryOptions{
+	if _, err := discoverOrigin(canceledCtx, "github.com/private-org/protos", originDiscoveryOptions{
 		ProbeGitRepo: goodSSHDirect.ProbeRepo,
 	}); !errors.Is(err, context.Canceled) {
 		t.Fatalf("expected canceled DiscoverOrigin to return context.Canceled, got %v", err)
@@ -1125,7 +1125,7 @@ func TestProxyProtocolCacheAndLockedMode(t *testing.T) {
 		t.Fatal(err)
 	}
 	zipBytes := zipBuf.Bytes()
-	provBytes, err := FormatProvenanceEnvelope([]GitEvidence{{
+	provBytes, err := formatProvenanceEnvelope([]gitEvidence{{
 		Type:         EvidenceGitSignedTag,
 		ObjectFormat: mod.ObjectSHA1,
 		Tag:          signedTag,
@@ -1559,7 +1559,7 @@ func TestProxyProtocolCacheAndLockedMode(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	vanityProvBytes, err := FormatProvenanceEnvelope([]GitEvidence{{
+	vanityProvBytes, err := formatProvenanceEnvelope([]gitEvidence{{
 		Type:         EvidenceGitSignedTag,
 		ObjectFormat: mod.ObjectSHA1,
 		Tag:          vanitySignedTag,
@@ -1745,21 +1745,21 @@ func TestOfflineTrustedRootInvariant(t *testing.T) {
 			t.Fatalf("embedded trusted_root.json is missing expected Sigstore Public Good URI %q", wantURI)
 		}
 	}
-	defRoot, err := LoadTrustedRoot("")
+	defRoot, err := loadTrustedRoot("")
 	if err != nil || defRoot != embRoot {
 		t.Fatalf("LoadTrustedRoot(\"\") must return EmbeddedTrustedRoot, got %v", err)
 	}
 
 	// Missing or malformed `trusted_root` (`PBTRUSTEDROOT`) MUST fail closed (`ErrTrustPolicy`).
 	tmpDir := t.TempDir()
-	if _, err := LoadTrustedRoot(filepath.Join(tmpDir, "missing.json")); !errors.Is(err, ErrTrustPolicy) {
+	if _, err := loadTrustedRoot(filepath.Join(tmpDir, "missing.json")); !errors.Is(err, ErrTrustPolicy) {
 		t.Fatalf("missing trusted_root must fail with ErrTrustPolicy, got %v", err)
 	}
 	corruptPath := filepath.Join(tmpDir, "corrupt.json")
 	if err := os.WriteFile(corruptPath, []byte(`{"not":"a trusted root"}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := LoadTrustedRoot(corruptPath); !errors.Is(err, ErrTrustPolicy) {
+	if _, err := loadTrustedRoot(corruptPath); !errors.Is(err, ErrTrustPolicy) {
 		t.Fatalf("corrupt trusted_root must fail with ErrTrustPolicy, got %v", err)
 	}
 
@@ -1769,7 +1769,7 @@ func TestOfflineTrustedRootInvariant(t *testing.T) {
 	if err := os.WriteFile(overridePath, sig.RootJSON(), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	loadedOverride, err := LoadTrustedRoot(overridePath)
+	loadedOverride, err := loadTrustedRoot(overridePath)
 	if err != nil {
 		t.Fatalf("LoadTrustedRoot(override) failed: %v", err)
 	}
@@ -1817,28 +1817,28 @@ func TestOfflineTrustedRootInvariant(t *testing.T) {
 			chosenLeaf, chosenKey, chosenSig = otherLeaf, otherKey, otherSig
 		}
 
-		var ev GitEvidence
+		var ev gitEvidence
 		if useSignedTag {
 			c := repo.persistRawCommit(unsignedCommit)
 			cBytes, _ := object.ReadAll(ctx, c)
 			tagRaw := chosenSig.SignedTag(t, chosenLeaf, chosenKey, formatUnsignedTagPayload(c.ID(), "v1.0.0", when, "tag\n"), provtest.TagOptions{})
-			ev = GitEvidence{Type: EvidenceGitSignedTag, ObjectFormat: modFmt, Tag: tagRaw, Commit: cBytes}
+			ev = gitEvidence{Type: EvidenceGitSignedTag, ObjectFormat: modFmt, Tag: tagRaw, Commit: cBytes}
 		} else {
 			cRaw := chosenSig.SignedCommit(t, chosenLeaf, chosenKey, unsignedCommit, provFmt, provtest.TagOptions{})
-			ev = GitEvidence{Type: EvidenceGitSignedCommit, ObjectFormat: modFmt, Commit: cRaw}
+			ev = gitEvidence{Type: EvidenceGitSignedCommit, ObjectFormat: modFmt, Commit: cRaw}
 		}
 
 		rule, err := EvaluateModuleTrustRule(&config.TrustConfig{Posture: config.PostureRequireProvenance}, "github.com/acme/offline", "https://github.com/acme/offline")
 		if err != nil {
 			rt.Fatal(err)
 		}
-		rec, vErr := VerifyGitProvenance(ctx, GitVerifySubject{
+		rec, vErr := verifyGitProvenance(ctx, gitVerifySubject{
 			ModulePath:       "github.com/acme/offline",
 			Version:          mustVer(t, "v1.0.0"),
 			CanonicalRepoURL: "https://github.com/acme/offline",
 			Root:             ".",
 			ExpectedTag:      "v1.0.0",
-		}, []GitEvidence{ev}, rule, loadedOverride, bytes.NewReader(zipBytes), int64(len(zipBytes)))
+		}, []gitEvidence{ev}, rule, loadedOverride, bytes.NewReader(zipBytes), int64(len(zipBytes)))
 
 		if useWrongRoot {
 			if vErr == nil {
@@ -1860,7 +1860,7 @@ func TestGitEvidenceEnvelopeAndMerkleSkeletonInvariant(t *testing.T) {
 	//    - `formatVersion != 1` -> `ErrFormatVersion`
 	//    - missing fields, unknown fields, trailing JSON, non-canonical Base64 -> `ErrProvenanceEnvelope`
 	//    - unknown `evidence[].type` entries -> ignored cleanly!
-	if _, err := ParseProvenanceEnvelope([]byte(`{"formatVersion":2,"evidence":[]}`)); !errors.Is(err, ErrFormatVersion) {
+	if _, err := parseProvenanceEnvelope([]byte(`{"formatVersion":2,"evidence":[]}`)); !errors.Is(err, ErrFormatVersion) {
 		t.Fatalf("expected ErrFormatVersion, got %v", err)
 	}
 	for _, malformed := range []string{
@@ -1875,14 +1875,14 @@ func TestGitEvidenceEnvelopeAndMerkleSkeletonInvariant(t *testing.T) {
 		`{"formatVersion":1,"evidence":[{"type":"git-signed-commit","objectFormat":"sha1","commit":"YWF=","treePath":[]}]}`,
 		`{"formatVersion":1,"evidence":[{"type":"git-signed-tag","objectFormat":"sha1","tag":"YWJj","commit":"YWJj","treePath":[],"unknownField":true}]}`,
 	} {
-		if _, err := ParseProvenanceEnvelope([]byte(malformed)); !errors.Is(err, ErrProvenanceEnvelope) {
+		if _, err := parseProvenanceEnvelope([]byte(malformed)); !errors.Is(err, ErrProvenanceEnvelope) {
 			t.Fatalf("expected ErrProvenanceEnvelope on %s, got %v", malformed, err)
 		}
 	}
 
 	unknownEnv := `{"formatVersion":1,"evidence":[{"type":"future-slsa-v9","arbitrary":{"nested":[1,2,3]}},{"type":"git-signed-commit","objectFormat":"sha256","commit":"` +
 		base64.StdEncoding.EncodeToString([]byte("commit-bytes")) + `","treePath":["` + base64.StdEncoding.EncodeToString([]byte("tree-0")) + `"]}]}`
-	parsedUnknown, err := ParseProvenanceEnvelope([]byte(unknownEnv))
+	parsedUnknown, err := parseProvenanceEnvelope([]byte(unknownEnv))
 	if err != nil || len(parsedUnknown) != 1 || parsedUnknown[0].Type != EvidenceGitSignedCommit || parsedUnknown[0].ObjectFormat != mod.ObjectSHA256 {
 		t.Fatalf("unknown evidence[].type must be ignored cleanly, got %+v, err=%v", parsedUnknown, err)
 	}
@@ -2015,7 +2015,7 @@ func TestGitEvidenceEnvelopeAndMerkleSkeletonInvariant(t *testing.T) {
 			rule.Keys = []provenance.PinnedKey{pgpPinned}
 		}
 
-		var ev GitEvidence
+		var ev gitEvidence
 		var ver mod.Version
 		if useTag {
 			ver = mustVer(t, "v1.0.0")
@@ -2036,7 +2036,7 @@ func TestGitEvidenceEnvelopeAndMerkleSkeletonInvariant(t *testing.T) {
 				// Also mutate tagger message so signed payload mismatches signature!
 				signedTag = bytes.Replace(signedTag, []byte("annotated\n"), []byte("tampered!\n"), 1)
 			}
-			ev = GitEvidence{Type: EvidenceGitSignedTag, ObjectFormat: modFmt, Tag: signedTag, Commit: cBytes, TreePath: treePath}
+			ev = gitEvidence{Type: EvidenceGitSignedTag, ObjectFormat: modFmt, Tag: signedTag, Commit: cBytes, TreePath: treePath}
 		} else {
 			var signedCommit []byte
 			switch sigKind {
@@ -2065,7 +2065,7 @@ func TestGitEvidenceEnvelopeAndMerkleSkeletonInvariant(t *testing.T) {
 				rt.Fatal(pvErr)
 			}
 			expectedTag = ""
-			ev = GitEvidence{Type: EvidenceGitSignedCommit, ObjectFormat: modFmt, Commit: signedCommit, TreePath: treePath}
+			ev = gitEvidence{Type: EvidenceGitSignedCommit, ObjectFormat: modFmt, Commit: signedCommit, TreePath: treePath}
 		}
 
 		// Apply archive / treePath mutations for tamperKinds 2, 3, 4.
@@ -2097,11 +2097,11 @@ func TestGitEvidenceEnvelopeAndMerkleSkeletonInvariant(t *testing.T) {
 		}
 
 		// Round-trip `ev` through `FormatProvenanceEnvelope` -> `ParseProvenanceEnvelope`!
-		envWire, err := FormatProvenanceEnvelope([]GitEvidence{ev})
+		envWire, err := formatProvenanceEnvelope([]gitEvidence{ev})
 		if err != nil {
 			rt.Fatal(err)
 		}
-		decodedEvs, err := ParseProvenanceEnvelope(envWire)
+		decodedEvs, err := parseProvenanceEnvelope(envWire)
 		if err != nil || len(decodedEvs) != 1 {
 			rt.Fatalf("ProvenanceEnvelope round-trip failed: %v", err)
 		}
@@ -2112,7 +2112,7 @@ func TestGitEvidenceEnvelopeAndMerkleSkeletonInvariant(t *testing.T) {
 		}
 		zipBytes := zipBuf.Bytes()
 
-		rec, vErr := VerifyGitProvenance(ctx, GitVerifySubject{
+		rec, vErr := verifyGitProvenance(ctx, gitVerifySubject{
 			ModulePath:       modPath,
 			Version:          ver,
 			CanonicalRepoURL: "https://github.com/acme/merkle",
@@ -2246,7 +2246,7 @@ func TestExistentialMultiSignatureInvariant(t *testing.T) {
 		}
 		rawTag := provtest.JoinTag(uTag, tagSigs...)
 
-		var evs []GitEvidence
+		var evs []gitEvidence
 		if includeStaleTreeFirst {
 			// Stale signed commit whose signature is valid under `rule`, while its tree does NOT match `zipBytes`:
 			// existential evaluation MUST NOT abort before checking later valid evidence!
@@ -2256,14 +2256,14 @@ func TestExistentialMultiSignatureInvariant(t *testing.T) {
 			} else {
 				staleRaw = sig.SignedCommit(t, goodLeaf, goodLeafKey, uStaleCommit, provenance.SHA1, provtest.TagOptions{})
 			}
-			evs = append(evs, GitEvidence{Type: EvidenceGitSignedCommit, ObjectFormat: mod.ObjectSHA1, Commit: staleRaw})
+			evs = append(evs, gitEvidence{Type: EvidenceGitSignedCommit, ObjectFormat: mod.ObjectSHA1, Commit: staleRaw})
 		}
 		evs = append(evs,
-			GitEvidence{Type: EvidenceGitSignedTag, ObjectFormat: mod.ObjectSHA1, Tag: rawTag, Commit: rawCommit},
-			GitEvidence{Type: EvidenceGitSignedCommit, ObjectFormat: mod.ObjectSHA1, Commit: rawCommit},
+			gitEvidence{Type: EvidenceGitSignedTag, ObjectFormat: mod.ObjectSHA1, Tag: rawTag, Commit: rawCommit},
+			gitEvidence{Type: EvidenceGitSignedCommit, ObjectFormat: mod.ObjectSHA1, Commit: rawCommit},
 		)
 
-		_, vErr := VerifyGitProvenance(ctx, GitVerifySubject{
+		_, vErr := verifyGitProvenance(ctx, gitVerifySubject{
 			ModulePath:       "github.com/acme/multi",
 			Version:          mustVer(t, "v1.0.0"),
 			CanonicalRepoURL: "https://github.com/acme/multi",
@@ -2289,15 +2289,15 @@ func TestTrustPolicyEvaluationAndNoDowngradeInvariant(t *testing.T) {
 	//    - GitHub `<owner>/<repo>` -> `https://token.actions.githubusercontent.com` + `https://github.com/<owner>/<repo>/.github/workflows/*@refs/**`
 	//    - GitLab `<ns>/<subns>/<proj>` -> `https://gitlab.com` + `https://gitlab.com/<ns>/<subns>/<proj>//.gitlab-ci.yml@refs/**`
 	//    - Custom Git forge & OCI plugins -> NO implicit default OIDC identity (`ErrTrustPolicy` under `require-provenance`)!
-	issGH, sanGH, okGH := DeriveDefaultOIDCIdentity("https://github.com/greatliontech/buf-rules")
+	issGH, sanGH, okGH := deriveDefaultOIDCIdentity("https://github.com/greatliontech/buf-rules")
 	if !okGH || issGH != "https://token.actions.githubusercontent.com" || sanGH != "https://github.com/greatliontech/buf-rules/.github/workflows/*@refs/**" {
 		t.Fatalf("unexpected GitHub default OIDC: ok=%v iss=%q san=%q", okGH, issGH, sanGH)
 	}
-	issGL, sanGL, okGL := DeriveDefaultOIDCIdentity("https://gitlab.com/acme/platform/protos")
+	issGL, sanGL, okGL := deriveDefaultOIDCIdentity("https://gitlab.com/acme/platform/protos")
 	if !okGL || issGL != "https://gitlab.com" || sanGL != "https://gitlab.com/acme/platform/protos//.gitlab-ci.yml@refs/**" {
 		t.Fatalf("unexpected GitLab default OIDC: ok=%v iss=%q san=%q", okGL, issGL, sanGL)
 	}
-	if _, _, ok := DeriveDefaultOIDCIdentity("https://git.corp.internal/acme/protos"); ok {
+	if _, _, ok := deriveDefaultOIDCIdentity("https://git.corp.internal/acme/protos"); ok {
 		t.Fatal("custom Git hosts MUST NOT derive an implicit default OIDC identity")
 	}
 
@@ -2673,7 +2673,7 @@ func TestTrustPolicyEvaluationAndNoDowngradeInvariant(t *testing.T) {
 			}
 		}
 	}
-	if _, err := VerifyGitProvenance(context.Background(), GitVerifySubject{Root: "."}, nil, EffectiveTrustRule{}, nil, nil, 0); !errors.Is(err, ErrTrustPolicy) {
+	if _, err := verifyGitProvenance(context.Background(), gitVerifySubject{Root: "."}, nil, EffectiveTrustRule{}, nil, nil, 0); !errors.Is(err, ErrTrustPolicy) {
 		t.Fatalf("zero-value EffectiveTrustRule (empty Posture) must return ErrTrustPolicy, got %v", err)
 	}
 

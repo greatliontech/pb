@@ -100,8 +100,8 @@ var Catalog = []string{
 	"buf.build/protocolbuffers/ruby",
 }
 
-// CatalogRepository maps `buf.build/<owner>/<plugin>` to `ghcr.io/greatliontech/pb-plugins/<owner>/<plugin>`.
-func CatalogRepository(bsrName string) string {
+// catalogRepository maps `buf.build/<owner>/<plugin>` to `ghcr.io/greatliontech/pb-plugins/<owner>/<plugin>`.
+func catalogRepository(bsrName string) string {
 	return catalogRegistry + strings.TrimPrefix(bsrName, "buf.build")
 }
 
@@ -110,11 +110,11 @@ func inPluginCatalog(bsrName string) bool {
 	return i < len(Catalog) && Catalog[i] == bsrName
 }
 
-// TagLister lists OCI tags for a plugin repository (`<registry>/<repo>`).
-type TagLister func(ctx context.Context, repository string) ([]string, error)
+// pluginTagLister lists OCI tags for a plugin repository (`<registry>/<repo>`).
+type pluginTagLister func(ctx context.Context, repository string) ([]string, error)
 
-// NewRemoteTagLister constructs an OCI registry `TagLister` using optional transport and auth overrides.
-func NewRemoteTagLister(rt http.RoundTripper, ociAuth map[string]authn.AuthConfig) TagLister {
+// newRemoteTagLister constructs an OCI registry `TagLister` using optional transport and auth overrides.
+func newRemoteTagLister(rt http.RoundTripper, ociAuth map[string]authn.AuthConfig) pluginTagLister {
 	return func(ctx context.Context, repository string) ([]string, error) {
 		repo, err := name.NewRepository(repository, name.StrictValidation)
 		if err != nil {
@@ -171,14 +171,14 @@ var pluginUnmodeledReasons = map[string]string{
 	"remote":        "Buf v1 alpha server-side execution is unsupported; pb executes plugins locally in a sandbox",
 }
 
-// Template pairs a `buf.gen.<name>.yaml` filename with its parsed `*BufGen`.
-type Template struct {
+// genTemplate pairs a `buf.gen.<name>.yaml` filename with its parsed `*BufGen`.
+type genTemplate struct {
 	Name string
-	Gen  *BufGen
+	Gen  *bufGen
 }
 
-// StatFunc reports whether a resolution-root-relative slash path exists on disk and whether it is a directory.
-type StatFunc func(rel string) (exists, isDir bool)
+// statFunc reports whether a resolution-root-relative slash path exists on disk and whether it is a directory.
+type statFunc func(rel string) (exists, isDir bool)
 
 func isValidJobName(s string) bool {
 	if s == "" {
@@ -198,14 +198,14 @@ type tagListingResult struct {
 	err     error
 }
 
-func resolveOCIPluginRef(ctx context.Context, key, bsrName, version string, repl Replacements, tags TagLister, cache map[string]tagListingResult) (string, Fact) {
+func resolveOCIPluginRef(ctx context.Context, key, bsrName, version string, repl Replacements, tags pluginTagLister, cache map[string]tagListingResult) (string, Fact) {
 	if ref, ok := repl.Plugins[bsrName]; ok {
 		return ref, mapped(key, "ref: "+ref+" (--plugin)")
 	}
 	if !inPluginCatalog(bsrName) {
 		return "", unmapped(key, "not in the plugin catalog: pass --plugin "+bsrName+"=<registry>/<repo>:<tag>")
 	}
-	repo := CatalogRepository(bsrName)
+	repo := catalogRepository(bsrName)
 	if version != "" {
 		ref := repo + ":" + version
 		if err := config.ValidateOCIPluginRef(ref); err != nil {
@@ -243,12 +243,12 @@ func resolveOCIPluginRef(ctx context.Context, key, bsrName, version string, repl
 // `v1`/`v1beta1`/`v2` `managed` mode (`REQ-mig-generation`).
 func resolveGeneration(
 	ctx context.Context,
-	gen *BufGen,
-	templates []Template,
+	gen *bufGen,
+	templates []genTemplate,
 	repl Replacements,
-	l *Layout,
-	tags TagLister,
-	stat StatFunc,
+	l *migLayout,
+	tags pluginTagLister,
+	stat statFunc,
 ) ([]Fact, error) {
 	if gen == nil && len(templates) == 0 {
 		if err := unusedReplacements("plugin", repl.Plugins, nil, "no "+BufGenFileName+" or buf.gen.*.yaml exists"); err != nil {
@@ -260,7 +260,7 @@ func resolveGeneration(
 	type genUnit struct {
 		fileName string
 		jobName  string // "" for default `buf.gen.yaml`, `<name>` for `buf.gen.<name>.yaml`
-		gen      *BufGen
+		gen      *bufGen
 	}
 	var units []genUnit
 	if gen != nil {
@@ -340,12 +340,12 @@ func translateGenJob(
 	ctx context.Context,
 	fileName string,
 	jobName string,
-	g *BufGen,
+	g *bufGen,
 	repl Replacements,
-	l *Layout,
-	tags TagLister,
+	l *migLayout,
+	tags pluginTagLister,
 	tagCache map[string]tagListingResult,
-	stat StatFunc,
+	stat statFunc,
 ) (config.GenerateJob, bool, []Fact, bool, error) {
 	var facts []Fact
 	report := func(f Fact) { facts = append(facts, f) }
@@ -499,9 +499,9 @@ func translateGenJob(
 func translateGenInputs(
 	fileName string,
 	targetPrefix string,
-	g *BufGen,
-	l *Layout,
-	stat StatFunc,
+	g *bufGen,
+	l *migLayout,
+	stat statFunc,
 	report func(Fact),
 ) (inputs []config.InputSpec, hasExplicit bool, allUnmapped bool, err error) {
 	if len(g.Inputs) == 0 {
@@ -946,7 +946,7 @@ func managedDerivedCEL(option, prefix, suffix string) string {
 	}
 }
 
-func translateManagedOverrides(fileName, targetPrefix string, m *BufManaged, l *Layout) ([]config.OverrideSpec, []Fact) {
+func translateManagedOverrides(fileName, targetPrefix string, m *bufManaged, l *migLayout) ([]config.OverrideSpec, []Fact) {
 	if m == nil {
 		return nil, nil
 	}

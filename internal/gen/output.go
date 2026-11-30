@@ -26,9 +26,9 @@ const allowedPluginFeatures = protoplugin.FeatureProto3Optional | protoplugin.Fe
 
 // --- `clean` Safety Validation & `os.Root` Atomic Staging (`REQ-codegen-atomic-output`) ---
 
-// OutputSafetyGuards describes all roots, directories, and source/rule/config
+// outputSafetyGuards describes all roots, directories, and source/rule/config
 // files that `clean` is forbidden to overlap (`REQ-codegen-atomic-output`).
-type OutputSafetyGuards struct {
+type outputSafetyGuards struct {
 	// BaseDir is the directory against which plugin `out` paths resolve (typically the manifest's directory).
 	BaseDir string
 	// ResolutionRoots holds `world.RootDir`, `BaseDir`, and every owned/local-replace `ModuleDir`.
@@ -48,18 +48,18 @@ type resolvedPluginOut struct {
 	clean  bool
 }
 
-// OutputStaging buffers generated files and insertion-point merges in memory
+// outputStaging buffers generated files and insertion-point merges in memory
 // across all plugins in a job via `protoc-go/plugin.OutputSet`, then commits
 // everything atomically inside `os.Root` after all plugins succeed
 // (`REQ-codegen-atomic-output`).
-type OutputStaging struct {
+type outputStaging struct {
 	baseDir    string
 	pluginOuts []resolvedPluginOut
 	cleanRoots []string               // maximal disjoint clean `outRel` directories
 	outputSet  *protoplugin.OutputSet // baseDir-relative slash paths -> OutputFile
 }
 
-func (s *OutputStaging) stagedPaths() []string {
+func (s *outputStaging) stagedPaths() []string {
 	files := s.outputSet.Files()
 	if len(files) == 0 {
 		return nil
@@ -72,7 +72,7 @@ func (s *OutputStaging) stagedPaths() []string {
 	return names
 }
 
-func (s *OutputStaging) stagedBytes(relSlash string) []byte {
+func (s *outputStaging) stagedBytes(relSlash string) []byte {
 	f, ok := s.outputSet.File(relSlash)
 	if !ok {
 		return nil
@@ -80,10 +80,10 @@ func (s *OutputStaging) stagedBytes(relSlash string) []byte {
 	return f.Bytes()
 }
 
-// NewOutputStaging validates all plugin `out` and `clean` directories against
+// newOutputStaging validates all plugin `out` and `clean` directories against
 // `guards` and symlink/sibling-overlap rules BEFORE any plugin executes
 // (`REQ-codegen-atomic-output`).
-func NewOutputStaging(guards OutputSafetyGuards, jobClean bool, plugins []config.PluginSpec) (*OutputStaging, error) {
+func newOutputStaging(guards outputSafetyGuards, jobClean bool, plugins []config.PluginSpec) (*outputStaging, error) {
 	if strings.TrimSpace(guards.BaseDir) == "" {
 		return nil, fmt.Errorf("%w: empty output base directory", ErrOutput)
 	}
@@ -165,7 +165,7 @@ func NewOutputStaging(guards OutputSafetyGuards, jobClean bool, plugins []config
 	}
 
 	cleanRoots := computeMaximalCleanRoots(outs)
-	return &OutputStaging{
+	return &outputStaging{
 		baseDir:    baseDir,
 		pluginOuts: outs,
 		cleanRoots: cleanRoots,
@@ -176,7 +176,7 @@ func NewOutputStaging(guards OutputSafetyGuards, jobClean bool, plugins []config
 // RecordPluginResponse decodes, validates capabilities and archive path rules,
 // and merges one plugin's `CodeGeneratorResponse` into `s` in declaration order
 // via `protoc-go/plugin` (`REQ-codegen-atomic-output`).
-func (s *OutputStaging) RecordPluginResponse(
+func (s *outputStaging) RecordPluginResponse(
 	pluginIdx int,
 	pluginLabel string,
 	req *pluginpb.CodeGeneratorRequest,
@@ -185,7 +185,7 @@ func (s *OutputStaging) RecordPluginResponse(
 	return s.recordPluginResponseWithFiles(pluginIdx, pluginLabel, req, nil, rawStdout)
 }
 
-func (s *OutputStaging) recordPluginResponseWithFiles(
+func (s *outputStaging) recordPluginResponseWithFiles(
 	pluginIdx int,
 	pluginLabel string,
 	req *pluginpb.CodeGeneratorRequest,
@@ -287,10 +287,10 @@ func (s *OutputStaging) recordPluginResponseWithFiles(
 	return nil
 }
 
-// ValidateCrossUnitStaging verifies before plugin execution that no workspace
+// validateCrossUnitStaging verifies before plugin execution that no workspace
 // unit's `clean` directory overlaps (`hostPathsOverlap`) any other unit's
 // output directory (`REQ-codegen-atomic-output`).
-func ValidateCrossUnitStaging(stagings []*OutputStaging) error {
+func validateCrossUnitStaging(stagings []*outputStaging) error {
 	for i := range stagings {
 		for _, oi := range stagings[i].pluginOuts {
 			if !oi.clean {
@@ -312,10 +312,10 @@ func ValidateCrossUnitStaging(stagings []*OutputStaging) error {
 	return nil
 }
 
-// ValidateCrossUnitOutputs verifies after plugin execution and before commit
+// validateCrossUnitOutputs verifies after plugin execution and before commit
 // that no two workspace units write the same or Unicode case-colliding output
 // paths (`REQ-codegen-atomic-output`, `REQ-mod-archive-format`).
-func ValidateCrossUnitOutputs(_ string, stagings []*OutputStaging) error {
+func validateCrossUnitOutputs(stagings []*outputStaging) error {
 	if len(stagings) <= 1 {
 		return nil
 	}
@@ -373,10 +373,10 @@ func ValidateCrossUnitOutputs(_ string, stagings []*OutputStaging) error {
 	return nil
 }
 
-// CommitAllStagings commits multiple `OutputStaging` instances across a
+// commitAllStagings commits multiple `OutputStaging` instances across a
 // workspace atomically, rolling back earlier units if a later unit fails
 // (`REQ-codegen-atomic-output`).
-func CommitAllStagings(stagings []*OutputStaging) ([][]string, error) {
+func commitAllStagings(stagings []*outputStaging) ([][]string, error) {
 	writtenPerUnit := make([][]string, len(stagings))
 	finalizers := make([]func(), 0, len(stagings))
 	rollbacks := make([]func(), 0, len(stagings))
@@ -402,7 +402,7 @@ func CommitAllStagings(stagings []*OutputStaging) ([][]string, error) {
 // Commit atomically writes all cleaned output trees and staged files inside
 // `os.Root` via destination-parent temporary staging (`REQ-codegen-atomic-output`).
 // Returns the sorted `baseDir`-relative slash paths written.
-func (s *OutputStaging) Commit() ([]string, error) {
+func (s *outputStaging) Commit() ([]string, error) {
 	written, finalize, _, err := s.prepareAndSwap()
 	if err != nil {
 		return nil, err
@@ -411,7 +411,7 @@ func (s *OutputStaging) Commit() ([]string, error) {
 	return written, nil
 }
 
-func (s *OutputStaging) prepareAndSwap() ([]string, func(), func(), error) {
+func (s *outputStaging) prepareAndSwap() ([]string, func(), func(), error) {
 	allRelSlash := s.stagedPaths()
 	if len(allRelSlash) > 1 {
 		if err := mod.ValidatePaths(allRelSlash); err != nil {
@@ -685,12 +685,12 @@ func (s *OutputStaging) prepareAndSwap() ([]string, func(), func(), error) {
 	return allRelSlash, finalize, rollback, nil
 }
 
-func (s *OutputStaging) isUnderCleanRoot(relSlash string) bool {
+func (s *outputStaging) isUnderCleanRoot(relSlash string) bool {
 	_, ok := s.enclosingCleanRoot(relSlash)
 	return ok
 }
 
-func (s *OutputStaging) enclosingCleanRoot(relSlash string) (string, bool) {
+func (s *outputStaging) enclosingCleanRoot(relSlash string) (string, bool) {
 	for _, cr := range s.cleanRoots {
 		if relSlash == cr || strings.HasPrefix(relSlash, cr+"/") {
 			return cr, true
@@ -862,19 +862,11 @@ func inspectExistingCleanTreeInRoot(root *os.Root, dirSlash string) error {
 }
 
 func isProtectedFilename(leaf string) bool {
-	if strings.EqualFold(leaf, config.ManifestFileName) ||
-		strings.EqualFold(leaf, config.WorkFileName) ||
-		strings.EqualFold(leaf, config.LockFileName) {
+	if config.IsConfigFileNameFold(leaf) {
 		return true
 	}
 	lower := strings.ToLower(leaf)
-	if strings.HasSuffix(lower, ".proto") && len(lower) > len(".proto") {
-		return true
-	}
-	if strings.HasSuffix(lower, ".rules.yaml") && len(lower) > len(".rules.yaml") {
-		return true
-	}
-	return false
+	return config.IsProtoFileName(lower) || config.IsRuleFileName(lower)
 }
 
 func verifyNoOnDiskCaseCollisionInRoot(root *os.Root, parentSlash, wantLeaf string) error {

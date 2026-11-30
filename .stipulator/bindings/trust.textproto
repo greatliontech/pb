@@ -6,9 +6,9 @@ bindings {
   content_hash: "7e8f579af17dd157a873bda7e7de713970f85fc2123aa3445064c298a32bba57"
   source_hash: "2ecf1f12d324ff6b5ab71b652ee2317ac85cac609a2b7aeb1bfe52da58d2dbd8"
   backend: "go"
-  symbol: "github.com/greatliontech/pb/internal/fetch.LoadTrustedRoot"
+  symbol: "github.com/greatliontech/pb/internal/fetch.loadTrustedRoot"
   role: BINDING_ROLE_IMPLEMENTS
-  shape_hash: "3da586d5355e34c34ea998df536d0682db272664ef863d61dc49bf1c87e56af6"
+  shape_hash: "37ce4c55cfed63886a7d6a37ed67b3c223535b945c25e52f9f1d30c756d440f6"
 }
 
 bindings {
@@ -26,9 +26,9 @@ bindings {
   content_hash: "3b60fd1aef799cd0fb316a10617ba9288463ade741d7e814426e3e88aa2dc366"
   source_hash: "d91697bce243bd9a3c3a5fa612a5e2c16faecaacad06114260248e35c2b1050b"
   backend: "go"
-  symbol: "github.com/greatliontech/pb/internal/fetch.ParseProvenanceEnvelope"
+  symbol: "github.com/greatliontech/pb/internal/fetch.parseProvenanceEnvelope"
   role: BINDING_ROLE_IMPLEMENTS
-  shape_hash: "eb961d3723f086e40fd7ea575266d7c3ce8d772f0024c4b324292042b1d12f20"
+  shape_hash: "5f6422b1c97b276f551946060936c993fdc82a4413994cd31411a17bd9fe7e55"
 }
 
 bindings {
@@ -36,9 +36,9 @@ bindings {
   content_hash: "3b60fd1aef799cd0fb316a10617ba9288463ade741d7e814426e3e88aa2dc366"
   source_hash: "d91697bce243bd9a3c3a5fa612a5e2c16faecaacad06114260248e35c2b1050b"
   backend: "go"
-  symbol: "github.com/greatliontech/pb/internal/fetch.FormatProvenanceEnvelope"
+  symbol: "github.com/greatliontech/pb/internal/fetch.formatProvenanceEnvelope"
   role: BINDING_ROLE_IMPLEMENTS
-  shape_hash: "138b92f750ccf1bde6c66f993d5c823fe0478e08ec87e16ce3affb2fe42bae80"
+  shape_hash: "45bc5e04fa1db74a171dc665428b12d2e685cabd54f94586dba54802034223bf"
 }
 
 bindings {
@@ -56,9 +56,9 @@ bindings {
   content_hash: "6c00d31da47b3498eb93e56d7c8e58db148ecbad3c5ad72c2c8b4488fb2b0e6b"
   source_hash: "ff9c2fc07f7bdaa9378beca0532420a79b38ccd4a6aab147a13db1d77cfe76fc"
   backend: "go"
-  symbol: "github.com/greatliontech/pb/internal/fetch.VerifyGitProvenance"
+  symbol: "github.com/greatliontech/pb/internal/fetch.verifyGitProvenance"
   role: BINDING_ROLE_IMPLEMENTS
-  shape_hash: "6f88e73e6ece8fcfa3019ae3562d77dd2fd720d7d9609a009db435b7aedcc6db"
+  shape_hash: "be27966850b59e4726cacbed75c3d254191f7041051d1a8a69a50eca74537a32"
 }
 
 bindings {
@@ -76,9 +76,9 @@ bindings {
   content_hash: "732a7b652a881e662052ee87adfecd128713fccd11c482970c94756808723448"
   source_hash: "614529453279e66de0cc595e4b7546f76779ed354abedcff9960814b9c5ae68c"
   backend: "go"
-  symbol: "github.com/greatliontech/pb/internal/fetch.VerifyGitProvenance"
+  symbol: "github.com/greatliontech/pb/internal/fetch.verifyGitProvenance"
   role: BINDING_ROLE_IMPLEMENTS
-  shape_hash: "6f88e73e6ece8fcfa3019ae3562d77dd2fd720d7d9609a009db435b7aedcc6db"
+  shape_hash: "be27966850b59e4726cacbed75c3d254191f7041051d1a8a69a50eca74537a32"
 }
 
 bindings {
@@ -186,9 +186,9 @@ bindings {
   content_hash: "b94027463065af685a6da74868dd5f80cbad823c6e6d1e3b482781a73f836908"
   source_hash: "4dc6c54f1a5de3fa37bb922837f75b4d140508a41e9e0ca65c24bd2c44e07189"
   backend: "go"
-  symbol: "github.com/greatliontech/pb/internal/gen.EvidenceStore.Save"
+  symbol: "github.com/greatliontech/pb/internal/fetch.EvidenceStore.Save"
   role: BINDING_ROLE_IMPLEMENTS
-  shape_hash: "b969158241cdb123e38fcf4916f478ed88842943860b782883214d5c0fffaadb"
+  shape_hash: "2ab870c9b5a8e4672f0f73e69b47e32948769a111c51cd958500244a5fbcb716"
 }
 
 bindings {
@@ -196,9 +196,9 @@ bindings {
   content_hash: "b94027463065af685a6da74868dd5f80cbad823c6e6d1e3b482781a73f836908"
   source_hash: "4dc6c54f1a5de3fa37bb922837f75b4d140508a41e9e0ca65c24bd2c44e07189"
   backend: "go"
-  symbol: "github.com/greatliontech/pb/internal/gen.EvidenceStore.Load"
+  symbol: "github.com/greatliontech/pb/internal/fetch.EvidenceStore.Load"
   role: BINDING_ROLE_IMPLEMENTS
-  shape_hash: "bc1f0422668c5a1b047ab132151524f5ea3206d473aefe9365b6d3239add6654"
+  shape_hash: "8d519380ea1ef2e24496349f5e6bb1ba62258776452915e1f64d8a75006bb545"
 }
 
 bindings {
@@ -206,9 +206,9 @@ bindings {
   content_hash: "b94027463065af685a6da74868dd5f80cbad823c6e6d1e3b482781a73f836908"
   source_hash: "4dc6c54f1a5de3fa37bb922837f75b4d140508a41e9e0ca65c24bd2c44e07189"
   backend: "go"
-  symbol: "github.com/greatliontech/pb/internal/gen.Acquirer.ResolvePlugin"
+  symbol: "github.com/greatliontech/pb/internal/fetch.Acquirer.ResolvePlugin"
   role: BINDING_ROLE_IMPLEMENTS
-  shape_hash: "4b5520f2ef7e6c4fc5128fdcbacb68842a87b215b7b742d0b83f614a2133694a"
+  shape_hash: "260e2932f2e41baf30b682005d57af07e7de5d0fc0c6fa9ec58835efb1a006e1"
 }
 
 bindings {

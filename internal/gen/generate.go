@@ -40,7 +40,7 @@ type GenerateOptions struct {
 	PluginPullFlag  string // optional `plugin_pull` override
 	PluginPullSet   bool
 	MachineSettings *config.MachineSettings
-	Limits          PluginLimits
+	limits          pluginLimits
 	Overlay         *schema.Overlay
 	CacheDir        string
 	Cache           *fetch.Cache
@@ -52,9 +52,9 @@ type GenerateOptions struct {
 	HostOS          string
 	HostArch        string
 	Getenv          func(string) string
-	SandboxRunner   *SandboxRunner
-	DockerRunner    *ContainerRunner
-	PodmanRunner    *ContainerRunner
+	sandboxRunner   *sandboxRunner
+	dockerRunner    *containerRunner
+	podmanRunner    *containerRunner
 	Locked          bool
 	UpdateLock      bool // write/update `pb.lock` when new module/plugin pins are acquired
 }
@@ -81,14 +81,14 @@ type preparedPluginTask struct {
 	req             *pluginpb.CodeGeneratorRequest
 	filesToGenerate []*descriptor.File
 	reqBytes        []byte
-	resolved        *ResolvedOCIPlugin
-	override        *LoadedOverride
+	resolved        *fetch.ResolvedOCIPlugin
+	override        *loadedOverride
 }
 
 type preparedUnitPlan struct {
 	unit    generateUnit
 	inputs  *CompiledInputs
-	staging *OutputStaging
+	staging *outputStaging
 	tasks   []preparedPluginTask
 }
 
@@ -124,7 +124,7 @@ func Generate(ctx context.Context, opts GenerateOptions) (*GenerateReport, error
 	tr := env.TrustedRoot
 	cacheDir := env.CacheDir
 
-	runnerMode, err := ResolveRunnerMode(ms, opts.RunnerFlag, opts.RunnerFlagSet)
+	runnerMode, err := resolveRunnerMode(ms, opts.RunnerFlag, opts.RunnerFlagSet)
 	if err != nil {
 		return nil, err
 	}
@@ -132,23 +132,26 @@ func Generate(ctx context.Context, opts GenerateOptions) (*GenerateReport, error
 	if err != nil {
 		return nil, err
 	}
-	pullPolicy, err := ParsePullPolicy(pullRes.Value)
+	pullPolicy, err := fetch.ParsePullPolicy(pullRes.Value)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%w: %v", ErrConfig, err)
 	}
 
 	world := opts.World
 	if world == nil {
 		world, err = schema.LoadWorld(ctx, schema.WorldOptions{
-			WorkingDir:    opts.WorkingDir,
-			IncludeDirs:   opts.IncludeDirs,
-			Targets:       opts.Targets,
-			Overlay:       opts.Overlay,
-			Cache:         env.Cache,
-			Client:        opts.Client,
-			ClientOptions: opts.ClientOptions,
-			TrustedRoot:   tr,
-			Locked:        opts.Locked,
+			WorkingDir:     opts.WorkingDir,
+			IncludeDirs:    opts.IncludeDirs,
+			ConfigOverride: opts.ConfigOverride,
+			ConfigDir:      opts.ConfigDir,
+			Targets:        opts.Targets,
+			Overlay:        opts.Overlay,
+			Cache:          env.Cache,
+			Client:         opts.Client,
+			ClientOptions:  opts.ClientOptions,
+			TrustedRoot:    tr,
+			Locked:         opts.Locked,
+			Getenv:         getenv,
 		})
 		if err != nil {
 			return nil, err
@@ -156,7 +159,7 @@ func Generate(ctx context.Context, opts GenerateOptions) (*GenerateReport, error
 	}
 
 	effTrust := resolveEffectiveTrust(world, opts.ConfigOverride)
-	minTier, err := ParseMinTier(effTrust)
+	minTier, err := parseMinTier(effTrust)
 	if err != nil {
 		return nil, err
 	}
@@ -167,7 +170,7 @@ func Generate(ctx context.Context, opts GenerateOptions) (*GenerateReport, error
 	}
 
 	// Validate and load any invocation-only `--plugin-override <ref>=<path>` flags (`REQ-codegen-oci-verify`).
-	loadedOverrides := make(map[string]*LoadedOverride, len(opts.PluginOverrides))
+	loadedOverrides := make(map[string]*loadedOverride, len(opts.PluginOverrides))
 	defer func() {
 		for _, lo := range loadedOverrides {
 			lo.Cleanup()
@@ -178,7 +181,7 @@ func Generate(ctx context.Context, opts GenerateOptions) (*GenerateReport, error
 		overrideBaseDir = units[0].baseDir
 	}
 	for _, ref := range slices.Sorted(maps.Keys(opts.PluginOverrides)) {
-		lo, oErr := LoadPluginOverride(ctx, ref, opts.PluginOverrides[ref], overrideBaseDir)
+		lo, oErr := loadPluginOverride(ctx, ref, opts.PluginOverrides[ref], overrideBaseDir)
 		if oErr != nil {
 			return nil, oErr
 		}
@@ -242,7 +245,7 @@ func Generate(ctx context.Context, opts GenerateOptions) (*GenerateReport, error
 			return nil, err
 		}
 
-		guards := OutputSafetyGuards{
+		guards := outputSafetyGuards{
 			BaseDir:         u.baseDir,
 			ResolutionRoots: slices.Clone(worldResRoots),
 			SubtreeRoots:    slices.Clone(worldSubtreeRoots),
@@ -255,7 +258,7 @@ func Generate(ctx context.Context, opts GenerateOptions) (*GenerateReport, error
 		}
 
 		// Always validate `pb.yaml`'s full plugin/clean layout up front (`REQ-codegen-atomic-output`).
-		staging, sErr := NewOutputStaging(guards, u.job.Clean, u.job.Plugins)
+		staging, sErr := newOutputStaging(guards, u.job.Clean, u.job.Plugins)
 		if sErr != nil {
 			return nil, sErr
 		}
@@ -304,7 +307,7 @@ func Generate(ctx context.Context, opts GenerateOptions) (*GenerateReport, error
 				continue
 			}
 			if len(activeSpecs) != len(u.job.Plugins) {
-				staging, sErr = NewOutputStaging(guards, u.job.Clean, activeSpecs)
+				staging, sErr = newOutputStaging(guards, u.job.Clean, activeSpecs)
 				if sErr != nil {
 					return nil, sErr
 				}
@@ -327,17 +330,17 @@ func Generate(ctx context.Context, opts GenerateOptions) (*GenerateReport, error
 		}
 	}
 
-	unitStagings := make([]*OutputStaging, len(plans))
+	unitStagings := make([]*outputStaging, len(plans))
 	for pi := range plans {
 		unitStagings[pi] = plans[pi].staging
 	}
-	if err := ValidateCrossUnitStaging(unitStagings); err != nil {
+	if err := validateCrossUnitStaging(unitStagings); err != nil {
 		return nil, err
 	}
 
 	// Resolve, verify, and pin all non-overridden OCI plugins in `pb.lock` BEFORE any plugin runs (`REQ-codegen-oci-verify`).
-	var acquirer *Acquirer
-	resolvedByRef := make(map[string]*ResolvedOCIPlugin, len(neededOCIRefs))
+	var acquirer *fetch.Acquirer
+	resolvedByRef := make(map[string]*fetch.ResolvedOCIPlugin, len(neededOCIRefs))
 	var pinnedList []config.PluginPin
 
 	existingLock, onDiskLockBytes, hasDiskLock, err := readProjectLock(world, opts.Overlay, opts.Locked)
@@ -357,7 +360,7 @@ func Generate(ctx context.Context, opts GenerateOptions) (*GenerateReport, error
 	}
 
 	if len(neededOCIRefs) > 0 {
-		acquirer, err = NewAcquirer(AcquirerOptions{
+		acquirer, err = fetch.NewAcquirer(fetch.AcquirerOptions{
 			CacheDir:    cacheDir,
 			PullPolicy:  pullPolicy,
 			TrustConfig: effTrust,
@@ -366,6 +369,7 @@ func Generate(ctx context.Context, opts GenerateOptions) (*GenerateReport, error
 			Auth:        opts.OCIAuth,
 			HostOS:      hostOS,
 			HostArch:    hostArch,
+			Getenv:      getenv,
 		})
 		if err != nil {
 			return nil, err
@@ -411,17 +415,17 @@ func Generate(ctx context.Context, opts GenerateOptions) (*GenerateReport, error
 		return nil, err
 	}
 
-	sbRunner := opts.SandboxRunner
+	sbRunner := opts.sandboxRunner
 	if sbRunner == nil {
-		sbRunner = &SandboxRunner{}
+		sbRunner = &sandboxRunner{}
 	}
-	dockerRunner := opts.DockerRunner
+	dockerRunner := opts.dockerRunner
 	if dockerRunner == nil {
-		dockerRunner = &ContainerRunner{Engine: RunnerDocker}
+		dockerRunner = &containerRunner{Engine: runnerDocker}
 	}
-	podmanRunner := opts.PodmanRunner
+	podmanRunner := opts.podmanRunner
 	if podmanRunner == nil {
-		podmanRunner = &ContainerRunner{Engine: RunnerPodman}
+		podmanRunner = &containerRunner{Engine: runnerPodman}
 	}
 
 	totalRuns := 0
@@ -433,7 +437,7 @@ func Generate(ctx context.Context, opts GenerateOptions) (*GenerateReport, error
 				plans[pi].unit.baseDir,
 				runnerMode,
 				minTier,
-				opts.Limits,
+				opts.limits,
 				hostOS,
 				hostArch,
 				getenv,
@@ -453,12 +457,12 @@ func Generate(ctx context.Context, opts GenerateOptions) (*GenerateReport, error
 	}
 
 	// Validate cross-workspace output uniqueness & case-folding BEFORE committing any unit (`REQ-codegen-atomic-output`).
-	if err := ValidateCrossUnitOutputs(world.RootDir, unitStagings); err != nil {
+	if err := validateCrossUnitOutputs(unitStagings); err != nil {
 		return nil, err
 	}
 
 	// Commit all staged output trees atomically ONLY AFTER every plugin across every unit succeeded (`REQ-codegen-atomic-output`).
-	writtenPerUnit, cErr := CommitAllStagings(unitStagings)
+	writtenPerUnit, cErr := commitAllStagings(unitStagings)
 	if cErr != nil {
 		return nil, cErr
 	}
@@ -487,23 +491,23 @@ func executePluginTask(
 	ctx context.Context,
 	task preparedPluginTask,
 	baseDir string,
-	runnerMode RunnerMode,
+	runnerMode runnerMode,
 	minTier sandbox.Isolation,
-	limits PluginLimits,
+	limits pluginLimits,
 	hostOS, hostArch string,
 	getenv func(string) string,
-	acquirer *Acquirer,
-	sbRunner *SandboxRunner,
-	dockerRunner *ContainerRunner,
-	podmanRunner *ContainerRunner,
-) (*RunResult, error) {
+	acquirer *fetch.Acquirer,
+	sbRunner *sandboxRunner,
+	dockerRunner *containerRunner,
+	podmanRunner *containerRunner,
+) (*runResult, error) {
 	// 1. `local` plugin command (`REQ-codegen-container-and-local`).
 	if len(task.spec.Local) > 0 {
 		return sbRunner.RunLocal(ctx, task.label, task.spec.Local, baseDir, minTier, limits, getenv, task.reqBytes)
 	}
 
 	// 2. `--plugin-override <ref>=<executable>` (`REQ-codegen-oci-verify`).
-	if task.override != nil && task.override.Kind == OverrideExecutable {
+	if task.override != nil && task.override.Kind == overrideExecutable {
 		return sbRunner.RunLocal(ctx, task.label, []string{task.override.Executable}, baseDir, minTier, limits, getenv, task.reqBytes)
 	}
 
@@ -533,14 +537,14 @@ func executePluginTask(
 		}
 		return task.resolved.PublishesLinuxOnly()
 	}
-	materialize := func(osName, arch string, exportRootfs bool) (*AcquiredOCIImage, error) {
+	materialize := func(osName, arch string, exportRootfs bool) (*fetch.AcquiredOCIImage, error) {
 		if task.override != nil {
 			return task.override.Materialize(ctx, osName, arch, exportRootfs)
 		}
 		return acquirer.MaterializeOCIPlugin(ctx, task.resolved, osName, arch, exportRootfs)
 	}
 
-	runOnContainer := func(eng *ContainerRunner) (*RunResult, error) {
+	runOnContainer := func(eng *containerRunner) (*runResult, error) {
 		info, pErr := eng.Probe(ctx, hostArch)
 		if pErr != nil {
 			return nil, fmt.Errorf("%w: %v", ErrRunner, pErr)
@@ -553,8 +557,8 @@ func executePluginTask(
 		return eng.RunOCI(ctx, info, img, limits, task.reqBytes)
 	}
 
-	runAutoContainerFallback := func(existingHeld *AcquiredOCIImage, nativeReason error) (*RunResult, error) {
-		for _, eng := range []*ContainerRunner{dockerRunner, podmanRunner} {
+	runAutoContainerFallback := func(existingHeld *fetch.AcquiredOCIImage, nativeReason error) (*runResult, error) {
+		for _, eng := range []*containerRunner{dockerRunner, podmanRunner} {
 			info, pErr := eng.Probe(ctx, hostArch)
 			if pErr != nil {
 				continue
@@ -573,13 +577,13 @@ func executePluginTask(
 	}
 
 	switch runnerMode {
-	case RunnerDocker:
+	case runnerDocker:
 		return runOnContainer(dockerRunner)
 
-	case RunnerPodman:
+	case runnerPodman:
 		return runOnContainer(podmanRunner)
 
-	case RunnerNative:
+	case runnerNative:
 		img, mErr := materialize(hostOS, hostArch, true)
 		if mErr != nil {
 			return nil, mErr
@@ -587,7 +591,7 @@ func executePluginTask(
 		defer func() { _ = img.Release(context.WithoutCancel(ctx)) }()
 		return sbRunner.RunOCI(ctx, img, minTier, limits, task.reqBytes)
 
-	case RunnerAuto:
+	case runnerAuto:
 		if hostOS != "linux" {
 			if task.override == nil && task.resolved != nil && !task.resolved.IsIndex {
 				img, mErr := materialize(hostOS, hostArch, true)
@@ -691,11 +695,30 @@ func resolveGenerateUnits(
 		if dir == "" {
 			dir = world.WorkingDir
 		}
+		dirClean := filepath.Clean(dir)
+		if eval, eErr := config.EvalExistingPath(dirClean); eErr == nil {
+			dirClean = eval
+		}
+		var ownedRel string
+		hasRel := false
+		for _, s := range world.Sources {
+			modClean := filepath.Clean(s.ModuleDir)
+			if eval, eErr := config.EvalExistingPath(modClean); eErr == nil {
+				modClean = eval
+			}
+			if s.IsOwned() && modClean == dirClean {
+				ownedRel = s.RelDir
+				hasRel = true
+				break
+			}
+		}
 		return []generateUnit{{
-			baseDir:  dir,
-			manifest: override,
-			job:      job,
-			targets:  cliTargets,
+			baseDir:        dirClean,
+			manifest:       override,
+			job:            job,
+			targets:        cliTargets,
+			ownedRelDir:    ownedRel,
+			hasOwnedRelDir: hasRel,
 		}}, nil
 	}
 
@@ -779,25 +802,15 @@ func collectWorldSafetyGuards(world *schema.World) (resRoots, subtreeRoots, prot
 }
 
 func readProjectLock(world *schema.World, overlay *schema.Overlay, locked bool) (*config.LockFile, []byte, bool, error) {
-	if world == nil || world.Mode == schema.ModeManifestFree || world.LockPath == "" {
+	if world == nil || world.LockPath == "" {
 		return nil, nil, false, nil
 	}
-	raw, exists, isSym, err := overlay.ReadRegularFile(world.LockPath)
+	lf, raw, exists, err := schema.ReadProjectLock(world.LockPath, overlay, locked, false)
 	if err != nil {
-		return nil, nil, false, fmt.Errorf("reading %s: %w", world.LockPath, err)
-	}
-	if isSym {
-		return nil, nil, false, fmt.Errorf("%s must be a regular file, not a symbolic link", world.LockPath)
+		return nil, raw, exists, err
 	}
 	if !exists {
 		return world.Lock, nil, false, nil
-	}
-	lf, err := config.ParseLock(raw)
-	if err != nil {
-		if locked {
-			return nil, nil, true, fmt.Errorf("%w: %v", fetch.ErrLockedDrift, err)
-		}
-		return nil, nil, true, err
 	}
 	return lf, raw, true, nil
 }
@@ -811,7 +824,7 @@ func syncGenerateLockfile(
 	locked bool,
 	updateLock bool,
 ) error {
-	if world == nil || world.Mode == schema.ModeManifestFree || world.LockPath == "" {
+	if world == nil || world.LockPath == "" {
 		return nil
 	}
 

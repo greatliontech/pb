@@ -8,7 +8,7 @@ import (
 )
 
 func TestMigrateCommand(t *testing.T) {
-	root := rootCmd()
+	root := rootCmdWithEnv(nil)
 	cmd, _, err := root.Find([]string{"migrate"})
 	if err != nil || cmd.Name() != "migrate" {
 		t.Fatalf("migrate: %v", err)

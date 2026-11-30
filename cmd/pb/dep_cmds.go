@@ -127,7 +127,11 @@ func depGraphCmd(env *cliEnv) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			lines, err := dep.Graph(c.Context(), mc.worldOptions(nil, locked))
+			wo, _, _, err := mc.worldOptions(env, nil, "", nil, locked)
+			if err != nil {
+				return err
+			}
+			lines, err := dep.Graph(c.Context(), wo)
 			if err != nil {
 				return err
 			}
@@ -154,7 +158,11 @@ func depWhyCmd(env *cliEnv) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			chain, err := dep.Why(c.Context(), mc.worldOptions(nil, locked), args[0])
+			wo, _, _, err := mc.worldOptions(env, nil, "", nil, locked)
+			if err != nil {
+				return err
+			}
+			chain, err := dep.Why(c.Context(), wo, args[0])
 			if err != nil {
 				return err
 			}

@@ -22,6 +22,7 @@ import (
 	"github.com/greatliontech/ocifs"
 
 	"github.com/greatliontech/pb/internal/config"
+	"github.com/greatliontech/pb/internal/fetch"
 )
 
 // BuildPluginOptions configures `BuildPlugin` (`pb plugin build --out <dir>`).
@@ -307,7 +308,7 @@ func verifyLayoutIndexIntegrity(ctx context.Context, idx v1.ImageIndex) (v1.Hash
 		if cfgFile.OS != desc.Platform.OS || cfgFile.Architecture != desc.Platform.Architecture {
 			return v1.Hash{}, nil, fmt.Errorf("config %s platform %s/%s does not match index descriptor %s", cfgName, cfgFile.OS, cfgFile.Architecture, platKey)
 		}
-		if _, _, _, err := extractOCIProcessConfig(platKey, cfgFile); err != nil {
+		if _, _, _, err := fetch.ExtractOCIProcessConfig(platKey, cfgFile); err != nil {
 			return v1.Hash{}, nil, err
 		}
 		layers, err := img.Layers()

@@ -424,8 +424,8 @@ func SpellOrigin(raw string) (string, error) {
 	return mp, nil
 }
 
-// OriginDiscoveryOptions configures `DiscoverOrigin`.
-type OriginDiscoveryOptions struct {
+// originDiscoveryOptions configures `DiscoverOrigin`.
+type originDiscoveryOptions struct {
 	HTTPClient    *http.Client // optional TLS-configured HTTP client (must still use Jar == nil)
 	TLSRootCAs    *tls.Config  // optional TLS config for custom roots in tests
 	Netrc         *HTTPSNetrc
@@ -434,12 +434,12 @@ type OriginDiscoveryOptions struct {
 	MetaURLMapper func(modulePath string) string // optional test hook mapping `modulePath` to `https://<test-host>/<path>?pb-get=1`
 }
 
-// DiscoverOrigin resolves `modulePath` to its canonical HTTPS Git repository URL and
+// discoverOrigin resolves `modulePath` to its canonical HTTPS Git repository URL and
 // repository-relative `<subpath>` under strict `REQ-mod-origin-discovery` precedence:
 //  1. Explicit `.git` path segment.
 //  2. `GET https://<module-path>?pb-get=1` `<meta name="pb-import" content="<prefix> git <https-repo-url>">` inside `<head>`.
 //  3. Increasing-prefix `ls-remote` probing via `git-go` (never probing bare hostname).
-func DiscoverOrigin(ctx context.Context, modulePath string, opts OriginDiscoveryOptions) (Origin, error) {
+func discoverOrigin(ctx context.Context, modulePath string, opts originDiscoveryOptions) (Origin, error) {
 	if err := config.ValidateModulePath(modulePath); err != nil {
 		return Origin{}, err
 	}
@@ -513,7 +513,7 @@ func DiscoverOrigin(ctx context.Context, modulePath string, opts OriginDiscovery
 	return Origin{}, fmt.Errorf("%w: no answering Git repository found for %s", ErrOriginNotFound, modulePath)
 }
 
-func discoverViaMetaTag(ctx context.Context, modulePath string, opts OriginDiscoveryOptions) (Origin, bool, error) {
+func discoverViaMetaTag(ctx context.Context, modulePath string, opts originDiscoveryOptions) (Origin, bool, error) {
 	if err := ctx.Err(); err != nil {
 		return Origin{}, false, err
 	}

@@ -1,10 +1,8 @@
 package config
 
 import (
+	"bytes"
 	"fmt"
-	"maps"
-	"reflect"
-	"slices"
 	"strings"
 
 	"github.com/goccy/go-yaml/ast"
@@ -236,13 +234,19 @@ func ParseExternalManifest(data []byte) (*ExternalManifest, error) {
 
 // ParseManifest parses and validates a local/owned `pb.yaml` manifest.
 func ParseManifest(data []byte) (*Manifest, error) {
+	m, _, err := ParseManifestWithDoc(data)
+	return m, err
+}
+
+// ParseManifestWithDoc parses and validates a local/owned `pb.yaml` manifest and returns its AST root mapping.
+func ParseManifestWithDoc(data []byte) (*Manifest, *ast.MappingNode, error) {
 	doc, err := Doc(data)
 	if err != nil {
-		return nil, fmt.Errorf("pb.yaml: %w", err)
+		return nil, nil, fmt.Errorf("pb.yaml: %w", err)
 	}
 	m := &Manifest{Root: "."}
 	if doc == nil {
-		return m, nil
+		return m, nil, nil
 	}
 	var sawRoot bool
 	err = WalkMapping(doc, "pb.yaml", nil,
@@ -320,27 +324,27 @@ func ParseManifest(data []byte) (*Manifest, error) {
 		}},
 	)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if sawRoot && m.Module == "" {
-		return nil, fmt.Errorf("%w: pb.yaml: root is permitted only when module is set", ErrInvalidSchema)
+		return nil, nil, fmt.Errorf("%w: pb.yaml: root is permitted only when module is set", ErrInvalidSchema)
 	}
 	if m.Module != "" {
 		if _, self := m.Replace[m.Module]; self {
-			return nil, fmt.Errorf("%w: pb.yaml: module %q cannot replace itself", ErrInvalidSchema, m.Module)
+			return nil, nil, fmt.Errorf("%w: pb.yaml: module %q cannot replace itself", ErrInvalidSchema, m.Module)
 		}
 	}
 	if m.Module == "" && m.Generate != nil {
 		if len(m.Generate.Plugins) > 0 && len(m.Generate.Inputs) == 0 {
-			return nil, fmt.Errorf("%w: pb.yaml: generate.inputs is required when module is omitted", ErrInvalidSchema)
+			return nil, nil, fmt.Errorf("%w: pb.yaml: generate.inputs is required when module is omitted", ErrInvalidSchema)
 		}
 		for name, job := range m.Generate.Jobs {
 			if len(job.Plugins) > 0 && len(job.Inputs) == 0 {
-				return nil, fmt.Errorf("%w: pb.yaml: generate.jobs.%s.inputs is required when module is omitted", ErrInvalidSchema, name)
+				return nil, nil, fmt.Errorf("%w: pb.yaml: generate.jobs.%s.inputs is required when module is omitted", ErrInvalidSchema, name)
 			}
 		}
 	}
-	return m, nil
+	return m, doc, nil
 }
 
 func parseDepsMap(n ast.Node, where string) (map[string]string, error) {
@@ -1293,20 +1297,13 @@ func FormatManifest(m *Manifest) ([]byte, error) {
 	if norm.Root == "" {
 		norm.Root = "."
 	}
-	out, err := formatManifestRaw(&norm)
+	out := emitManifest(&norm, nil, nil)
+	reparsed, _, err := ParseManifestWithDoc(out)
 	if err != nil {
 		return nil, err
 	}
-	reparsed, err := ParseManifest(out)
-	if err != nil {
-		return nil, err
-	}
-	// Verify second-pass byte idempotence.
-	out2, err := formatManifestRaw(reparsed)
-	if err != nil {
-		return nil, err
-	}
-	if !reflect.DeepEqual(out, out2) {
+	out2 := emitManifest(reparsed, nil, nil)
+	if !bytes.Equal(out, out2) {
 		return nil, fmt.Errorf("%w: manifest emission is not idempotent", ErrInvalidSchema)
 	}
 	return out, nil
@@ -1347,279 +1344,4 @@ func isEmptyBreakingConfig(bc *BreakingConfig) bool {
 	return bc.Against == "" && len(bc.Inputs) == 0 && len(bc.Rulesets) == 0 && !bc.HasEnable &&
 		len(bc.Exclude) == 0 && len(bc.Severity) == 0 && len(bc.Params) == 0 &&
 		len(bc.Ignore) == 0
-}
-
-func formatManifestRaw(m *Manifest) ([]byte, error) {
-	var w Writer
-	if m.Module != "" {
-		w.Scalar("module", m.Module)
-	}
-	if m.Root != "" && m.Root != "." {
-		w.Scalar("root", m.Root)
-	}
-	if len(m.Deps) > 0 {
-		keys := slices.Sorted(maps.Keys(m.Deps))
-		w.Mapping("deps", func() {
-			for _, k := range keys {
-				w.Scalar(k, m.Deps[k])
-			}
-		})
-	}
-	if len(m.Replace) > 0 {
-		writeReplaceMap(&w, m.Replace)
-	}
-	if m.Lint != nil {
-		if isEmptyLintConfig(m.Lint) {
-			w.Literal("lint", "{}")
-		} else {
-			w.Mapping("lint", func() { writeLintConfig(&w, m.Lint) })
-		}
-	}
-	if m.Breaking != nil {
-		if isEmptyBreakingConfig(m.Breaking) {
-			w.Literal("breaking", "{}")
-		} else {
-			w.Mapping("breaking", func() { writeBreakingConfig(&w, m.Breaking) })
-		}
-	}
-	if m.Generate != nil {
-		w.Mapping("generate", func() { writeGenerateConfig(&w, m.Generate) })
-	}
-	if m.Trust != nil {
-		w.Mapping("trust", func() { writeTrustConfig(&w, m.Trust) })
-	}
-	return w.Bytes(), nil
-}
-
-func writeReplaceMap(w *Writer, rep map[string]ReplaceTarget) {
-	keys := make([]string, 0, len(rep))
-	for k := range rep {
-		keys = append(keys, k)
-	}
-	slices.Sort(keys)
-	w.Mapping("replace", func() {
-		for _, k := range keys {
-			w.Scalar(k, rep[k].String())
-		}
-	})
-}
-
-func writeInputSpecs(w *Writer, inputs []InputSpec) {
-	if len(inputs) == 0 {
-		return
-	}
-	w.Sequence("inputs", len(inputs), func(i int) {
-		in := inputs[i]
-		if in.Module != "" {
-			w.Scalar("module", in.Module)
-		}
-		if in.Path != "" {
-			w.Scalar("path", in.Path)
-		}
-		if in.DescriptorSet != "" {
-			w.Scalar("descriptor_set", in.DescriptorSet)
-		}
-		if len(in.Files) > 0 {
-			w.StringList("files", in.Files)
-		}
-	})
-}
-
-func writeRulesetImports(w *Writer, key string, rs []RulesetImport) {
-	if len(rs) == 0 {
-		return
-	}
-	w.Sequence(key, len(rs), func(i int) {
-		w.Scalar("path", rs[i].Path)
-		if rs[i].Version != "" {
-			w.Scalar("version", rs[i].Version)
-		}
-		w.Scalar("alias", rs[i].Alias)
-	})
-}
-
-func writeCheckBody(w *Writer, inputs []InputSpec, rs []RulesetImport, enable []string, hasEnable bool, exclude []string, sev map[string]string, params map[string]map[string]ParamValue, ignore []IgnoreEntry) {
-	writeInputSpecs(w, inputs)
-	writeRulesetImports(w, "rulesets", rs)
-	if hasEnable {
-		sorted := slices.Clone(enable)
-		slices.Sort(sorted)
-		w.StringList("enable", sorted)
-	}
-	if len(exclude) > 0 {
-		sorted := slices.Clone(exclude)
-		slices.Sort(sorted)
-		w.StringList("exclude", sorted)
-	}
-	if len(sev) > 0 {
-		keys := slices.Sorted(maps.Keys(sev))
-		w.Mapping("severity", func() {
-			for _, k := range keys {
-				w.Scalar(k, sev[k])
-			}
-		})
-	}
-	if len(params) > 0 {
-		keys := make([]string, 0, len(params))
-		for k := range params {
-			keys = append(keys, k)
-		}
-		slices.Sort(keys)
-		w.Mapping("params", func() {
-			for _, sel := range keys {
-				pkeys := make([]string, 0, len(params[sel]))
-				for pk := range params[sel] {
-					pkeys = append(pkeys, pk)
-				}
-				slices.Sort(pkeys)
-				w.Mapping(sel, func() {
-					for _, pk := range pkeys {
-						w.Param(pk, params[sel][pk])
-					}
-				})
-			}
-		})
-	}
-	if len(ignore) > 0 {
-		w.Sequence("ignore", len(ignore), func(i int) {
-			paths := slices.Clone(ignore[i].Paths)
-			slices.Sort(paths)
-			w.StringList("paths", paths)
-			if len(ignore[i].Rules) > 0 {
-				rules := slices.Clone(ignore[i].Rules)
-				slices.Sort(rules)
-				w.StringList("rules", rules)
-			}
-		})
-	}
-}
-
-func writeLintConfig(w *Writer, lc *LintConfig) {
-	writeCheckBody(w, lc.Inputs, lc.Rulesets, lc.Enable, lc.HasEnable, lc.Exclude, lc.Severity, lc.Params, lc.Ignore)
-	if lc.DisallowCommentIgnores {
-		w.Literal("disallow_comment_ignores", "true")
-	}
-}
-
-func writeBreakingConfig(w *Writer, bc *BreakingConfig) {
-	if bc.Against != "" {
-		w.Scalar("against", bc.Against)
-	}
-	writeCheckBody(w, bc.Inputs, bc.Rulesets, bc.Enable, bc.HasEnable, bc.Exclude, bc.Severity, bc.Params, bc.Ignore)
-}
-
-func writeGenerateJob(w *Writer, job *GenerateJob) {
-	writeInputSpecs(w, job.Inputs)
-	if job.Clean {
-		w.Literal("clean", "true")
-	}
-	if len(job.Plugins) > 0 {
-		w.Sequence("plugins", len(job.Plugins), func(i int) {
-			p := job.Plugins[i]
-			if p.Ref != "" {
-				w.Scalar("ref", p.Ref)
-			}
-			if len(p.Local) == 1 {
-				w.Scalar("local", p.Local[0])
-			} else if len(p.Local) > 1 {
-				w.StringList("local", p.Local)
-			}
-			w.Scalar("out", p.Out)
-			if p.Opt != "" {
-				w.Scalar("opt", p.Opt)
-			}
-			if len(p.Files) > 0 {
-				w.StringList("files", p.Files)
-			}
-			if p.IncludeImports {
-				w.Literal("include_imports", "true")
-			}
-			if p.IncludeWKT {
-				w.Literal("include_wkt", "true")
-			}
-			if p.Clean {
-				w.Literal("clean", "true")
-			}
-		})
-	}
-	if len(job.Overrides) > 0 {
-		w.Sequence("overrides", len(job.Overrides), func(i int) {
-			ov := job.Overrides[i]
-			w.Scalar("files", ov.Files)
-			if ov.Module != "" {
-				w.Scalar("module", ov.Module)
-			}
-			if len(ov.Except) > 0 {
-				w.StringList("except", ov.Except)
-			}
-			w.Scalar("option", ov.Option)
-			if ov.Preserve {
-				w.Literal("preserve", "true")
-			}
-			if ov.HasValue {
-				w.Scalar("value", ov.Value)
-			}
-			if ov.CEL != "" {
-				w.Scalar("cel", ov.CEL)
-			}
-		})
-	}
-}
-
-func writeGenerateConfig(w *Writer, gc *GenerateConfig) {
-	writeGenerateJob(w, &gc.GenerateJob)
-	if len(gc.Jobs) > 0 {
-		names := make([]string, 0, len(gc.Jobs))
-		for name := range gc.Jobs {
-			names = append(names, name)
-		}
-		slices.Sort(names)
-		w.Mapping("jobs", func() {
-			for _, name := range names {
-				job := gc.Jobs[name]
-				w.Mapping(name, func() { writeGenerateJob(w, &job) })
-			}
-		})
-	}
-}
-
-func writeTrustConfig(w *Writer, tc *TrustConfig) {
-	posture := tc.Posture
-	if posture == "" {
-		posture = PostureAllowUnsigned
-	}
-	w.Scalar("posture", string(posture))
-	if tc.AllowLocal {
-		w.Literal("allow_local", "true")
-	}
-	if tc.MinTier != "" {
-		w.Scalar("min_tier", tc.MinTier)
-	}
-	if len(tc.Modules) > 0 {
-		writeTrustRules(w, "modules", tc.Modules)
-	}
-	if len(tc.Plugins) > 0 {
-		writeTrustRules(w, "plugins", tc.Plugins)
-	}
-}
-
-func writeTrustRules(w *Writer, key string, rules []TrustRule) {
-	w.Sequence(key, len(rules), func(i int) {
-		r := rules[i]
-		w.Scalar("prefix", r.Prefix)
-		p := r.Posture
-		if p == "" {
-			p = PostureRequireProvenance
-		}
-		w.Scalar("posture", string(p))
-		if r.Issuer != "" {
-			w.Scalar("issuer", r.Issuer)
-		}
-		if r.SAN != "" {
-			w.Scalar("san", r.SAN)
-		}
-		if len(r.Keys) > 0 {
-			w.StringList("keys", r.Keys)
-		}
-	})
 }

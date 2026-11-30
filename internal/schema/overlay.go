@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/greatliontech/pb/internal/config"
+	"github.com/greatliontech/pb/internal/fetch"
 )
 
 type overlayEntry struct {
@@ -373,4 +374,47 @@ func (o *Overlay) WalkRegularFiles(
 	}
 
 	return out, nil
+}
+
+// ReadProjectLock reads and parses `lockPath` over `overlay` + disk (`REQ-mod-proxy-protocol`),
+// rejecting symbolic links, wrapping parse errors with `fetch.ErrLockedDrift` when `locked` is true,
+// and failing with `fetch.ErrLockedDrift` when `locked && requireExistingWhenLocked && !exists`.
+func ReadProjectLock(lockPath string, overlay *Overlay, locked, requireExistingWhenLocked bool) (*config.LockFile, []byte, bool, error) {
+	if lockPath == "" {
+		return nil, nil, false, nil
+	}
+	raw, exists, isSym, err := overlay.ReadRegularFile(lockPath)
+	if err != nil {
+		return nil, nil, false, fmt.Errorf("reading %s: %w", lockPath, err)
+	}
+	if isSym {
+		return nil, nil, false, fmt.Errorf("%s must be a regular file, not a symbolic link", lockPath)
+	}
+	if !exists {
+		if locked && requireExistingWhenLocked {
+			return nil, nil, false, fmt.Errorf("%w: %s does not exist (--locked requires an up-to-date lockfile)", fetch.ErrLockedDrift, lockPath)
+		}
+		return nil, nil, false, nil
+	}
+	lf, err := config.ParseLock(raw)
+	if err != nil {
+		if locked {
+			return nil, raw, true, fmt.Errorf("%w: %v", fetch.ErrLockedDrift, err)
+		}
+		return nil, raw, true, err
+	}
+	return lf, raw, true, nil
+}
+
+// PathExistsInOverlayOrHost reports whether `absPath` exists as a regular file or non-empty
+// directory in `overlay` or as a non-symlink directory on disk.
+func PathExistsInOverlayOrHost(overlay *Overlay, absPath string) bool {
+	if ok, err := overlay.RegularFileExists(absPath); err == nil && ok {
+		return true
+	}
+	if overlay.HasOverlayFilesUnder(absPath) {
+		return true
+	}
+	st, err := os.Lstat(absPath)
+	return err == nil && st.Mode()&fs.ModeSymlink == 0 && st.IsDir()
 }

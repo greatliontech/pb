@@ -8,7 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"io/fs"
 	"net/http"
 	"os"
 	"os/signal"
@@ -17,11 +16,11 @@ import (
 	"strings"
 	"syscall"
 
-	"github.com/greatliontech/ocifs"
 	"github.com/greatliontech/provenance"
 	"github.com/spf13/cobra"
 
 	"github.com/greatliontech/pb/internal/config"
+	"github.com/greatliontech/pb/internal/dep"
 	"github.com/greatliontech/pb/internal/fetch"
 	"github.com/greatliontech/pb/internal/format"
 	"github.com/greatliontech/pb/internal/lsp"
@@ -113,10 +112,6 @@ func resolvedVersion() string {
 	return "dev"
 }
 
-func rootCmd() *cobra.Command {
-	return rootCmdWithEnv(defaultCLIEnv())
-}
-
 func rootCmdWithEnv(env *cliEnv) *cobra.Command {
 	if env == nil {
 		env = defaultCLIEnv()
@@ -186,15 +181,29 @@ func (e *cliEnv) loadMachineContext() (*machineContext, error) {
 	}, nil
 }
 
-func (mc *machineContext) worldOptions(includeDirs []string, locked bool) schema.WorldOptions {
-	return schema.WorldOptions{
-		WorkingDir:    mc.workDir,
-		IncludeDirs:   includeDirs,
-		Cache:         mc.cache,
-		ClientOptions: mc.clientOpts,
-		TrustedRoot:   mc.trustedRoot,
-		Locked:        locked,
+func (mc *machineContext) worldOptions(
+	env *cliEnv,
+	includeDirs []string,
+	configPath string,
+	targets []string,
+	locked bool,
+) (schema.WorldOptions, *config.Manifest, string, error) {
+	cfgOverride, cfgDir, err := loadConfigOverride(mc.workDir, configPath)
+	if err != nil {
+		return schema.WorldOptions{}, nil, "", err
 	}
+	return schema.WorldOptions{
+		WorkingDir:     mc.workDir,
+		IncludeDirs:    includeDirs,
+		ConfigOverride: cfgOverride,
+		ConfigDir:      cfgDir,
+		Targets:        targets,
+		Cache:          mc.cache,
+		ClientOptions:  mc.clientOpts,
+		TrustedRoot:    mc.trustedRoot,
+		Locked:         locked,
+		Getenv:         env.envFunc(),
+	}, cfgOverride, cfgDir, nil
 }
 
 func loadConfigOverride(workDir, rawConfigPath string) (*config.Manifest, string, error) {
@@ -230,31 +239,12 @@ func initCmd(env *cliEnv) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			dest := filepath.Join(wd, config.ManifestFileName)
-			if _, stErr := os.Lstat(dest); stErr == nil {
-				return fmt.Errorf("%s already exists in %s", config.ManifestFileName, wd)
-			} else if !errors.Is(stErr, fs.ErrNotExist) {
-				return stErr
-			}
-
-			var modPath string
+			var explicitMod string
 			if len(args) == 1 {
-				modPath = strings.TrimSpace(args[0])
-				if err := config.ValidateModulePath(modPath); err != nil {
-					return err
-				}
-			} else {
-				modPath, err = fetch.OriginPath(c.Context(), wd, env.envFunc())
-				if err != nil {
-					return fmt.Errorf("cannot derive module path from Git origin (pass `pb init <module-path>` explicitly): %w", err)
-				}
+				explicitMod = args[0]
 			}
-
-			formatted, err := config.FormatManifest(&config.Manifest{Module: modPath})
+			modPath, err := dep.InitManifest(c.Context(), wd, explicitMod, env.envFunc())
 			if err != nil {
-				return err
-			}
-			if err := config.WriteAtomicRegularFileMkdir(dest, formatted, 0o644); err != nil {
 				return err
 			}
 			_, _ = fmt.Fprintf(c.OutOrStdout(), "initialized %s (%s)\n", config.ManifestFileName, modPath)
@@ -274,77 +264,15 @@ func cleanCmd(env *cliEnv) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			cleanMod := modCacheOnly || (!modCacheOnly && !pluginCacheOnly)
-			cleanPlugins := pluginCacheOnly || (!modCacheOnly && !pluginCacheOnly)
-
-			keptPlugins := false
-			if cleanPlugins {
-				pluginRoot := filepath.Join(mc.cacheDir, "plugins")
-				ociDir := filepath.Join(pluginRoot, "oci")
-				if st, stErr := os.Stat(ociDir); stErr == nil && st.IsDir() {
-					ofs, oErr := ocifs.New(ocifs.WithWorkDir(ociDir))
-					if oErr != nil {
-						return fmt.Errorf("opening plugin cache: %w", oErr)
-					}
-					kept, rErr := ofs.RemoveAll(c.Context())
-					_ = ofs.Close()
-					if rErr != nil {
-						return fmt.Errorf("cleaning plugin cache: %w", rErr)
-					}
-					if len(kept) > 0 {
-						keptPlugins = true
-					}
-				}
-				if !keptPlugins {
-					_ = chmodWritableTree(pluginRoot)
-					if err := os.RemoveAll(pluginRoot); err != nil && !errors.Is(err, fs.ErrNotExist) {
-						return err
-					}
-				}
-			}
-
-			if cleanMod {
-				entries, rErr := os.ReadDir(mc.cacheDir)
-				if rErr != nil && !errors.Is(rErr, fs.ErrNotExist) {
-					return rErr
-				}
-				for _, ent := range entries {
-					if ent.Name() == "plugins" {
-						continue
-					}
-					if strings.HasSuffix(ent.Name(), ".lock") {
-						continue
-					}
-					target := filepath.Join(mc.cacheDir, ent.Name())
-					_ = chmodWritableTree(target)
-					if err := os.RemoveAll(target); err != nil && !errors.Is(err, fs.ErrNotExist) {
-						return err
-					}
-				}
-			}
-			return nil
+			return mc.cache.Clean(c.Context(), fetch.CleanOptions{
+				ModCache:    modCacheOnly,
+				PluginCache: pluginCacheOnly,
+			})
 		},
 	}
 	cmd.Flags().BoolVar(&modCacheOnly, "modcache", false, "clean only the module and WKT cache")
 	cmd.Flags().BoolVar(&pluginCacheOnly, "plugincache", false, "clean only the OCI plugin and evidence cache")
 	return cmd
-}
-
-func chmodWritableTree(root string) error {
-	return filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
-		if err != nil {
-			return nil
-		}
-		if d.Type()&fs.ModeSymlink != 0 {
-			return nil
-		}
-		if d.IsDir() {
-			_ = os.Chmod(p, 0o755)
-		} else {
-			_ = os.Chmod(p, 0o644)
-		}
-		return nil
-	})
 }
 
 func lspCmd(env *cliEnv) *cobra.Command {
@@ -376,7 +304,6 @@ func lspCmd(env *cliEnv) *cobra.Command {
 				ConfigPath:      cfgPath,
 				CacheDir:        mc.cacheDir,
 				Cache:           mc.cache,
-				ClientOptions:   mc.clientOpts,
 				MachineSettings: mc.ms,
 				TrustedRoot:     mc.trustedRoot,
 				Getenv:          env.envFunc(),

@@ -77,7 +77,7 @@ func NewGitOrigin(tb T, format object.Format) *GitOrigin {
 				matched = cleanPrefix == wantRepo
 			} else {
 				// Default forge layout (`<owner>/<repo>`): reject 1-segment `<owner>` prefix probes
-				// so `fetch.DiscoverOrigin`'s increasing-prefix `ls-remote` selects `<owner>/<repo>`.
+				// so `fetch`'s increasing-prefix `ls-remote` origin discovery selects `<owner>/<repo>`.
 				matched = strings.Count(cleanPrefix, "/") >= 1
 			}
 		}

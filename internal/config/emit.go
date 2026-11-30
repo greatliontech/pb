@@ -1,0 +1,1524 @@
+package config
+
+import (
+	"bytes"
+	"fmt"
+	"slices"
+	"strconv"
+	"strings"
+
+	"github.com/goccy/go-yaml/ast"
+	"github.com/goccy/go-yaml/lexer"
+	yamltoken "github.com/goccy/go-yaml/token"
+)
+
+type yamlPos struct {
+	line int
+	col  int
+}
+
+func (p yamlPos) valid() bool { return p.line > 0 }
+
+func (p yamlPos) less(o yamlPos) bool {
+	if p.line != o.line {
+		return p.line < o.line
+	}
+	return p.col < o.col
+}
+
+type yamlComment struct {
+	pos         yamlPos
+	inline      bool
+	blankBefore bool
+	text        string
+}
+
+type nodeComments struct {
+	head   []yamlComment
+	inline string        // trailing `# ...` on the header/scalar line
+	foot   []yamlComment // trailing comments inside/after a flow `{...}` or `[...]` collection, emitted after the node
+}
+
+type yamlCommentTable struct {
+	endLineByTk map[yamlPos]int
+	comments    []yamlComment
+	cursor      int
+}
+
+func tokenPos(tk *yamltoken.Token) yamlPos {
+	if tk == nil || tk.Position == nil {
+		return yamlPos{}
+	}
+	return yamlPos{line: tk.Position.Line, col: tk.Position.Column}
+}
+
+func runeColByteIndex(s string, col int) int {
+	if col <= 1 {
+		return 0
+	}
+	curCol := 1
+	for byteIdx := range s {
+		if curCol >= col {
+			return byteIdx
+		}
+		curCol++
+	}
+	return len(s)
+}
+
+// buildYAMLAnnotations extracts all `#` comments from `src` and binds them to
+// AST nodes in `doc`. Returns nil when `src` contains zero YAML comments.
+func buildYAMLAnnotations(src []byte, doc *ast.MappingNode) *yamlAnn {
+	if bytes.IndexByte(src, '#') < 0 {
+		return nil
+	}
+	ct := newYAMLCommentTable(src)
+	if len(ct.comments) == 0 {
+		return nil
+	}
+	return annotateYAMLDoc(doc, ct)
+}
+
+func newYAMLCommentTable(src []byte) *yamlCommentTable {
+	norm := strings.ReplaceAll(string(src), "\r\n", "\n")
+	rawLines := strings.Split(norm, "\n")
+	blankBefore := make([]bool, len(rawLines)+2)
+	lineByteStart := make([]int, len(rawLines)+2)
+	for line := 1; line <= len(rawLines); line++ {
+		if line >= 2 {
+			blankBefore[line] = strings.TrimSpace(rawLines[line-2]) == ""
+		}
+		lineByteStart[line+1] = min(len(norm), lineByteStart[line]+len(rawLines[line-1])+1)
+	}
+
+	posByteOffset := func(p yamlPos) int {
+		if p.line < 1 {
+			return 0
+		}
+		if p.line > len(rawLines) {
+			return len(norm)
+		}
+		return lineByteStart[p.line] + runeColByteIndex(rawLines[p.line-1], p.col)
+	}
+
+	tokens := lexer.Tokenize(string(src))
+	var comments []yamlComment
+	for _, tk := range tokens {
+		if tk == nil || tk.Position == nil || tk.Type != yamltoken.CommentType {
+			continue
+		}
+		pos := tokenPos(tk)
+		var isInline bool
+		if pos.line >= 1 && pos.line <= len(rawLines) {
+			lineStr := rawLines[pos.line-1]
+			prefix := lineStr[:runeColByteIndex(lineStr, pos.col)]
+			isInline = strings.Trim(prefix, " \t\r\ufeff") != ""
+		}
+		trimmed := strings.TrimRight(tk.Value, " \t\r\n")
+		text := "#" + trimmed
+		var bb bool
+		if !isInline && pos.line < len(blankBefore) {
+			bb = blankBefore[pos.line]
+		}
+		comments = append(comments, yamlComment{
+			pos:         pos,
+			inline:      isInline,
+			blankBefore: bb,
+			text:        text,
+		})
+	}
+	if len(comments) == 0 {
+		return &yamlCommentTable{}
+	}
+
+	endLineByTk := make(map[yamlPos]int, len(tokens))
+	for i, tk := range tokens {
+		if tk == nil || tk.Position == nil || tk.Type == yamltoken.CommentType {
+			continue
+		}
+		pos := tokenPos(tk)
+		startOff := posByteOffset(pos)
+		endOff := len(norm)
+		if i+1 < len(tokens) && tokens[i+1] != nil && tokens[i+1].Position != nil {
+			endOff = max(startOff, posByteOffset(tokenPos(tokens[i+1])))
+		}
+		span := strings.TrimRight(norm[startOff:endOff], " \t\r\n")
+		el := pos.line + strings.Count(span, "\n")
+		if prev, exists := endLineByTk[pos]; !exists || el > prev {
+			endLineByTk[pos] = el
+		}
+	}
+
+	return &yamlCommentTable{
+		endLineByTk: endLineByTk,
+		comments:    comments,
+	}
+}
+
+func (ct *yamlCommentTable) claimBefore(limit yamlPos, headerLine int) (head []yamlComment, headerInline string) {
+	if !limit.valid() {
+		return nil, ""
+	}
+	for ct.cursor < len(ct.comments) && ct.comments[ct.cursor].pos.less(limit) {
+		c := ct.comments[ct.cursor]
+		ct.cursor++
+		if headerLine > 0 && c.inline && c.pos.line == headerLine && headerInline == "" {
+			headerInline = c.text
+			continue
+		}
+		head = append(head, c)
+	}
+	return head, headerInline
+}
+
+func (ct *yamlCommentTable) claimInlineOnLine(line int, nextLimit yamlPos) string {
+	if line <= 0 || ct.cursor >= len(ct.comments) {
+		return ""
+	}
+	c := ct.comments[ct.cursor]
+	if c.inline && c.pos.line == line && (!nextLimit.valid() || c.pos.less(nextLimit)) {
+		ct.cursor++
+		return c.text
+	}
+	return ""
+}
+
+func (ct *yamlCommentTable) remaining() []yamlComment {
+	if ct.cursor >= len(ct.comments) {
+		return nil
+	}
+	out := ct.comments[ct.cursor:]
+	ct.cursor = len(ct.comments)
+	return out
+}
+
+func (ct *yamlCommentTable) nodeBounds(n ast.Node) (startPos yamlPos, lastLine int) {
+	if n == nil {
+		return yamlPos{}, 0
+	}
+	update := func(tk *yamltoken.Token) {
+		p := tokenPos(tk)
+		if !p.valid() {
+			return
+		}
+		if !startPos.valid() || p.less(startPos) {
+			startPos = p
+		}
+		el := ct.endLineByTk[p]
+		if el == 0 {
+			el = p.line + strings.Count(tk.Value, "\n")
+		}
+		if el > lastLine {
+			lastLine = el
+		}
+	}
+	var walk func(ast.Node)
+	walk = func(cur ast.Node) {
+		if cur == nil {
+			return
+		}
+		update(cur.GetToken())
+		switch v := cur.(type) {
+		case *ast.MappingNode:
+			update(v.Start)
+			for _, kv := range v.Values {
+				walk(kv)
+			}
+			update(v.End)
+		case *ast.MappingValueNode:
+			update(v.Start)
+			walk(v.Key)
+			walk(v.Value)
+			update(v.CollectEntry)
+		case *ast.SequenceNode:
+			update(v.Start)
+			for _, e := range v.Entries {
+				if e != nil {
+					update(e.Start)
+				}
+			}
+			for _, item := range v.Values {
+				walk(item)
+			}
+			update(v.End)
+		case *ast.LiteralNode:
+			update(v.Start)
+			if v.Value != nil {
+				update(v.Value.GetToken())
+			}
+		}
+	}
+	walk(n)
+	return startPos, lastLine
+}
+
+// yamlAnn stores pre-extracted comments per AST node in source order so schema-driven
+// reordering and map/list sorting carry every node's own comments with it.
+type yamlAnn struct {
+	kv        map[*ast.MappingValueNode]nodeComments
+	seqItem   map[ast.Node]nodeComments
+	docHead   []yamlComment
+	docInline string
+	eof       []yamlComment
+}
+
+func (a *yamlAnn) kvOf(kv *ast.MappingValueNode) nodeComments {
+	if a == nil || kv == nil {
+		return nodeComments{}
+	}
+	return a.kv[kv]
+}
+
+func (a *yamlAnn) seqOf(n ast.Node) nodeComments {
+	if a == nil || n == nil {
+		return nodeComments{}
+	}
+	return a.seqItem[n]
+}
+
+func (a *yamlAnn) seqElemAt(seq *ast.SequenceNode, i int) nodeComments {
+	if a == nil || seq == nil || i < 0 || i >= len(seq.Values) {
+		return nodeComments{}
+	}
+	return a.seqItem[seq.Values[i]]
+}
+
+func annotateYAMLDoc(doc *ast.MappingNode, ct *yamlCommentTable) *yamlAnn {
+	ann := &yamlAnn{
+		kv:      make(map[*ast.MappingValueNode]nodeComments),
+		seqItem: make(map[ast.Node]nodeComments),
+	}
+	if doc != nil {
+		var docFoot []yamlComment
+		ann.docInline, ann.docHead, docFoot = ann.walkMapping(doc, ct, 0, yamlPos{})
+		ann.eof = append(ann.eof, docFoot...)
+		ann.eof = append(ann.eof, ct.remaining()...)
+	} else {
+		ann.docHead = ct.remaining()
+	}
+	return ann
+}
+
+func (a *yamlAnn) walkMapping(m *ast.MappingNode, ct *yamlCommentTable, headerLine int, outerLimit yamlPos) (headerInline string, emptyHead []yamlComment, foot []yamlComment) {
+	if m == nil {
+		return "", nil, nil
+	}
+	if len(m.Values) == 0 {
+		if m.End != nil {
+			endPos := tokenPos(m.End)
+			beforeEnd, hi := ct.claimBefore(endPos, headerLine)
+			inl := ct.claimInlineOnLine(endPos.line, outerLimit)
+			if headerLine == 0 {
+				return inl, beforeEnd, nil
+			}
+			if hi == "" && len(beforeEnd) == 0 {
+				return inl, nil, nil
+			}
+			foot = append(foot, beforeEnd...)
+			if inl != "" {
+				foot = append(foot, yamlComment{text: inl})
+			}
+			return hi, nil, foot
+		}
+		return "", nil, nil
+	}
+
+	for idx, kv := range m.Values {
+		kStart, _ := ct.nodeBounds(kv.Key)
+		var head []yamlComment
+		if idx == 0 && headerLine > 0 {
+			var hi string
+			head, hi = ct.claimBefore(kStart, headerLine)
+			headerInline = hi
+		} else {
+			head, _ = ct.claimBefore(kStart, 0)
+		}
+		nc := nodeComments{head: head}
+
+		nextLimit := outerLimit
+		if idx+1 < len(m.Values) {
+			nextLimit, _ = ct.nodeBounds(m.Values[idx+1].Key)
+		} else if m.End != nil {
+			nextLimit = tokenPos(m.End)
+		}
+
+		switch val := kv.Value.(type) {
+		case *ast.MappingNode:
+			hi, _, subFoot := a.walkMapping(val, ct, kStart.line, nextLimit)
+			nc.inline = hi
+			nc.foot = append(nc.foot, subFoot...)
+		case *ast.SequenceNode:
+			hi, _, subFoot := a.walkSequence(val, ct, kStart.line, nextLimit)
+			nc.inline = hi
+			nc.foot = append(nc.foot, subFoot...)
+		default:
+			vStart, vLastLine := ct.nodeBounds(kv.Value)
+			between, keyInline := ct.claimBefore(vStart, kStart.line)
+			nc.head = append(nc.head, between...)
+			if vLastLine > vStart.line {
+				moreHead, indicatorInline := ct.claimBefore(yamlPos{line: vStart.line + 1, col: 1}, vStart.line)
+				nc.head = append(nc.head, moreHead...)
+				if indicatorInline != "" {
+					if keyInline == "" {
+						keyInline = indicatorInline
+					} else {
+						nc.head = append(nc.head, yamlComment{text: indicatorInline})
+					}
+				}
+				inner, _ := ct.claimBefore(yamlPos{line: vLastLine, col: 1}, 0)
+				nc.head = append(nc.head, inner...)
+			}
+			valInline := ct.claimInlineOnLine(vLastLine, nextLimit)
+			if valInline != "" {
+				nc.inline = valInline
+				if keyInline != "" {
+					nc.head = append(nc.head, yamlComment{text: keyInline})
+				}
+			} else {
+				nc.inline = keyInline
+			}
+		}
+		if prev, exists := a.kv[kv]; exists {
+			nc.head = append(prev.head, nc.head...)
+			nc.foot = append(nc.foot, prev.foot...)
+		}
+		a.kv[kv] = nc
+	}
+	if m.End != nil {
+		endPos := tokenPos(m.End)
+		trailing, _ := ct.claimBefore(endPos, 0)
+		foot = append(foot, trailing...)
+		if inl := ct.claimInlineOnLine(endPos.line, outerLimit); inl != "" {
+			foot = append(foot, yamlComment{text: inl})
+		}
+	}
+	return headerInline, nil, foot
+}
+
+func (a *yamlAnn) walkSequence(s *ast.SequenceNode, ct *yamlCommentTable, headerLine int, outerLimit yamlPos) (headerInline string, emptyHead []yamlComment, foot []yamlComment) {
+	if s == nil {
+		return "", nil, nil
+	}
+	if len(s.Values) == 0 {
+		if s.End != nil {
+			endPos := tokenPos(s.End)
+			beforeEnd, hi := ct.claimBefore(endPos, headerLine)
+			inl := ct.claimInlineOnLine(endPos.line, outerLimit)
+			if hi == "" && len(beforeEnd) == 0 {
+				return inl, nil, nil
+			}
+			foot = append(foot, beforeEnd...)
+			if inl != "" {
+				foot = append(foot, yamlComment{text: inl})
+			}
+			return hi, nil, foot
+		}
+		return "", nil, nil
+	}
+
+	for idx, item := range s.Values {
+		itemStart, itemLastLine := ct.nodeBounds(item)
+		entryStart := itemStart
+		dashLine := 0
+		if idx < len(s.Entries) && s.Entries[idx] != nil && s.Entries[idx].Start != nil {
+			dp := tokenPos(s.Entries[idx].Start)
+			if dp.valid() {
+				dashLine = dp.line
+				if dp.less(entryStart) {
+					entryStart = dp
+				}
+			}
+		}
+
+		var head []yamlComment
+		if idx == 0 && headerLine > 0 {
+			var hi string
+			head, hi = ct.claimBefore(entryStart, headerLine)
+			headerInline = hi
+		} else {
+			head, _ = ct.claimBefore(entryStart, 0)
+		}
+		nc := nodeComments{head: head}
+
+		nextLimit := outerLimit
+		if idx+1 < len(s.Values) {
+			nextLimit, _ = ct.nodeBounds(s.Values[idx+1])
+			if idx+1 < len(s.Entries) && s.Entries[idx+1] != nil && s.Entries[idx+1].Start != nil {
+				if dp := tokenPos(s.Entries[idx+1].Start); dp.valid() && dp.less(nextLimit) {
+					nextLimit = dp
+				}
+			}
+		} else if s.End != nil {
+			nextLimit = tokenPos(s.End)
+		}
+
+		switch sub := item.(type) {
+		case *ast.MappingNode:
+			if len(sub.Values) > 0 {
+				firstKeyPos, _ := ct.nodeBounds(sub.Values[0].Key)
+				between, dashInl := ct.claimBefore(firstKeyPos, dashLine)
+				if dashInl != "" {
+					nc.head = append(nc.head, yamlComment{text: dashInl})
+				}
+				nc.head = append(nc.head, between...)
+			}
+			hi, _, subFoot := a.walkMapping(sub, ct, dashLine, nextLimit)
+			if len(sub.Values) == 0 {
+				nc.inline = hi
+			} else if hi != "" {
+				nc.head = append(nc.head, yamlComment{text: hi})
+			}
+			nc.foot = append(nc.foot, subFoot...)
+		case *ast.SequenceNode:
+			hi, _, subFoot := a.walkSequence(sub, ct, dashLine, nextLimit)
+			nc.inline = hi
+			nc.foot = append(nc.foot, subFoot...)
+		default:
+			between, dashInl := ct.claimBefore(itemStart, dashLine)
+			nc.head = append(nc.head, between...)
+			if itemLastLine > itemStart.line {
+				moreHead, indicatorInline := ct.claimBefore(yamlPos{line: itemStart.line + 1, col: 1}, itemStart.line)
+				nc.head = append(nc.head, moreHead...)
+				if indicatorInline != "" {
+					if dashInl == "" {
+						dashInl = indicatorInline
+					} else {
+						nc.head = append(nc.head, yamlComment{text: indicatorInline})
+					}
+				}
+				inner, _ := ct.claimBefore(yamlPos{line: itemLastLine, col: 1}, 0)
+				nc.head = append(nc.head, inner...)
+			}
+			valInl := ct.claimInlineOnLine(itemLastLine, nextLimit)
+			if valInl != "" {
+				nc.inline = valInl
+				if dashInl != "" {
+					nc.head = append(nc.head, yamlComment{text: dashInl})
+				}
+			} else {
+				nc.inline = dashInl
+			}
+		}
+		a.seqItem[item] = nc
+	}
+	if s.End != nil {
+		endPos := tokenPos(s.End)
+		trailing, _ := ct.claimBefore(endPos, 0)
+		foot = append(foot, trailing...)
+		if inl := ct.claimInlineOnLine(endPos.line, outerLimit); inl != "" {
+			foot = append(foot, yamlComment{text: inl})
+		}
+	}
+	return headerInline, nil, foot
+}
+
+// yamlEmitter writes canonical two-space LF block YAML with optional comment preservation.
+type yamlEmitter struct {
+	b           strings.Builder
+	depth       int
+	item        bool
+	atStart     bool
+	afterHeader bool
+	carried     []yamlComment
+}
+
+func newYAMLEmitter() *yamlEmitter {
+	return &yamlEmitter{atStart: true}
+}
+
+func (e *yamlEmitter) carry(nc nodeComments) {
+	e.carried = append(e.carried, nc.head...)
+	if nc.inline != "" {
+		e.carried = append(e.carried, yamlComment{text: nc.inline})
+	}
+	e.carried = append(e.carried, nc.foot...)
+}
+
+func (e *yamlEmitter) emitFoot(nc nodeComments) {
+	if len(nc.foot) > 0 {
+		e.carried = append(e.carried, nc.foot...)
+	}
+}
+
+func mergeCollapsedChild(dst *nodeComments, child nodeComments) {
+	dst.foot = append(dst.foot, child.head...)
+	if child.inline != "" {
+		dst.foot = append(dst.foot, yamlComment{text: child.inline})
+	}
+	dst.foot = append(dst.foot, child.foot...)
+}
+
+func (e *yamlEmitter) mapItem(nc nodeComments, body func()) {
+	if nc.inline != "" {
+		nc.head = append(nc.head, yamlComment{text: nc.inline})
+		nc.inline = ""
+	}
+	e.item = true
+	e.emitHead(nc)
+	e.afterHeader = true
+	body()
+	if e.item {
+		e.b.WriteString(e.linePrefix() + "{}\n")
+		e.atStart = false
+	}
+	e.afterHeader = false
+	e.emitFoot(nc)
+}
+
+func (e *yamlEmitter) commentIndent() string {
+	if e.item {
+		return strings.Repeat("  ", e.depth-1)
+	}
+	return strings.Repeat("  ", e.depth)
+}
+
+func (e *yamlEmitter) linePrefix() string {
+	if e.item {
+		e.item = false
+		return strings.Repeat("  ", e.depth-1) + "- "
+	}
+	return strings.Repeat("  ", e.depth)
+}
+
+func (e *yamlEmitter) emitHead(nc nodeComments) {
+	if len(e.carried) == 0 && len(nc.head) == 0 {
+		return
+	}
+	var all []yamlComment
+	if len(e.carried) > 0 {
+		all = append(all, e.carried...)
+		e.carried = nil
+	}
+	all = append(all, nc.head...)
+
+	indent := e.commentIndent()
+	tight := e.atStart || e.afterHeader
+	for _, c := range all {
+		if !tight && c.blankBefore {
+			e.b.WriteByte('\n')
+		}
+		e.b.WriteString(indent + c.text + "\n")
+		e.atStart = false
+		e.afterHeader = false
+		tight = false
+	}
+}
+
+func suffixComment(inline string) string {
+	if inline == "" {
+		return ""
+	}
+	return " " + inline
+}
+
+func (e *yamlEmitter) scalar(key, val string, nc nodeComments) {
+	e.emitHead(nc)
+	e.b.WriteString(e.linePrefix() + Spell(key) + ": " + Spell(val) + suffixComment(nc.inline) + "\n")
+	e.atStart = false
+	e.afterHeader = false
+	e.emitFoot(nc)
+}
+
+func (e *yamlEmitter) literal(key, raw string, nc nodeComments) {
+	e.emitHead(nc)
+	e.b.WriteString(e.linePrefix() + Spell(key) + ": " + raw + suffixComment(nc.inline) + "\n")
+	e.atStart = false
+	e.afterHeader = false
+	e.emitFoot(nc)
+}
+
+func (e *yamlEmitter) mapping(key string, nc nodeComments, body func()) {
+	e.emitHead(nc)
+	e.b.WriteString(e.linePrefix() + Spell(key) + ":" + suffixComment(nc.inline) + "\n")
+	e.atStart = false
+	e.afterHeader = true
+	e.depth++
+	body()
+	e.depth--
+	e.afterHeader = false
+	e.emitFoot(nc)
+}
+
+func (e *yamlEmitter) scalarItem(spelled string, nc nodeComments) {
+	e.item = true
+	e.emitHead(nc)
+	e.b.WriteString(e.linePrefix() + spelled + suffixComment(nc.inline) + "\n")
+	e.atStart = false
+	e.afterHeader = false
+	e.emitFoot(nc)
+}
+
+func (e *yamlEmitter) sequenceHeader(key string, nc nodeComments, body func()) {
+	e.emitHead(nc)
+	e.b.WriteString(e.linePrefix() + Spell(key) + ":" + suffixComment(nc.inline) + "\n")
+	e.atStart = false
+	e.afterHeader = true
+	e.depth += 2
+	body()
+	e.depth -= 2
+	e.afterHeader = false
+	e.emitFoot(nc)
+}
+
+func (e *yamlEmitter) finish(ann *yamlAnn) []byte {
+	if e.atStart {
+		if ann != nil {
+			e.emitHead(nodeComments{head: ann.docHead})
+			e.b.WriteString("{}" + suffixComment(ann.docInline) + "\n")
+		} else {
+			e.b.WriteString("{}\n")
+		}
+		e.atStart = false
+	}
+	var all []yamlComment
+	if len(e.carried) > 0 {
+		all = append(all, e.carried...)
+		e.carried = nil
+	}
+	if ann != nil {
+		all = append(all, ann.eof...)
+	}
+	for _, c := range all {
+		if c.blankBefore {
+			e.b.WriteByte('\n')
+		}
+		e.b.WriteString(c.text + "\n")
+	}
+	return []byte(e.b.String())
+}
+
+func indexMapping(m *ast.MappingNode) map[string]*ast.MappingValueNode {
+	if m == nil || len(m.Values) == 0 {
+		return nil
+	}
+	out := make(map[string]*ast.MappingValueNode, len(m.Values))
+	for _, kv := range m.Values {
+		out[kv.Key.(*ast.StringNode).Value] = kv
+	}
+	return out
+}
+
+func kvMapping(kv *ast.MappingValueNode) *ast.MappingNode {
+	if kv == nil {
+		return nil
+	}
+	mp, _ := kv.Value.(*ast.MappingNode)
+	return mp
+}
+
+func kvSequence(kv *ast.MappingValueNode) *ast.SequenceNode {
+	if kv == nil {
+		return nil
+	}
+	seq, _ := kv.Value.(*ast.SequenceNode)
+	return seq
+}
+
+func seqMappingAt(seq *ast.SequenceNode, i int) *ast.MappingNode {
+	if seq == nil || i < 0 || i >= len(seq.Values) {
+		return nil
+	}
+	mp, _ := seq.Values[i].(*ast.MappingNode)
+	return mp
+}
+
+func emitSortedStrings(e *yamlEmitter, key string, vals []string, kv *ast.MappingValueNode, ann *yamlAnn, keepEmpty bool) {
+	nc := ann.kvOf(kv)
+	if len(vals) == 0 {
+		if keepEmpty {
+			e.literal(key, "[]", nc)
+		} else {
+			e.carry(nc)
+		}
+		return
+	}
+	type entry struct {
+		val string
+		nc  nodeComments
+	}
+	seq := kvSequence(kv)
+	items := make([]entry, len(vals))
+	for i, v := range vals {
+		items[i] = entry{val: v, nc: ann.seqElemAt(seq, i)}
+	}
+	slices.SortStableFunc(items, func(a, b entry) int { return strings.Compare(a.val, b.val) })
+	e.sequenceHeader(key, nc, func() {
+		for _, it := range items {
+			e.scalarItem(Spell(it.val), it.nc)
+		}
+	})
+}
+
+func emitOrderedStrings(e *yamlEmitter, key string, vals []string, kv *ast.MappingValueNode, ann *yamlAnn) {
+	if len(vals) == 0 {
+		e.carry(ann.kvOf(kv))
+		return
+	}
+	seq := kvSequence(kv)
+	e.sequenceHeader(key, ann.kvOf(kv), func() {
+		for i, v := range vals {
+			e.scalarItem(Spell(v), ann.seqElemAt(seq, i))
+		}
+	})
+}
+
+func emitParamNode(e *yamlEmitter, key string, kv *ast.MappingValueNode, valNode ast.Node, pv ParamValue, ann *yamlAnn) {
+	nc := ann.kvOf(kv)
+	switch pv.Kind {
+	case ParamBool:
+		if pv.Bool {
+			e.literal(key, "true", nc)
+		} else {
+			e.literal(key, "false", nc)
+		}
+	case ParamInt:
+		e.literal(key, strconv.FormatInt(pv.Int, 10), nc)
+	case ParamUint:
+		e.literal(key, strconv.FormatUint(pv.Uint, 10), nc)
+	case ParamDouble:
+		e.literal(key, FormatFloat(pv.Double), nc)
+	case ParamString:
+		e.scalar(key, pv.Str, nc)
+	case ParamList:
+		if len(pv.List) == 0 {
+			e.literal(key, "[]", nc)
+			return
+		}
+		seq, _ := valNode.(*ast.SequenceNode)
+		e.sequenceHeader(key, nc, func() {
+			for i, elem := range pv.List {
+				var subNode ast.Node
+				if seq != nil && i < len(seq.Values) {
+					subNode = seq.Values[i]
+				}
+				emitParamSeqItem(e, subNode, elem, ann)
+			}
+		})
+	case ParamMap:
+		if len(pv.Map) == 0 {
+			e.literal(key, "{}", nc)
+			return
+		}
+		mp, _ := valNode.(*ast.MappingNode)
+		subIdx := indexMapping(mp)
+		keys := make([]string, 0, len(pv.Map))
+		for k := range pv.Map {
+			keys = append(keys, k)
+		}
+		slices.Sort(keys)
+		e.mapping(key, nc, func() {
+			for _, k := range keys {
+				subKV := subIdx[k]
+				var subVal ast.Node
+				if subKV != nil {
+					subVal = subKV.Value
+				}
+				emitParamNode(e, k, subKV, subVal, pv.Map[k], ann)
+			}
+		})
+	}
+}
+
+func emitParamSeqItem(e *yamlEmitter, itemNode ast.Node, pv ParamValue, ann *yamlAnn) {
+	nc := ann.seqOf(itemNode)
+	switch pv.Kind {
+	case ParamBool:
+		if pv.Bool {
+			e.scalarItem("true", nc)
+		} else {
+			e.scalarItem("false", nc)
+		}
+	case ParamInt:
+		e.scalarItem(strconv.FormatInt(pv.Int, 10), nc)
+	case ParamUint:
+		e.scalarItem(strconv.FormatUint(pv.Uint, 10), nc)
+	case ParamDouble:
+		e.scalarItem(FormatFloat(pv.Double), nc)
+	case ParamString:
+		e.scalarItem(Spell(pv.Str), nc)
+	case ParamMap:
+		if len(pv.Map) == 0 {
+			e.scalarItem("{}", nc)
+			return
+		}
+		mp, _ := itemNode.(*ast.MappingNode)
+		subIdx := indexMapping(mp)
+		keys := make([]string, 0, len(pv.Map))
+		for k := range pv.Map {
+			keys = append(keys, k)
+		}
+		slices.Sort(keys)
+		e.mapItem(nc, func() {
+			for _, k := range keys {
+				subKV := subIdx[k]
+				var subVal ast.Node
+				if subKV != nil {
+					subVal = subKV.Value
+				}
+				emitParamNode(e, k, subKV, subVal, pv.Map[k], ann)
+			}
+		})
+	case ParamList:
+		if len(pv.List) == 0 {
+			e.scalarItem("[]", nc)
+			return
+		}
+		seq, _ := itemNode.(*ast.SequenceNode)
+		e.item = true
+		e.emitHead(nc)
+		e.item = false
+		e.b.WriteString(strings.Repeat("  ", e.depth-1) + "-" + suffixComment(nc.inline) + "\n")
+		e.atStart = false
+		e.afterHeader = true
+		e.depth++
+		for i, sub := range pv.List {
+			var subNode ast.Node
+			if seq != nil && i < len(seq.Values) {
+				subNode = seq.Values[i]
+			}
+			emitParamSeqItem(e, subNode, sub, ann)
+		}
+		e.depth--
+		e.afterHeader = false
+		e.emitFoot(nc)
+	}
+}
+
+// FormatWorkSource parses `src` once as `pb.work` and formats it canonically while
+// preserving all YAML `#` comments.
+func FormatWorkSource(src []byte) ([]byte, error) {
+	wf, doc, err := ParseWorkWithDoc(src)
+	if err != nil {
+		return nil, err
+	}
+	ann := buildYAMLAnnotations(src, doc)
+	out := emitWork(wf, doc, ann)
+	if bytes.Equal(out, src) {
+		return out, nil
+	}
+	if _, _, err := ParseWorkWithDoc(out); err != nil {
+		return nil, fmt.Errorf("formatted output invalid: %w", err)
+	}
+	return out, nil
+}
+
+func emitWork(wf *WorkFile, doc *ast.MappingNode, ann *yamlAnn) []byte {
+	idx := indexMapping(doc)
+	e := newYAMLEmitter()
+	emitSortedStrings(e, "use", wf.Use, idx["use"], ann, true)
+	emitReplaceMap(e, idx["replace"], wf.Replace, ann)
+	emitTrust(e, idx["trust"], wf.Trust, ann)
+	return e.finish(ann)
+}
+
+// FormatManifestSource parses `src` once as `pb.yaml` and formats it canonically while
+// preserving all YAML `#` comments.
+func FormatManifestSource(src []byte) ([]byte, error) {
+	m, doc, err := ParseManifestWithDoc(src)
+	if err != nil {
+		return nil, err
+	}
+	ann := buildYAMLAnnotations(src, doc)
+	out := emitManifest(m, doc, ann)
+	if bytes.Equal(out, src) {
+		return out, nil
+	}
+	if _, _, err := ParseManifestWithDoc(out); err != nil {
+		return nil, fmt.Errorf("formatted output invalid: %w", err)
+	}
+	return out, nil
+}
+
+func emitManifest(m *Manifest, doc *ast.MappingNode, ann *yamlAnn) []byte {
+	idx := indexMapping(doc)
+	e := newYAMLEmitter()
+
+	if m.Module != "" {
+		e.scalar("module", m.Module, ann.kvOf(idx["module"]))
+	} else {
+		e.carry(ann.kvOf(idx["module"]))
+	}
+	if m.Root != "" && m.Root != "." {
+		e.scalar("root", m.Root, ann.kvOf(idx["root"]))
+	} else {
+		e.carry(ann.kvOf(idx["root"]))
+	}
+	if len(m.Deps) == 0 {
+		e.carry(ann.kvOf(idx["deps"]))
+	} else {
+		kv := idx["deps"]
+		sub := indexMapping(kvMapping(kv))
+		keys := make([]string, 0, len(m.Deps))
+		for k := range m.Deps {
+			keys = append(keys, k)
+		}
+		slices.Sort(keys)
+		e.mapping("deps", ann.kvOf(kv), func() {
+			for _, k := range keys {
+				e.scalar(k, m.Deps[k], ann.kvOf(sub[k]))
+			}
+		})
+	}
+	emitReplaceMap(e, idx["replace"], m.Replace, ann)
+	emitLint(e, idx["lint"], m.Lint, ann)
+	emitBreaking(e, idx["breaking"], m.Breaking, ann)
+	emitGenerate(e, idx["generate"], m.Generate, ann)
+	emitTrust(e, idx["trust"], m.Trust, ann)
+
+	return e.finish(ann)
+}
+
+func emitReplaceMap(e *yamlEmitter, kv *ast.MappingValueNode, rep map[string]ReplaceTarget, ann *yamlAnn) {
+	if len(rep) == 0 {
+		e.carry(ann.kvOf(kv))
+		return
+	}
+	sub := indexMapping(kvMapping(kv))
+	keys := make([]string, 0, len(rep))
+	for k := range rep {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+	e.mapping("replace", ann.kvOf(kv), func() {
+		for _, k := range keys {
+			e.scalar(k, rep[k].String(), ann.kvOf(sub[k]))
+		}
+	})
+}
+
+func emitInputSpecs(e *yamlEmitter, kv *ast.MappingValueNode, inputs []InputSpec, ann *yamlAnn) {
+	if len(inputs) == 0 {
+		e.carry(ann.kvOf(kv))
+		return
+	}
+	seq := kvSequence(kv)
+	e.sequenceHeader("inputs", ann.kvOf(kv), func() {
+		for i, in := range inputs {
+			sub := indexMapping(seqMappingAt(seq, i))
+			e.mapItem(ann.seqElemAt(seq, i), func() {
+				if in.Module != "" {
+					e.scalar("module", in.Module, ann.kvOf(sub["module"]))
+				}
+				if in.Path != "" {
+					e.scalar("path", in.Path, ann.kvOf(sub["path"]))
+				}
+				if in.DescriptorSet != "" {
+					e.scalar("descriptor_set", in.DescriptorSet, ann.kvOf(sub["descriptor_set"]))
+				}
+				emitOrderedStrings(e, "files", in.Files, sub["files"], ann)
+			})
+		}
+	})
+}
+
+func emitRulesetImports(e *yamlEmitter, key string, kv *ast.MappingValueNode, rs []RulesetImport, ann *yamlAnn) {
+	if len(rs) == 0 {
+		e.carry(ann.kvOf(kv))
+		return
+	}
+	seq := kvSequence(kv)
+	e.sequenceHeader(key, ann.kvOf(kv), func() {
+		for i, imp := range rs {
+			sub := indexMapping(seqMappingAt(seq, i))
+			e.mapItem(ann.seqElemAt(seq, i), func() {
+				e.scalar("path", imp.Path, ann.kvOf(sub["path"]))
+				if imp.Version != "" {
+					e.scalar("version", imp.Version, ann.kvOf(sub["version"]))
+				} else {
+					e.carry(ann.kvOf(sub["version"]))
+				}
+				e.scalar("alias", imp.Alias, ann.kvOf(sub["alias"]))
+			})
+		}
+	})
+}
+
+func emitCheckBody(
+	e *yamlEmitter,
+	sub map[string]*ast.MappingValueNode,
+	inputs []InputSpec,
+	rs []RulesetImport,
+	enable []string,
+	hasEnable bool,
+	exclude []string,
+	sev map[string]string,
+	params map[string]map[string]ParamValue,
+	ignore []IgnoreEntry,
+	ann *yamlAnn,
+) {
+	emitInputSpecs(e, sub["inputs"], inputs, ann)
+	emitRulesetImports(e, "rulesets", sub["rulesets"], rs, ann)
+	if hasEnable {
+		emitSortedStrings(e, "enable", enable, sub["enable"], ann, true)
+	} else {
+		e.carry(ann.kvOf(sub["enable"]))
+	}
+	emitSortedStrings(e, "exclude", exclude, sub["exclude"], ann, false)
+	if len(sev) == 0 {
+		e.carry(ann.kvOf(sub["severity"]))
+	} else {
+		kv := sub["severity"]
+		sidx := indexMapping(kvMapping(kv))
+		keys := make([]string, 0, len(sev))
+		for k := range sev {
+			keys = append(keys, k)
+		}
+		slices.Sort(keys)
+		e.mapping("severity", ann.kvOf(kv), func() {
+			for _, k := range keys {
+				e.scalar(k, sev[k], ann.kvOf(sidx[k]))
+			}
+		})
+	}
+	if len(params) == 0 {
+		e.carry(ann.kvOf(sub["params"]))
+	} else {
+		kv := sub["params"]
+		sidx := indexMapping(kvMapping(kv))
+		keys := make([]string, 0, len(params))
+		for k := range params {
+			keys = append(keys, k)
+		}
+		slices.Sort(keys)
+		e.mapping("params", ann.kvOf(kv), func() {
+			for _, sel := range keys {
+				selKV := sidx[sel]
+				pidx := indexMapping(kvMapping(selKV))
+				pkeys := make([]string, 0, len(params[sel]))
+				for pk := range params[sel] {
+					pkeys = append(pkeys, pk)
+				}
+				slices.Sort(pkeys)
+				e.mapping(sel, ann.kvOf(selKV), func() {
+					for _, pk := range pkeys {
+						pkv := pidx[pk]
+						var pval ast.Node
+						if pkv != nil {
+							pval = pkv.Value
+						}
+						emitParamNode(e, pk, pkv, pval, params[sel][pk], ann)
+					}
+				})
+			}
+		})
+	}
+	if len(ignore) == 0 {
+		e.carry(ann.kvOf(sub["ignore"]))
+	} else {
+		kv := sub["ignore"]
+		seq := kvSequence(kv)
+		e.sequenceHeader("ignore", ann.kvOf(kv), func() {
+			for i, ig := range ignore {
+				var rawItem ast.Node
+				if seq != nil && i < len(seq.Values) {
+					rawItem = seq.Values[i]
+				}
+				itemNC := ann.seqElemAt(seq, i)
+				if rawItem == nil {
+					e.mapItem(itemNC, func() {
+						emitSortedStrings(e, "paths", ig.Paths, nil, ann, false)
+						emitSortedStrings(e, "rules", ig.Rules, nil, ann, false)
+					})
+				} else if itemMap, isMap := rawItem.(*ast.MappingNode); isMap {
+					iidx := indexMapping(itemMap)
+					e.mapItem(itemNC, func() {
+						emitSortedStrings(e, "paths", ig.Paths, iidx["paths"], ann, false)
+						emitSortedStrings(e, "rules", ig.Rules, iidx["rules"], ann, false)
+					})
+				} else {
+					elemNC := nodeComments{inline: itemNC.inline}
+					itemNC.inline = ""
+					e.mapItem(itemNC, func() {
+						e.sequenceHeader("paths", nodeComments{}, func() {
+							e.scalarItem(Spell(ig.Paths[0]), elemNC)
+						})
+					})
+				}
+			}
+		})
+	}
+}
+
+func emitLint(e *yamlEmitter, kv *ast.MappingValueNode, lc *LintConfig, ann *yamlAnn) {
+	if lc == nil {
+		e.carry(ann.kvOf(kv))
+		return
+	}
+	mp := kvMapping(kv)
+	if isEmptyLintConfig(lc) {
+		nc := ann.kvOf(kv)
+		if mp != nil {
+			for _, childKV := range mp.Values {
+				mergeCollapsedChild(&nc, ann.kvOf(childKV))
+			}
+		}
+		e.literal("lint", "{}", nc)
+		return
+	}
+	sub := indexMapping(mp)
+	e.mapping("lint", ann.kvOf(kv), func() {
+		emitCheckBody(e, sub, lc.Inputs, lc.Rulesets, lc.Enable, lc.HasEnable, lc.Exclude, lc.Severity, lc.Params, lc.Ignore, ann)
+		if lc.DisallowCommentIgnores {
+			e.literal("disallow_comment_ignores", "true", ann.kvOf(sub["disallow_comment_ignores"]))
+		} else {
+			e.carry(ann.kvOf(sub["disallow_comment_ignores"]))
+		}
+	})
+}
+
+func emitBreaking(e *yamlEmitter, kv *ast.MappingValueNode, bc *BreakingConfig, ann *yamlAnn) {
+	if bc == nil {
+		e.carry(ann.kvOf(kv))
+		return
+	}
+	mp := kvMapping(kv)
+	if isEmptyBreakingConfig(bc) {
+		nc := ann.kvOf(kv)
+		if mp != nil {
+			for _, childKV := range mp.Values {
+				mergeCollapsedChild(&nc, ann.kvOf(childKV))
+			}
+		}
+		e.literal("breaking", "{}", nc)
+		return
+	}
+	sub := indexMapping(mp)
+	e.mapping("breaking", ann.kvOf(kv), func() {
+		if bc.Against != "" {
+			e.scalar("against", bc.Against, ann.kvOf(sub["against"]))
+		} else {
+			e.carry(ann.kvOf(sub["against"]))
+		}
+		emitCheckBody(e, sub, bc.Inputs, bc.Rulesets, bc.Enable, bc.HasEnable, bc.Exclude, bc.Severity, bc.Params, bc.Ignore, ann)
+	})
+}
+
+func isEmptyGenerateJob(job *GenerateJob) bool {
+	return len(job.Inputs) == 0 && !job.Clean && len(job.Plugins) == 0 && len(job.Overrides) == 0
+}
+
+func emitGenerateJobBody(e *yamlEmitter, sub map[string]*ast.MappingValueNode, job *GenerateJob, ann *yamlAnn) {
+	emitInputSpecs(e, sub["inputs"], job.Inputs, ann)
+	if job.Clean {
+		e.literal("clean", "true", ann.kvOf(sub["clean"]))
+	} else {
+		e.carry(ann.kvOf(sub["clean"]))
+	}
+	if len(job.Plugins) == 0 {
+		e.carry(ann.kvOf(sub["plugins"]))
+	} else {
+		pkv := sub["plugins"]
+		seq := kvSequence(pkv)
+		e.sequenceHeader("plugins", ann.kvOf(pkv), func() {
+			for i, p := range job.Plugins {
+				psub := indexMapping(seqMappingAt(seq, i))
+				e.mapItem(ann.seqElemAt(seq, i), func() {
+					if p.Ref != "" {
+						e.scalar("ref", p.Ref, ann.kvOf(psub["ref"]))
+					}
+					if len(p.Local) == 1 {
+						lkv := psub["local"]
+						lnc := ann.kvOf(lkv)
+						if lseq := kvSequence(lkv); lseq != nil && len(lseq.Values) == 1 {
+							elemNC := ann.seqElemAt(lseq, 0)
+							if lnc.inline == "" && len(elemNC.head) == 0 && len(elemNC.foot) == 0 {
+								lnc.inline = elemNC.inline
+							} else {
+								mergeCollapsedChild(&lnc, elemNC)
+							}
+						}
+						e.scalar("local", p.Local[0], lnc)
+					} else if len(p.Local) > 1 {
+						emitOrderedStrings(e, "local", p.Local, psub["local"], ann)
+					}
+					e.scalar("out", p.Out, ann.kvOf(psub["out"]))
+					if p.Opt != "" {
+						e.scalar("opt", p.Opt, ann.kvOf(psub["opt"]))
+					} else {
+						e.carry(ann.kvOf(psub["opt"]))
+					}
+					emitOrderedStrings(e, "files", p.Files, psub["files"], ann)
+					if p.IncludeImports {
+						e.literal("include_imports", "true", ann.kvOf(psub["include_imports"]))
+					} else {
+						e.carry(ann.kvOf(psub["include_imports"]))
+					}
+					if p.IncludeWKT {
+						e.literal("include_wkt", "true", ann.kvOf(psub["include_wkt"]))
+					} else {
+						e.carry(ann.kvOf(psub["include_wkt"]))
+					}
+					if p.Clean {
+						e.literal("clean", "true", ann.kvOf(psub["clean"]))
+					} else {
+						e.carry(ann.kvOf(psub["clean"]))
+					}
+				})
+			}
+		})
+	}
+	if len(job.Overrides) == 0 {
+		e.carry(ann.kvOf(sub["overrides"]))
+	} else {
+		okv := sub["overrides"]
+		seq := kvSequence(okv)
+		e.sequenceHeader("overrides", ann.kvOf(okv), func() {
+			for i, ov := range job.Overrides {
+				osub := indexMapping(seqMappingAt(seq, i))
+				e.mapItem(ann.seqElemAt(seq, i), func() {
+					e.scalar("files", ov.Files, ann.kvOf(osub["files"]))
+					if ov.Module != "" {
+						e.scalar("module", ov.Module, ann.kvOf(osub["module"]))
+					} else {
+						e.carry(ann.kvOf(osub["module"]))
+					}
+					emitOrderedStrings(e, "except", ov.Except, osub["except"], ann)
+					e.scalar("option", ov.Option, ann.kvOf(osub["option"]))
+					if ov.Preserve {
+						e.literal("preserve", "true", ann.kvOf(osub["preserve"]))
+					} else {
+						e.carry(ann.kvOf(osub["preserve"]))
+					}
+					if ov.HasValue {
+						e.scalar("value", ov.Value, ann.kvOf(osub["value"]))
+					}
+					if ov.CEL != "" {
+						e.scalar("cel", ov.CEL, ann.kvOf(osub["cel"]))
+					}
+				})
+			}
+		})
+	}
+}
+
+func emitGenerate(e *yamlEmitter, kv *ast.MappingValueNode, gc *GenerateConfig, ann *yamlAnn) {
+	if gc == nil {
+		e.carry(ann.kvOf(kv))
+		return
+	}
+	mp := kvMapping(kv)
+	if isEmptyGenerateJob(&gc.GenerateJob) && len(gc.Jobs) == 0 {
+		nc := ann.kvOf(kv)
+		if mp != nil {
+			for _, childKV := range mp.Values {
+				mergeCollapsedChild(&nc, ann.kvOf(childKV))
+			}
+		}
+		e.literal("generate", "{}", nc)
+		return
+	}
+	sub := indexMapping(mp)
+	e.mapping("generate", ann.kvOf(kv), func() {
+		emitGenerateJobBody(e, sub, &gc.GenerateJob, ann)
+		if len(gc.Jobs) == 0 {
+			e.carry(ann.kvOf(sub["jobs"]))
+			return
+		}
+		jkv := sub["jobs"]
+		jidx := indexMapping(kvMapping(jkv))
+		names := make([]string, 0, len(gc.Jobs))
+		for name := range gc.Jobs {
+			names = append(names, name)
+		}
+		slices.Sort(names)
+		e.mapping("jobs", ann.kvOf(jkv), func() {
+			for _, name := range names {
+				job := gc.Jobs[name]
+				nkv := jidx[name]
+				nmp := kvMapping(nkv)
+				nnc := ann.kvOf(nkv)
+				if isEmptyGenerateJob(&job) {
+					if nmp != nil {
+						for _, childKV := range nmp.Values {
+							mergeCollapsedChild(&nnc, ann.kvOf(childKV))
+						}
+					}
+					e.literal(name, "{}", nnc)
+					continue
+				}
+				nsub := indexMapping(nmp)
+				e.mapping(name, nnc, func() {
+					emitGenerateJobBody(e, nsub, &job, ann)
+				})
+			}
+		})
+	})
+}
+
+func emitTrust(e *yamlEmitter, kv *ast.MappingValueNode, tc *TrustConfig, ann *yamlAnn) {
+	if tc == nil {
+		e.carry(ann.kvOf(kv))
+		return
+	}
+	sub := indexMapping(kvMapping(kv))
+	e.mapping("trust", ann.kvOf(kv), func() {
+		posture := tc.Posture
+		if posture == "" {
+			posture = PostureAllowUnsigned
+		}
+		e.scalar("posture", string(posture), ann.kvOf(sub["posture"]))
+		if tc.AllowLocal {
+			e.literal("allow_local", "true", ann.kvOf(sub["allow_local"]))
+		} else {
+			e.carry(ann.kvOf(sub["allow_local"]))
+		}
+		if tc.MinTier != "" {
+			e.scalar("min_tier", tc.MinTier, ann.kvOf(sub["min_tier"]))
+		} else {
+			e.carry(ann.kvOf(sub["min_tier"]))
+		}
+		emitTrustRules(e, "modules", sub["modules"], tc.Modules, ann)
+		emitTrustRules(e, "plugins", sub["plugins"], tc.Plugins, ann)
+	})
+}
+
+func emitTrustRules(e *yamlEmitter, key string, kv *ast.MappingValueNode, rules []TrustRule, ann *yamlAnn) {
+	if len(rules) == 0 {
+		e.carry(ann.kvOf(kv))
+		return
+	}
+	seq := kvSequence(kv)
+	e.sequenceHeader(key, ann.kvOf(kv), func() {
+		for i, r := range rules {
+			rsub := indexMapping(seqMappingAt(seq, i))
+			e.mapItem(ann.seqElemAt(seq, i), func() {
+				e.scalar("prefix", r.Prefix, ann.kvOf(rsub["prefix"]))
+				p := r.Posture
+				if p == "" {
+					p = PostureRequireProvenance
+				}
+				e.scalar("posture", string(p), ann.kvOf(rsub["posture"]))
+				if r.Issuer != "" {
+					e.scalar("issuer", r.Issuer, ann.kvOf(rsub["issuer"]))
+				} else {
+					e.carry(ann.kvOf(rsub["issuer"]))
+				}
+				if r.SAN != "" {
+					e.scalar("san", r.SAN, ann.kvOf(rsub["san"]))
+				} else {
+					e.carry(ann.kvOf(rsub["san"]))
+				}
+				emitOrderedStrings(e, "keys", r.Keys, rsub["keys"], ann)
+			})
+		}
+	})
+}
+
+// FormatRuleFileSource parses `src` once as `*.rules.yaml` and formats it canonically while
+// preserving all YAML `#` comments.
+func FormatRuleFileSource(src []byte) ([]byte, error) {
+	rf, doc, err := ParseRuleFileWithDoc(src)
+	if err != nil {
+		return nil, err
+	}
+	ann := buildYAMLAnnotations(src, doc)
+	out := emitRuleFile(rf, doc, ann)
+	if bytes.Equal(out, src) {
+		return out, nil
+	}
+	if _, _, err := ParseRuleFileWithDoc(out); err != nil {
+		return nil, fmt.Errorf("formatted output invalid: %w", err)
+	}
+	return out, nil
+}
+
+func emitRuleFile(rf *RuleFile, doc *ast.MappingNode, ann *yamlAnn) []byte {
+	idx := indexMapping(doc)
+	e := newYAMLEmitter()
+
+	e.literal("celEnv", "1", ann.kvOf(idx["celEnv"]))
+	emitRulesetImports(e, "imports", idx["imports"], rf.Imports, ann)
+
+	if len(rf.Functions) == 0 {
+		e.carry(ann.kvOf(idx["functions"]))
+	} else {
+		fkv := idx["functions"]
+		seq := kvSequence(fkv)
+		e.sequenceHeader("functions", ann.kvOf(fkv), func() {
+			for i, fn := range rf.Functions {
+				fsub := indexMapping(seqMappingAt(seq, i))
+				e.mapItem(ann.seqElemAt(seq, i), func() {
+					e.scalar("name", fn.Name, ann.kvOf(fsub["name"]))
+					if len(fn.Params) == 0 {
+						e.carry(ann.kvOf(fsub["params"]))
+					} else {
+						pkv := fsub["params"]
+						pseq := kvSequence(pkv)
+						e.sequenceHeader("params", ann.kvOf(pkv), func() {
+							for j, fp := range fn.Params {
+								psub := indexMapping(seqMappingAt(pseq, j))
+								e.mapItem(ann.seqElemAt(pseq, j), func() {
+									e.scalar("name", fp.Name, ann.kvOf(psub["name"]))
+									e.scalar("type", fp.Type, ann.kvOf(psub["type"]))
+								})
+							}
+						})
+					}
+					e.scalar("returns", fn.Returns, ann.kvOf(fsub["returns"]))
+					e.scalar("cel", fn.CEL, ann.kvOf(fsub["cel"]))
+				})
+			}
+		})
+	}
+
+	rkv := idx["rules"]
+	if len(rf.Rules) == 0 {
+		e.literal("rules", "[]", ann.kvOf(rkv))
+	} else {
+		seq := kvSequence(rkv)
+		e.sequenceHeader("rules", ann.kvOf(rkv), func() {
+			for i, r := range rf.Rules {
+				rsub := indexMapping(seqMappingAt(seq, i))
+				e.mapItem(ann.seqElemAt(seq, i), func() {
+					e.scalar("id", r.ID, ann.kvOf(rsub["id"]))
+					e.scalar("kind", r.Kind, ann.kvOf(rsub["kind"]))
+					e.scalar("target", r.Target, ann.kvOf(rsub["target"]))
+					e.scalar("severity", r.Severity, ann.kvOf(rsub["severity"]))
+					emitOrderedStrings(e, "tags", r.Tags, rsub["tags"], ann)
+					if len(r.Params) == 0 {
+						e.carry(ann.kvOf(rsub["params"]))
+					} else {
+						pkv := rsub["params"]
+						pseq := kvSequence(pkv)
+						e.sequenceHeader("params", ann.kvOf(pkv), func() {
+							for j, rp := range r.Params {
+								psub := indexMapping(seqMappingAt(pseq, j))
+								e.mapItem(ann.seqElemAt(pseq, j), func() {
+									e.scalar("name", rp.Name, ann.kvOf(psub["name"]))
+									e.scalar("type", rp.Type, ann.kvOf(psub["type"]))
+									dkv := psub["default"]
+									var dval ast.Node
+									if dkv != nil {
+										dval = dkv.Value
+									}
+									emitParamNode(e, "default", dkv, dval, rp.Default, ann)
+								})
+							}
+						})
+					}
+					e.scalar("cel", r.CEL, ann.kvOf(rsub["cel"]))
+					mkv := rsub["message"]
+					if r.Message.CEL != "" {
+						msub := indexMapping(kvMapping(mkv))
+						e.mapping("message", ann.kvOf(mkv), func() {
+							e.scalar("cel", r.Message.CEL, ann.kvOf(msub["cel"]))
+						})
+					} else {
+						e.scalar("message", r.Message.Text, ann.kvOf(mkv))
+					}
+					if r.Fix != nil {
+						fkv := rsub["fix"]
+						fsub := indexMapping(kvMapping(fkv))
+						e.mapping("fix", ann.kvOf(fkv), func() {
+							e.scalar("replacement_cel", r.Fix.ReplacementCEL, ann.kvOf(fsub["replacement_cel"]))
+						})
+					} else {
+						e.carry(ann.kvOf(rsub["fix"]))
+					}
+				})
+			}
+		})
+	}
+
+	return e.finish(ann)
+}

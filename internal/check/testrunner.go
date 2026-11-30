@@ -40,6 +40,7 @@ type TestOptions struct {
 	TrustedRoot       *provenance.TrustedRoot
 	Locked            bool
 	OfflineOnly       bool
+	Getenv            func(string) string
 }
 
 // TestCaseResult records the outcome of one `*_test.proto` fixture or one `*.test.yaml` case.
@@ -95,11 +96,12 @@ type yamlTestCase struct {
 }
 
 type discoveredTestRoot struct {
-	label      string
-	moduleDir  string
-	includeDir string
-	ruleFiles  map[string][]byte
-	allFiles   map[string]schema.OverlayFile
+	label          string
+	moduleDir      string
+	includeDir     string
+	perFileBaseDir bool
+	ruleFiles      map[string][]byte
+	allFiles       map[string]schema.OverlayFile
 }
 
 // RunTests discovers and executes all `*_test.proto` and `*.test.yaml` declarative rule test suites
@@ -126,7 +128,8 @@ func RunTests(ctx context.Context, opts TestOptions) (*TestSummary, error) {
 			TrustedRoot:          opts.TrustedRoot,
 			Locked:               true,
 			OfflineOnly:          opts.OfflineOnly,
-		}); err != nil {
+			Getenv:               opts.Getenv,
+		}, opts.ConfigOverride, opts.ConfigDir); err != nil {
 			return nil, err
 		}
 	}
@@ -143,10 +146,14 @@ func RunTests(ctx context.Context, opts TestOptions) (*TestSummary, error) {
 		if len(root.ruleFiles) == 0 {
 			continue
 		}
-		ruleset, rErr := BuildRulesetFromFiles("test:"+root.includeDir, root.label, root.ruleFiles, func(imp config.RulesetImport, _ string) (*RulesetScope, error) {
+		ruleset, rErr := BuildRulesetFromFiles("test:"+root.includeDir, root.label, root.ruleFiles, func(imp config.RulesetImport, fromFile string) (*RulesetScope, error) {
+			baseDir := root.moduleDir
+			if root.perFileBaseDir && fromFile != "" {
+				baseDir = filepath.Dir(filepath.Join(root.includeDir, filepath.FromSlash(fromFile)))
+			}
 			loaded, _, lErr := LoadRulesets(ctx, RulesetLoadOptions{
 				World:                world,
-				BaseDir:              root.moduleDir,
+				BaseDir:              baseDir,
 				TrustOverride:        trustOv,
 				ReplacementsOverride: repOv,
 				Overlay:              opts.Overlay,
@@ -156,6 +163,7 @@ func RunTests(ctx context.Context, opts TestOptions) (*TestSummary, error) {
 				TrustedRoot:          opts.TrustedRoot,
 				Locked:               opts.Locked,
 				OfflineOnly:          opts.OfflineOnly,
+				Getenv:               opts.Getenv,
 			}, []config.RulesetImport{imp})
 			if lErr != nil {
 				return nil, lErr
@@ -271,7 +279,9 @@ func discoverTestRoots(ctx context.Context, opts TestOptions) ([]discoveredTestR
 		world, err = schema.LoadWorld(ctx, schema.WorldOptions{
 			WorkingDir:        opts.WorkingDir,
 			IncludeDirs:       opts.IncludeDirs,
-			ForceManifestFree: opts.ForceManifestFree || opts.ConfigOverride != nil,
+			ForceManifestFree: opts.ForceManifestFree,
+			ConfigOverride:    opts.ConfigOverride,
+			ConfigDir:         opts.ConfigDir,
 			Targets:           worldTargets,
 			Overlay:           opts.Overlay,
 			Cache:             opts.Cache,
@@ -280,6 +290,7 @@ func discoverTestRoots(ctx context.Context, opts TestOptions) ([]discoveredTestR
 			TrustedRoot:       opts.TrustedRoot,
 			Locked:            opts.Locked,
 			OfflineOnly:       opts.OfflineOnly,
+			Getenv:            opts.Getenv,
 		})
 		if err != nil {
 			return nil, nil, err
@@ -289,7 +300,7 @@ func discoverTestRoots(ctx context.Context, opts TestOptions) ([]discoveredTestR
 	var roots []discoveredTestRoot
 	seenInc := make(map[string]bool)
 
-	addWalkedRoot := func(label, moduleDir, incDir string, preloadRules map[string][]byte, skipFn func(absSubdir, relSlash string) (bool, error)) error {
+	addWalkedRoot := func(label, moduleDir, incDir string, perFileBaseDir bool, preloadRules map[string][]byte, skipFn func(absSubdir, relSlash string) (bool, error)) error {
 		incClean := filepath.Clean(incDir)
 		if eval, eErr := config.EvalExistingPath(incClean); eErr == nil {
 			incClean = eval
@@ -328,8 +339,7 @@ func discoverTestRoots(ctx context.Context, opts TestOptions) ([]discoveredTestR
 			rules[k] = v
 		}
 		for rel, f := range walked {
-			leaf := filepath.Base(filepath.FromSlash(rel))
-			if strings.HasSuffix(leaf, ".rules.yaml") && len(leaf) > len(".rules.yaml") {
+			if config.IsRuleFileName(rel) {
 				rules[rel] = f.Data
 			}
 		}
@@ -338,11 +348,12 @@ func discoverTestRoots(ctx context.Context, opts TestOptions) ([]discoveredTestR
 			modClean = incClean
 		}
 		roots = append(roots, discoveredTestRoot{
-			label:      cmp.Or(label, "."),
-			moduleDir:  modClean,
-			includeDir: incClean,
-			ruleFiles:  rules,
-			allFiles:   walked,
+			label:          cmp.Or(label, "."),
+			moduleDir:      modClean,
+			includeDir:     incClean,
+			perFileBaseDir: perFileBaseDir,
+			ruleFiles:      rules,
+			allFiles:       walked,
 		})
 		return nil
 	}
@@ -369,55 +380,12 @@ func discoverTestRoots(ctx context.Context, opts TestOptions) ([]discoveredTestR
 			effectiveManifest = opts.ConfigOverride
 			effectiveModDir = cmp.Or(opts.ConfigDir, src.ModuleDir)
 		}
-		localRulesetDirs := make(map[string]bool)
-		noteLocalDirs := func(imps []config.RulesetImport) {
-			for _, imp := range imps {
-				if !config.IsLocalOrAbsPath(imp.Path) {
-					continue
-				}
-				absDir := imp.Path
-				if !filepath.IsAbs(absDir) {
-					absDir = filepath.Join(effectiveModDir, filepath.FromSlash(imp.Path))
-				}
-				absClean := filepath.Clean(absDir)
-				if eval, eErr := config.EvalExistingPath(absClean); eErr == nil {
-					absClean = eval
-				}
-				incClean := filepath.Clean(src.IncludeDir)
-				if eval, eErr := config.EvalExistingPath(incClean); eErr == nil {
-					incClean = eval
-				}
-				if absClean != incClean {
-					localRulesetDirs[absClean] = true
-				}
-			}
+		declaredLocal := schema.DeclaredLocalRulesetDirs(effectiveManifest, effectiveModDir, src.IncludeDir)
+		localRulesetDirs := make(map[string]bool, len(declaredLocal))
+		for _, d := range declaredLocal {
+			localRulesetDirs[d] = true
 		}
-		if effectiveManifest != nil {
-			if effectiveManifest.Lint != nil {
-				noteLocalDirs(effectiveManifest.Lint.Rulesets)
-			}
-			if effectiveManifest.Breaking != nil {
-				noteLocalDirs(effectiveManifest.Breaking.Rulesets)
-			}
-		}
-
-		filteredPreload := make(map[string][]byte, len(src.RuleFiles))
-		for rel, data := range src.RuleFiles {
-			absRuleDir := filepath.Dir(filepath.Join(src.IncludeDir, filepath.FromSlash(rel)))
-			if eval, eErr := config.EvalExistingPath(absRuleDir); eErr == nil {
-				absRuleDir = eval
-			}
-			skip := false
-			for ldir := range localRulesetDirs {
-				if absRuleDir == ldir || strings.HasPrefix(absRuleDir, ldir+string(filepath.Separator)) {
-					skip = true
-					break
-				}
-			}
-			if !skip {
-				filteredPreload[rel] = data
-			}
-		}
+		filteredPreload, _ := schema.FilterRootRuleFiles(src.IncludeDir, src.RuleFiles, src.RuleHostPath, declaredLocal)
 
 		skipFn := func(absSubdir, relSlash string) (bool, error) {
 			subClean := filepath.Clean(absSubdir)
@@ -432,7 +400,7 @@ func discoverTestRoots(ctx context.Context, opts TestOptions) ([]discoveredTestR
 			}
 			return false, nil
 		}
-		if err := addWalkedRoot(src.Label, src.ModuleDir, src.IncludeDir, filteredPreload, skipFn); err != nil {
+		if err := addWalkedRoot(src.Label, src.ModuleDir, src.IncludeDir, false, filteredPreload, skipFn); err != nil {
 			return nil, nil, err
 		}
 
@@ -456,7 +424,7 @@ func discoverTestRoots(ctx context.Context, opts TestOptions) ([]discoveredTestR
 						incDir = filepath.Join(absDir, filepath.FromSlash(ext.Root))
 					}
 				}
-				if err := addWalkedRoot(imp.Path, absDir, incDir, nil, skipNestedManifests); err != nil {
+				if err := addWalkedRoot(imp.Path, absDir, incDir, false, nil, skipNestedManifests); err != nil {
 					return err
 				}
 			}
@@ -482,7 +450,7 @@ func discoverTestRoots(ctx context.Context, opts TestOptions) ([]discoveredTestR
 			if eval, eErr := config.EvalExistingPath(incEval); eErr == nil {
 				incEval = eval
 			}
-			err := addWalkedRoot(src.Label, src.ModuleDir, src.ModuleDir, nil, func(absSubdir, relSlash string) (bool, error) {
+			err := addWalkedRoot(src.Label, src.ModuleDir, src.ModuleDir, true, nil, func(absSubdir, relSlash string) (bool, error) {
 				subClean := filepath.Clean(absSubdir)
 				if eval, eErr := config.EvalExistingPath(subClean); eErr == nil {
 					subClean = eval
@@ -525,7 +493,7 @@ func discoverTestRoots(ctx context.Context, opts TestOptions) ([]discoveredTestR
 		} else if strings.HasSuffix(tClean, "_test.proto") || strings.HasSuffix(tClean, ".test.yaml") || strings.HasSuffix(tClean, ".rules.yaml") {
 			candDir = filepath.Dir(tClean)
 		}
-		if err := addWalkedRoot(rawT, candDir, candDir, nil, skipNestedManifests); err != nil {
+		if err := addWalkedRoot(rawT, candDir, candDir, true, nil, skipNestedManifests); err != nil {
 			return nil, nil, err
 		}
 	}

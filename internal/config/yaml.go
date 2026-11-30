@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"math"
 	"regexp"
-	"slices"
 	"strconv"
 	"strings"
 	"unicode/utf8"
@@ -30,6 +29,14 @@ var (
 // rejects NUL bytes, anchors, aliases, merge keys, explicit tags, non-string
 // mapping keys, duplicate mapping keys, and unquoted YAML null tokens.
 func Doc(data []byte) (*ast.MappingNode, error) {
+	return DocWithOptions(data, false)
+}
+
+// DocWithOptions parses data as UTF-8 YAML containing at most one mapping document,
+// rejecting NUL bytes, anchors, aliases, merge keys, explicit tags, non-string
+// mapping keys, duplicate mapping keys, and unquoted null keys. When allowNullValues
+// is false, unquoted YAML null values and empty mapping/sequence values are also rejected.
+func DocWithOptions(data []byte, allowNullValues bool) (*ast.MappingNode, error) {
 	if !utf8.Valid(data) {
 		return nil, fmt.Errorf("%w: input is not valid UTF-8", ErrForbiddenYAML)
 	}
@@ -50,7 +57,10 @@ func Doc(data []byte) (*ast.MappingNode, error) {
 	if body == nil {
 		return nil, nil
 	}
-	if err := checkNode(body); err != nil {
+	if allowNullValues && IsUnquotedNullNode(body) {
+		return nil, nil
+	}
+	if err := checkNode(body, allowNullValues); err != nil {
 		return nil, err
 	}
 	m, ok := body.(*ast.MappingNode)
@@ -61,8 +71,9 @@ func Doc(data []byte) (*ast.MappingNode, error) {
 }
 
 // checkNode recursively rejects anchors, aliases, merge keys, explicit tags,
-// unquoted null tokens, non-string mapping keys, and duplicate mapping keys.
-func checkNode(node ast.Node) error {
+// non-string mapping keys, duplicate mapping keys, and (when !allowNullValues)
+// unquoted null tokens and empty values.
+func checkNode(node ast.Node, allowNullValues bool) error {
 	switch n := node.(type) {
 	case nil:
 		return nil
@@ -75,11 +86,14 @@ func checkNode(node ast.Node) error {
 	case *ast.TagNode:
 		return fmt.Errorf("%w: explicit tags (!) are forbidden", ErrForbiddenYAML)
 	case *ast.NullNode:
+		if allowNullValues {
+			return nil
+		}
 		return fmt.Errorf("%w: unquoted YAML null values are forbidden", ErrForbiddenYAML)
 	case *ast.MappingNode:
 		seen := make(map[string]struct{}, len(n.Values))
 		for _, kv := range n.Values {
-			if err := checkNode(kv.Key); err != nil {
+			if err := checkNode(kv.Key, false); err != nil {
 				return err
 			}
 			if _, ok := kv.Key.(*ast.StringNode); !ok {
@@ -96,19 +110,19 @@ func checkNode(node ast.Node) error {
 				return fmt.Errorf("%w: duplicate mapping key %q", ErrForbiddenYAML, ks.Value)
 			}
 			seen[ks.Value] = struct{}{}
-			if kv.Value == nil {
+			if kv.Value == nil && !allowNullValues {
 				return fmt.Errorf("%w: key %q has an empty/null value", ErrForbiddenYAML, ks.Value)
 			}
-			if err := checkNode(kv.Value); err != nil {
+			if err := checkNode(kv.Value, allowNullValues); err != nil {
 				return err
 			}
 		}
 	case *ast.SequenceNode:
 		for _, item := range n.Values {
-			if item == nil {
+			if item == nil && !allowNullValues {
 				return fmt.Errorf("%w: sequence contains an empty/null item", ErrForbiddenYAML)
 			}
-			if err := checkNode(item); err != nil {
+			if err := checkNode(item, allowNullValues); err != nil {
 				return err
 			}
 		}
@@ -116,8 +130,10 @@ func checkNode(node ast.Node) error {
 		if strings.IndexByte(n.Value, 0) >= 0 {
 			return fmt.Errorf("%w: string scalar contains decoded NUL byte", ErrForbiddenYAML)
 		}
-		if tok := n.GetToken(); tok != nil && isUnquotedNullSpelling(tok) {
-			return fmt.Errorf("%w: unquoted YAML null spelling %q is forbidden", ErrForbiddenYAML, tok.Value)
+		if !allowNullValues {
+			if tok := n.GetToken(); tok != nil && isUnquotedNullSpelling(tok) {
+				return fmt.Errorf("%w: unquoted YAML null spelling %q is forbidden", ErrForbiddenYAML, tok.Value)
+			}
 		}
 	case *ast.LiteralNode:
 		if n.Value != nil && strings.IndexByte(n.Value.Value, 0) >= 0 {
@@ -125,6 +141,21 @@ func checkNode(node ast.Node) error {
 		}
 	}
 	return nil
+}
+
+// IsUnquotedNullNode reports whether n is nil, an *ast.NullNode, or an unquoted
+// YAML null scalar (`null`, `Null`, `NULL`, `~`).
+func IsUnquotedNullNode(n ast.Node) bool {
+	if n == nil {
+		return true
+	}
+	if _, ok := n.(*ast.NullNode); ok {
+		return true
+	}
+	if sn, ok := n.(*ast.StringNode); ok && sn.GetToken() != nil && isUnquotedNullSpelling(sn.GetToken()) {
+		return true
+	}
+	return false
 }
 
 func isUnquotedNullSpelling(tok *token.Token) bool {
@@ -179,11 +210,18 @@ func StrictBool(n ast.Node, where string) (bool, error) {
 
 // TextScalar extracts a string value from a plain, quoted, or block string node,
 // or the raw source text of a scalar token when the schema accepts general text.
+// Unquoted YAML null nodes (`null`, `~`, or nil) return `"", false`.
 func TextScalar(n ast.Node, allowNumericBoolPlain bool) (string, bool) {
+	if IsUnquotedNullNode(n) {
+		return "", false
+	}
 	switch v := n.(type) {
 	case *ast.StringNode:
 		return v.Value, true
 	case *ast.LiteralNode:
+		if v.Value == nil {
+			return "", false
+		}
 		return v.Value.Value, true
 	case *ast.IntegerNode, *ast.FloatNode, *ast.BoolNode, *ast.InfinityNode, *ast.NanNode:
 		if allowNumericBoolPlain {
@@ -448,72 +486,6 @@ func Spell(v string) string {
 	return strconv.Quote(v)
 }
 
-// Writer emits canonical two-space LF block YAML.
-type Writer struct {
-	b     strings.Builder
-	depth int
-	item  bool
-}
-
-func (w *Writer) prefix() string {
-	if w.item {
-		w.item = false
-		return strings.Repeat("  ", w.depth-1) + "- "
-	}
-	return strings.Repeat("  ", w.depth)
-}
-
-// Scalar emits `key: <spelled-string>\n`.
-func (w *Writer) Scalar(key, val string) {
-	w.b.WriteString(w.prefix() + Spell(key) + ": " + Spell(val) + "\n")
-}
-
-// Literal emits `key: <raw-literal>\n` for schema-typed integers/booleans.
-func (w *Writer) Literal(key, raw string) {
-	w.b.WriteString(w.prefix() + Spell(key) + ": " + raw + "\n")
-}
-
-// StringList emits a block list of strings, or `key: []\n` when empty.
-func (w *Writer) StringList(key string, vals []string) {
-	if len(vals) == 0 {
-		w.b.WriteString(w.prefix() + Spell(key) + ": []\n")
-		return
-	}
-	w.b.WriteString(w.prefix() + Spell(key) + ":\n")
-	w.depth += 2
-	for _, v := range vals {
-		w.item = true
-		w.b.WriteString(w.prefix() + Spell(v) + "\n")
-	}
-	w.depth -= 2
-}
-
-// Mapping emits `key:\n` followed by indented body.
-func (w *Writer) Mapping(key string, body func()) {
-	w.b.WriteString(w.prefix() + Spell(key) + ":\n")
-	w.depth++
-	body()
-	w.depth--
-}
-
-// Sequence emits `key:\n` followed by n mapping items.
-func (w *Writer) Sequence(key string, n int, body func(i int)) {
-	if n == 0 {
-		w.b.WriteString(w.prefix() + Spell(key) + ": []\n")
-		return
-	}
-	w.b.WriteString(w.prefix() + Spell(key) + ":\n")
-	w.depth += 2
-	for i := 0; i < n; i++ {
-		w.item = true
-		body(i)
-		if w.item {
-			w.b.WriteString(w.prefix() + "{}\n")
-		}
-	}
-	w.depth -= 2
-}
-
 // validateParamValue rejects uninitialized ParamKind values and NaN/Inf floats.
 func validateParamValue(p ParamValue, where string) error {
 	switch p.Kind {
@@ -562,110 +534,4 @@ func FormatFloat(f float64) string {
 		return s + ".0"
 	}
 	return s
-}
-
-// Param emits a typed ParamValue under key.
-func (w *Writer) Param(key string, p ParamValue) {
-	switch p.Kind {
-	case ParamBool:
-		if p.Bool {
-			w.Literal(key, "true")
-		} else {
-			w.Literal(key, "false")
-		}
-	case ParamInt:
-		w.Literal(key, strconv.FormatInt(p.Int, 10))
-	case ParamUint:
-		w.Literal(key, strconv.FormatUint(p.Uint, 10))
-	case ParamDouble:
-		w.Literal(key, FormatFloat(p.Double))
-	case ParamString:
-		w.Scalar(key, p.Str)
-	case ParamList:
-		if len(p.List) == 0 {
-			w.Literal(key, "[]")
-			return
-		}
-		w.b.WriteString(w.prefix() + Spell(key) + ":\n")
-		w.depth += 2
-		for _, elem := range p.List {
-			w.paramItem(elem)
-		}
-		w.depth -= 2
-	case ParamMap:
-		if len(p.Map) == 0 {
-			w.Literal(key, "{}")
-			return
-		}
-		keys := make([]string, 0, len(p.Map))
-		for k := range p.Map {
-			keys = append(keys, k)
-		}
-		slices.Sort(keys)
-		w.Mapping(key, func() {
-			for _, k := range keys {
-				w.Param(k, p.Map[k])
-			}
-		})
-	}
-}
-
-func (w *Writer) paramItem(p ParamValue) {
-	switch p.Kind {
-	case ParamBool:
-		w.item = true
-		if p.Bool {
-			w.b.WriteString(w.prefix() + "true\n")
-		} else {
-			w.b.WriteString(w.prefix() + "false\n")
-		}
-	case ParamInt:
-		w.item = true
-		w.b.WriteString(w.prefix() + strconv.FormatInt(p.Int, 10) + "\n")
-	case ParamUint:
-		w.item = true
-		w.b.WriteString(w.prefix() + strconv.FormatUint(p.Uint, 10) + "\n")
-	case ParamDouble:
-		w.item = true
-		w.b.WriteString(w.prefix() + FormatFloat(p.Double) + "\n")
-	case ParamString:
-		w.item = true
-		w.b.WriteString(w.prefix() + Spell(p.Str) + "\n")
-	case ParamMap:
-		if len(p.Map) == 0 {
-			w.item = true
-			w.b.WriteString(w.prefix() + "{}\n")
-			return
-		}
-		keys := make([]string, 0, len(p.Map))
-		for k := range p.Map {
-			keys = append(keys, k)
-		}
-		slices.Sort(keys)
-		w.item = true
-		for _, k := range keys {
-			w.Param(k, p.Map[k])
-		}
-	case ParamList:
-		if len(p.List) == 0 {
-			w.item = true
-			w.b.WriteString(w.prefix() + "[]\n")
-			return
-		}
-		w.item = false
-		w.b.WriteString(strings.Repeat("  ", w.depth-1) + "-\n")
-		w.depth++
-		for _, sub := range p.List {
-			w.paramItem(sub)
-		}
-		w.depth--
-	}
-}
-
-// Bytes returns the emitted YAML document (`{}\n` when empty).
-func (w *Writer) Bytes() []byte {
-	if w.b.Len() == 0 {
-		return []byte("{}\n")
-	}
-	return []byte(w.b.String())
 }

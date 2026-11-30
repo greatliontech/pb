@@ -20,6 +20,24 @@ func (r Requirement) String() string {
 	return r.Path + "@" + r.Version.String()
 }
 
+// DepsToRequirements parses a `deps` map (`<module-path> -> <version>`) into
+// deterministically Path-sorted Requirement entries.
+func DepsToRequirements(deps map[string]string) ([]Requirement, error) {
+	if len(deps) == 0 {
+		return nil, nil
+	}
+	out := make([]Requirement, 0, len(deps))
+	for p, vs := range deps {
+		v, err := ParseVersion(vs)
+		if err != nil {
+			return nil, fmt.Errorf("deps[%s]: %w", p, err)
+		}
+		out = append(out, Requirement{Path: p, Version: v})
+	}
+	slices.SortFunc(out, func(a, b Requirement) int { return strings.Compare(a.Path, b.Path) })
+	return out, nil
+}
+
 // Edge represents one directed requirement edge in the MVS graph.
 // Requirer is empty (`""`) for a standalone root without a declared module path,
 // a bare module path (`"github.com/acme/api"`) for an owned workspace/root module,
