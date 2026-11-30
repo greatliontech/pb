@@ -14,8 +14,8 @@ import (
 
 	"github.com/greatliontech/glob"
 	"github.com/greatliontech/protoc-go/diag"
+	"github.com/greatliontech/protoc-go/span"
 	"github.com/greatliontech/protoc-go/syntax"
-	"google.golang.org/protobuf/reflect/protoreflect"
 
 	"github.com/greatliontech/pb/internal/config"
 )
@@ -232,8 +232,10 @@ type cachedProtoSource struct {
 }
 
 type parsedProtoSource struct {
-	raw   []byte
-	lines []ProtoLine
+	raw     []byte
+	lines   []ProtoLine
+	lineIdx *span.LineIndex
+	tree    *syntax.Tree
 }
 
 func newCachedProtoSource(lookup SourceLookup) *cachedProtoSource {
@@ -256,11 +258,19 @@ func (c *cachedProtoSource) get(importPath string) *parsedProtoSource {
 		return nil
 	}
 	ps := &parsedProtoSource{
-		raw:   raw,
-		lines: ScanProtoLines(raw),
+		raw:     raw,
+		lines:   ScanProtoLines(raw),
+		lineIdx: span.NewLineIndex(raw),
 	}
 	c.cache[importPath] = ps
 	return ps
+}
+
+func (ps *parsedProtoSource) syntaxTree(file string) *syntax.Tree {
+	if ps.tree == nil {
+		ps.tree = syntax.Parse(ps.raw, syntax.Options{File: file})
+	}
+	return ps.tree
 }
 
 func (ps *parsedProtoSource) resolvePos(zeroLine, tabCol int) (line1 int, col1 int, byteOff int, ok bool) {
@@ -268,25 +278,45 @@ func (ps *parsedProtoSource) resolvePos(zeroLine, tabCol int) (line1 int, col1 i
 		return zeroLine + 1, tabCol + 1, 0, false
 	}
 	ln := ps.lines[zeroLine]
-	curTab := 0
-	codePoints := 0
-	i := ln.Start
-	for i < ln.End && curTab < tabCol {
-		if ps.raw[i] == '\t' {
-			curTab += 8 - curTab%8
-			codePoints++
-			i++
-			continue
-		}
-		_, width := utf8.DecodeRune(ps.raw[i:ln.End])
-		if width <= 0 {
-			width = 1
-		}
-		curTab++
-		codePoints++
-		i += width
-	}
+	i := ps.lineIdx.ClampPosToOffset(span.Pos{Line: zeroLine, Column: tabCol})
+	i = min(max(i, ln.Start), ln.End)
+	codePoints := utf8.RuneCount(ps.raw[ln.Start:i])
 	return zeroLine + 1, codePoints + 1, i, true
+}
+
+func (ps *parsedProtoSource) offsetToLineCol1(off int) (line1 int, col1 int, ok bool) {
+	if ps == nil || off < 0 || off > len(ps.raw) || len(ps.lines) == 0 {
+		return 1, 1, false
+	}
+	pos, posOK := ps.lineIdx.OffsetToPos(off)
+	if !posOK {
+		return 1, 1, false
+	}
+	line := min(pos.Line, len(ps.lines)-1)
+	ln := ps.lines[line]
+	clamped := min(max(off, ln.Start), ln.End)
+	return line + 1, utf8.RuneCount(ps.raw[ln.Start:clamped]) + 1, true
+}
+
+func (ps *parsedProtoSource) spanToTextEdit(path string, sp span.Span, replacement string) (TextEdit, bool) {
+	if ps == nil || !sp.IsValidFor(len(ps.raw)) {
+		return TextEdit{}, false
+	}
+	sl, sc, okS := ps.offsetToLineCol1(sp.Start)
+	el, ec, okE := ps.offsetToLineCol1(sp.End)
+	if !okS || !okE {
+		return TextEdit{}, false
+	}
+	return TextEdit{
+		Path:      path,
+		StartLine: sl,
+		StartCol:  sc,
+		EndLine:   el,
+		EndCol:    ec,
+		StartByte: sp.Start,
+		EndByte:   sp.End,
+		NewText:   replacement,
+	}, true
 }
 
 // suppressActivation evaluates configuration `ignore` suppressions against `act`.
@@ -445,7 +475,7 @@ func EvaluateLint(
 				continue
 			}
 			act.Path = effPath
-			f := locateFinding(env, sources, cr.Rule, act, res)
+			f := locateFinding(sources, cr.Rule, act, res)
 			if !supCfg.DisallowCommentIgnores {
 				sup, sErr := commentSuppressed(sources.get(f.Path), f, cr.Rule, bareSelectors)
 				if sErr != nil {
@@ -535,7 +565,7 @@ func EvaluateBreaking(
 			if act.Base {
 				srcs = oldSources
 			}
-			f := locateFinding(env, srcs, cr.Rule, act, res)
+			f := locateFinding(srcs, cr.Rule, act, res)
 			if !act.Base && !supCfg.DisallowCommentIgnores {
 				sup, sErr := commentSuppressed(newSources.get(f.Path), f, cr.Rule, bareSelectors)
 				if sErr != nil {
@@ -556,7 +586,7 @@ func EvaluateBreaking(
 	}, nil
 }
 
-func locateFinding(env *Env, sources *cachedProtoSource, rule *ResolvedRule, act EntityActivation, res EvalResult) Finding {
+func locateFinding(sources *cachedProtoSource, rule *ResolvedRule, act EntityActivation, res EvalResult) Finding {
 	f := Finding{
 		Rule:     rule.QualifiedID(),
 		Severity: rule.Severity,
@@ -577,14 +607,14 @@ func locateFinding(env *Env, sources *cachedProtoSource, rule *ResolvedRule, act
 	}
 
 	if res.HasFix && ps != nil && act.Path != "" && !act.Base {
-		if edit, ok := computeQuickFixEdit(env, ps, rule.Target, act, res.Replacement); ok {
+		if edit, ok := computeQuickFixEdit(ps, rule.Target, act, res.Replacement); ok {
 			f.Fix = &edit
 		}
 	}
 	return f
 }
 
-func computeQuickFixEdit(env *Env, ps *parsedProtoSource, target Target, act EntityActivation, replacement string) (TextEdit, bool) {
+func computeQuickFixEdit(ps *parsedProtoSource, target Target, act EntityActivation, replacement string) (TextEdit, bool) {
 	switch target {
 	case TargetFile:
 		endLine := len(ps.lines)
@@ -607,46 +637,19 @@ func computeQuickFixEdit(env *Env, ps *parsedProtoSource, target Target, act Ent
 		}, true
 
 	case TargetPackage:
-		fe := env.newSide.byPath[act.Path]
-		if fe == nil {
-			return TextEdit{}, false
-		}
-		loc := fe.fd.SourceLocations().ByPath(protoreflect.SourcePath{2})
-		if len(loc.Path) == 0 {
-			return TextEdit{}, false
-		}
-		sl, sc, sb, okS := ps.resolvePos(loc.StartLine, loc.StartColumn)
-		el, ec, eb, okE := ps.resolvePos(loc.EndLine, loc.EndColumn)
-		if !okS || !okE || eb < sb {
-			return TextEdit{}, false
-		}
-		orig := string(ps.raw[sb:eb])
-		// If `SourcePath{2}` covers `package foo.bar;` while `replacement` is just the identifier `foo.bar`,
-		// narrow the byte/column span to the package identifier token itself.
-		if strings.HasPrefix(orig, "package") && !strings.HasPrefix(strings.TrimSpace(replacement), "package") {
-			inner := orig[len("package"):]
-			leadWS := len(inner) - len(strings.TrimLeft(inner, " \t"))
-			trimmed := strings.TrimRight(inner[leadWS:], " \t;")
-			idStart := sb + len("package") + leadWS
-			idEnd := idStart + len(trimmed)
-			if idEnd <= eb {
-				sc += utf8.RuneCountInString(orig[:idStart-sb])
-				ec = sc + utf8.RuneCountInString(trimmed)
-				el = sl
-				sb = idStart
-				eb = idEnd
+		for pkgDecl := range ps.syntaxTree(act.Path).View().Packages() {
+			trimmed := strings.TrimSpace(replacement)
+			if rest, ok := strings.CutPrefix(trimmed, "package"); ok && len(rest) > 0 &&
+				(rest[0] == ' ' || rest[0] == '\t' || rest[0] == '\r' || rest[0] == '\n' || rest[0] == '/') {
+				return ps.spanToTextEdit(act.Path, pkgDecl.Node().Span(), replacement)
 			}
+			q, ok := pkgDecl.Name()
+			if !ok {
+				return TextEdit{}, false
+			}
+			return ps.spanToTextEdit(act.Path, q.Node().Span(), replacement)
 		}
-		return TextEdit{
-			Path:      act.Path,
-			StartLine: sl,
-			StartCol:  sc,
-			EndLine:   el,
-			EndCol:    ec,
-			StartByte: sb,
-			EndByte:   eb,
-			NewText:   replacement,
-		}, true
+		return TextEdit{}, false
 
 	default:
 		desc := act.Located()

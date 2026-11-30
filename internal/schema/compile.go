@@ -10,7 +10,6 @@ import (
 
 	"github.com/greatliontech/protoc-go/compile"
 	"github.com/greatliontech/protoc-go/descriptor"
-	"github.com/greatliontech/protoc-go/diag"
 	"github.com/greatliontech/protoc-go/source"
 	"github.com/greatliontech/protoc-go/span"
 	"github.com/greatliontech/protoc-go/syntax"
@@ -186,8 +185,12 @@ func (w *World) CompileEntries(ctx context.Context, entries []string) (*Result, 
 			sourceBytes[p] = w.Sources[idx].ProtoFiles[p]
 		}
 	}
+	srcResolver, err := source.NewMap(sourceBytes)
+	if err != nil {
+		return nil, err
+	}
 	compRes, err := compile.Compile(dedupEntries, compile.Options{
-		Resolver:               byteMapResolver(sourceBytes),
+		Resolver:               srcResolver,
 		IncludeStandardImports: true,
 		IncludeImports:         true,
 		IncludeSourceInfo:      true,
@@ -204,19 +207,6 @@ func (w *World) CompileEntries(ctx context.Context, entries []string) (*Result, 
 		Set:        compRes.Set(),
 		providers:  providers,
 	}, nil
-}
-
-type byteMapResolver map[string][]byte
-
-func (m byteMapResolver) Open(path string) ([]byte, error) {
-	if err := source.ValidatePath(path); err != nil {
-		return nil, err
-	}
-	raw, ok := m[path]
-	if !ok {
-		return nil, fmt.Errorf("%w: %s", source.ErrNotFound, path)
-	}
-	return slices.Clone(raw), nil
 }
 
 type parseFailure struct {
@@ -296,42 +286,24 @@ func (w *World) checkReachableClosureImports(ctx context.Context, entries []stri
 // `import public`, `import weak`, and `import option`) paths declared in tree
 // in source order.
 func ExtractDeclaredImports(tree *syntax.Tree) []string {
-	if tree == nil {
-		return nil
-	}
-	var out []string
-	for impDecl := range tree.View().Imports() {
-		if impPath, ok := impDecl.UnquotedPath(); ok {
-			out = append(out, impPath)
-		}
-	}
-	return out
+	return tree.DeclaredImports()
 }
 
 // ParseProtoImports parses a `.proto` source buffer and returns its declared
 // import paths, failing if any outer `.proto` syntax error is present.
 func ParseProtoImports(filename string, src []byte) ([]string, error) {
 	tree := syntax.Parse(src, syntax.Options{File: filename})
-	li := tree.LineIndex()
-	for _, d := range tree.Diagnostics() {
-		if d.Severity == diag.SeverityError && !syntax.IsAggregateCode(d.Code) {
-			pos, _ := li.OffsetToPos(d.Span.Start)
-			return nil, fmt.Errorf("%s: %s", span.FormatLocation(filename, pos), d.Message)
-		}
+	if diags := tree.ProtoDiagnostics(); len(diags) > 0 {
+		pos, _ := tree.LineIndex().OffsetToPos(diags[0].Span.Start)
+		return nil, fmt.Errorf("%s: %s", span.FormatLocation(filename, pos), diags[0].Message)
 	}
-	return ExtractDeclaredImports(tree), nil
+	return tree.DeclaredImports(), nil
 }
 
 func parseTreeAndImports(filename string, src []byte) (*syntax.Tree, []string, error) {
 	tree := syntax.Parse(src, syntax.Options{File: filename})
-	out := ExtractDeclaredImports(tree)
-	var outerErrDiags []diag.Diagnostic
-	for _, d := range tree.Diagnostics() {
-		if d.Severity == diag.SeverityError && !syntax.IsAggregateCode(d.Code) {
-			outerErrDiags = append(outerErrDiags, d)
-		}
-	}
-	if len(outerErrDiags) > 0 {
+	out := tree.DeclaredImports()
+	if outerErrDiags := tree.ProtoDiagnostics(); len(outerErrDiags) > 0 {
 		compErr := compile.NewError(outerErrDiags, map[string]*span.LineIndex{
 			filename: tree.LineIndex(),
 		})
@@ -347,40 +319,16 @@ func (r *Result) Topological() []protoreflect.FileDescriptor {
 	if r == nil || r.Set == nil {
 		return nil
 	}
-	var order []protoreflect.FileDescriptor
-	seen := make(map[string]bool)
-	var visit func(protoreflect.FileDescriptor)
-	visit = func(fd protoreflect.FileDescriptor) {
-		if fd == nil || fd.IsPlaceholder() || seen[fd.Path()] {
-			return
-		}
-		seen[fd.Path()] = true
-		imps := fd.Imports()
-		for i := 0; i < imps.Len(); i++ {
-			visit(imps.Get(i).FileDescriptor)
-		}
-		if hasOpt, ok := fd.(interface {
-			OptionImports() protoreflect.FileImports
-		}); ok {
-			oimps := hasOpt.OptionImports()
-			for i := 0; i < oimps.Len(); i++ {
-				odep := oimps.Get(i).FileDescriptor
-				if odep != nil && odep.IsPlaceholder() {
-					if resolved, err := r.Set.FindFileByPath(odep.Path()); err == nil {
-						odep = resolved
-					}
-				}
-				visit(odep)
-			}
-		}
-		order = append(order, fd)
-	}
+	roots := make([]protoreflect.FileDescriptor, 0, len(r.EntryFiles))
 	for _, entryPath := range r.EntryFiles {
-		if fd, err := r.Set.FindFileByPath(entryPath); err == nil {
-			visit(fd)
+		if fd, err := r.Set.FindFileByPath(entryPath); err == nil && fd != nil {
+			roots = append(roots, fd)
 		}
 	}
-	return order
+	return descriptor.TopologicalClosure(roots, func(path string) (protoreflect.FileDescriptor, bool) {
+		fd, err := r.Set.FindFileByPath(path)
+		return fd, err == nil && fd != nil
+	})
 }
 
 // Closure returns the sorted non-WKT `.proto` import paths in the compiled transitive closure.

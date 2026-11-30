@@ -3,20 +3,17 @@ package check
 import (
 	"cmp"
 	"context"
-	"errors"
 	"fmt"
 	"io/fs"
 	"maps"
 	"os"
 	"path/filepath"
-	"runtime"
 	"slices"
 	"sort"
 	"strings"
 	"time"
 
 	"github.com/greatliontech/git-go"
-	"github.com/greatliontech/git-go/credential"
 	"github.com/greatliontech/git-go/gitdir"
 	"github.com/greatliontech/git-go/object"
 	"github.com/greatliontech/git-go/object/abbrev"
@@ -437,12 +434,10 @@ func compileProtoByteMap(ctx context.Context, sourceBytes map[string][]byte, ent
 			return nil, err
 		}
 	}
-	resolver := source.ResolverFunc(func(p string) ([]byte, error) {
-		if raw, ok := sourceBytes[p]; ok {
-			return raw, nil
-		}
-		return nil, source.ErrNotFound
-	})
+	resolver, err := source.NewMap(sourceBytes)
+	if err != nil {
+		return nil, err
+	}
 	res, err := compile.Compile(entries, compile.Options{
 		Resolver:               resolver,
 		IncludeStandardImports: true,
@@ -1176,19 +1171,9 @@ func materializeRemoteGitBaseline(ctx context.Context, raw string, opts Baseline
 	}
 	if !directReady {
 		// Round 1: shallow `blob:none` commit + tree skeleton fetch (`REQ-mod-private-transport`).
-		skelOpts := transport.DefaultFetchOptions()
-		skelOpts.Format = listing.Format
-		skelOpts.Quarantine = quar
-		skelOpts.Listing = &listing
-		skelOpts.WantIDs = []object.ID{targetID}
-		skelOpts.FilterSpec = "blob:none"
-		skelOpts.Depth = transport.DepthSpec{Deepen: 1, HasDeepen: true}
-		skelOpts.Negotiation = transport.NegotiationNoop
-		skelOpts.UnpromotedDelivery = true
-		skelOpts.NoProgress = true
-		if _, err := peer.Fetch(ctx, skelOpts); err != nil {
+		if err := fetch.FetchSkeleton(ctx, peer, &listing, quar, []object.ID{targetID}, true); err != nil {
 			// Fallback for remotes rejecting non-tip direct OID wants: fetch `blob:none` skeleton from advertised tips.
-			if tipErr := fetchAllTipsBlobNoneSkeleton(ctx, peer, &listing, quar); tipErr != nil {
+			if tipErr := fetch.FetchAllTipsSkeleton(ctx, peer, &listing, quar); tipErr != nil {
 				return nil, fmt.Errorf("%w: fetching tree skeleton for %s#%s: %v", ErrBaseline, repoURL, refSpec, err)
 			}
 		}
@@ -1211,16 +1196,7 @@ func materializeRemoteGitBaseline(ctx context.Context, raw string, opts Baseline
 		return nil, fmt.Errorf("%w: walking tree of %s#%s: %v", ErrBaseline, repoURL, refSpec, err)
 	}
 	if len(blobIDs) > 0 {
-		bOpts := transport.DefaultFetchOptions()
-		bOpts.Format = listing.Format
-		bOpts.Quarantine = quar
-		bOpts.Listing = &listing
-		bOpts.WantIDs = blobIDs
-		bOpts.Refetch = true
-		bOpts.Negotiation = transport.NegotiationNoop
-		bOpts.UnpromotedDelivery = true
-		bOpts.NoProgress = true
-		if _, err := peer.Fetch(ctx, bOpts); err != nil {
+		if err := fetch.FetchBlobs(ctx, peer, &listing, quar, blobIDs); err != nil {
 			return nil, fmt.Errorf("%w: fetching schema blobs for %s#%s: %v", ErrBaseline, repoURL, refSpec, err)
 		}
 	}
@@ -1234,107 +1210,7 @@ func dialRemoteGitBaseline(ctx context.Context, rawRepoURL string, opts Baseline
 	if opts.RemoteGitDial != nil {
 		return opts.RemoteGitDial(ctx, rawRepoURL)
 	}
-	getenv := opts.Getenv
-	if getenv == nil {
-		getenv = os.Getenv
-	}
-	var co fetch.ClientOptions
-	if opts.ClientOptions != nil {
-		co = *opts.ClientOptions
-	}
-
-	httpSettings := transport.DefaultHTTPClientSettings()
-	httpSettings.UserAgent = "pb"
-	httpSettings.RootCAs = co.RootCAs
-	httpSettings.AllowCleartextCreds = false
-	httpOpts := transport.DefaultHTTPCarrierOptions()
-	httpOpts.StaticMode = transport.HTTPStaticDisabled
-	httpOpts.FollowRedirects = transport.RedirectInitial
-
-	httpCarrier, err := transport.NewHTTPCarrierFromSettings(httpSettings, httpOpts)
-	if err != nil {
-		return nil, err
-	}
-	lowerURL := strings.ToLower(rawRepoURL)
-	isFileURL := strings.HasPrefix(lowerURL, "file://")
-	isHTTPSURL := strings.HasPrefix(lowerURL, "https://")
-
-	var homeDir string
-	if !isFileURL {
-		homeDir, _ = os.UserHomeDir()
-	}
-
-	sshMatchers := co.SSHMatchers
-	netrc := co.Netrc
-	sshCarrier := co.SSHCarrier
-
-	var machineSettings *config.MachineSettings
-	if !isFileURL && (netrc == nil || sshMatchers.IsZero()) {
-		if ms, mErr := config.LoadMachineSettingsWithEnv(runtime.GOOS, getenv); mErr == nil {
-			machineSettings = ms
-		}
-	}
-	if isHTTPSURL {
-		if sshMatchers.IsZero() && machineSettings != nil {
-			if sshSetting, sErr := machineSettings.Resolve(config.KeySSH, "", false); sErr == nil && sshSetting.Value != "" {
-				if parsed, cErr := fetch.CompilePathMatchers(sshSetting.Value); cErr == nil {
-					sshMatchers = parsed
-				}
-			}
-		}
-		if canonicalURL, dialURL, host, repoPath, dialRepoPath, pErr := fetch.ParseCanonicalRepoURL(rawRepoURL); pErr == nil {
-			modCoord := host + "/" + repoPath
-			if sshMatchers.Match(modCoord) {
-				origin := fetch.Origin{
-					CanonicalRepoURL: canonicalURL,
-					HTTPSDialURL:     dialURL,
-					Host:             host,
-					RepoPath:         repoPath,
-					DialRepoPath:     dialRepoPath,
-				}
-				rawRepoURL = origin.SSHDialURL("")
-				isHTTPSURL = false
-			}
-		}
-	}
-
-	entries := []transport.CarrierEntry{
-		{Name: "https", Carrier: httpCarrier},
-		{Name: "file", Carrier: gitdir.NewLocalCarrier(gitdir.DefaultLocalCarrierOptions())},
-	}
-	if !isFileURL && !isHTTPSURL {
-		if sshCarrier == nil {
-			if c, sErr := fetch.DefaultSSHCarrier(getenv("SSH_AUTH_SOCK"), getenv("SSH_KNOWN_HOSTS"), homeDir); sErr == nil {
-				sshCarrier = c
-			}
-		}
-		if sshCarrier != nil {
-			entries = append(entries, transport.CarrierEntry{Name: "ssh", Carrier: sshCarrier})
-		}
-	}
-
-	dialOpts := transport.DefaultDialOptions()
-	dialOpts.UserInitiated = true
-	dialOpts.Format = object.FormatUnset
-	dialOpts.Carriers = transport.NewCarrierSet(entries...)
-	dialOpts.SchemePolicy = transport.AllowSchemes("https", "ssh", "file")
-	if isHTTPSURL {
-		if netrc == nil {
-			netrcOverride := getenv("PBNETRC")
-			if netrcOverride == "" && machineSettings != nil {
-				if ns, nErr := machineSettings.Resolve(config.KeyNetrc, "", false); nErr == nil {
-					netrcOverride = ns.Value
-				}
-			}
-			if loaded, nErr := fetch.LoadHTTPSNetrc(netrcOverride, homeDir); nErr == nil {
-				netrc = loaded
-			}
-		}
-		if credSrc := netrc.GitCredentialSource(); credSrc != nil {
-			dialOpts.Credentials = []credential.Source{credSrc}
-		}
-	}
-	return transport.Dial(ctx, rawRepoURL, dialOpts)
+	return fetch.DialRemoteRepo(ctx, rawRepoURL, opts.ClientOptions, opts.Getenv)
 }
 
 func resolveOrFetchRemoteSkeleton(
@@ -1375,7 +1251,7 @@ func resolveOrFetchRemoteSkeleton(
 			return tipMatches[0], false, nil
 		}
 		// Fetch `blob:none` commit+tree skeleton across advertised tips and resolve prefix in quarantine.
-		if err := fetchAllTipsBlobNoneSkeleton(ctx, peer, listing, quar); err != nil {
+		if err := fetch.FetchAllTipsSkeleton(ctx, peer, listing, quar); err != nil {
 			return object.ID{}, false, fmt.Errorf("fetching commit skeleton to resolve %q on %s: %v", refSpec, repoURL, err)
 		}
 		union := quar.UnionView()
@@ -1388,36 +1264,6 @@ func resolveOrFetchRemoteSkeleton(
 		}
 	}
 	return object.ID{}, false, fmt.Errorf("reference %q not found on remote", refSpec)
-}
-
-func fetchAllTipsBlobNoneSkeleton(
-	ctx context.Context,
-	peer transport.Peer,
-	listing *transport.ListResult,
-	quar *transport.FetchQuarantine,
-) error {
-	var tipWants []object.ID
-	seen := make(map[object.ID]bool)
-	for _, r := range listing.Refs {
-		if !r.Unborn && r.ID.IsSet() && !seen[r.ID] {
-			seen[r.ID] = true
-			tipWants = append(tipWants, r.ID)
-		}
-	}
-	if len(tipWants) == 0 {
-		return errors.New("remote repository has no advertised references")
-	}
-	fOpts := transport.DefaultFetchOptions()
-	fOpts.Format = listing.Format
-	fOpts.Quarantine = quar
-	fOpts.Listing = listing
-	fOpts.WantIDs = tipWants
-	fOpts.FilterSpec = "blob:none"
-	fOpts.Negotiation = transport.NegotiationNoop
-	fOpts.UnpromotedDelivery = true
-	fOpts.NoProgress = true
-	_, err := peer.Fetch(ctx, fOpts)
-	return err
 }
 
 func collectSchemaBlobIDs(ctx context.Context, r object.Reader, tr object.Tree) ([]object.ID, error) {

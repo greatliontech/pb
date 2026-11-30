@@ -12,7 +12,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/greatliontech/git-go"
 	"github.com/greatliontech/lsp/jsonrpc2"
 	"github.com/greatliontech/lsp/protocol"
 	"github.com/greatliontech/ocifs"
@@ -150,14 +149,9 @@ func TestCommandSurfaceAndLifecycle(t *testing.T) {
 	}
 
 	gitRepoDir := filepath.Join(baseTmp, "git_origin_repo")
-	if _, err := git.Init(context.Background(), gitRepoDir, git.InitOptions{}); err != nil {
-		t.Fatalf("git.Init: %v", err)
-	}
+	pbtest.InitGitRepoWithOrigin(t, gitRepoDir, "https://github.com/acme/mono.git")
 	subModDir := filepath.Join(gitRepoDir, "apis", "payments")
 	_ = os.MkdirAll(subModDir, 0o755)
-	gitCfgPath := filepath.Join(gitRepoDir, ".git", "config")
-	existingGitCfg, _ := os.ReadFile(gitCfgPath)
-	_ = os.WriteFile(gitCfgPath, append(existingGitCfg, []byte("\n[remote \"origin\"]\n\turl = https://github.com/acme/mono.git\n")...), 0o644)
 	rOrigin := execCLI(t, subModDir, baseEnv, "", nil, nil, "init")
 	if rOrigin.code != 0 {
 		t.Fatalf("pb init from Git origin failed: %+v", rOrigin)

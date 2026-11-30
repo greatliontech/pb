@@ -35,6 +35,7 @@ import (
 	"github.com/greatliontech/pb/internal/fetch"
 	"github.com/greatliontech/pb/internal/mod"
 	"github.com/greatliontech/pb/internal/pbtest"
+	"github.com/greatliontech/pb/internal/pbtest/gittest"
 	"github.com/greatliontech/pb/internal/schema"
 )
 
@@ -1514,61 +1515,15 @@ func commitTreeHelper(
 	objs := repo.Objects()
 	fmtAlg := repo.Format()
 
-	type dirNode struct {
-		subdirs map[string]*dirNode
-		blobs   map[string]object.Blob
-	}
-	root := &dirNode{subdirs: make(map[string]*dirNode), blobs: make(map[string]object.Blob)}
+	gFiles := make([]gittest.File, 0, len(files))
 	for relPath, content := range files {
-		blob, bErr := object.NewBlob(ctx, fmtAlg, object.NewStringContent(content))
-		if bErr != nil {
-			t.Fatalf("NewBlob(%s): %v", relPath, bErr)
-		}
-		if pErr := objs.Persist(ctx, blob); pErr != nil {
-			t.Fatalf("Persist(blob): %v", pErr)
-		}
-		parts := strings.Split(relPath, "/")
-		cur := root
-		for _, seg := range parts[:len(parts)-1] {
-			next := cur.subdirs[seg]
-			if next == nil {
-				next = &dirNode{subdirs: make(map[string]*dirNode), blobs: make(map[string]object.Blob)}
-				cur.subdirs[seg] = next
-			}
-			cur = next
-		}
-		cur.blobs[parts[len(parts)-1]] = blob
+		gFiles = append(gFiles, gittest.File{
+			Path: relPath,
+			Mode: object.ModeRegular,
+			Data: []byte(content),
+		})
 	}
-
-	var buildTree func(dn *dirNode) object.Tree
-	buildTree = func(dn *dirNode) object.Tree {
-		var entries []object.Entry
-		for name, b := range dn.blobs {
-			ent, eErr := object.NewEntry(name, object.ModeRegular, b)
-			if eErr != nil {
-				t.Fatalf("NewEntry(%s): %v", name, eErr)
-			}
-			entries = append(entries, ent)
-		}
-		for name, sub := range dn.subdirs {
-			st := buildTree(sub)
-			ent, eErr := object.NewEntry(name, object.ModeDir, st)
-			if eErr != nil {
-				t.Fatalf("NewEntry(dir %s): %v", name, eErr)
-			}
-			entries = append(entries, ent)
-		}
-		tr, tErr := object.NewTree(ctx, fmtAlg, entries)
-		if tErr != nil {
-			t.Fatalf("NewTree: %v", tErr)
-		}
-		if pErr := objs.Persist(ctx, tr); pErr != nil {
-			t.Fatalf("Persist(tree): %v", pErr)
-		}
-		return tr
-	}
-
-	rootTree := buildTree(root)
+	rootTree := gittest.PersistTree(t, objs, fmtAlg, gFiles)
 	var parents []object.Commit
 	for _, pid := range parentIDs {
 		pObj, oErr := objs.Object(ctx, pid)
@@ -4226,5 +4181,140 @@ lint:
 	}
 	if _, err := Lint(ctx, LintOptions{WorkingDir: tmp}); !errors.Is(err, ErrConfig) {
 		t.Fatalf("expected conflicting .proto vs .binpb schema to fail closed with ErrConfig, got %v", err)
+	}
+}
+
+func TestScanProtoLinesBOMQuotesAndUTF8QuickFixSpans(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	// 1. ScanProtoLines strips UTF-8 BOM and prevents an unterminated single-line string literal
+	// from poisoning subsequent lines' `// pb:ignore` comments (`token.NewLexer` terminates quotes at `\n`).
+	rawProto := []byte("\xEF\xBB\xBFsyntax = \"proto3\"; // pb:ignore SYNTAX_SPECIFIED\nstring broken = \"unterminated\nmessage bad_case {} // pb:ignore MESSAGE_PASCAL_CASE\n")
+	lines := ScanProtoLines(rawProto)
+	if len(lines) != 3 {
+		t.Fatalf("ScanProtoLines len = %d, want 3", len(lines))
+	}
+	if lines[0].First != 3 {
+		t.Fatalf("line 1 First = %d, want 3 (after 3-byte UTF-8 BOM)", lines[0].First)
+	}
+	if lines[0].Comment < 0 || string(rawProto[lines[0].Comment:lines[0].End]) != "// pb:ignore SYNTAX_SPECIFIED" {
+		t.Fatalf("line 1 comment = %d, want // pb:ignore SYNTAX_SPECIFIED", lines[0].Comment)
+	}
+	if lines[2].Comment < 0 || string(rawProto[lines[2].Comment:lines[2].End]) != "// pb:ignore MESSAGE_PASCAL_CASE" {
+		t.Fatalf("line 3 comment after unterminated quote = %d, want // pb:ignore MESSAGE_PASCAL_CASE", lines[2].Comment)
+	}
+
+	// 2. Multi-line/commented `package /* c */ bad.Pkg;` quick-fix (`TargetPackage`) and multi-byte UTF-8
+	// before a declaration on the same line (`/* Δ€🚀 */ message bad_name {}`).
+	dir := t.TempDir()
+	rulesDir := filepath.Join(dir, "rules")
+	if err := os.MkdirAll(filepath.Join(dir, "acme/v1"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(rulesDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	ruleYAML := `celEnv: 1
+rules:
+  - id: PKG_LOWER
+    kind: lint
+    target: package
+    severity: error
+    cel: pkg == "acme.v1"
+    message: package must be acme.v1
+    fix:
+      replacement_cel: '"package acme.v1;"'
+  - id: MSG_PASCAL
+    kind: lint
+    target: message
+    severity: error
+    cel: message.name == "GoodName"
+    message: message must be GoodName
+`
+	if err := os.WriteFile(filepath.Join(rulesDir, "r.rules.yaml"), []byte(ruleYAML), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	pbYAML := `module: github.com/acme/utf8fix
+lint:
+  rulesets:
+    - path: ./rules
+      alias: r
+`
+	if err := os.WriteFile(filepath.Join(dir, "pb.yaml"), []byte(pbYAML), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	protoPath := filepath.Join(dir, "acme/v1/svc.proto")
+	protoSrc := "syntax = \"proto3\";\npackage /* multi\nline */ bad.Pkg ;\n/* Δ€🚀 */ message bad_name {}\n"
+	if err := os.WriteFile(protoPath, []byte(protoSrc), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	rep, err := Lint(ctx, LintOptions{WorkingDir: dir})
+	if err != nil {
+		t.Fatalf("Lint(UTF-8 + multi-line package): %v", err)
+	}
+	if len(rep.Findings) != 2 {
+		t.Fatalf("expected 2 findings, got %+v", rep.Findings)
+	}
+	var pkgFix *TextEdit
+	var msgFinding *Finding
+	for i := range rep.Findings {
+		f := &rep.Findings[i]
+		if f.Rule == "r:PKG_LOWER" {
+			pkgFix = f.Fix
+		}
+		if f.Rule == "r:MSG_PASCAL" {
+			msgFinding = f
+		}
+	}
+	if pkgFix == nil {
+		t.Fatalf("expected Fix on r/PKG_LOWER finding, got %+v", rep.Findings)
+	}
+	patched := protoSrc[:pkgFix.StartByte] + pkgFix.NewText + protoSrc[pkgFix.EndByte:]
+	wantPatched := "syntax = \"proto3\";\npackage acme.v1;\n/* Δ€🚀 */ message bad_name {}\n"
+	if patched != wantPatched {
+		t.Fatalf("patched package = %q, want %q", patched, wantPatched)
+	}
+	if msgFinding == nil {
+		t.Fatalf("missing r/MSG_PASCAL finding in %+v", rep.Findings)
+	}
+	// `/* ` (3) + `Δ€🚀` (3 runes) + ` */ ` (4) = 10 runes before `message`, so 1-based Column == 11!
+	if msgFinding.Line != 4 || msgFinding.Column != 11 {
+		t.Fatalf("UTF-8 line message finding at (%d:%d), want (4:11)", msgFinding.Line, msgFinding.Column)
+	}
+
+	// 3. Bare replacement package name starting with `"package"` (e.g. `"packages.v1"`) MUST replace
+	// only the package identifier span (`q.Node().Span()`), never stripping `package ` or `;`!
+	barePkgRuleYAML := `celEnv: 1
+rules:
+  - id: PKG_PREFIX
+    kind: lint
+    target: package
+    severity: error
+    cel: pkg == "packages.v1"
+    message: package must be packages.v1
+    fix:
+      replacement_cel: '"packages.v1"'
+`
+	if err := os.WriteFile(filepath.Join(rulesDir, "r.rules.yaml"), []byte(barePkgRuleYAML), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(protoPath, []byte("syntax = \"proto3\";\npackage Packages.V1;\nmessage GoodName {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	fixRep, err := Lint(ctx, LintOptions{WorkingDir: dir, Fix: true})
+	if err != nil {
+		t.Fatalf("Lint(--fix with bare 'packages.v1' replacement): %v", err)
+	}
+	if len(fixRep.Findings) != 0 {
+		t.Fatalf("expected 0 remaining findings after --fix, got %+v", fixRep.Findings)
+	}
+	afterBytes, err := os.ReadFile(protoPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(afterBytes) != "syntax = \"proto3\";\npackage packages.v1;\nmessage GoodName {}\n" {
+		t.Fatalf("unexpected fixed file:\n%s", string(afterBytes))
 	}
 }

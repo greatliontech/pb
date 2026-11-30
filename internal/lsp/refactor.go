@@ -6,30 +6,21 @@ import (
 	"errors"
 	"fmt"
 	"maps"
-	"math"
 	"path/filepath"
-	"regexp"
 	"slices"
-	"strconv"
 	"strings"
 
 	"github.com/greatliontech/lsp/jsonrpc2"
 	"github.com/greatliontech/lsp/protocol"
 	"github.com/greatliontech/lsp/uri"
-	"github.com/greatliontech/protoc-go/compile"
-	"github.com/greatliontech/protoc-go/cst"
 	"github.com/greatliontech/protoc-go/diag"
-	"github.com/greatliontech/protoc-go/span"
 	"github.com/greatliontech/protoc-go/syntax"
-	"github.com/greatliontech/protoc-go/token"
 	"github.com/greatliontech/protoc-go/workspace"
 
 	"github.com/greatliontech/pb/internal/check"
 	"github.com/greatliontech/pb/internal/config"
 	"github.com/greatliontech/pb/internal/schema"
 )
-
-var untaggedFieldRe = regexp.MustCompile(`^(\s*(?:(?:optional|repeated|required)\s+)?(?:map\s*<\s*[A-Za-z0-9_]+\s*,\s*\.*[A-Za-z0-9_.]+\s*>|\.*[A-Za-z_][A-Za-z0-9_.]*)\s+[A-Za-z_][A-Za-z0-9_]*)(\s*=\s*(?:0\s*)?)?(;)?\s*$`)
 
 func parseProtoLenient(name string, raw []byte) *syntax.Tree {
 	return syntax.Parse(raw, syntax.Options{
@@ -121,22 +112,19 @@ func (s *Server) allCompilingContexts() ([]*protoContext, error) {
 
 // PrepareRename validates whether the symbol or package at `params.Position` can be safely renamed
 // across owned workspace modules (`REQ-editor-refactoring-and-actions`).
-func (s *Server) PrepareRename(_ context.Context, params *protocol.PrepareRenameParams) (protocol.PrepareRenameResult, error) {
+func (s *Server) PrepareRename(ctx context.Context, params *protocol.PrepareRenameParams) (protocol.PrepareRenameResult, error) {
 	if params == nil {
 		return nil, nil
 	}
-	snap := s.takeSnapshot()
+	snap := s.snapshotForRequest(ctx)
 	pctx, f, err := s.resolveCompilingFileForRefactor(snap, params.TextDocument.URI)
 	if err != nil {
 		return nil, err
 	}
 	offset := f.mapper.PositionOffset(params.Position)
-	loc, err := pctx.wsSnap.Locate(f.importPath, offset)
-	if err != nil || loc == nil || loc.Kind == workspace.TargetNone {
-		return nil, jsonrpc2.NewError(jsonrpc2.InvalidParams, "no renameable symbol at cursor")
-	}
-	if loc.Kind == workspace.TargetImport {
-		return nil, jsonrpc2.NewError(jsonrpc2.InvalidParams, "imports cannot be renamed as symbols")
+	target, err := pctx.wsSnap.PrepareRename(f.importPath, offset)
+	if err != nil {
+		return nil, mapWorkspaceRenameError(err)
 	}
 
 	contexts, err := s.allCompilingContexts()
@@ -147,87 +135,88 @@ func (s *Server) PrepareRename(_ context.Context, params *protocol.PrepareRename
 		contexts = append([]*protoContext{pctx}, contexts...)
 	}
 
-	if loc.Kind == workspace.TargetPackage {
-		probePkg := prepareRenameProbeName(loc, nil, pctx)
-		if _, pErr := s.planCrossContextRename(snap, contexts, pctx, f, loc, offset, probePkg); pErr != nil {
-			return nil, pErr
+	checkRefsOwnedAndClean := func(cctx *protoContext, refs []workspace.Location) error {
+		for _, r := range refs {
+			tf := cctx.byImport[r.File]
+			if tf == nil || tf.isWKT || !s.isOwnedAcrossWorkspace(tf.uri) {
+				return jsonrpc2.NewError(jsonrpc2.InvalidParams, fmt.Sprintf("cannot rename because read-only dependency %s references it", r.File))
+			}
+			if !s.isUnmodifiedInSnapshot(snap, tf) {
+				return jsonrpc2.NewError(jsonrpc2.InvalidRequest, "cannot rename while workspace files have unsaved concurrent edits")
+			}
 		}
-		return &protocol.PrepareRenamePlaceholder{
-			Range:       f.mapper.OffsetRange(loc.RefSpan.Start, loc.RefSpan.End),
-			Placeholder: string(loc.PackageName),
-		}, nil
+		return nil
 	}
 
-	if loc.Symbol == nil || loc.Symbol.IsWKT || loc.Symbol.IsReadOnly {
-		return nil, jsonrpc2.NewError(jsonrpc2.InvalidParams, "cannot rename symbol declared in read-only external dependency or well-known type")
-	}
-	defF := pctx.byImport[loc.Symbol.File]
-	if defF == nil || defF.isWKT || !s.isOwnedAcrossWorkspace(defF.uri) {
-		return nil, jsonrpc2.NewError(jsonrpc2.InvalidParams, "cannot rename symbol declared in read-only external dependency or well-known type")
-	}
-	probeSym := prepareRenameProbeName(loc, defF, pctx)
-	if _, pErr := s.planCrossContextRename(snap, contexts, pctx, f, loc, offset, probeSym); pErr != nil {
-		return nil, pErr
+	switch target.Kind {
+	case workspace.TargetPackage:
+		for _, cctx := range contexts {
+			if cctx == nil || cctx.wsSnap == nil {
+				continue
+			}
+			if cctx != pctx {
+				candOrigin := cctx.byURI[f.uri]
+				if (candOrigin == nil || candOrigin.sha256 != f.sha256) && !contextsSharePackageDecl(pctx, cctx, target.PackageName) {
+					continue
+				}
+				if cErr := cctx.wsSnap.CheckRenamePackage(target.PackageName); cErr != nil {
+					return nil, mapWorkspaceRenameError(cErr)
+				}
+			}
+			refs, rErr := cctx.wsSnap.ReferencesToPackage(target.PackageName, true)
+			if rErr != nil {
+				return nil, mapWorkspaceRenameError(rErr)
+			}
+			if oErr := checkRefsOwnedAndClean(cctx, refs); oErr != nil {
+				return nil, oErr
+			}
+		}
+
+	case workspace.TargetSymbolDecl, workspace.TargetSymbolRef:
+		if target.Symbol == nil || target.Symbol.IsWKT || target.Symbol.IsReadOnly {
+			return nil, jsonrpc2.NewError(jsonrpc2.InvalidParams, "cannot rename symbol declared in read-only external dependency or well-known type")
+		}
+		defF := pctx.byImport[target.Symbol.File]
+		if defF == nil || defF.isWKT || !s.isOwnedAcrossWorkspace(defF.uri) {
+			return nil, jsonrpc2.NewError(jsonrpc2.InvalidParams, "cannot rename symbol declared in read-only external dependency or well-known type")
+		}
+		for _, cctx := range contexts {
+			if cctx == nil || cctx.wsSnap == nil {
+				continue
+			}
+			if cctx != pctx {
+				candDef := cctx.byURI[defF.uri]
+				if candDef == nil || candDef.sha256 != defF.sha256 {
+					continue
+				}
+				if cErr := cctx.wsSnap.CheckRenameSymbol(target.Symbol.FullName); cErr != nil {
+					return nil, mapWorkspaceRenameError(cErr)
+				}
+			}
+			refs, rErr := cctx.wsSnap.ReferencesToSymbol(target.Symbol.FullName, true)
+			if rErr != nil {
+				return nil, mapWorkspaceRenameError(rErr)
+			}
+			if oErr := checkRefsOwnedAndClean(cctx, refs); oErr != nil {
+				return nil, oErr
+			}
+		}
 	}
 
-	placeholder := loc.Symbol.Name
-	if ns := loc.Symbol.NameSpan; ns.Start >= 0 && ns.End > ns.Start && ns.End <= len(defF.text) {
-		placeholder = string(defF.text[ns.Start:ns.End])
-	}
 	return &protocol.PrepareRenamePlaceholder{
-		Range:       f.mapper.OffsetRange(loc.TokenSpan.Start, loc.TokenSpan.End),
-		Placeholder: placeholder,
+		Range:       f.mapper.OffsetRange(target.Span.Start, target.Span.End),
+		Placeholder: target.Placeholder,
 	}, nil
-}
-
-func prepareRenameProbeName(loc *workspace.CursorTarget, defF *protoFile, pctx *protoContext) string {
-	if loc.Kind == workspace.TargetPackage {
-		probePkg := string(loc.PackageName) + ".pb_prepare_rename_probe"
-		if loc.PackageName == "" || len(probePkg) > 500 {
-			probePkg = "pb_prepare_rename_probe"
-		}
-		return probePkg
-	}
-	if loc.Symbol == nil {
-		return "PbPrepareRenameProbe"
-	}
-	if isProto2GroupSymbol(loc.Symbol, defF, pctx) {
-		return "PbPrepareRenameProbe"
-	}
-	switch loc.Symbol.Kind {
-	case compile.SymbolMessage, compile.SymbolEnum, compile.SymbolService, compile.SymbolMethod:
-		return "PbPrepareRenameProbe"
-	case compile.SymbolEnumValue:
-		return "PB_PREPARE_RENAME_PROBE"
-	default:
-		return "pb_prepare_rename_probe"
-	}
-}
-
-func isProto2GroupSymbol(sym *workspace.SymbolInfo, defF *protoFile, pctx *protoContext) bool {
-	if sym == nil || defF == nil || pctx == nil || pctx.wsSnap == nil {
-		return false
-	}
-	t, err := pctx.wsSnap.Tree(defF.importPath)
-	if err != nil || t == nil {
-		return false
-	}
-	tok, ok := t.Root().TokenAtOffset(sym.NameSpan.Start)
-	if !ok || tok.Span() != sym.NameSpan {
-		return false
-	}
-	parent, ok := tok.Parent()
-	return ok && parent.Kind() == cst.KindGroupDecl
 }
 
 // Rename performs safe cross-file symbol and package renames across owned workspace modules,
 // updating qualified and unqualified type references while refusing read-only dependencies/WKTs
 // or declaration collisions (`REQ-editor-refactoring-and-actions`).
-func (s *Server) Rename(_ context.Context, params *protocol.RenameParams) (*protocol.WorkspaceEdit, error) {
+func (s *Server) Rename(ctx context.Context, params *protocol.RenameParams) (*protocol.WorkspaceEdit, error) {
 	if params == nil {
 		return nil, nil
 	}
-	snap := s.takeSnapshot()
+	snap := s.snapshotForRequest(ctx)
 	pctx, f, err := s.resolveCompilingFileForRefactor(snap, params.TextDocument.URI)
 	if err != nil {
 		return nil, err
@@ -329,10 +318,8 @@ func (s *Server) planCrossContextRename(
 	}
 
 	var defFile *protoFile
-	var defOffset int
 	if (loc.Kind == workspace.TargetSymbolDecl || loc.Kind == workspace.TargetSymbolRef) && loc.Symbol != nil {
 		defFile = primaryCtx.byImport[loc.Symbol.File]
-		defOffset = loc.Symbol.NameSpan.Start
 	}
 
 	for _, candCtx := range contexts {
@@ -341,18 +328,9 @@ func (s *Server) planCrossContextRename(
 		}
 		switch loc.Kind {
 		case workspace.TargetPackage:
-			if candOrigin := candCtx.byURI[originFile.uri]; candOrigin != nil && candOrigin.sha256 == originFile.sha256 {
-				candPlan, cErr := candCtx.wsSnap.Rename(candOrigin.importPath, offset, newName)
-				if cErr != nil {
-					return nil, mapWorkspaceRenameError(cErr)
-				}
-				if mErr := mergePlan(candCtx, candPlan); mErr != nil {
-					return nil, mErr
-				}
-				continue
-			}
-			if pkgFile, pkgOff, ok := sharesPackageDeclWithContext(primaryCtx, candCtx, loc.PackageName); ok {
-				candPlan, cErr := candCtx.wsSnap.Rename(pkgFile, pkgOff, newName)
+			candOrigin := candCtx.byURI[originFile.uri]
+			if (candOrigin != nil && candOrigin.sha256 == originFile.sha256) || contextsSharePackageDecl(primaryCtx, candCtx, loc.PackageName) {
+				candPlan, cErr := candCtx.wsSnap.RenamePackage(loc.PackageName, newName)
 				if cErr != nil {
 					return nil, mapWorkspaceRenameError(cErr)
 				}
@@ -362,11 +340,11 @@ func (s *Server) planCrossContextRename(
 			}
 
 		case workspace.TargetSymbolDecl, workspace.TargetSymbolRef:
-			if defFile == nil {
+			if defFile == nil || loc.Symbol == nil {
 				continue
 			}
 			if candDef := candCtx.byURI[defFile.uri]; candDef != nil && candDef.sha256 == defFile.sha256 {
-				candPlan, cErr := candCtx.wsSnap.Rename(candDef.importPath, defOffset, newName)
+				candPlan, cErr := candCtx.wsSnap.RenameSymbol(loc.Symbol.FullName, newName)
 				if cErr != nil {
 					return nil, mapWorkspaceRenameError(cErr)
 				}
@@ -432,11 +410,11 @@ func validateWorkspaceEdits(snap *Snapshot, changes map[uri.URI][]protocol.TextE
 //  3. Unused-import removal
 //  4. Next available field-number assignment
 //  5. `pb dep tidy` / `pb dep download` invocation on `unpinned` diagnostics
-func (s *Server) CodeAction(_ context.Context, params *protocol.CodeActionParams) ([]protocol.CommandOrCodeAction, error) {
+func (s *Server) CodeAction(ctx context.Context, params *protocol.CodeActionParams) ([]protocol.CommandOrCodeAction, error) {
 	if params == nil {
 		return []protocol.CommandOrCodeAction{}, nil
 	}
-	snap := s.takeSnapshot()
+	snap := s.snapshotForRequest(ctx)
 	cu := uri.Canonicalize(string(params.TextDocument.URI))
 	readOnly := s.isReadOnlyURI(cu)
 	raw, hasRaw := s.currentBytesForURI(snap, cu)
@@ -692,11 +670,6 @@ func fullLineDeleteBounds(raw []byte, startB, endB int) (int, int) {
 	return ls, le
 }
 
-type tagInterval struct {
-	lo int64
-	hi int64
-}
-
 func computeNextFieldNumberAction(
 	cu uri.URI,
 	raw []byte,
@@ -705,429 +678,45 @@ func computeNextFieldNumberAction(
 	qfKind, refactorKind protocol.CodeActionKind,
 	allowsKind func(protocol.CodeActionKind) bool,
 ) *protocol.CodeAction {
-	cursorLine := int(reqRange.Start.Line)
 	cursorOffset := mapper.PositionOffset(reqRange.Start)
-	lineStartB := mapper.PositionOffset(protocol.Position{Line: reqRange.Start.Line, Character: 0})
-	lineEndB := lineStartB
-	for lineEndB < len(raw) && raw[lineEndB] != '\n' && raw[lineEndB] != '\r' {
-		lineEndB++
-	}
-	lineStr := string(raw[lineStartB:lineEndB])
-
-	// Find enclosing `message` / `group` `{ ... }` body around `cursorOffset` and collect used/reserved/extension tag intervals.
-	intervals, maxFieldTag, insideMsg := collectEnclosingMessageTags(string(cu), raw, cursorOffset, cursorLine+1)
-	if !insideMsg {
+	sug, ok := workspace.SuggestFieldNumberInSource(string(cu), raw, cursorOffset)
+	if !ok {
 		return nil
 	}
-	nextTag, okTag := pickNextAvailableFieldTag(intervals, maxFieldTag)
-	if !okTag {
+	isUntagged := strings.HasPrefix(sug.Edit.NewText, " = ")
+	chosenKind := refactorKind
+	if isUntagged {
+		if !allowsKind(qfKind) {
+			return nil
+		}
+		chosenKind = qfKind
+	} else if sug.NeedsQuickFix && allowsKind(qfKind) {
+		chosenKind = qfKind
+	}
+	if !allowsKind(chosenKind) {
 		return nil
 	}
-
-	// Pattern A: incomplete or `= 0` field line (`string foo`, `string foo =`, `string foo = ;`, `string foo = 0;`).
-	if m := untaggedFieldRe.FindStringSubmatch(lineStr); m != nil {
-		if allowsKind(qfKind) {
-			prefix := m[1]
-			newLine := fmt.Sprintf("%s = %d;", prefix, nextTag)
-			return &protocol.CodeAction{
-				Title:       fmt.Sprintf("Assign next available field number (%d)", nextTag),
-				Kind:        &qfKind,
-				IsPreferred: boolPtr(true),
-				Edit: &protocol.WorkspaceEdit{
-					Changes: map[uri.URI][]protocol.TextEdit{
-						cu: {{
-							Range:   mapper.OffsetRange(lineStartB, lineEndB),
-							NewText: newLine,
-						}},
-					},
-				},
-			}
-		}
+	return &protocol.CodeAction{
+		Title:       fmt.Sprintf("Assign next available field number (%d)", sug.Number),
+		Kind:        &chosenKind,
+		IsPreferred: boolPtr(sug.NeedsQuickFix),
+		Edit: &protocol.WorkspaceEdit{
+			Changes: map[uri.URI][]protocol.TextEdit{
+				cu: {{
+					Range:   mapper.OffsetRange(sug.Edit.Span.Start, sug.Edit.Span.End),
+					NewText: sug.Edit.NewText,
+				}},
+			},
+		},
 	}
-
-	// Pattern B: existing CST field on `cursorLine` whose tag is duplicate/reserved/zero or requested as a refactor!
-	tree := parseProtoLenient(string(cu), raw)
-	if tree != nil {
-		if tagSpan, isInvalidOrDup, foundTag := findFieldTagSpanAtLine(tree, cursorLine, cursorOffset); foundTag {
-			chosenKind := refactorKind
-			if isInvalidOrDup && allowsKind(qfKind) {
-				chosenKind = qfKind
-			}
-			if allowsKind(chosenKind) {
-				return &protocol.CodeAction{
-					Title:       fmt.Sprintf("Assign next available field number (%d)", nextTag),
-					Kind:        &chosenKind,
-					IsPreferred: boolPtr(isInvalidOrDup),
-					Edit: &protocol.WorkspaceEdit{
-						Changes: map[uri.URI][]protocol.TextEdit{
-							cu: {{
-								Range:   mapper.OffsetRange(tagSpan.Start, tagSpan.End),
-								NewText: strconv.FormatInt(nextTag, 10),
-							}},
-						},
-					},
-				}
-			}
-		}
-	}
-
-	return nil
-}
-
-func collectEnclosingMessageTags(name string, raw []byte, cursorOffset int, cursorLine1 int) ([]tagInterval, int64, bool) {
-	// If the incomplete line prevents full parse, also try parsing with `cursorLine` blanked out so we still get the exact CST of the enclosing message!
-	tree := parseProtoLenient(name, raw)
-	var targetMsg cst.Node
-	if tree != nil {
-		targetMsg = innermostMessageContaining(tree.Root(), cursorOffset)
-	}
-	if targetMsg.IsZero() {
-		blanked := blankSingleLine(raw, cursorLine1)
-		if altTree := parseProtoLenient(name, blanked); altTree != nil {
-			targetMsg = innermostMessageContaining(altTree.Root(), cursorOffset)
-		}
-	}
-	if targetMsg.IsZero() {
-		return nil, 0, false
-	}
-
-	var intervals []tagInterval
-	var maxField int64
-
-	recordTag := func(tagTok cst.Token, ok bool) {
-		if !ok {
-			return
-		}
-		u, okU := token.ParseUintLiteral(tagTok.Text(), math.MaxInt64)
-		if !okU || u == 0 {
-			return
-		}
-		v := int64(u)
-		intervals = append(intervals, tagInterval{lo: v, hi: v})
-		if v > maxField && v < 19000 {
-			maxField = v
-		} else if v > maxField && v <= 536_870_911 {
-			maxField = v
-		}
-	}
-
-	for ch := range targetMsg.ChildNodes() {
-		switch ch.Kind() {
-		case cst.KindFieldDecl:
-			fd, _ := syntax.CastFieldDecl(ch)
-			recordTag(fd.TagToken())
-		case cst.KindGroupDecl:
-			gd, _ := syntax.CastGroupDecl(ch)
-			recordTag(gd.TagToken())
-		case cst.KindOneofDecl:
-			for och := range ch.ChildNodes() {
-				switch och.Kind() {
-				case cst.KindFieldDecl:
-					fd, _ := syntax.CastFieldDecl(och)
-					recordTag(fd.TagToken())
-				case cst.KindGroupDecl:
-					gd, _ := syntax.CastGroupDecl(och)
-					recordTag(gd.TagToken())
-				}
-			}
-		case cst.KindReservedDecl:
-			rd, _ := syntax.CastReservedDecl(ch)
-			intervals = append(intervals, extractReservedRangeIntervals(rd)...)
-		case cst.KindExtensionsDecl:
-			xd, _ := syntax.CastExtensionsDecl(ch)
-			intervals = append(intervals, extractExtensionRangeIntervals(xd)...)
-		}
-	}
-	return intervals, maxField, true
-}
-
-func extractReservedRangeIntervals(rd syntax.ReservedDecl) []tagInterval {
-	var out []tagInterval
-	for r := range rd.Ranges() {
-		sEl, okS := r.StartElement()
-		if !okS {
-			continue
-		}
-		lo, okLo := intValOfRangeElement(sEl)
-		if !okLo {
-			continue
-		}
-		hi := lo
-		if r.IsMax() {
-			hi = 536_870_911
-		} else if eEl, okE := r.EndElement(); okE {
-			if e, okHi := intValOfRangeElement(eEl); okHi {
-				hi = e
-			}
-		}
-		if hi >= lo {
-			out = append(out, tagInterval{lo: lo, hi: hi})
-		}
-	}
-	return out
-}
-
-func extractExtensionRangeIntervals(xd syntax.ExtensionsDecl) []tagInterval {
-	var out []tagInterval
-	for r := range xd.Ranges() {
-		sTok, okS := r.StartToken()
-		if !okS {
-			continue
-		}
-		uLo, okLo := token.ParseUintLiteral(sTok.Text(), math.MaxInt64)
-		if !okLo {
-			continue
-		}
-		lo := int64(uLo)
-		hi := lo
-		if r.IsMax() {
-			hi = 536_870_911
-		} else if eTok, okE := r.EndToken(); okE && eTok.Kind() == token.KindInt {
-			if uHi, okHi := token.ParseUintLiteral(eTok.Text(), math.MaxInt64); okHi {
-				hi = int64(uHi)
-			}
-		}
-		if hi >= lo {
-			out = append(out, tagInterval{lo: lo, hi: hi})
-		}
-	}
-	return out
-}
-
-func intValOfRangeElement(el cst.Element) (int64, bool) {
-	if tok, ok := el.AsToken(); ok && tok.Kind() == token.KindInt {
-		u, okU := token.ParseUintLiteral(tok.Text(), math.MaxInt64)
-		return int64(u), okU
-	}
-	if nd, ok := el.AsNode(); ok && nd.Kind() == cst.KindSignedNumber {
-		sn, _ := syntax.CastSignedNumber(nd)
-		lit, okL := sn.Literal()
-		if !okL || lit.Kind() != token.KindInt {
-			return 0, false
-		}
-		_, hasMinus := sn.Minus()
-		if hasMinus {
-			u, okU := token.ParseUintLiteral(lit.Text(), uint64(-math.MinInt64))
-			if !okU {
-				return 0, false
-			}
-			return -int64(u), true
-		}
-		u, okU := token.ParseUintLiteral(lit.Text(), math.MaxInt64)
-		return int64(u), okU
-	}
-	return 0, false
-}
-
-func innermostMessageContaining(root cst.Node, offset int) cst.Node {
-	var best cst.Node
-	var walk func(parent cst.Node)
-	walk = func(parent cst.Node) {
-		for ch := range parent.ChildNodes() {
-			switch ch.Kind() {
-			case cst.KindMessageDecl:
-				md, _ := syntax.CastMessageDecl(ch)
-				bodyStart := ch.Span().Start
-				bodyEnd := ch.Span().End
-				if lb, hasLB := md.LBrace(); hasLB {
-					bodyStart = lb.Span().End
-				}
-				if rb, hasRB := md.RBrace(); hasRB {
-					bodyEnd = rb.Span().Start
-				}
-				if bodyStart <= offset && offset <= bodyEnd {
-					best = ch
-					walk(ch)
-				}
-			case cst.KindGroupDecl:
-				gd, _ := syntax.CastGroupDecl(ch)
-				lb, hasLB := gd.LBrace()
-				if !hasLB {
-					continue
-				}
-				bodyStart := lb.Span().End
-				bodyEnd := ch.Span().End
-				if rb, hasRB := gd.RBrace(); hasRB {
-					bodyEnd = rb.Span().Start
-				}
-				if bodyStart <= offset && offset <= bodyEnd {
-					best = ch
-					walk(ch)
-				}
-			case cst.KindOneofDecl, cst.KindExtendDecl:
-				sp := ch.Span()
-				if sp.Start <= offset && offset <= sp.End {
-					walk(ch)
-				}
-			}
-		}
-	}
-	walk(root)
-	return best
-}
-
-func blankSingleLine(raw []byte, targetLine1 int) []byte {
-	cp := slices.Clone(raw)
-	line := 1
-	for i := 0; i < len(cp); i++ {
-		if line == targetLine1 && cp[i] != '\n' && cp[i] != '\r' {
-			cp[i] = ' '
-		}
-		if cp[i] == '\n' {
-			line++
-		} else if cp[i] == '\r' {
-			if i+1 < len(cp) && cp[i+1] == '\n' {
-				i++
-			}
-			line++
-		}
-	}
-	return cp
-}
-
-func findFieldTagSpanAtLine(tree *syntax.Tree, line0 int, cursorOffset int) (span.Span, bool, bool) {
-	targetMsg := innermostMessageContaining(tree.Root(), cursorOffset)
-	if targetMsg.IsZero() {
-		return span.Span{}, false, false
-	}
-	li := tree.LineIndex()
-
-	type tagCand struct {
-		val      uint64
-		sp       span.Span
-		declSpan span.Span
-	}
-
-	tagCounts := make(map[uint64]int)
-	var fields []tagCand
-	var blocked []tagInterval
-	addTag := func(tok cst.Token, ok bool, declSp span.Span) {
-		if !ok {
-			return
-		}
-		u, okU := token.ParseUintLiteral(tok.Text(), math.MaxUint64)
-		if !okU {
-			return
-		}
-		tagCounts[u]++
-		fields = append(fields, tagCand{val: u, sp: tok.Span(), declSpan: declSp})
-	}
-	groupHeaderSpan := func(ch cst.Node, gd syntax.GroupDecl) span.Span {
-		sp := ch.Span()
-		if lb, hasLB := gd.LBrace(); hasLB {
-			sp.End = lb.Span().Start
-		}
-		return sp
-	}
-	for ch := range targetMsg.ChildNodes() {
-		switch ch.Kind() {
-		case cst.KindFieldDecl:
-			fd, _ := syntax.CastFieldDecl(ch)
-			tok, ok := fd.TagToken()
-			addTag(tok, ok, ch.Span())
-		case cst.KindGroupDecl:
-			gd, _ := syntax.CastGroupDecl(ch)
-			tok, ok := gd.TagToken()
-			addTag(tok, ok, groupHeaderSpan(ch, gd))
-		case cst.KindOneofDecl:
-			for och := range ch.ChildNodes() {
-				switch och.Kind() {
-				case cst.KindFieldDecl:
-					fd, _ := syntax.CastFieldDecl(och)
-					tok, ok := fd.TagToken()
-					addTag(tok, ok, och.Span())
-				case cst.KindGroupDecl:
-					gd, _ := syntax.CastGroupDecl(och)
-					tok, ok := gd.TagToken()
-					addTag(tok, ok, groupHeaderSpan(och, gd))
-				}
-			}
-		case cst.KindReservedDecl:
-			rd, _ := syntax.CastReservedDecl(ch)
-			blocked = append(blocked, extractReservedRangeIntervals(rd)...)
-		case cst.KindExtensionsDecl:
-			xd, _ := syntax.CastExtensionsDecl(ch)
-			blocked = append(blocked, extractExtensionRangeIntervals(xd)...)
-		}
-	}
-	isInBlockedRange := func(v int64) bool {
-		for _, iv := range blocked {
-			if v >= iv.lo && v <= iv.hi {
-				return true
-			}
-		}
-		return false
-	}
-
-	var foundSpan span.Span
-	found := false
-	invalidOrDup := false
-	matchedCursor := false
-	for _, t := range fields {
-		pos, okP := li.OffsetToPos(t.sp.Start)
-		if !okP || pos.Line != line0 {
-			continue
-		}
-		inDecl := t.declSpan.Start <= cursorOffset && cursorOffset <= t.declSpan.End
-		if !found || (inDecl && !matchedCursor) {
-			foundSpan = t.sp
-			found = true
-			matchedCursor = inDecl
-			invalidOrDup = t.val == 0 ||
-				(t.val >= 19000 && t.val <= 19999) ||
-				t.val > 536_870_911 ||
-				tagCounts[t.val] > 1 ||
-				isInBlockedRange(int64(t.val))
-		}
-	}
-	return foundSpan, invalidOrDup, found
-}
-
-func pickNextAvailableFieldTag(intervals []tagInterval, maxField int64) (int64, bool) {
-	const (
-		firstReservedImpl int64 = 19000
-		lastReservedImpl  int64 = 19999
-		maxProtoTag       int64 = 536_870_911
-	)
-	isBlocked := func(cand int64) (int64, bool) {
-		if cand >= firstReservedImpl && cand <= lastReservedImpl {
-			return lastReservedImpl + 1, true
-		}
-		for _, iv := range intervals {
-			if cand >= iv.lo && cand <= iv.hi {
-				return iv.hi + 1, true
-			}
-		}
-		return cand, false
-	}
-
-	searchFrom := func(start int64) (int64, bool) {
-		cand := max(1, start)
-		for cand <= maxProtoTag {
-			next, blocked := isBlocked(cand)
-			if !blocked {
-				return cand, true
-			}
-			cand = next
-		}
-		return 0, false
-	}
-
-	if cand, ok := searchFrom(maxField + 1); ok {
-		return cand, true
-	}
-	if cand, ok := searchFrom(1); ok {
-		return cand, true
-	}
-	return 0, false
 }
 
 // CodeLens serves `pb test` lenses on `*.rules.yaml`, `*_test.proto`, and `*.test.yaml` files (`REQ-editor-refactoring-and-actions`).
-func (s *Server) CodeLens(_ context.Context, params *protocol.CodeLensParams) ([]protocol.CodeLens, error) {
+func (s *Server) CodeLens(ctx context.Context, params *protocol.CodeLensParams) ([]protocol.CodeLens, error) {
 	if params == nil {
 		return []protocol.CodeLens{}, nil
 	}
-	snap := s.takeSnapshot()
+	snap := s.snapshotForRequest(ctx)
 	cu := uri.Canonicalize(string(params.TextDocument.URI))
 	if s.isReadOnlyURI(cu) {
 		return []protocol.CodeLens{}, nil
@@ -1229,7 +818,7 @@ func (s *Server) ExecuteCommand(ctx context.Context, params *protocol.ExecuteCom
 		if !okPath {
 			return nil, jsonrpc2.NewError(jsonrpc2.InvalidParams, fmt.Sprintf("invalid file URI %q", rawURI))
 		}
-		snap := s.takeSnapshot()
+		snap := s.snapshotForRequest(ctx)
 		overlay, err := snap.BuildOverlay()
 		if err != nil {
 			return nil, err

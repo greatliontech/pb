@@ -10,12 +10,14 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"time"
 
 	"github.com/greatliontech/git-go"
 	"github.com/greatliontech/git-go/credential"
+	"github.com/greatliontech/git-go/gitdir"
 	gitenv "github.com/greatliontech/git-go/host/env"
 	"github.com/greatliontech/git-go/object"
 	"github.com/greatliontech/git-go/object/abbrev"
@@ -208,7 +210,7 @@ func collectValidOriginTags(
 			}
 		}
 		if len(wantIDs) > 0 {
-			if err := fetchSkeleton(ctx, peer, listRes, quar, wantIDs, true); err != nil {
+			if err := FetchSkeleton(ctx, peer, listRes, quar, wantIDs, true); err != nil {
 				return nil, err
 			}
 		}
@@ -332,7 +334,7 @@ func (s *DirectGitSource) Latest(ctx context.Context, modulePath string, origin 
 	if !headID.IsSet() {
 		return VersionInfo{}, fmt.Errorf("%w: repository %s has neither tags nor HEAD", ErrVersionNotFound, origin.CanonicalRepoURL)
 	}
-	if err := fetchSkeleton(ctx, peer, &res, quar, []object.ID{headID}, true); err != nil {
+	if err := FetchSkeleton(ctx, peer, &res, quar, []object.ID{headID}, true); err != nil {
 		return VersionInfo{}, err
 	}
 	commitObj, _, err := peelToCommit(ctx, quar.UnionView(), headID)
@@ -410,7 +412,7 @@ func (s *DirectGitSource) ResolveRevision(ctx context.Context, modulePath string
 	if len(wants) == 0 {
 		return VersionInfo{}, fmt.Errorf("%w: empty repository %s", ErrVersionNotFound, origin.CanonicalRepoURL)
 	}
-	if err := fetchSkeleton(ctx, peer, &res, quar, wants, false); err != nil {
+	if err := FetchSkeleton(ctx, peer, &res, quar, wants, false); err != nil {
 		return VersionInfo{}, err
 	}
 
@@ -598,7 +600,7 @@ func (s *DirectGitSource) FetchModule(ctx context.Context, req DirectFetchReques
 			return nil, fmt.Errorf("%s at %s@%s must be a regular file, got mode %s", config.ManifestFileName, req.ModulePath, req.Version, entry.Mode().OctalText())
 		}
 		pbBlobEntry = entry
-		if err := fetchBlobs(ctx, peer, &listRes, quar, []object.ID{entry.TargetID()}); err != nil {
+		if err := FetchBlobs(ctx, peer, &listRes, quar, []object.ID{entry.TargetID()}); err != nil {
 			return nil, err
 		}
 		pbObj, err := quar.UnionView().Object(ctx, entry.TargetID())
@@ -702,7 +704,7 @@ func (s *DirectGitSource) FetchModule(ctx context.Context, req DirectFetchReques
 					preErrs = append(preErrs, errors.New("git-signed-tag invalid for pseudo-version"))
 					continue
 				}
-				targetID, targetKind, tagName, tErr := parseVerifiedRawTagHeaders(ctx, listRes.Format, ev.Tag)
+				_, targetID, targetKind, tagName, tErr := parseVerifiedRawTagHeaders(ctx, listRes.Format, ev.Tag)
 				if tErr != nil {
 					preErrs = append(preErrs, tErr)
 					continue
@@ -799,7 +801,7 @@ func (s *DirectGitSource) FetchModule(ctx context.Context, req DirectFetchReques
 	}
 
 	if len(wantBlobs) > 0 {
-		if err := fetchBlobs(ctx, peer, &listRes, quar, wantBlobs); err != nil {
+		if err := FetchBlobs(ctx, peer, &listRes, quar, wantBlobs); err != nil {
 			return nil, err
 		}
 	}
@@ -1034,7 +1036,7 @@ func resolveReleaseCommit(
 			wants = append(wants, rootRef.ID)
 		}
 	}
-	if err := fetchSkeleton(ctx, peer, listRes, quar, wants, true); err != nil {
+	if err := FetchSkeleton(ctx, peer, listRes, quar, wants, true); err != nil {
 		return nil, nil, "", err
 	}
 	return evaluateReleaseTagLayout(ctx, quar.UnionView(), origin, ver, byName)
@@ -1055,18 +1057,10 @@ func resolvePseudoCommit(
 
 	// Fetch commit+tree DAG (`blob:none`, full history without blobs) for all advertised tips so we can
 	// resolve `hashPrefix12` unambiguously and verify the exact highest SemVer ancestor release (`REQ-mod-pseudo-versions`).
-	var wants []object.ID
-	seenWants := make(map[object.ID]bool)
-	for _, ref := range listRes.Refs {
-		if ref.ID.IsSet() && !seenWants[ref.ID] {
-			seenWants[ref.ID] = true
-			wants = append(wants, ref.ID)
+	if err := FetchAllTipsSkeleton(ctx, peer, listRes, quar); err != nil {
+		if errors.Is(err, errEmptyAdvertisedRefs) {
+			return nil, fmt.Errorf("%w: empty repository %s", ErrVersionNotFound, origin.CanonicalRepoURL)
 		}
-	}
-	if len(wants) == 0 {
-		return nil, fmt.Errorf("%w: empty repository %s", ErrVersionNotFound, origin.CanonicalRepoURL)
-	}
-	if err := fetchSkeleton(ctx, peer, listRes, quar, wants, false); err != nil {
 		return nil, err
 	}
 
@@ -1146,7 +1140,11 @@ func resolvePseudoCommit(
 	return commitObj, nil
 }
 
-func fetchSkeleton(
+var errEmptyAdvertisedRefs = errors.New("remote repository has no advertised references")
+
+// FetchSkeleton fetches a `blob:none` commit+tree skeleton for `wantIDs` into `quar`
+// (depth 1 when `shallow` is true, full commit+tree history without blobs otherwise).
+func FetchSkeleton(
 	ctx context.Context,
 	peer transport.Peer,
 	listing *transport.ListResult,
@@ -1170,7 +1168,30 @@ func fetchSkeleton(
 	return err
 }
 
-func fetchBlobs(
+// FetchAllTipsSkeleton fetches the full `blob:none` commit+tree skeleton across all
+// non-unborn advertised references in `listing` into `quar`.
+func FetchAllTipsSkeleton(
+	ctx context.Context,
+	peer transport.Peer,
+	listing *transport.ListResult,
+	quar *transport.FetchQuarantine,
+) error {
+	var tipWants []object.ID
+	seen := make(map[object.ID]bool)
+	for _, r := range listing.Refs {
+		if !r.Unborn && r.ID.IsSet() && !seen[r.ID] {
+			seen[r.ID] = true
+			tipWants = append(tipWants, r.ID)
+		}
+	}
+	if len(tipWants) == 0 {
+		return errEmptyAdvertisedRefs
+	}
+	return FetchSkeleton(ctx, peer, listing, quar, tipWants, false)
+}
+
+// FetchBlobs selectively fetches `blobIDs` into `quar`.
+func FetchBlobs(
 	ctx context.Context,
 	peer transport.Peer,
 	listing *transport.ListResult,
@@ -1188,6 +1209,125 @@ func fetchBlobs(
 	fopts.NoProgress = true
 	_, err := peer.Fetch(ctx, fopts)
 	return err
+}
+
+// DialRemoteRepo opens a `transport.Peer` to `rawRepoURL` (`https://`, `ssh://`, SCP, or `file://`),
+// honoring `PBSSH`, `PBNETRC`, `SSH_AUTH_SOCK`, `SSH_KNOWN_HOSTS`, `HOME`, and machine `config.yaml`
+// settings while failing closed on malformed configuration or credential files.
+func DialRemoteRepo(
+	ctx context.Context,
+	rawRepoURL string,
+	base *ClientOptions,
+	getenv func(string) string,
+) (transport.Peer, error) {
+	if getenv == nil {
+		getenv = os.Getenv
+	}
+	var co ClientOptions
+	if base != nil {
+		co = *base
+	}
+
+	httpSettings := transport.DefaultHTTPClientSettings()
+	httpSettings.UserAgent = "pb"
+	httpSettings.RootCAs = co.RootCAs
+	httpSettings.AllowCleartextCreds = false
+	httpOpts := transport.DefaultHTTPCarrierOptions()
+	httpOpts.StaticMode = transport.HTTPStaticDisabled
+	httpOpts.FollowRedirects = transport.RedirectInitial
+
+	httpCarrier, err := transport.NewHTTPCarrierFromSettings(httpSettings, httpOpts)
+	if err != nil {
+		return nil, err
+	}
+	lowerURL := strings.ToLower(rawRepoURL)
+	isFileURL := strings.HasPrefix(lowerURL, "file://")
+	isHTTPSURL := strings.HasPrefix(lowerURL, "https://")
+
+	sshMatchers := co.SSHMatchers
+	netrc := co.Netrc
+	sshCarrier := co.SSHCarrier
+
+	if !isFileURL {
+		homeDir := getenv("HOME")
+		if homeDir == "" {
+			homeDir, _ = os.UserHomeDir()
+		}
+		var ms *config.MachineSettings
+		if netrc == nil || sshMatchers.IsZero() {
+			var mErr error
+			ms, mErr = config.LoadMachineSettingsWithEnv(runtime.GOOS, getenv)
+			if mErr != nil {
+				return nil, mErr
+			}
+		}
+		if isHTTPSURL {
+			if sshMatchers.IsZero() && ms != nil {
+				sshSetting, sErr := ms.Resolve(config.KeySSH, "", false)
+				if sErr != nil {
+					return nil, sErr
+				}
+				if sshSetting.Value != "" {
+					parsed, cErr := CompilePathMatchers(sshSetting.Value)
+					if cErr != nil {
+						return nil, cErr
+					}
+					sshMatchers = parsed
+				}
+			}
+			if canonicalURL, dialURL, host, repoPath, dialRepoPath, pErr := ParseCanonicalRepoURL(rawRepoURL); pErr == nil {
+				if sshMatchers.Match(host + "/" + repoPath) {
+					origin := Origin{
+						CanonicalRepoURL: canonicalURL,
+						HTTPSDialURL:     dialURL,
+						Host:             host,
+						RepoPath:         repoPath,
+						DialRepoPath:     dialRepoPath,
+					}
+					rawRepoURL = origin.SSHDialURL("")
+					isHTTPSURL = false
+				}
+			}
+		}
+		if !isHTTPSURL && sshCarrier == nil {
+			sc, sErr := DefaultSSHCarrier(getenv("SSH_AUTH_SOCK"), getenv("SSH_KNOWN_HOSTS"), homeDir)
+			if sErr != nil {
+				return nil, sErr
+			}
+			sshCarrier = sc
+		}
+		if isHTTPSURL && netrc == nil && ms != nil {
+			ns, nErr := ms.Resolve(config.KeyNetrc, "", false)
+			if nErr != nil {
+				return nil, nErr
+			}
+			loaded, lErr := LoadHTTPSNetrc(ns.Value, homeDir)
+			if lErr != nil {
+				return nil, lErr
+			}
+			netrc = loaded
+		}
+	}
+
+	entries := []transport.CarrierEntry{
+		{Name: "https", Carrier: httpCarrier},
+		{Name: "file", Carrier: gitdir.NewLocalCarrier(gitdir.DefaultLocalCarrierOptions())},
+	}
+	if !isFileURL && !isHTTPSURL && sshCarrier != nil {
+		entries = append(entries, transport.CarrierEntry{Name: "ssh", Carrier: sshCarrier})
+	}
+
+	dialOpts := transport.DefaultDialOptions()
+	dialOpts.UserInitiated = true
+	dialOpts.Format = object.FormatUnset
+	dialOpts.Carriers = transport.NewCarrierSet(entries...)
+	dialOpts.SchemePolicy = transport.AllowSchemes("https", "ssh", "file")
+	if isHTTPSURL {
+		if credSrc := netrc.GitCredentialSource(); credSrc != nil {
+			dialOpts.Credentials = []credential.Source{credSrc}
+		}
+	}
+	return transport.Dial(ctx, rawRepoURL, dialOpts)
 }
 
 func collectAncestorCommitIDs(ctx context.Context, r object.Reader, tip object.Commit) (map[object.ID]bool, error) {

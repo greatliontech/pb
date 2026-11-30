@@ -12,7 +12,6 @@ import (
 	"github.com/greatliontech/lsp/protocol"
 	"github.com/greatliontech/lsp/uri"
 	"github.com/greatliontech/protoc-go/compile"
-	"github.com/greatliontech/protoc-go/source"
 	"github.com/greatliontech/protoc-go/workspace"
 	"google.golang.org/protobuf/reflect/protoreflect"
 
@@ -121,21 +120,16 @@ func (s *Server) wktProtoContext(enc protocol.PositionEncodingKind) *protoContex
 	return buildProtoContext(nil, s.wktWS.Snapshot(), nil, s.wkt, enc)
 }
 
-func ephemeralSingleFileSnapshot(raw []byte) (*workspace.Snapshot, string) {
+func (s *Server) ephemeralSnapshot(raw []byte) (*workspace.Snapshot, string) {
+	if s == nil || s.wktWS == nil {
+		return nil, ""
+	}
 	const virtualPath = "buffer.proto"
-	res, err := source.NewMap(map[string][]byte{virtualPath: raw})
+	wsSnap, err := s.wktWS.Snapshot().Open(virtualPath, raw)
 	if err != nil {
 		return nil, ""
 	}
-	ws, err := workspace.New(workspace.Options{
-		Resolver:               res,
-		Files:                  []string{virtualPath},
-		IncludeStandardImports: true,
-	})
-	if err != nil {
-		return nil, ""
-	}
-	return ws.Snapshot(), virtualPath
+	return wsSnap, virtualPath
 }
 
 // resolveFileContext locates the active `*protoContext` and `*protoFile` for `docURI`:
@@ -347,11 +341,11 @@ func (s *Server) isUnmodifiedInSnapshot(snap *Snapshot, f *protoFile) bool {
 
 // Definition resolves `textDocument/definition` across owned modules, `replace` directories,
 // materialized read-only cached dependencies, and embedded WKTs (`REQ-editor-navigation`).
-func (s *Server) Definition(_ context.Context, params *protocol.DefinitionParams) (protocol.DefinitionResult, error) {
+func (s *Server) Definition(ctx context.Context, params *protocol.DefinitionParams) (protocol.DefinitionResult, error) {
 	if params == nil {
 		return nil, nil
 	}
-	snap := s.takeSnapshot()
+	snap := s.snapshotForRequest(ctx)
 	pctx, f := s.resolveFileContext(snap, params.TextDocument.URI)
 	if pctx == nil || pctx.wsSnap == nil || f == nil {
 		return nil, nil
@@ -383,7 +377,7 @@ func (s *Server) Definition(_ context.Context, params *protocol.DefinitionParams
 			if !ok {
 				continue
 			}
-			liveRng, found := resolveLiveDefinitionRange(curBytes, snap.enc, curLoc)
+			liveRng, found := s.resolveLiveDefinitionRange(curBytes, snap.enc, curLoc)
 			if !found {
 				continue
 			}
@@ -404,19 +398,15 @@ func (s *Server) Definition(_ context.Context, params *protocol.DefinitionParams
 	return &locs[0], nil
 }
 
-func resolveLiveDefinitionRange(curBytes []byte, enc protocol.PositionEncodingKind, curLoc *workspace.CursorTarget) (protocol.Range, bool) {
+func (s *Server) resolveLiveDefinitionRange(curBytes []byte, enc protocol.PositionEncodingKind, curLoc *workspace.CursorTarget) (protocol.Range, bool) {
 	if curLoc == nil {
-		return protocol.Range{}, false
-	}
-	wsSnap, vPath := ephemeralSingleFileSnapshot(curBytes)
-	if wsSnap == nil {
 		return protocol.Range{}, false
 	}
 	m := protocol.NewMapper(curBytes, enc)
 	switch curLoc.Kind {
 	case workspace.TargetPackage:
-		t, err := wsSnap.Tree(vPath)
-		if err != nil || t == nil {
+		t := parseProtoLenient("buffer.proto", curBytes)
+		if t == nil {
 			return protocol.Range{}, false
 		}
 		for pkgDecl := range t.View().Packages() {
@@ -427,6 +417,10 @@ func resolveLiveDefinitionRange(curBytes []byte, enc protocol.PositionEncodingKi
 		}
 	case workspace.TargetSymbolDecl, workspace.TargetSymbolRef:
 		if curLoc.Symbol == nil {
+			return protocol.Range{}, false
+		}
+		wsSnap, _ := s.ephemeralSnapshot(curBytes)
+		if wsSnap == nil {
 			return protocol.Range{}, false
 		}
 		syms, err := wsSnap.WorkspaceSymbols("")
@@ -448,11 +442,11 @@ func resolveLiveDefinitionRange(curBytes []byte, enc protocol.PositionEncodingKi
 }
 
 // References resolves `textDocument/references` across all active contexts sharing the target declaration (`REQ-editor-navigation`).
-func (s *Server) References(_ context.Context, params *protocol.ReferenceParams) ([]protocol.Location, error) {
+func (s *Server) References(ctx context.Context, params *protocol.ReferenceParams) ([]protocol.Location, error) {
 	if params == nil {
 		return nil, nil
 	}
-	snap := s.takeSnapshot()
+	snap := s.snapshotForRequest(ctx)
 	pctx, f := s.resolveFileContext(snap, params.TextDocument.URI)
 	if pctx == nil || pctx.wsSnap == nil || f == nil {
 		return nil, nil
@@ -474,14 +468,7 @@ func (s *Server) References(_ context.Context, params *protocol.ReferenceParams)
 	seen := make(map[locKey]bool)
 	var out []protocol.Location
 
-	collectFrom := func(cctx *protoContext, cPath string, cOff int) {
-		if cctx == nil || cctx.wsSnap == nil {
-			return
-		}
-		refs, rErr := cctx.wsSnap.References(cPath, cOff, includeDecl)
-		if rErr != nil {
-			return
-		}
+	addLocations := func(cctx *protoContext, refs []workspace.Location) {
 		for _, r := range refs {
 			tf := cctx.byImport[r.File]
 			if tf == nil || !s.isUnmodifiedInSnapshot(snap, tf) {
@@ -496,21 +483,19 @@ func (s *Server) References(_ context.Context, params *protocol.ReferenceParams)
 		}
 	}
 
-	collectFrom(pctx, f.importPath, offset)
+	if primaryRefs, rErr := pctx.wsSnap.References(f.importPath, offset, includeDecl); rErr == nil {
+		addLocations(pctx, primaryRefs)
+	}
 	for _, candCtx := range s.allActiveContexts() {
-		if candCtx == nil || candCtx == pctx {
-			continue
-		}
-		if candF := candCtx.byURI[f.uri]; candF != nil && candF.sha256 == f.sha256 {
-			collectFrom(candCtx, candF.importPath, offset)
+		if candCtx == nil || candCtx == pctx || candCtx.wsSnap == nil {
 			continue
 		}
 		switch curLoc.Kind {
 		case workspace.TargetImport:
 			if impF := pctx.byImport[curLoc.ImportPath]; impF != nil {
 				if candImpF := candCtx.byURI[impF.uri]; candImpF != nil && candImpF.sha256 == impF.sha256 {
-					if importerFile, impOff, ok := findImportDeclInSnapshot(candCtx.wsSnap, candImpF.importPath); ok {
-						collectFrom(candCtx, importerFile, impOff)
+					if refs, rErr := candCtx.wsSnap.ReferencesToFile(candImpF.importPath, includeDecl); rErr == nil {
+						addLocations(candCtx, refs)
 					}
 				}
 			}
@@ -518,13 +503,18 @@ func (s *Server) References(_ context.Context, params *protocol.ReferenceParams)
 			if curLoc.Symbol != nil {
 				if defF := pctx.byImport[curLoc.Symbol.File]; defF != nil {
 					if candDefF := candCtx.byURI[defF.uri]; candDefF != nil && candDefF.sha256 == defF.sha256 {
-						collectFrom(candCtx, candDefF.importPath, curLoc.Symbol.NameSpan.Start)
+						if refs, rErr := candCtx.wsSnap.ReferencesToSymbol(curLoc.Symbol.FullName, includeDecl); rErr == nil {
+							addLocations(candCtx, refs)
+						}
 					}
 				}
 			}
 		case workspace.TargetPackage:
-			if pkgFile, pkgOff, ok := sharesPackageDeclWithContext(pctx, candCtx, curLoc.PackageName); ok {
-				collectFrom(candCtx, pkgFile, pkgOff)
+			candOrigin := candCtx.byURI[f.uri]
+			if (candOrigin != nil && candOrigin.sha256 == f.sha256) || contextsSharePackageDecl(pctx, candCtx, curLoc.PackageName) {
+				if refs, rErr := candCtx.wsSnap.ReferencesToPackage(curLoc.PackageName, includeDecl); rErr == nil {
+					addLocations(candCtx, refs)
+				}
 			}
 		}
 	}
@@ -539,11 +529,11 @@ func (s *Server) References(_ context.Context, params *protocol.ReferenceParams)
 	return out, nil
 }
 
-// sharesPackageDeclWithContext returns a `(file, offset, true)` in `candCtx` iff `primaryCtx` and `candCtx`
-// share at least one physical `.proto` file (matching `uri` and `sha256`) declaring `package <pkgName>;`.
-func sharesPackageDeclWithContext(primaryCtx, candCtx *protoContext, pkgName protoreflect.FullName) (string, int, bool) {
+// contextsSharePackageDecl reports whether `primaryCtx` and `candCtx` share at least one
+// physical `.proto` file (matching `uri` and `sha256`) declaring `package <pkgName>;`.
+func contextsSharePackageDecl(primaryCtx, candCtx *protoContext, pkgName protoreflect.FullName) bool {
 	if primaryCtx == nil || primaryCtx.wsSnap == nil || candCtx == nil || candCtx.wsSnap == nil || pkgName == "" {
-		return "", 0, false
+		return false
 	}
 	for _, imp := range slices.Sorted(maps.Keys(primaryCtx.byImport)) {
 		pf := primaryCtx.byImport[imp]
@@ -560,39 +550,19 @@ func sharesPackageDeclWithContext(primaryCtx, candCtx *protoContext, pkgName pro
 		}
 		for pkgDecl := range t.View().Packages() {
 			if q, ok := pkgDecl.Name(); ok && protoreflect.FullName(q.Text()) == pkgName {
-				return cf.importPath, q.Node().Span().Start, true
+				return true
 			}
 		}
 	}
-	return "", 0, false
-}
-
-func findImportDeclInSnapshot(wsSnap *workspace.Snapshot, targetImportPath string) (string, int, bool) {
-	if wsSnap == nil || targetImportPath == "" {
-		return "", 0, false
-	}
-	for _, fp := range wsSnap.VisibleFiles() {
-		t, err := wsSnap.Tree(fp)
-		if err != nil || t == nil {
-			continue
-		}
-		for impDecl := range t.View().Imports() {
-			if unq, ok := impDecl.UnquotedPath(); ok && unq == targetImportPath {
-				if pn, pOK := impDecl.Path(); pOK {
-					return fp, pn.Node().Span().Start, true
-				}
-			}
-		}
-	}
-	return "", 0, false
+	return false
 }
 
 // DocumentSymbol serves hierarchical document symbols for `.proto` files (`REQ-editor-navigation`).
-func (s *Server) DocumentSymbol(_ context.Context, params *protocol.DocumentSymbolParams) (protocol.DocumentSymbolResult, error) {
+func (s *Server) DocumentSymbol(ctx context.Context, params *protocol.DocumentSymbolParams) (protocol.DocumentSymbolResult, error) {
 	if params == nil {
 		return protocol.DocumentSymbolSlice{}, nil
 	}
-	snap := s.takeSnapshot()
+	snap := s.snapshotForRequest(ctx)
 	cu := uri.Canonicalize(string(params.TextDocument.URI))
 	if pctx, f := s.resolveFileContext(snap, cu); pctx != nil && pctx.wsSnap != nil && f != nil && s.isUnmodifiedInSnapshot(snap, f) {
 		if syms, err := pctx.wsSnap.DocumentSymbols(f.importPath); err == nil {
@@ -601,12 +571,9 @@ func (s *Server) DocumentSymbol(_ context.Context, params *protocol.DocumentSymb
 	}
 	if strings.HasSuffix(string(cu), ".proto") {
 		if raw, ok := s.currentBytesForURI(snap, cu); ok {
-			if wsSnap, vPath := ephemeralSingleFileSnapshot(raw); wsSnap != nil {
-				if syms, err := wsSnap.DocumentSymbols(vPath); err == nil {
-					m := protocol.NewMapper(raw, snap.enc)
-					return protocol.DocumentSymbolSlice(convertDocumentSymbols(syms, m)), nil
-				}
-			}
+			syms := workspace.DocumentSymbolsFromTree(parseProtoLenient(string(cu), raw))
+			m := protocol.NewMapper(raw, snap.enc)
+			return protocol.DocumentSymbolSlice(convertDocumentSymbols(syms, m)), nil
 		}
 	}
 	return protocol.DocumentSymbolSlice{}, nil
@@ -663,8 +630,8 @@ func compileSymbolKindToLSP(k compile.SymbolKind) protocol.SymbolKind {
 }
 
 // Symbols serves `workspace/symbol` queries across all discovered contexts (`REQ-editor-navigation`).
-func (s *Server) Symbols(_ context.Context, params *protocol.WorkspaceSymbolParams) (protocol.WorkspaceSymbolResult, error) {
-	snap := s.takeSnapshot()
+func (s *Server) Symbols(ctx context.Context, params *protocol.WorkspaceSymbolParams) (protocol.WorkspaceSymbolResult, error) {
+	snap := s.snapshotForRequest(ctx)
 	query := ""
 	if params != nil {
 		query = params.Query

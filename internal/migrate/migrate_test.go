@@ -9,17 +9,11 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"pgregory.net/rapid"
 	"regexp"
 	"slices"
 	"strings"
 	"testing"
-	"time"
-
-	"github.com/greatliontech/git-go"
-	cfgremote "github.com/greatliontech/git-go/config/remote"
-	cfgsettings "github.com/greatliontech/git-go/config/settings"
-	"github.com/greatliontech/git-go/gitdir"
-	"pgregory.net/rapid"
 
 	"github.com/greatliontech/pb/internal/check"
 	"github.com/greatliontech/pb/internal/config"
@@ -96,24 +90,7 @@ func startMockOCIRegistry(t *testing.T, refs ...string) http.RoundTripper {
 
 func initGitRepoWithOrigin(t *testing.T, dir, originURL string) {
 	t.Helper()
-	ctx := context.Background()
-	repo, err := git.Init(ctx, dir, git.DefaultInitOptions())
-	if err != nil {
-		t.Fatalf("git.Init: %v", err)
-	}
-	_ = gitdir.Close(repo)
-
-	store := cfgremote.NewRepositoryConfigStore(cfgremote.RepositoryConfigStoreOptions{
-		CommonDir: filepath.Join(dir, ".git"),
-		GitDir:    filepath.Join(dir, ".git"),
-	})
-	if err := store.AddRemoteConfig(ctx, cfgsettings.AddRemoteConfigRequest{
-		Name:      "origin",
-		URL:       originURL,
-		WaitBound: 5 * time.Second,
-	}); err != nil {
-		t.Fatalf("AddRemoteConfig: %v", err)
-	}
+	pbtest.InitGitRepoWithOrigin(t, dir, originURL)
 }
 
 // Witnesses: REQ-mig-deps, REQ-mig-imports, REQ-mig-generation, REQ-mig-rules-and-comments

@@ -25,11 +25,11 @@ import (
 // Hover serves rich Markdown hover documentation (`REQ-editor-intelligence`):
 // fenced `protobuf` declaration signature, wire field tag/type/cardinality,
 // resolved Editions features, and stripped leading comments.
-func (s *Server) Hover(_ context.Context, params *protocol.HoverParams) (*protocol.Hover, error) {
+func (s *Server) Hover(ctx context.Context, params *protocol.HoverParams) (*protocol.Hover, error) {
 	if params == nil {
 		return nil, nil
 	}
-	snap := s.takeSnapshot()
+	snap := s.snapshotForRequest(ctx)
 	pctx, f := s.resolveFileContext(snap, params.TextDocument.URI)
 	if pctx == nil || pctx.wsSnap == nil || f == nil {
 		return nil, nil
@@ -165,11 +165,11 @@ func formatHoverFeatures(fs *descriptorpb.FeatureSet, kind compile.SymbolKind, d
 
 // Completion serves context-aware completions across `.proto`, `pb.yaml`, `pb.work`,
 // and `*.rules.yaml` buffers (`REQ-editor-intelligence`).
-func (s *Server) Completion(_ context.Context, params *protocol.CompletionParams) (protocol.CompletionResult, error) {
+func (s *Server) Completion(ctx context.Context, params *protocol.CompletionParams) (protocol.CompletionResult, error) {
 	if params == nil {
 		return protocol.CompletionItemSlice{}, nil
 	}
-	snap := s.takeSnapshot()
+	snap := s.snapshotForRequest(ctx)
 	cu := uri.Canonicalize(string(params.TextDocument.URI))
 	raw, ok := s.currentBytesForURI(snap, cu)
 	if !ok {
@@ -515,7 +515,7 @@ func (s *Server) completeProto(snap *Snapshot, cu uri.URI, raw []byte, mapper *p
 		impPath = f.importPath
 		hasWorkspaceCtx = true
 	} else {
-		wsSnap, impPath = ephemeralSingleFileSnapshot(raw)
+		wsSnap, impPath = s.ephemeralSnapshot(raw)
 	}
 	if wsSnap == nil {
 		return nil
@@ -525,8 +525,8 @@ func (s *Server) completeProto(snap *Snapshot, cu uri.URI, raw []byte, mapper *p
 
 	var out []protocol.CompletionItem
 	seen := make(map[string]bool)
-	addWSItems := func(list []workspace.CompletionItem, fromOuterParen bool) {
-		for _, wi := range list {
+	if wsItems, err := wsSnap.Completions(impPath, offset); err == nil {
+		for _, wi := range wsItems {
 			if seen[wi.Label] {
 				continue
 			}
@@ -546,11 +546,7 @@ func (s *Server) completeProto(snap *Snapshot, cu uri.URI, raw []byte, mapper *p
 				item.InsertText = protocol.NewOptional(newText)
 			}
 			if mapper != nil {
-				minStart := offset
-				if fromOuterParen && offset > 0 {
-					minStart = offset - 1
-				}
-				repStart := max(lineStart, min(wi.ReplaceSpan.Start, minStart))
+				repStart := max(lineStart, min(wi.ReplaceSpan.Start, offset))
 				repEnd := min(lineEnd, max(offset, wi.ReplaceSpan.End))
 				if repEnd < repStart {
 					repEnd = repStart
@@ -561,17 +557,6 @@ func (s *Server) completeProto(snap *Snapshot, cu uri.URI, raw []byte, mapper *p
 				}
 			}
 			out = append(out, item)
-		}
-	}
-
-	if wsItems, err := wsSnap.Completions(impPath, offset); err == nil {
-		addWSItems(wsItems, false)
-	}
-	// When the cursor sits immediately after `(` inside an option list (`[(|pkg.opt)`),
-	// also include enclosing option-context items (built-in options and parenthesized extensions).
-	if offset > 0 && offset <= len(raw) && raw[offset-1] == '(' {
-		if outerItems, err := wsSnap.Completions(impPath, offset-1); err == nil {
-			addWSItems(outerItems, true)
 		}
 	}
 
@@ -708,34 +693,31 @@ type rawSemToken struct {
 }
 
 // SemanticTokensFull serves LSP 3.18 full-document semantic tokens (`REQ-editor-intelligence`).
-func (s *Server) SemanticTokensFull(_ context.Context, params *protocol.SemanticTokensParams) (*protocol.SemanticTokens, error) {
+func (s *Server) SemanticTokensFull(ctx context.Context, params *protocol.SemanticTokensParams) (*protocol.SemanticTokens, error) {
 	if params == nil {
 		return &protocol.SemanticTokens{Data: []uint32{}}, nil
 	}
-	snap := s.takeSnapshot()
+	snap := s.snapshotForRequest(ctx)
 	cu := uri.Canonicalize(string(params.TextDocument.URI))
 	raw, ok := s.currentBytesForURI(snap, cu)
 	if !ok || !strings.HasSuffix(string(cu), ".proto") {
 		return &protocol.SemanticTokens{Data: []uint32{}}, nil
 	}
 
-	var wsSnap *workspace.Snapshot
-	var impPath string
+	var semToks []workspace.SemanticToken
 	var mapper *protocol.Mapper
 	if pctx, f := s.resolveFileContext(snap, cu); pctx != nil && pctx.wsSnap != nil && f != nil && s.isUnmodifiedInSnapshot(snap, f) {
-		wsSnap = pctx.wsSnap
-		impPath = f.importPath
+		var err error
+		semToks, err = pctx.wsSnap.SemanticTokens(f.importPath)
+		if err != nil {
+			return &protocol.SemanticTokens{Data: []uint32{}}, nil
+		}
 		mapper = f.mapper
 	} else {
-		wsSnap, impPath = ephemeralSingleFileSnapshot(raw)
+		semToks = workspace.SemanticTokensFromTree(parseProtoLenient(string(cu), raw))
 		mapper = protocol.NewMapper(raw, snap.enc)
 	}
-	if wsSnap == nil || mapper == nil {
-		return &protocol.SemanticTokens{Data: []uint32{}}, nil
-	}
-
-	semToks, err := wsSnap.SemanticTokens(impPath)
-	if err != nil || len(semToks) == 0 {
+	if mapper == nil || len(semToks) == 0 {
 		return &protocol.SemanticTokens{Data: []uint32{}}, nil
 	}
 
@@ -853,11 +835,11 @@ func workspaceSemanticModsToLSP(m workspace.SemanticTokenModifiers) uint32 {
 }
 
 // FoldingRanges computes folding ranges for `.proto` and YAML files (`REQ-editor-intelligence`).
-func (s *Server) FoldingRanges(_ context.Context, params *protocol.FoldingRangeParams) ([]protocol.FoldingRange, error) {
+func (s *Server) FoldingRanges(ctx context.Context, params *protocol.FoldingRangeParams) ([]protocol.FoldingRange, error) {
 	if params == nil {
 		return []protocol.FoldingRange{}, nil
 	}
-	snap := s.takeSnapshot()
+	snap := s.snapshotForRequest(ctx)
 	cu := uri.Canonicalize(string(params.TextDocument.URI))
 	raw, ok := s.currentBytesForURI(snap, cu)
 	if !ok {
@@ -870,22 +852,20 @@ func (s *Server) FoldingRanges(_ context.Context, params *protocol.FoldingRangeP
 }
 
 func (s *Server) computeProtoFoldingRanges(snap *Snapshot, cu uri.URI, raw []byte) []protocol.FoldingRange {
-	var wsSnap *workspace.Snapshot
-	var impPath string
+	var folds []workspace.FoldingRange
 	var mapper *protocol.Mapper
 	if pctx, f := s.resolveFileContext(snap, cu); pctx != nil && pctx.wsSnap != nil && f != nil && s.isUnmodifiedInSnapshot(snap, f) {
-		wsSnap = pctx.wsSnap
-		impPath = f.importPath
+		var err error
+		folds, err = pctx.wsSnap.FoldingRanges(f.importPath)
+		if err != nil {
+			return []protocol.FoldingRange{}
+		}
 		mapper = f.mapper
 	} else {
-		wsSnap, impPath = ephemeralSingleFileSnapshot(raw)
+		folds = workspace.FoldingRangesFromTree(parseProtoLenient(string(cu), raw))
 		mapper = protocol.NewMapper(raw, snap.enc)
 	}
-	if wsSnap == nil || mapper == nil {
-		return []protocol.FoldingRange{}
-	}
-	folds, err := wsSnap.FoldingRanges(impPath)
-	if err != nil || len(folds) == 0 {
+	if mapper == nil || len(folds) == 0 {
 		return []protocol.FoldingRange{}
 	}
 	out := make([]protocol.FoldingRange, 0, len(folds))
@@ -962,11 +942,11 @@ func computeYAMLFoldingRanges(raw []byte) []protocol.FoldingRange {
 
 // Formatting runs `pb fmt` (`format.FormatFile`) over `.proto`, `pb.yaml`, `pb.work`,
 // and `*.rules.yaml` buffers without mutating disk (`REQ-editor-intelligence`).
-func (s *Server) Formatting(_ context.Context, params *protocol.DocumentFormattingParams) ([]protocol.TextEdit, error) {
+func (s *Server) Formatting(ctx context.Context, params *protocol.DocumentFormattingParams) ([]protocol.TextEdit, error) {
 	if params == nil {
 		return []protocol.TextEdit{}, nil
 	}
-	snap := s.takeSnapshot()
+	snap := s.snapshotForRequest(ctx)
 	cu := uri.Canonicalize(string(params.TextDocument.URI))
 	if s.isReadOnlyURI(cu) {
 		return []protocol.TextEdit{}, nil

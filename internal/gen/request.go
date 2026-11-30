@@ -1442,22 +1442,27 @@ func isQualifiedProtoIdent(s string) bool {
 // entries and preserves them on non-generated dependencies, with zero compiler
 // version or host metadata.
 func BuildCodeGeneratorRequest(inputs *CompiledInputs, plugin config.PluginSpec) (*pluginpb.CodeGeneratorRequest, error) {
+	req, _, err := buildCodeGeneratorRequestAndFiles(inputs, plugin)
+	return req, err
+}
+
+func buildCodeGeneratorRequestAndFiles(inputs *CompiledInputs, plugin config.PluginSpec) (*pluginpb.CodeGeneratorRequest, []*descriptor.File, error) {
 	if inputs == nil {
-		return nil, fmt.Errorf("%w: nil compiled inputs", ErrRequest)
+		return nil, nil, fmt.Errorf("%w: nil compiled inputs", ErrRequest)
 	}
 	if (plugin.Ref != "" && len(plugin.Local) > 0) || (plugin.Ref == "" && len(plugin.Local) == 0) {
-		return nil, fmt.Errorf("%w: plugin must set exactly one of ref or local", ErrRequest)
+		return nil, nil, fmt.Errorf("%w: plugin must set exactly one of ref or local", ErrRequest)
 	}
 	if plugin.Ref != "" {
 		if err := config.ValidateOCIPluginRef(plugin.Ref); err != nil {
-			return nil, fmt.Errorf("%w: plugin ref %q: %v", ErrRequest, plugin.Ref, err)
+			return nil, nil, fmt.Errorf("%w: plugin ref %q: %v", ErrRequest, plugin.Ref, err)
 		}
 	}
 	if plugin.IncludeWKT && !plugin.IncludeImports {
-		return nil, fmt.Errorf("%w: include_wkt requires include_imports: true", ErrRequest)
+		return nil, nil, fmt.Errorf("%w: include_wkt requires include_imports: true", ErrRequest)
 	}
 	if _, err := config.ValidateCleanRelDir(plugin.Out); err != nil {
-		return nil, fmt.Errorf("%w: invalid plugin out %q: %v", ErrRequest, plugin.Out, err)
+		return nil, nil, fmt.Errorf("%w: invalid plugin out %q: %v", ErrRequest, plugin.Out, err)
 	}
 
 	var selectedTargets []string
@@ -1466,22 +1471,22 @@ func BuildCodeGeneratorRequest(inputs *CompiledInputs, plugin config.PluginSpec)
 		// Validate that every `plugin.files` glob matches >= 1 configured target in `pb.yaml` (`REQ-codegen-inputs`),
 		// then filter the CLI-narrowed target subset without failing when CLI targets hit a disjoint subset.
 		if _, err := selectGlobFiles(inputs.ConfiguredTargets, plugin.Files, "plugin.files"); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		selectedTargets, err = filterGlobFilesAllowEmpty(inputs.Targets, plugin.Files, "plugin.files")
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 	} else {
 		selectedTargets, err = selectGlobFiles(inputs.Targets, plugin.Files, "plugin.files")
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 	}
 
 	entryOrder, err := topologicalProtoOrder(selectedTargets, inputs.Protos)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	selectedSet := make(map[string]bool, len(selectedTargets))
@@ -1516,7 +1521,7 @@ func BuildCodeGeneratorRequest(inputs *CompiledInputs, plugin config.PluginSpec)
 		if plugin.Opt != "" {
 			req.Parameter = proto.String(plugin.Opt)
 		}
-		return req, nil
+		return req, nil, nil
 	}
 
 	fds := &descriptorpb.FileDescriptorSet{
@@ -1529,7 +1534,7 @@ func BuildCodeGeneratorRequest(inputs *CompiledInputs, plugin config.PluginSpec)
 		Fallback: wkt.FallbackResolver(),
 	})
 	if err != nil {
-		return nil, fmt.Errorf("%w: materializing overridden descriptor set: %v", ErrRequest, err)
+		return nil, nil, fmt.Errorf("%w: materializing overridden descriptor set: %v", ErrRequest, err)
 	}
 	req, err := protoplugin.BuildRequestFromSet(descSet, protoplugin.RequestOptions{
 		FilesToGenerate:   fileToGenerate,
@@ -1537,7 +1542,13 @@ func BuildCodeGeneratorRequest(inputs *CompiledInputs, plugin config.PluginSpec)
 		IncludeSourceInfo: true,
 	})
 	if err != nil {
-		return nil, fmt.Errorf("%w: %w", ErrRequest, err)
+		return nil, nil, fmt.Errorf("%w: %w", ErrRequest, err)
 	}
-	return req, nil
+	targetFiles := make([]*descriptor.File, 0, len(fileToGenerate))
+	for _, fp := range fileToGenerate {
+		if df, ok := descSet.FileByPath(fp); ok && df != nil {
+			targetFiles = append(targetFiles, df)
+		}
+	}
+	return req, targetFiles, nil
 }

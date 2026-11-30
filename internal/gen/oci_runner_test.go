@@ -9,21 +9,17 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"log"
 	"net"
 	"net/http"
 	"os"
 	"path/filepath"
-	"regexp"
 	"runtime"
 	"slices"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
 	"github.com/google/go-containerregistry/pkg/name"
-	"github.com/google/go-containerregistry/pkg/registry"
 	v1 "github.com/google/go-containerregistry/pkg/v1"
 	"github.com/google/go-containerregistry/pkg/v1/empty"
 	"github.com/google/go-containerregistry/pkg/v1/mutate"
@@ -41,227 +37,21 @@ import (
 
 	"github.com/greatliontech/pb/internal/config"
 	"github.com/greatliontech/pb/internal/fetch"
+	"github.com/greatliontech/pb/internal/pbtest/ocitest"
 )
 
-var (
-	manifestPathRe  = regexp.MustCompile(`^/v2/(.+)/manifests/([^/]+)$`)
-	referrersPathRe = regexp.MustCompile(`^/v2/(.+)/referrers/([^/]+)$`)
-)
-
-// referrersTestRegistry wraps `go-containerregistry/pkg/registry` with OCI 1.1
-// `/v2/<repo>/referrers/<digest>` support so `ocifs.DiscoverCarriers` exercises
-// both Sigstore bundle referrers and `.sig` tag fallbacks 100% in-process.
-type referrersTestRegistry struct {
-	inner http.Handler
-	mu    sync.Mutex
-	bySub map[string][]v1.Descriptor
+func newReferrersTestRegistry() *ocitest.ReferrersHandler {
+	return ocitest.NewReferrersHandler()
 }
-
-func newReferrersTestRegistry() *referrersTestRegistry {
-	return &referrersTestRegistry{
-		inner: registry.New(registry.Logger(log.New(io.Discard, "", 0))),
-		bySub: make(map[string][]v1.Descriptor),
-	}
-}
-
-func (r *referrersTestRegistry) ServeHTTP(w http.ResponseWriter, req *http.Request) {
-	if m := referrersPathRe.FindStringSubmatch(req.URL.Path); m != nil && req.Method == http.MethodGet {
-		key := m[1] + "@" + m[2]
-		r.mu.Lock()
-		list := slices.Clone(r.bySub[key])
-		r.mu.Unlock()
-		if list == nil {
-			list = []v1.Descriptor{}
-		}
-		body, _ := json.Marshal(v1.IndexManifest{
-			SchemaVersion: 2,
-			MediaType:     types.OCIImageIndex,
-			Manifests:     list,
-		})
-		w.Header().Set("Content-Type", string(types.OCIImageIndex))
-		w.Header().Set("Content-Length", fmt.Sprint(len(body)))
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write(body)
-		return
-	}
-
-	m := manifestPathRe.FindStringSubmatch(req.URL.Path)
-	if m == nil || req.Method != http.MethodPut {
-		r.inner.ServeHTTP(w, req)
-		return
-	}
-	raw, err := io.ReadAll(req.Body)
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusBadRequest)
-		return
-	}
-	req.Body = io.NopCloser(bytes.NewReader(raw))
-
-	var probe struct {
-		ArtifactType string                     `json:"artifactType"`
-		Config       struct{ MediaType string } `json:"config"`
-		Subject      *struct{ Digest string }   `json:"subject"`
-		Annotations  map[string]string          `json:"annotations"`
-	}
-	_ = json.Unmarshal(raw, &probe)
-	if probe.Subject == nil || probe.Subject.Digest == "" {
-		r.inner.ServeHTTP(w, req)
-		return
-	}
-
-	sum := sha256.Sum256(raw)
-	artType := probe.ArtifactType
-	if artType == "" {
-		artType = probe.Config.MediaType
-	}
-	desc := v1.Descriptor{
-		MediaType:    types.MediaType(req.Header.Get("Content-Type")),
-		Size:         int64(len(raw)),
-		Digest:       v1.Hash{Algorithm: "sha256", Hex: hex.EncodeToString(sum[:])},
-		ArtifactType: artType,
-		Annotations:  probe.Annotations,
-	}
-	w.Header().Set("OCI-Subject", probe.Subject.Digest)
-	r.inner.ServeHTTP(w, req)
-
-	key := m[1] + "@" + probe.Subject.Digest
-	r.mu.Lock()
-	r.bySub[key] = append(r.bySub[key], desc)
-	r.mu.Unlock()
-}
-
-type rawOCIManifest struct {
-	raw  []byte
-	desc v1.Descriptor
-}
-
-func (m *rawOCIManifest) RawManifest() ([]byte, error)        { return m.raw, nil }
-func (m *rawOCIManifest) MediaType() (types.MediaType, error) { return m.desc.MediaType, nil }
-func (m *rawOCIManifest) Digest() (v1.Hash, error)            { return m.desc.Digest, nil }
-func (m *rawOCIManifest) Size() (int64, error)                { return m.desc.Size, nil }
 
 func attachBundleReferrer(t testing.TB, rt http.RoundTripper, repoStr string, subjectDigest v1.Hash, subjectSize int64, bundleJSON []byte) {
 	t.Helper()
-	repo, err := name.NewRepository(repoStr, name.StrictValidation)
-	if err != nil {
-		t.Fatal(err)
-	}
-	const bundleMT = "application/vnd.dev.sigstore.bundle.v0.3+json"
-	cfgLayer := static.NewLayer([]byte("{}"), types.OCIConfigJSON)
-	cfgDig, _ := cfgLayer.Digest()
-	cfgSz, _ := cfgLayer.Size()
-	bLayer := static.NewLayer(bundleJSON, types.MediaType(bundleMT))
-	bDig, _ := bLayer.Digest()
-	bSz, _ := bLayer.Size()
-
-	for _, lyr := range []v1.Layer{cfgLayer, bLayer} {
-		if err := remote.WriteLayer(repo, lyr, remote.WithTransport(rt)); err != nil {
-			t.Fatal(err)
-		}
-	}
-	anns := map[string]string{
-		"dev.sigstore.bundle.predicateType": "https://sigstore.dev/cosign/sign/v1",
-	}
-	mf := &v1.Manifest{
-		SchemaVersion: 2,
-		MediaType:     types.OCIManifestSchema1,
-		ArtifactType:  bundleMT,
-		Config:        v1.Descriptor{MediaType: types.OCIConfigJSON, Size: cfgSz, Digest: cfgDig},
-		Layers: []v1.Descriptor{{
-			MediaType: types.MediaType(bundleMT),
-			Size:      bSz,
-			Digest:    bDig,
-		}},
-		Subject: &v1.Descriptor{
-			MediaType: types.OCIImageIndex,
-			Size:      subjectSize,
-			Digest:    subjectDigest,
-		},
-		Annotations: anns,
-	}
-	raw, err := json.Marshal(mf)
-	if err != nil {
-		t.Fatal(err)
-	}
-	sum := sha256.Sum256(raw)
-	h := v1.Hash{Algorithm: "sha256", Hex: hex.EncodeToString(sum[:])}
-	rm := &rawOCIManifest{
-		raw:  raw,
-		desc: v1.Descriptor{MediaType: types.OCIManifestSchema1, Size: int64(len(raw)), Digest: h},
-	}
-	if err := remote.Put(repo.Digest(h.String()), rm, remote.WithTransport(rt)); err != nil {
-		t.Fatal(err)
-	}
+	ocitest.AttachBundleReferrer(t, rt, repoStr, subjectDigest, subjectSize, bundleJSON)
 }
 
 func attachSimpleSigningTag(t testing.TB, rt http.RoundTripper, repoStr string, subjectDigest v1.Hash, envs ...provenance.SimpleSigningEnvelope) {
 	t.Helper()
-	repo, err := name.NewRepository(repoStr, name.StrictValidation)
-	if err != nil {
-		t.Fatal(err)
-	}
-	const (
-		cfgMT   = "application/vnd.dev.cosign.artifact.sig.v1+json"
-		layerMT = "application/vnd.dev.cosign.simplesigning.v1+json"
-	)
-	cfgLayer := static.NewLayer([]byte("{}"), types.MediaType(cfgMT))
-	cfgDig, _ := cfgLayer.Digest()
-	cfgSz, _ := cfgLayer.Size()
-	if err := remote.WriteLayer(repo, cfgLayer, remote.WithTransport(rt)); err != nil {
-		t.Fatal(err)
-	}
-
-	var descs []v1.Descriptor
-	for _, e := range envs {
-		lyr := static.NewLayer(e.Payload, types.MediaType(layerMT))
-		ld, _ := lyr.Digest()
-		lsz, _ := lyr.Size()
-		if err := remote.WriteLayer(repo, lyr, remote.WithTransport(rt)); err != nil {
-			t.Fatal(err)
-		}
-		anns := map[string]string{
-			"dev.cosignproject.cosign/signature": e.Signature,
-		}
-		if e.Certificate != "" {
-			anns["dev.sigstore.cosign/certificate"] = e.Certificate
-		}
-		if e.Chain != "" {
-			anns["dev.sigstore.cosign/chain"] = e.Chain
-		}
-		if e.RekorBundle != "" {
-			anns["dev.sigstore.cosign/bundle"] = e.RekorBundle
-		}
-		if e.RFC3161Timestamp != "" {
-			anns["dev.sigstore.cosign/rfc3161timestamp"] = e.RFC3161Timestamp
-		}
-		descs = append(descs, v1.Descriptor{
-			MediaType:   types.MediaType(layerMT),
-			Size:        lsz,
-			Digest:      ld,
-			Annotations: anns,
-		})
-	}
-
-	mf := &v1.Manifest{
-		SchemaVersion: 2,
-		MediaType:     types.OCIManifestSchema1,
-		Config:        v1.Descriptor{MediaType: types.MediaType(cfgMT), Size: cfgSz, Digest: cfgDig},
-		Layers:        descs,
-	}
-	raw, err := json.Marshal(mf)
-	if err != nil {
-		t.Fatal(err)
-	}
-	sum := sha256.Sum256(raw)
-	h := v1.Hash{Algorithm: "sha256", Hex: hex.EncodeToString(sum[:])}
-	rm := &rawOCIManifest{
-		raw:  raw,
-		desc: v1.Descriptor{MediaType: types.OCIManifestSchema1, Size: int64(len(raw)), Digest: h},
-	}
-	sigTag := repo.Tag(subjectDigest.Algorithm + "-" + subjectDigest.Hex + ".sig")
-	if err := remote.Put(sigTag, rm, remote.WithTransport(rt)); err != nil {
-		t.Fatal(err)
-	}
+	ocitest.AttachSimpleSigningTag(t, rt, repoStr, subjectDigest, envs...)
 }
 
 func pushTestPluginImage(t testing.TB, rt http.RoundTripper, ref string, pluginBin string, platforms ...string) *ocifs.Published {
@@ -311,7 +101,7 @@ func TestOCIPluginProvenanceCarriersAndOfflineEvidenceStore(t *testing.T) {
 	wrongPKIX := provtest.NewPKIXKey(t)
 
 	reg := newReferrersTestRegistry()
-	rt := &hostBoundTransport{host: "ghcr.pb.invalid", handler: reg}
+	rt := newHostBoundTransport("ghcr.pb.invalid", reg)
 
 	hostPlat := runtime.GOOS + "/" + runtime.GOARCH
 
@@ -411,9 +201,9 @@ func TestOCIPluginProvenanceCarriersAndOfflineEvidenceStore(t *testing.T) {
 	_ = matPinned.Release(ctx)
 	_ = acqOnline.Close()
 
-	// 4. Cut the network completely (`rt.setOffline(true)` + `PullNever`) and verify BOTH plugins
+	// 4. Cut the network completely (`rt.SetOffline(true)` + `PullNever`) and verify BOTH plugins
 	//    re-verify 100% offline from `<cache>/plugins/evidence` (`REQ-trust-oci-evidence`, `REQ-trust-offline-root`)!
-	rt.setOffline(true)
+	rt.SetOffline(true)
 	acqOffline, err := NewAcquirer(AcquirerOptions{
 		CacheDir:    cacheDir,
 		PullPolicy:  ocifs.PullNever,
@@ -534,7 +324,7 @@ func TestOCIPluginHoldExportVerifiedLockAndOverride(t *testing.T) {
 	}
 
 	reg := newReferrersTestRegistry()
-	rt := &hostBoundTransport{host: "oci.pb.invalid", handler: reg}
+	rt := newHostBoundTransport("oci.pb.invalid", reg)
 	hostPlat := runtime.GOOS + "/" + runtime.GOARCH
 	pluginRef := "oci.pb.invalid/plugins/gen:v1.2.3"
 	pub := pushTestPluginImage(t, rt, pluginRef, pluginBin, hostPlat)
@@ -631,7 +421,7 @@ message Item { string id = 1; }
 		t.Fatalf("unexpected pb.lock plugins: %+v, err=%v", lf, err)
 	}
 
-	rt.setOffline(true)
+	rt.SetOffline(true)
 	if _, err := Generate(ctx, GenerateOptions{
 		WorkingDir:     projDir,
 		CacheDir:       cacheDir,
@@ -740,7 +530,7 @@ func TestPropertyOCIPluginVerificationAndExportIntegrity(t *testing.T) {
 		case 1:
 			// Zero matching `<os>/<arch>` entries (e.g. `linux/amd64` only on `linux/arm64` — zero silent CPU emulation!).
 			reg := newReferrersTestRegistry()
-			tr := &hostBoundTransport{host: "prop.pb.invalid", handler: reg}
+			tr := newHostBoundTransport("prop.pb.invalid", reg)
 			imgAMD64 := syntheticEmptyPluginImage(t, v1.Platform{OS: "linux", Architecture: "amd64"})
 			idx := mutate.AppendManifests(mutate.IndexMediaType(empty.Index, types.OCIImageIndex), mutate.IndexAddendum{
 				Add:        imgAMD64,
@@ -772,7 +562,7 @@ func TestPropertyOCIPluginVerificationAndExportIntegrity(t *testing.T) {
 		case 2:
 			// Multiple variant entries for the same `<os>/<arch>` (`linux/arm64` v8 + v9) MUST fail closed!
 			reg := newReferrersTestRegistry()
-			tr := &hostBoundTransport{host: "prop.pb.invalid", handler: reg}
+			tr := newHostBoundTransport("prop.pb.invalid", reg)
 			imgV8 := syntheticEmptyPluginImage(t, v1.Platform{OS: "linux", Architecture: "arm64", Variant: "v8"})
 			imgV9 := syntheticEmptyPluginImage(t, v1.Platform{OS: "linux", Architecture: "arm64", Variant: "v9"})
 			idx := mutate.AppendManifests(
@@ -811,8 +601,8 @@ func TestPropertyOCIPluginVerificationAndExportIntegrity(t *testing.T) {
 
 		case 3:
 			// `plugin_pull: never` on an uncached plugin MUST fail closed with zero network traffic!
-			tr := &hostBoundTransport{host: "prop.pb.invalid", handler: newReferrersTestRegistry()}
-			tr.setOffline(true)
+			tr := newHostBoundTransport("prop.pb.invalid", newReferrersTestRegistry())
+			tr.SetOffline(true)
 			acq, err := NewAcquirer(AcquirerOptions{
 				CacheDir:   t.TempDir(),
 				PullPolicy: ocifs.PullNever,
@@ -830,7 +620,7 @@ func TestPropertyOCIPluginVerificationAndExportIntegrity(t *testing.T) {
 			// `plugin_pull: always` detects upstream mutable-tag digest drift against `pb.lock` (`ErrNoDowngrade`),
 			// unless `allowPinUpdate == true` (`pb dep update <ref>`)!
 			reg := newReferrersTestRegistry()
-			tr := &hostBoundTransport{host: "prop.pb.invalid", handler: reg}
+			tr := newHostBoundTransport("prop.pb.invalid", reg)
 			img1 := syntheticEmptyPluginImage(t, v1.Platform{OS: "linux", Architecture: "amd64"})
 			idx1 := mutate.AppendManifests(mutate.IndexMediaType(empty.Index, types.OCIImageIndex), mutate.IndexAddendum{
 				Add:        img1,
@@ -943,7 +733,7 @@ func TestSandboxRunnerIsolationEnvNetworkAndResourceBounds(t *testing.T) {
 	defer ln.Close()
 
 	reg := newReferrersTestRegistry()
-	rt := &hostBoundTransport{host: "sandbox.pb.invalid", handler: reg}
+	rt := newHostBoundTransport("sandbox.pb.invalid", reg)
 	hostPlat := runtime.GOOS + "/" + runtime.GOARCH
 	pluginRef := "sandbox.pb.invalid/plugins/isolated:v1.0.0"
 	_ = pushTestPluginImage(t, rt, pluginRef, pluginBin, hostPlat)
@@ -1121,7 +911,7 @@ func TestContainerRunnerFallbackAndSandboxedLocalPlugins(t *testing.T) {
 	pluginBin := buildStaticTestPluginBinary(t)
 
 	reg := newReferrersTestRegistry()
-	rt := &hostBoundTransport{host: "container.pb.invalid", handler: reg}
+	rt := newHostBoundTransport("container.pb.invalid", reg)
 
 	// Publish a `linux/arm64` + `linux/amd64` ONLY image (`linux/*` only, NO `darwin/*` or `windows/*`!).
 	linuxOnlyRef := "container.pb.invalid/plugins/linux-only:v1.0.0"
@@ -1515,7 +1305,7 @@ func TestLiveRunnerArms(t *testing.T) {
 
 	linuxBin := buildStaticLinuxTestPluginBinary(t, runtime.GOARCH)
 	reg := newReferrersTestRegistry()
-	rt := &hostBoundTransport{host: "livedocker.pb.invalid", handler: reg}
+	rt := newHostBoundTransport("livedocker.pb.invalid", reg)
 	ref := "livedocker.pb.invalid/plugins/live:v1.0.0"
 	_ = pushTestPluginImage(t, rt, ref, linuxBin, "linux/"+runtime.GOARCH)
 
@@ -1580,7 +1370,7 @@ func TestRunOnOSRow(t *testing.T) {
 
 	pluginBin := buildStaticTestPluginBinary(t)
 	reg := newReferrersTestRegistry()
-	rt := &hostBoundTransport{host: "osrow.pb.invalid", handler: reg}
+	rt := newHostBoundTransport("osrow.pb.invalid", reg)
 	ref := "osrow.pb.invalid/plugins/static:v1.0.0"
 	_ = pushTestPluginImage(t, rt, ref, pluginBin, runtime.GOOS+"/"+runtime.GOARCH)
 

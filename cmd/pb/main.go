@@ -244,7 +244,7 @@ func initCmd(env *cliEnv) *cobra.Command {
 					return err
 				}
 			} else {
-				modPath, err = migrate.OriginPath(c.Context(), wd, env.envFunc())
+				modPath, err = fetch.OriginPath(c.Context(), wd, env.envFunc())
 				if err != nil {
 					return fmt.Errorf("cannot derive module path from Git origin (pass `pb init <module-path>` explicitly): %w", err)
 				}

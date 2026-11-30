@@ -52,3 +52,8 @@ require (
 	google.golang.org/genproto/googleapis/api v0.0.0-20260727163830-6c54dddc4772 // indirect
 	google.golang.org/genproto/googleapis/rpc v0.0.0-20260720155508-bb71a54f79dc // indirect
 )
+
+replace (
+	github.com/greatliontech/git-go => ../git-go
+	github.com/greatliontech/protoc-go => ../protoc-go
+)

@@ -3312,3 +3312,82 @@ message Basket {
 	close(unblock)
 	sess.waitEval(t)
 }
+
+func TestQuotedImportsRuleFileDoesNotCacheStaleRuleMemo(t *testing.T) {
+	projDir := t.TempDir()
+	rulesDir := filepath.Join(projDir, "rules")
+	mainRulesPath := filepath.Join(rulesDir, "main.rules.yaml")
+	helperRulesPath := filepath.Join(projDir, "helper", "base.rules.yaml")
+	writeFiles(t, projDir, map[string]string{
+		// Standalone `rules/main.rules.yaml` (no `pb.yaml`, workspace folder == `rulesDir`) so `ruleBytes`
+		// hashes ONLY `main.rules.yaml`, while quoted `"imports" : [{"path": "../helper"}]` points outside `rulesDir`!
+		"rules/main.rules.yaml": `{
+  "celEnv": 1,
+  "imports" : [{"path": "../helper", "alias": "h"}],
+  "rules": [
+    {
+      "id": "USE_HELPER",
+      "kind": "lint",
+      "target": "message",
+      "severity": "error",
+      "cel": "h.isNonEmpty(message.name)",
+      "message": "bad"
+    }
+  ]
+}
+`,
+		// Initially broken sibling helper ruleset outside `rulesDir` (missing helper function `isNonEmpty`)!
+		"helper/base.rules.yaml": `celEnv: 1
+rules: []
+`,
+	})
+
+	sess := startSession(t, lsp.Options{})
+	rootURI := fileURI(rulesDir)
+	if _, err := sess.peer.Initialize(sess.ctx, &protocol.InitializeParams{
+		WorkspaceFoldersInitializeParams: protocol.WorkspaceFoldersInitializeParams{
+			WorkspaceFolders: protocol.NewNullable([]protocol.WorkspaceFolder{{URI: rootURI, Name: "proj"}}),
+		},
+	}); err != nil {
+		t.Fatalf("Initialize: %v", err)
+	}
+	if err := sess.peer.Initialized(sess.ctx, &protocol.InitializedParams{}); err != nil {
+		t.Fatalf("Initialized: %v", err)
+	}
+	sess.waitEval(t)
+
+	mainURI := fileURI(mainRulesPath)
+	initialDiags := sess.client.diagsFor(mainURI)
+	if len(initialDiags) == 0 {
+		t.Fatalf("expected initial compile error on %s before helper function exists", mainURI)
+	}
+
+	// Fix `helper/base.rules.yaml` without touching `rules/main.rules.yaml` and notify file watch:
+	// `main.rules.yaml` diagnostics MUST clear to 0 (proving `ruleMemo` did not cache the stale failure)!
+	if err := os.WriteFile(helperRulesPath, []byte(`celEnv: 1
+functions:
+  - name: isNonEmpty
+    params:
+      - name: s
+        type: string
+    returns: bool
+    cel: s != ""
+rules: []
+`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := sess.peer.DidChangeWatchedFiles(sess.ctx, &protocol.DidChangeWatchedFilesParams{
+		Changes: []protocol.FileEvent{{
+			URI:  fileURI(helperRulesPath),
+			Type: protocol.FileChangeTypeChanged,
+		}},
+	}); err != nil {
+		t.Fatalf("DidChangeWatchedFiles: %v", err)
+	}
+	sess.waitEval(t)
+
+	if afterDiags := sess.client.diagsFor(mainURI); len(afterDiags) != 0 {
+		t.Fatalf("stale ruleMemo diagnostics lingered on %s after helper fix: %+v", mainURI, afterDiags)
+	}
+	sess.cleanShutdown(t)
+}

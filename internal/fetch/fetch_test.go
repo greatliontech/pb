@@ -20,19 +20,18 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
 	"github.com/greatliontech/git-go/credential"
 	"github.com/greatliontech/git-go/object"
 	"github.com/greatliontech/git-go/object/signature"
-	"github.com/greatliontech/git-go/reference"
 	objmem "github.com/greatliontech/git-go/stores/object/mem"
 	"github.com/greatliontech/git-go/transport"
 	tssh "github.com/greatliontech/git-go/transport/ssh"
 	"github.com/greatliontech/pb/internal/config"
 	"github.com/greatliontech/pb/internal/mod"
+	"github.com/greatliontech/pb/internal/pbtest/gittest"
 	"github.com/greatliontech/pb/internal/pbtest/testmain"
 	"github.com/greatliontech/provenance"
 	"github.com/greatliontech/provenance/provtest"
@@ -46,239 +45,83 @@ func TestMain(m *testing.M) {
 	testmain.InitMain(m)
 }
 
-// repoFile describes one file/symlink/gitlink entry when building an in-memory Git tree.
 type repoFile struct {
 	path string
 	mode object.Mode
 	data []byte
-	link object.ID // used for ModeGitlink
+	link object.ID
 }
 
-// testGitRepo builds real SHA-1 or SHA-256 Git objects in an `objmem.Store` and exposes
-// them via `git-go`'s `ServeUploadPack` over HTTPS and/or SSH.
 type testGitRepo struct {
-	t      testing.TB
-	format object.Format
-	store  *objmem.Store
-
-	mu        sync.Mutex
-	refs      map[string]transport.ServedRef
-	approvals []transport.UploadApprovalRequest
+	t     testing.TB
+	inner *gittest.Repo
+	store *objmem.Store
 }
 
 func newTestGitRepo(t testing.TB, format object.Format) *testGitRepo {
 	t.Helper()
+	inner := gittest.NewRepo(t, format)
 	return &testGitRepo{
-		t:      t,
-		format: format,
-		store:  objmem.NewStore(format),
-		refs:   make(map[string]transport.ServedRef),
+		t:     t,
+		inner: inner,
+		store: inner.Store(),
 	}
 }
 
 func (r *testGitRepo) putBlob(data []byte) object.Blob {
 	r.t.Helper()
-	ctx := context.Background()
-	b, err := object.NewBlob(ctx, r.format, object.NewBytesContent(data))
-	if err != nil {
-		r.t.Fatal(err)
-	}
-	if err := r.store.Persist(ctx, b); err != nil {
-		r.t.Fatal(err)
-	}
-	return b
+	return r.inner.PutBlob(r.t, data)
 }
 
 func (r *testGitRepo) buildTree(files []repoFile) object.Tree {
 	r.t.Helper()
-	ctx := context.Background()
-	type dirNode struct {
-		files map[string]repoFile
-		dirs  map[string]*dirNode
+	gf := make([]gittest.File, len(files))
+	for i, f := range files {
+		gf[i] = gittest.File{Path: f.path, Mode: f.mode, Data: f.data, Link: f.link}
 	}
-	newNode := func() *dirNode {
-		return &dirNode{
-			files: make(map[string]repoFile),
-			dirs:  make(map[string]*dirNode),
-		}
-	}
-	root := newNode()
-	for _, f := range files {
-		segs := strings.Split(f.path, "/")
-		cur := root
-		for _, d := range segs[:len(segs)-1] {
-			next, ok := cur.dirs[d]
-			if !ok {
-				next = newNode()
-				cur.dirs[d] = next
-			}
-			cur = next
-		}
-		cur.files[segs[len(segs)-1]] = f
-	}
-
-	var persistNode func(n *dirNode) object.Tree
-	persistNode = func(n *dirNode) object.Tree {
-		var entries []object.Entry
-		for name, child := range n.dirs {
-			sub := persistNode(child)
-			ent, err := object.NewEntry(name, object.ModeDir, sub)
-			if err != nil {
-				r.t.Fatal(err)
-			}
-			entries = append(entries, ent)
-		}
-		for name, f := range n.files {
-			if f.mode == object.ModeGitlink {
-				ent, err := object.NewGitlink(r.format, name, f.link)
-				if err != nil {
-					r.t.Fatal(err)
-				}
-				entries = append(entries, ent)
-				continue
-			}
-			b := r.putBlob(f.data)
-			ent, err := object.NewEntry(name, f.mode, b)
-			if err != nil {
-				r.t.Fatal(err)
-			}
-			entries = append(entries, ent)
-		}
-		tr, err := object.NewTree(ctx, r.format, entries)
-		if err != nil {
-			r.t.Fatal(err)
-		}
-		if err := r.store.Persist(ctx, tr); err != nil {
-			r.t.Fatal(err)
-		}
-		return tr
-	}
-	return persistNode(root)
+	return r.inner.BuildTree(r.t, gf)
 }
 
 func formatUnsignedCommitPayload(treeID object.ID, parents []object.ID, when time.Time, msg string) []byte {
-	var buf bytes.Buffer
-	fmt.Fprintf(&buf, "tree %s\n", treeID)
-	for _, p := range parents {
-		fmt.Fprintf(&buf, "parent %s\n", p)
-	}
-	sec := when.UTC().Unix()
-	fmt.Fprintf(&buf, "author Test Author <author@example.com> %d +0000\n", sec)
-	fmt.Fprintf(&buf, "committer Test Committer <committer@example.com> %d +0000\n\n%s", sec, msg)
-	return buf.Bytes()
+	return gittest.MustUnsignedCommitBytes(treeID, parents, when, msg)
 }
 
 func formatUnsignedTagPayload(targetCommitID object.ID, tagName string, when time.Time, msg string) []byte {
-	var buf bytes.Buffer
-	sec := when.UTC().Unix()
-	fmt.Fprintf(&buf, "object %s\ntype commit\ntag %s\ntagger Test Tagger <tagger@example.com> %d +0000\n\n%s",
-		targetCommitID, tagName, sec, msg)
-	return buf.Bytes()
+	return gittest.MustUnsignedTagBytes(targetCommitID, tagName, when, msg)
 }
 
 func (r *testGitRepo) persistRawCommit(raw []byte) object.Commit {
 	r.t.Helper()
-	ctx := context.Background()
-	id, err := object.HashObject(ctx, r.format, object.KindCommit, int64(len(raw)), bytes.NewReader(raw))
-	if err != nil {
-		r.t.Fatal(err)
-	}
-	lazy, err := object.NewLazyObject(id, object.KindCommit, object.NewBytesContent(raw), r.store)
-	if err != nil {
-		r.t.Fatal(err)
-	}
-	if err := r.store.Persist(ctx, lazy); err != nil {
-		r.t.Fatal(err)
-	}
-	obj, err := r.store.Object(ctx, id)
-	if err != nil {
-		r.t.Fatal(err)
-	}
-	return obj.(object.Commit)
+	return r.inner.PersistRawCommit(r.t, raw)
 }
 
 func (r *testGitRepo) persistRawTag(raw []byte) object.Tag {
 	r.t.Helper()
-	ctx := context.Background()
-	id, err := object.HashObject(ctx, r.format, object.KindTag, int64(len(raw)), bytes.NewReader(raw))
-	if err != nil {
-		r.t.Fatal(err)
-	}
-	lazy, err := object.NewLazyObject(id, object.KindTag, object.NewBytesContent(raw), r.store)
-	if err != nil {
-		r.t.Fatal(err)
-	}
-	if err := r.store.Persist(ctx, lazy); err != nil {
-		r.t.Fatal(err)
-	}
-	obj, err := r.store.Object(ctx, id)
-	if err != nil {
-		r.t.Fatal(err)
-	}
-	return obj.(object.Tag)
+	return r.inner.PersistRawTag(r.t, raw)
 }
 
 func (r *testGitRepo) setRef(name string, id object.ID, peeled *object.ID) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	sr := transport.ServedRef{
-		Name: reference.MustNewName(name),
-		ID:   id,
-	}
-	if peeled != nil {
-		sr.PeeledID = *peeled
-		sr.HasPeeled = true
-		sr.PeeledCertified = true
-	}
-	r.refs[name] = sr
+	r.inner.SetRef(name, id, peeled)
+}
+
+func (r *testGitRepo) deleteRef(name string) {
+	r.inner.DeleteRef(name)
 }
 
 func (r *testGitRepo) resetApprovals() {
-	r.mu.Lock()
-	r.approvals = nil
-	r.mu.Unlock()
+	r.inner.ResetApprovals()
 }
 
 func (r *testGitRepo) snapshotApprovals() []transport.UploadApprovalRequest {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	return slices.Clone(r.approvals)
+	return r.inner.Approvals()
 }
 
 func (r *testGitRepo) serviceHandler() transport.ServiceHandler {
-	return transport.ServiceHandlerFunc(func(ctx context.Context, req transport.ServiceServerRequest, streams *transport.ServiceStreams) error {
-		r.mu.Lock()
-		refs := make([]transport.ServedRef, 0, len(r.refs))
-		for _, sr := range r.refs {
-			refs = append(refs, sr)
-		}
-		r.mu.Unlock()
-
-		view, err := transport.NewServedView(r.format, refs...)
-		if err != nil {
-			return err
-		}
-		uopts := transport.DefaultUploadPackOptions()
-		uopts.Format = r.format
-		uopts.Objects = r.store
-		uopts.References = view
-		// Allow direct blob/commit/tag fetches in Round 2 selective quarantine fetch (`UnpromotedDelivery`).
-		uopts.IDPolicy = transport.IDPolicyWithinView
-		uopts.Approver = transport.RequestApproverFunc(func(_ context.Context, areq transport.UploadApprovalRequest) (transport.UploadApprovalDecision, error) {
-			r.mu.Lock()
-			r.approvals = append(r.approvals, areq)
-			r.mu.Unlock()
-			return transport.UploadApprovalDecision{Approved: true}, nil
-		})
-		return transport.NewUploadPackHandler(uopts).ServeGitService(ctx, req, streams)
-	})
+	return r.inner.ServiceHandler()
 }
 
 func (r *testGitRepo) httpHandler(basePath string) http.Handler {
-	opts := transport.DefaultHTTPServerOptions()
-	opts.BasePath = basePath
-	opts.SmartHandler = r.serviceHandler()
-	return transport.NewHTTPHandler(opts, nil)
+	return r.inner.HTTPHandler(basePath)
 }
 
 func serverRootPool(t testing.TB, srv *httptest.Server) *x509.CertPool {
@@ -1141,7 +984,7 @@ func TestGitLayoutsPseudoVersionsAndSelectiveFetch(t *testing.T) {
 		t.Fatalf("valid subpath v99.0.0 must succeed even when root v99.0.0 targets a blob: %v", err)
 	}
 	// Reset `sub/newsvc/v99.0.0` for the untagged subpath `Latest` check below.
-	delete(repoUnreleasedSub.refs, "refs/tags/sub/newsvc/v99.0.0")
+	repoUnreleasedSub.deleteRef("refs/tags/sub/newsvc/v99.0.0")
 	unrelLatest, err := directUnrel.Latest(ctx, "github.com/acme/umbrella/sub/newsvc", unrelOrigin)
 	if err != nil || !unrelLatest.Version.IsPseudo() {
 		t.Fatalf("unreleased subpath Latest MUST return HEAD pseudo-version, got %+v, err=%v", unrelLatest, err)
@@ -2544,7 +2387,11 @@ func TestTrustPolicyEvaluationAndNoDowngradeInvariant(t *testing.T) {
 		"tree " + validTree + "\nauthor <bot@example.com> 1700000000 +0000\ncommitter Release Bot <bot@example.com> 1700000000 +0000\n\nmsg\x00body\n",
 		"tree " + validTree + "\nauthor A <a@b> 0 +0000\ncommitter A <a@b> 0 +0000\n\nepoch zero\n",
 	} {
-		if _, err := parseVerifiedRawCommitTimestamp(context.Background(), object.SHA1, []byte(okCommit)); err != nil {
+		cid, err := object.ComputeID(context.Background(), object.SHA1, object.KindCommit, object.NewBytesContent([]byte(okCommit)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := parseVerifiedRawCommitTimestamp(context.Background(), cid, []byte(okCommit)); err != nil {
 			t.Fatalf("expected parseVerifiedRawCommitTimestamp(%q) to succeed, got %v", okCommit, err)
 		}
 	}
@@ -2555,7 +2402,11 @@ func TestTrustPolicyEvaluationAndNoDowngradeInvariant(t *testing.T) {
 		"tree " + validTree + "\nauthor A <a@b> 1700000000 +0000\ncommitter A <a@b> 01700000000 +0000\n\nmsg\n",
 		"tree " + validTree + "\nauthor A <a@b> 1700000000 +0000\ncommitter A <a@b> 1700000000 +0099\n\nmsg\n",
 	} {
-		if _, err := parseVerifiedRawCommitTimestamp(context.Background(), object.SHA1, []byte(badCommit)); err == nil {
+		cid, err := object.ComputeID(context.Background(), object.SHA1, object.KindCommit, object.NewBytesContent([]byte(badCommit)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := parseVerifiedRawCommitTimestamp(context.Background(), cid, []byte(badCommit)); err == nil {
 			t.Fatalf("expected parseVerifiedRawCommitTimestamp(%q) to fail", badCommit)
 		}
 	}
@@ -3101,5 +2952,152 @@ func TestGitDiscoveryOptionsAndCandidateSignatureFiltering(t *testing.T) {
 		},
 	}); !errors.Is(err, ErrProvenanceRejected) {
 		t.Fatalf("expected ErrProvenanceRejected on header-only gpgsig tag, got %v", err)
+	}
+}
+
+func TestOriginPathSHA256BracketedSCPAndDialRemoteRepoFailClosed(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. SpellOrigin rejects bracketed SCP URLs with explicit ports (`[git@host:2222]:org/repo.git`),
+	// file:// URLs, queries, and fragments, while accepting canonical SCP/HTTPS/SSH remotes.
+	for _, badRaw := range []string{
+		"[git@github.com:2222]:acme/repo.git",
+		"ssh://git@github.com:2222/acme/repo.git",
+		"https://github.com:8443/acme/repo.git",
+		"https://github.com/acme/repo.git?ref=main",
+		"https://github.com/acme/repo.git#main",
+		"file:///tmp/local/repo.git",
+		"file://github.com/acme/repo.git",
+		"ftp://github.com/acme/repo.git",
+	} {
+		if got, err := SpellOrigin(badRaw); err == nil {
+			t.Fatalf("SpellOrigin(%q) = %q, want error", badRaw, got)
+		}
+	}
+	for _, okCase := range []struct {
+		raw  string
+		want string
+	}{
+		{"git@github.com:acme/repo.git", "github.com/acme/repo"},
+		{"https://github.com/acme/repo.git", "github.com/acme/repo"},
+		{"ssh://git@gitlab.com/org/sub/repo.git", "gitlab.com/org/sub/repo"},
+	} {
+		got, err := SpellOrigin(okCase.raw)
+		if err != nil || got != okCase.want {
+			t.Fatalf("SpellOrigin(%q) = (%q, %v), want (%q, nil)", okCase.raw, got, err, okCase.want)
+		}
+	}
+
+	// 2. OriginPath succeeds on both SHA-1 and SHA-256 Git repositories and appends worktree subpaths.
+	for _, fmtAlg := range []object.Format{object.SHA1, object.SHA256} {
+		repoDir := filepath.Join(t.TempDir(), string(fmtAlg))
+		gittest.InitRepoWithOrigin(t, repoDir, "https://github.com/acme/mono.git", fmtAlg)
+		subDir := filepath.Join(repoDir, "services", "ledger")
+		if err := os.MkdirAll(subDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		got, err := OriginPath(ctx, subDir, func(string) string { return "" })
+		if err != nil || got != "github.com/acme/mono/services/ledger" {
+			t.Fatalf("OriginPath(%s) = (%q, %v), want github.com/acme/mono/services/ledger", fmtAlg, got, err)
+		}
+	}
+
+	// 3. DialRemoteRepo fails closed on malformed PBNETRC, SSH_KNOWN_HOSTS, and XDG_CONFIG_HOME/pb/config.yaml,
+	// and honors HOME from getenv when discovering ~/.netrc!
+	repo := newTestGitRepo(t, object.SHA1)
+	tr := repo.buildTree([]repoFile{
+		{path: "pb.yaml", mode: object.ModeRegular, data: []byte("module: priv.example/home/api\n")},
+	})
+	cm := repo.persistRawCommit(formatUnsignedCommitPayload(tr.ID(), nil, time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC), "init\n"))
+	repo.setRef("HEAD", cm.ID(), nil)
+	gitHandler := repo.httpHandler("/home/api.git")
+	authSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		u, p, ok := r.BasicAuth()
+		if !ok || u != "home-user" || p != "home-token" {
+			w.Header().Set("WWW-Authenticate", `Basic realm="git"`)
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		gitHandler.ServeHTTP(w, r)
+	}))
+	t.Cleanup(authSrv.Close)
+	srvURL, err := url.Parse(authSrv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	fakeHome := t.TempDir()
+	netrcLine := fmt.Sprintf("machine %s login home-user password home-token\n", srvURL.Hostname())
+	if err := os.WriteFile(filepath.Join(fakeHome, ".netrc"), []byte(netrcLine), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	baseOpts := &ClientOptions{RootCAs: serverRootPool(t, authSrv)}
+	peer, err := DialRemoteRepo(ctx, authSrv.URL+"/home/api.git", baseOpts, func(k string) string {
+		if k == "HOME" {
+			return fakeHome
+		}
+		return ""
+	})
+	if err != nil {
+		t.Fatalf("DialRemoteRepo(HOME/.netrc): %v", err)
+	}
+	listRes, err := peer.ListRefs(ctx, transport.DefaultListRefsOptions())
+	_ = peer.Close()
+	if err != nil || len(listRes.Refs) == 0 {
+		t.Fatalf("ListRefs via HOME/.netrc failed: res=%+v, err=%v", listRes, err)
+	}
+
+	// Malformed PBNETRC (pointing to a directory) MUST fail closed!
+	badNetrcDir := t.TempDir()
+	if _, err := DialRemoteRepo(ctx, authSrv.URL+"/home/api.git", baseOpts, func(k string) string {
+		switch k {
+		case "HOME":
+			return fakeHome
+		case "PBNETRC":
+			return badNetrcDir
+		default:
+			return ""
+		}
+	}); err == nil {
+		t.Fatal("DialRemoteRepo must fail closed on unreadable PBNETRC")
+	}
+
+	// Malformed XDG_CONFIG_HOME/pb/config.yaml MUST fail closed!
+	badCfgHome := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(badCfgHome, "pb"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(badCfgHome, "pb", "config.yaml"), []byte("unknown_key: [unclosed\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := DialRemoteRepo(ctx, authSrv.URL+"/home/api.git", baseOpts, func(k string) string {
+		switch k {
+		case "HOME":
+			return fakeHome
+		case "XDG_CONFIG_HOME":
+			return badCfgHome
+		default:
+			return ""
+		}
+	}); err == nil {
+		t.Fatal("DialRemoteRepo must fail closed on malformed config.yaml")
+	}
+
+	// Malformed SSH_KNOWN_HOSTS on an SSH remote MUST fail closed!
+	badKnownHosts := filepath.Join(t.TempDir(), "bad_known_hosts")
+	if err := os.WriteFile(badKnownHosts, []byte("malformed-known-hosts-line-without-key\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := DialRemoteRepo(ctx, "ssh://git@github.com/acme/repo.git", baseOpts, func(k string) string {
+		switch k {
+		case "HOME":
+			return fakeHome
+		case "SSH_KNOWN_HOSTS":
+			return badKnownHosts
+		default:
+			return ""
+		}
+	}); err == nil {
+		t.Fatal("DialRemoteRepo must fail closed on malformed SSH_KNOWN_HOSTS")
 	}
 }

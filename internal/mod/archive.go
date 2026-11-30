@@ -20,6 +20,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/greatliontech/git-go/object"
+	"github.com/greatliontech/git-go/policy/objpolicy"
 	"github.com/greatliontech/pb/internal/config"
 )
 
@@ -852,6 +853,15 @@ type parsedTreeEntry struct {
 }
 
 func parseCanonicalGitTree(gitFmt object.Format, raw []byte) (map[string]parsedTreeEntry, error) {
+	strictPol := objpolicy.FsckDefaultConfig()
+	strictPol.Strict = true
+	rep, err := objpolicy.CheckRawObject(context.Background(), gitFmt, []byte("tree"), object.NewBytesContent(raw), strictPol)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrTreeMismatch, err)
+	}
+	if fErr := objpolicy.FirstRefusingFindingError(rep); fErr != nil {
+		return nil, fmt.Errorf("%w: %v", ErrTreeMismatch, fErr)
+	}
 	out := make(map[string]parsedTreeEntry)
 	cur := object.NewTreeCursor(gitFmt, raw)
 	for cur.Next() {
@@ -859,14 +869,7 @@ func parseCanonicalGitTree(gitFmt object.Format, raw []byte) (map[string]parsedT
 		if err != nil || nonCanonical {
 			return nil, fmt.Errorf("%w: non-canonical or invalid Git tree mode %q", ErrTreeMismatch, string(cur.RawMode()))
 		}
-		name := cur.Name()
-		if name == "." || name == ".." || strings.ContainsRune(name, '/') {
-			return nil, fmt.Errorf("%w: illegal Git tree entry name %q", ErrTreeMismatch, name)
-		}
-		if _, dup := out[name]; dup {
-			return nil, fmt.Errorf("%w: duplicate entry %q in raw Git tree", ErrTreeMismatch, name)
-		}
-		out[name] = parsedTreeEntry{mode: mode, id: cur.ID()}
+		out[cur.Name()] = parsedTreeEntry{mode: mode, id: cur.ID()}
 	}
 	if err := cur.Err(); err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrTreeMismatch, err)

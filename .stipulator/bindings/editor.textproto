@@ -148,7 +148,7 @@ bindings {
   backend: "go"
   symbol: "github.com/greatliontech/pb/internal/lsp.Server.Definition"
   role: BINDING_ROLE_IMPLEMENTS
-  shape_hash: "5e6cf2ff1405f6d34225a79fa1ee84d0fcf700a5647bf8e6be01bc8ccec47bff"
+  shape_hash: "a172fb41ac79dcdcf5ce42cee4b9dea565027c0353171bb746767ff275f3468d"
 }
 
 bindings {
@@ -158,7 +158,7 @@ bindings {
   backend: "go"
   symbol: "github.com/greatliontech/pb/internal/lsp.Server.References"
   role: BINDING_ROLE_IMPLEMENTS
-  shape_hash: "ee697e6dfc4852250287dbb84d88351e6ed5d47e6112e7af3ccee9d64c8001ef"
+  shape_hash: "1abb334a4c1b6280b051e48688a6f2909d22729305b42b8f8d8dc4814a0deff9"
 }
 
 bindings {
@@ -168,7 +168,7 @@ bindings {
   backend: "go"
   symbol: "github.com/greatliontech/pb/internal/lsp.Server.DocumentSymbol"
   role: BINDING_ROLE_IMPLEMENTS
-  shape_hash: "7da661f5d8fa2a875902428bfaea1749eefc8ab667d854bc9185741e2b186fd3"
+  shape_hash: "6dca9c42665157e40a47ea84d3b7620d1fffa905b7c61770fa0b6d74a869df15"
 }
 
 bindings {
@@ -178,7 +178,7 @@ bindings {
   backend: "go"
   symbol: "github.com/greatliontech/pb/internal/lsp.Server.Symbols"
   role: BINDING_ROLE_IMPLEMENTS
-  shape_hash: "153cc850eb0d32b28abc4e95cf4e8fac7b43e14f667a737cf177e1eb1d0ad870"
+  shape_hash: "253a1744935d401765c678eaf7e47854ed66770a57c7e64dfcabbbb61cd2c3e9"
 }
 
 bindings {
@@ -198,7 +198,7 @@ bindings {
   backend: "go"
   symbol: "github.com/greatliontech/pb/internal/lsp.Server.Hover"
   role: BINDING_ROLE_IMPLEMENTS
-  shape_hash: "6a365df605cf835047087de71d7747ea3ca0c63d91b5a26d85340f066165053c"
+  shape_hash: "5a0f5ac8dbf60784198960f24c62f8486e2f99ac9cbb516f4eaa3d078f3b7c87"
 }
 
 bindings {
@@ -208,7 +208,7 @@ bindings {
   backend: "go"
   symbol: "github.com/greatliontech/pb/internal/lsp.Server.Completion"
   role: BINDING_ROLE_IMPLEMENTS
-  shape_hash: "fff72a62129e84a6f180ee5b172acff37b5eaa68a3135b7c56cd64e210857500"
+  shape_hash: "0a95f8d5f910cfa7406735503e44f476a405ff1bd1df42c27acf2ea475607590"
 }
 
 bindings {
@@ -218,7 +218,7 @@ bindings {
   backend: "go"
   symbol: "github.com/greatliontech/pb/internal/lsp.Server.SemanticTokensFull"
   role: BINDING_ROLE_IMPLEMENTS
-  shape_hash: "c34731b12d1db05800c8ce0ebc4b610bfc063aeb9c6df3a42fa9e80d2a1a81e4"
+  shape_hash: "31b69fd87755a7e821d2575d7a110dbafb2eae339492f09aa2bfc0be5d19b229"
 }
 
 bindings {
@@ -228,7 +228,7 @@ bindings {
   backend: "go"
   symbol: "github.com/greatliontech/pb/internal/lsp.Server.FoldingRanges"
   role: BINDING_ROLE_IMPLEMENTS
-  shape_hash: "51e6993d335328b6bd36284a2a708489bf63f6d0cd8a36cb6a21aeb4d9a8fc61"
+  shape_hash: "8ad84fcaa4bcb9b2520315cb4b2546a86339d800501d61df6912b0b8c39686e6"
 }
 
 bindings {
@@ -238,7 +238,7 @@ bindings {
   backend: "go"
   symbol: "github.com/greatliontech/pb/internal/lsp.Server.Formatting"
   role: BINDING_ROLE_IMPLEMENTS
-  shape_hash: "cf9488ab9deb4b6558cc27aa1e2bbc4abe267603002464a0058ba606d4050b2f"
+  shape_hash: "89108ec3e0bb75191167ff6521bf503cf0021258fd036fd55a202dabbc62d91d"
 }
 
 bindings {
@@ -258,7 +258,7 @@ bindings {
   backend: "go"
   symbol: "github.com/greatliontech/pb/internal/lsp.Server.PrepareRename"
   role: BINDING_ROLE_IMPLEMENTS
-  shape_hash: "87c51eac20386580348bb88bd1149dbdb5b80dc66762bf697bca4498d4b7d3fb"
+  shape_hash: "b1b0e7521bfc4d33bd3785b04cc2f7ab2c5f7190097070a5878cbd43c92ed327"
 }
 
 bindings {
@@ -268,7 +268,7 @@ bindings {
   backend: "go"
   symbol: "github.com/greatliontech/pb/internal/lsp.Server.Rename"
   role: BINDING_ROLE_IMPLEMENTS
-  shape_hash: "3f2b6afb29e64b322c2204d0fad92ffb43e488bca65e4bfb2ad0609e95914a5b"
+  shape_hash: "3c139009f6acec856e39a96a4253caf2665e747acc08c4f43e5d44c935501379"
 }
 
 bindings {
@@ -278,7 +278,7 @@ bindings {
   backend: "go"
   symbol: "github.com/greatliontech/pb/internal/lsp.Server.CodeAction"
   role: BINDING_ROLE_IMPLEMENTS
-  shape_hash: "c2c4860cc9872d9bf3182c8637d101e12c587c1c22d5aaaafb05bd6357e3ed5a"
+  shape_hash: "2197f401d877318be2fbedef6f1c3463d358dd753c7d315cadf00e8465a4da0e"
 }
 
 bindings {
@@ -288,7 +288,7 @@ bindings {
   backend: "go"
   symbol: "github.com/greatliontech/pb/internal/lsp.Server.CodeLens"
   role: BINDING_ROLE_IMPLEMENTS
-  shape_hash: "dd976470f37fd797eadc48ffe5c678f6427d24c0aab9421586471add6b74b1e0"
+  shape_hash: "43e817f99119363984dbd3e70395c915e6120a42fb4dac54a9a92127c5634f86"
 }
 
 bindings {

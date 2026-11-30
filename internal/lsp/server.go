@@ -1,6 +1,7 @@
 package lsp
 
 import (
+	"container/list"
 	"context"
 	"io"
 	"log/slog"
@@ -122,7 +123,8 @@ type Server struct {
 	published          map[uri.URI][]protocol.Diagnostic // currently published non-empty diagnostics per URI
 	diagFixes          map[uri.URI][]publishedDiagnostic // enriched metadata (fixes, rules, project root) for CodeAction
 	contexts           map[string]*contextState          // evalContextSpec.key() -> latest + lastCompiling state
-	ruleMemo           map[[32]byte]map[uri.URI][]publishedDiagnostic
+	ruleMemo           map[[32]byte]*list.Element
+	ruleMemoLRU        *list.List
 	gen                uint64
 	evalCancel         context.CancelFunc
 	evalDone           chan struct{}
@@ -193,8 +195,46 @@ func New(opts Options) (*Server, error) {
 		published:   make(map[uri.URI][]protocol.Diagnostic),
 		diagFixes:   make(map[uri.URI][]publishedDiagnostic),
 		contexts:    make(map[string]*contextState),
-		ruleMemo:    make(map[[32]byte]map[uri.URI][]publishedDiagnostic),
+		ruleMemo:    make(map[[32]byte]*list.Element),
+		ruleMemoLRU: list.New(),
 	}, nil
+}
+
+const maxRuleMemoEntries = 256
+
+type ruleMemoEntry struct {
+	key   [32]byte
+	diags map[uri.URI][]publishedDiagnostic
+}
+
+func (s *Server) getRuleMemo(key [32]byte) (map[uri.URI][]publishedDiagnostic, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	el, ok := s.ruleMemo[key]
+	if !ok {
+		return nil, false
+	}
+	s.ruleMemoLRU.MoveToFront(el)
+	return el.Value.(*ruleMemoEntry).diags, true
+}
+
+func (s *Server) putRuleMemo(key [32]byte, diags map[uri.URI][]publishedDiagnostic) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if el, ok := s.ruleMemo[key]; ok {
+		el.Value.(*ruleMemoEntry).diags = diags
+		s.ruleMemoLRU.MoveToFront(el)
+		return
+	}
+	for s.ruleMemoLRU.Len() >= maxRuleMemoEntries {
+		back := s.ruleMemoLRU.Back()
+		if back == nil {
+			break
+		}
+		delete(s.ruleMemo, back.Value.(*ruleMemoEntry).key)
+		s.ruleMemoLRU.Remove(back)
+	}
+	s.ruleMemo[key] = s.ruleMemoLRU.PushFront(&ruleMemoEntry{key: key, diags: diags})
 }
 
 type readWriteCloser struct {
@@ -218,7 +258,7 @@ func (s *Server) ServeStream(ctx context.Context, stream jsonrpc2.Stream) int {
 	s.mu.Lock()
 	srvCtx, conn, client := protocol.NewServer(ctx, s, stream,
 		protocol.WithHandlerChain(func(dispatch jsonrpc2.Handler) jsonrpc2.Handler {
-			return protocol.Handlers(s.chain(dispatch))
+			return protocol.CancelHandler(s.chain(dispatch))
 		}),
 		protocol.WithErrorObserver(func(err error) {
 			s.logger.Warn("lsp message error", "error", err)
@@ -254,6 +294,29 @@ func (s *Server) ServeStream(ctx context.Context, stream jsonrpc2.Stream) int {
 	return 1
 }
 
+type snapshotCtxKey struct{}
+
+func isOrderedStateSyncMethod(method string) bool {
+	switch method {
+	case protocol.MethodInitialize,
+		protocol.MethodInitialized,
+		protocol.MethodExit,
+		protocol.MethodTextDocumentDidOpen,
+		protocol.MethodTextDocumentDidChange,
+		protocol.MethodTextDocumentDidClose,
+		protocol.MethodTextDocumentDidSave,
+		protocol.MethodWorkspaceDidChangeWatchedFiles,
+		protocol.MethodWorkspaceDidCreateFiles,
+		protocol.MethodWorkspaceDidDeleteFiles,
+		protocol.MethodWorkspaceDidRenameFiles,
+		protocol.MethodWorkspaceDidChangeWorkspaceFolders,
+		protocol.MethodWorkspaceDidChangeConfiguration:
+		return true
+	default:
+		return false
+	}
+}
+
 func (s *Server) chain(dispatch jsonrpc2.Handler) jsonrpc2.Handler {
 	return func(ctx context.Context, req *jsonrpc2.Request) (any, error) {
 		s.mu.Lock()
@@ -284,6 +347,11 @@ func (s *Server) chain(dispatch jsonrpc2.Handler) jsonrpc2.Handler {
 				}
 				return nil, nil
 			}
+			if isOrderedStateSyncMethod(req.Method()) || req.Method() == protocol.MethodShutdown {
+				return dispatch(ctx, req)
+			}
+			ctx = context.WithValue(ctx, snapshotCtxKey{}, s.takeSnapshot())
+			jsonrpc2.Async(ctx)
 			return dispatch(ctx, req)
 		}
 	}
@@ -462,7 +530,7 @@ func (s *Server) Initialized(_ context.Context, _ *protocol.InitializedParams) e
 }
 
 // Shutdown cancels any in-flight evaluation, waits for it to finish cleanly, and transitions to shutdown.
-func (s *Server) Shutdown(_ context.Context) error {
+func (s *Server) Shutdown(ctx context.Context) error {
 	s.mu.Lock()
 	if s.evalCancel != nil {
 		s.evalCancel()
@@ -471,6 +539,7 @@ func (s *Server) Shutdown(_ context.Context) error {
 	done := s.evalDone
 	s.mu.Unlock()
 
+	jsonrpc2.Async(ctx)
 	if done != nil {
 		<-done
 	}
@@ -753,7 +822,7 @@ func (s *Server) DidChangeWorkspaceFolders(_ context.Context, params *protocol.D
 }
 
 // TextDocumentContent serves read-only embedded WKT or cached dependency contents on demand.
-func (s *Server) TextDocumentContent(_ context.Context, params *protocol.TextDocumentContentParams) (*protocol.TextDocumentContentResult, error) {
+func (s *Server) TextDocumentContent(ctx context.Context, params *protocol.TextDocumentContentParams) (*protocol.TextDocumentContentResult, error) {
 	if params == nil {
 		return &protocol.TextDocumentContentResult{}, nil
 	}
@@ -762,12 +831,21 @@ func (s *Server) TextDocumentContent(_ context.Context, params *protocol.TextDoc
 		return &protocol.TextDocumentContentResult{Text: string(s.wkt.byPath[imp])}, nil
 	}
 	if absPath, ok := uriToFilePath(u); ok {
-		snap := s.takeSnapshot()
+		snap := s.snapshotForRequest(ctx)
 		if raw, exists, err := snap.ReadBytes(absPath); err == nil && exists {
 			return &protocol.TextDocumentContentResult{Text: string(raw)}, nil
 		}
 	}
 	return &protocol.TextDocumentContentResult{}, nil
+}
+
+func (s *Server) snapshotForRequest(ctx context.Context) *Snapshot {
+	if ctx != nil {
+		if snap, ok := ctx.Value(snapshotCtxKey{}).(*Snapshot); ok && snap != nil {
+			return snap
+		}
+	}
+	return s.takeSnapshot()
 }
 
 // takeSnapshot captures an immutable `Snapshot` under `s.mu`.

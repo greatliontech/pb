@@ -2,19 +2,23 @@ package schema
 
 import (
 	"context"
+	"crypto/sha256"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
+	"sync"
 
 	"github.com/greatliontech/protoc-go/compile"
 	"github.com/greatliontech/protoc-go/descriptor"
-	"github.com/greatliontech/protoc-go/diag"
 	"github.com/greatliontech/protoc-go/source"
 	"github.com/greatliontech/protoc-go/syntax"
 	"github.com/greatliontech/protoc-go/wkt"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/reflect/protoreflect"
 	"google.golang.org/protobuf/reflect/protoregistry"
 	"google.golang.org/protobuf/types/descriptorpb"
 
@@ -245,11 +249,6 @@ func LinkCombinedInputs(
 		}, nil
 	}
 
-	wktMap, err := CompileEmbeddedWellKnownFiles()
-	if err != nil {
-		return nil, err
-	}
-
 	// Compute the exact topological dependency-before-importer order across all
 	// reachable `.proto` sources, `.binpb` descriptors, and embedded WKTs first,
 	// so every path materializes into a single unified `*descriptor.Set`.
@@ -278,13 +277,9 @@ func LinkCombinedInputs(
 	for i := 0; i < len(reachableOrder); {
 		p := reachableOrder[i]
 		if IsWellKnownImport(p) {
-			fd, ok := wktMap[p]
-			if !ok {
+			df, ok := wkt.Lookup(p)
+			if !ok || df == nil {
 				return nil, wrapCombinedConfigErr(configErr, "missing embedded WKT %q", p)
-			}
-			df, ok := fd.(*descriptor.File)
-			if !ok {
-				return nil, wrapCombinedConfigErr(configErr, "unexpected embedded WKT descriptor type for %q", p)
 			}
 			if err := registerBuilt(df); err != nil {
 				return nil, err
@@ -419,21 +414,17 @@ func collectMixedTopologicalOrder(
 
 		switch {
 		case IsWellKnownImport(p):
-			rawWKT, ok := wellKnownBytes(p)
-			if !ok {
+			df, ok := wkt.Lookup(p)
+			if !ok || df == nil {
 				return wrapCombinedConfigErr(configErr, "missing embedded WKT %q", p)
 			}
-			imps, ok := parsedImports[p]
-			if !ok {
-				var err error
-				imps, err = parseDeclaredProtoImports(p, rawWKT, configErr)
-				if err != nil {
+			for i, imps := 0, df.Imports(); i < imps.Len(); i++ {
+				if err := visit(imps.Get(i).Path()); err != nil {
 					return err
 				}
-				parsedImports[p] = imps
 			}
-			for _, dep := range imps {
-				if err := visit(dep); err != nil {
+			for i, oimps := 0, df.OptionImports(); i < oimps.Len(); i++ {
+				if err := visit(oimps.Get(i).Path()); err != nil {
 					return err
 				}
 			}
@@ -491,15 +482,10 @@ func collectMixedTopologicalOrder(
 
 func parseDeclaredProtoImports(filename string, src []byte, configErr error) ([]string, error) {
 	tree := syntax.Parse(src, syntax.Options{File: filename})
-	if tree.HasProtoErrors() {
-		for _, d := range tree.Diagnostics() {
-			if d.Severity == diag.SeverityError && !syntax.IsAggregateCode(d.Code) {
-				return nil, wrapCombinedConfigErr(configErr, "parsing %s: %s", filename, d.Format(tree.LineIndex()))
-			}
-		}
-		return nil, wrapCombinedConfigErr(configErr, "parsing %s: syntax error", filename)
+	if diags := tree.ProtoDiagnostics(); len(diags) > 0 {
+		return nil, wrapCombinedConfigErr(configErr, "parsing %s: %s", filename, diags[0].Format(tree.LineIndex()))
 	}
-	return ExtractDeclaredImports(tree), nil
+	return tree.DeclaredImports(), nil
 }
 
 func equalDescriptorSchema(a, b *descriptorpb.FileDescriptorProto) bool {
@@ -558,4 +544,205 @@ func stripNonSchemaMetadata(src *descriptorpb.FileDescriptorProto) *descriptorpb
 		ext.Options = nil
 	}
 	return c
+}
+
+// LoadManifestDescriptorSet collects all `descriptor_set` `.binpb` inputs declared
+// across `world`'s owned manifests (and optional `cfgOverride` at `cfgDir`), computes
+// a deterministic SHA-256 content signature (including any transitive `.proto`
+// dependencies resolved from `providers`), and links them into a unified `*descriptor.Set`.
+func LoadManifestDescriptorSet(
+	world *World,
+	overlay *Overlay,
+	providers map[string]int,
+	cfgOverride *config.Manifest,
+	cfgDir string,
+) (*descriptor.Set, [32]byte) {
+	var zero [32]byte
+	if world == nil {
+		return nil, zero
+	}
+	type dsRef struct {
+		absPath string
+		raw     []byte
+	}
+	var refs []dsRef
+	seenAbs := make(map[string]bool)
+	collectInputs := func(baseDir string, inputs []config.InputSpec) {
+		for _, in := range inputs {
+			if in.DescriptorSet == "" {
+				continue
+			}
+			dsPath := in.DescriptorSet
+			if !filepath.IsAbs(dsPath) {
+				dsPath = filepath.Join(baseDir, filepath.FromSlash(dsPath))
+			}
+			clean, err := cleanAbsFilePath(dsPath)
+			if err != nil || seenAbs[clean] {
+				continue
+			}
+			raw, exists, isSym, rErr := overlay.ReadRegularFile(clean)
+			if rErr != nil || !exists || isSym {
+				continue
+			}
+			seenAbs[clean] = true
+			refs = append(refs, dsRef{absPath: clean, raw: raw})
+		}
+	}
+	collectManifest := func(baseDir string, m *config.Manifest) {
+		if m == nil {
+			return
+		}
+		if m.Lint != nil {
+			collectInputs(baseDir, m.Lint.Inputs)
+		}
+		if m.Breaking != nil {
+			collectInputs(baseDir, m.Breaking.Inputs)
+		}
+		if m.Generate != nil {
+			collectInputs(baseDir, m.Generate.Inputs)
+			for _, jobName := range slices.Sorted(maps.Keys(m.Generate.Jobs)) {
+				collectInputs(baseDir, m.Generate.Jobs[jobName].Inputs)
+			}
+		}
+	}
+	if cfgOverride != nil && cfgDir != "" {
+		collectManifest(cfgDir, cfgOverride)
+	}
+	for _, src := range world.Sources {
+		if src.IsOwned() && src.Manifest != nil {
+			collectManifest(src.ModuleDir, src.Manifest)
+		}
+	}
+	if len(refs) == 0 {
+		return nil, zero
+	}
+	slices.SortFunc(refs, func(a, b dsRef) int { return strings.Compare(a.absPath, b.absPath) })
+
+	h := sha256.New()
+	for _, ref := range refs {
+		_, _ = fmt.Fprintf(h, "%s\x00%d\x00", ref.absPath, len(ref.raw))
+		_, _ = h.Write(ref.raw)
+	}
+
+	var nonWKT []*descriptorpb.FileDescriptorProto
+	byPath := make(map[string]*descriptorpb.FileDescriptorProto)
+	hasConflict := false
+	for _, ref := range refs {
+		fds, err := UnmarshalIsolatedDescriptorSet(ref.raw)
+		if err != nil {
+			continue
+		}
+		for _, fp := range fds.GetFile() {
+			p := fp.GetName()
+			if p == "" || IsWellKnownImport(p) {
+				continue
+			}
+			if prev, dup := byPath[p]; dup {
+				if !proto.Equal(prev, fp) {
+					hasConflict = true
+				}
+				continue
+			}
+			cloned := proto.Clone(fp).(*descriptorpb.FileDescriptorProto)
+			byPath[p] = cloned
+			nonWKT = append(nonWKT, cloned)
+		}
+	}
+
+	// Include any omitted `--exclude-imports` dependencies (direct, `option_dependency`, and transitive)
+	// resolved from `providers` in `sig` so callers invalidate caches whenever a transitive source dependency changes.
+	var extSourceDeps []string
+	seenExtDep := make(map[string]bool)
+	enqueueExtDep := func(dep string) {
+		if dep == "" || IsWellKnownImport(dep) || seenExtDep[dep] {
+			return
+		}
+		if _, inSrc := providers[dep]; inSrc {
+			seenExtDep[dep] = true
+			extSourceDeps = append(extSourceDeps, dep)
+		}
+	}
+	for _, fp := range nonWKT {
+		for _, dep := range fp.GetDependency() {
+			if byPath[dep] == nil {
+				enqueueExtDep(dep)
+			}
+		}
+		for _, optDep := range fp.GetOptionDependency() {
+			if byPath[optDep] == nil {
+				enqueueExtDep(optDep)
+			}
+		}
+	}
+	for head := 0; head < len(extSourceDeps); head++ {
+		dep := extSourceDeps[head]
+		raw := world.Sources[providers[dep]].ProtoFiles[dep]
+		tree := syntax.Parse(raw, syntax.Options{File: dep})
+		for _, sub := range tree.DeclaredImports() {
+			enqueueExtDep(sub)
+		}
+	}
+	slices.Sort(extSourceDeps)
+	for _, dep := range extSourceDeps {
+		raw := world.Sources[providers[dep]].ProtoFiles[dep]
+		_, _ = fmt.Fprintf(h, "srcdep:%s\x00%d\x00", dep, len(raw))
+		_, _ = h.Write(raw)
+	}
+
+	var sig [32]byte
+	copy(sig[:], h.Sum(nil))
+	if hasConflict || len(nonWKT) == 0 {
+		return nil, sig
+	}
+
+	bopts := descriptor.DefaultBuildOptions()
+	bopts.Fallback = &worldDescriptorFallback{
+		world:         world,
+		providers:     providers,
+		extSourceDeps: extSourceDeps,
+		wktFB:         wkt.FallbackResolver(),
+	}
+	built, err := descriptor.BuildFileDescriptorSet(&descriptorpb.FileDescriptorSet{File: nonWKT}, bopts)
+	if err != nil {
+		return nil, sig
+	}
+	return built, sig
+}
+
+type worldDescriptorFallback struct {
+	world         *World
+	providers     map[string]int
+	extSourceDeps []string
+	wktFB         descriptor.FallbackResolver
+
+	once sync.Once
+	res  *Result
+}
+
+func (f *worldDescriptorFallback) FindFileByPath(path string) (protoreflect.FileDescriptor, error) {
+	if f.wktFB != nil {
+		if fd, err := f.wktFB.FindFileByPath(path); err == nil && fd != nil {
+			return fd, nil
+		}
+	}
+	if f.world == nil {
+		return nil, fmt.Errorf("not found: %s", path)
+	}
+	if _, ok := f.providers[path]; !ok {
+		return nil, fmt.Errorf("not found: %s", path)
+	}
+	f.once.Do(func() {
+		if len(f.extSourceDeps) > 0 {
+			f.res, _ = f.world.CompileEntries(context.Background(), f.extSourceDeps)
+		}
+	})
+	if f.res != nil && f.res.Set != nil {
+		if fd, err := f.res.Set.FindFileByPath(path); err == nil && fd != nil {
+			return fd, nil
+		}
+	}
+	if single, err := f.world.CompileEntries(context.Background(), []string{path}); err == nil && single != nil && single.Set != nil {
+		return single.Set.FindFileByPath(path)
+	}
+	return nil, fmt.Errorf("not found: %s", path)
 }

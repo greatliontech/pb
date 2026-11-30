@@ -182,6 +182,16 @@ func (s *OutputStaging) RecordPluginResponse(
 	req *pluginpb.CodeGeneratorRequest,
 	rawStdout []byte,
 ) error {
+	return s.recordPluginResponseWithFiles(pluginIdx, pluginLabel, req, nil, rawStdout)
+}
+
+func (s *OutputStaging) recordPluginResponseWithFiles(
+	pluginIdx int,
+	pluginLabel string,
+	req *pluginpb.CodeGeneratorRequest,
+	prelinkedFiles []*descriptor.File,
+	rawStdout []byte,
+) error {
 	if pluginIdx < 0 || pluginIdx >= len(s.pluginOuts) {
 		return fmt.Errorf("%w: plugin index %d out of range", ErrOutput, pluginIdx)
 	}
@@ -193,8 +203,8 @@ func (s *OutputStaging) RecordPluginResponse(
 		return fmt.Errorf("%w: %s advertised unsupported feature mask 0x%x", ErrOutput, pluginLabel, unknown)
 	}
 
-	var filesToGenerate []*descriptor.File
-	if req != nil && len(req.GetFileToGenerate()) > 0 {
+	filesToGenerate := prelinkedFiles
+	if filesToGenerate == nil && req != nil && len(req.GetFileToGenerate()) > 0 {
 		hydratedReq, hErr := protoplugin.NewRequest(req, protoplugin.DefaultHydrateOptions())
 		if hErr != nil {
 			return fmt.Errorf("%w: %s: %w", ErrOutput, pluginLabel, hErr)

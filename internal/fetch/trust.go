@@ -712,7 +712,7 @@ func verifySingleGitEvidence(
 		if !strings.HasPrefix(commitOIDHex, wantPrefix12) {
 			return config.ProvenanceRecord{}, fmt.Errorf("commit OID %s does not match pseudo-version prefix %s", commitOIDHex, wantPrefix12)
 		}
-		commitSec, cErr := parseVerifiedRawCommitTimestamp(ctx, gitFmt, ev.Commit)
+		commitSec, cErr := parseVerifiedRawCommitTimestamp(ctx, commitID, ev.Commit)
 		if cErr != nil {
 			return config.ProvenanceRecord{}, cErr
 		}
@@ -731,7 +731,7 @@ func verifySingleGitEvidence(
 		if sub.ExpectedTag == "" {
 			return config.ProvenanceRecord{}, errors.New("git-signed-tag evidence is invalid for untagged pseudo-version")
 		}
-		targetID, targetKind, tagName, tErr := parseVerifiedRawTagHeaders(ctx, gitFmt, ev.Tag)
+		tagID, targetID, targetKind, tagName, tErr := parseVerifiedRawTagHeaders(ctx, gitFmt, ev.Tag)
 		if tErr != nil {
 			return config.ProvenanceRecord{}, tErr
 		}
@@ -743,10 +743,6 @@ func verifySingleGitEvidence(
 		}
 		if targetID != commitID {
 			return config.ProvenanceRecord{}, fmt.Errorf("signed tag object header %s does not match commit hash %s", targetID, commitOIDHex)
-		}
-		tagID, err := object.ComputeID(ctx, gitFmt, object.KindTag, object.NewBytesContent(ev.Tag))
-		if err != nil {
-			return config.ProvenanceRecord{}, err
 		}
 		signedOIDHex = tagID.String()
 		signedObj = provenance.Object{Kind: provenance.Tag, Format: pFormat, Raw: ev.Tag}
@@ -799,32 +795,32 @@ func verifySingleGitEvidence(
 	return rec, nil
 }
 
-func parseVerifiedRawTagHeaders(ctx context.Context, gitFmt object.Format, raw []byte) (targetID object.ID, targetKind object.Kind, tagName string, err error) {
+func parseVerifiedRawTagHeaders(ctx context.Context, gitFmt object.Format, raw []byte) (tagID object.ID, targetID object.ID, targetKind object.Kind, tagName string, err error) {
 	if _, _, hasSep, hErr := object.InspectHeaders(raw); hErr != nil || !hasSep {
-		return object.ID{}, object.KindInvalid, "", errors.New("raw Git tag missing valid header/body separator")
+		return object.ID{}, object.ID{}, object.KindInvalid, "", errors.New("raw Git tag missing valid header/body separator")
 	}
 	content := object.NewBytesContent(raw)
-	tagID, err := object.ComputeID(ctx, gitFmt, object.KindTag, content)
+	tagID, err = object.ComputeID(ctx, gitFmt, object.KindTag, content)
 	if err != nil {
-		return object.ID{}, object.KindInvalid, "", err
+		return object.ID{}, object.ID{}, object.KindInvalid, "", err
 	}
 	lazyObj, err := object.NewLazyObject(tagID, object.KindTag, content, nil)
 	if err != nil {
-		return object.ID{}, object.KindInvalid, "", err
+		return object.ID{}, object.ID{}, object.KindInvalid, "", err
 	}
 	tg := lazyObj.(object.Tag)
 	target, err := tg.Target(ctx)
 	if err != nil {
-		return object.ID{}, object.KindInvalid, "", err
+		return object.ID{}, object.ID{}, object.KindInvalid, "", err
 	}
 	name, err := tg.Name(ctx)
 	if err != nil {
-		return object.ID{}, object.KindInvalid, "", err
+		return object.ID{}, object.ID{}, object.KindInvalid, "", err
 	}
-	return target.ID(), target.Kind(), name, nil
+	return tagID, target.ID(), target.Kind(), name, nil
 }
 
-func parseVerifiedRawCommitTimestamp(ctx context.Context, gitFmt object.Format, raw []byte) (int64, error) {
+func parseVerifiedRawCommitTimestamp(ctx context.Context, commitID object.ID, raw []byte) (int64, error) {
 	headers, _, hasSep, hErr := object.InspectHeaders(raw)
 	if hErr != nil || !hasSep {
 		return 0, errors.New("raw Git commit missing valid header/body separator")
@@ -845,10 +841,6 @@ func parseVerifiedRawCommitTimestamp(ctx context.Context, gitFmt object.Format, 
 		return 0, errors.New("non-canonical or missing committer timestamp in raw Git commit")
 	}
 	content := object.NewBytesContent(raw)
-	commitID, err := object.ComputeID(ctx, gitFmt, object.KindCommit, content)
-	if err != nil {
-		return 0, err
-	}
 	lazyObj, err := object.NewLazyObject(commitID, object.KindCommit, content, nil)
 	if err != nil {
 		return 0, err

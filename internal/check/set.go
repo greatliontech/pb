@@ -101,10 +101,12 @@ func NewSet(set *descriptor.Set) *Set {
 	if set == nil {
 		return s
 	}
-	filesReg := set.ProtoRegistry()
-	for _, f := range set.Files() {
-		s.addDescriptorFile(f, filesReg)
+	files := set.Files()
+	entries := make([]protoreflect.FileDescriptor, len(files))
+	for i, f := range files {
+		entries[i] = f
 	}
+	s.appendFiles(descriptor.TopologicalClosure(entries, registryFileLookup(set.ProtoRegistry())), nil)
 	s.collectFeatureExtensions()
 	return s
 }
@@ -151,49 +153,15 @@ func NewSetFromFilesRegistry(
 		byPath:      make(map[string]int, len(order)),
 		featureExts: make(map[protoreflect.FullName]protoreflect.ExtensionType),
 	}
-	var addFD func(fd protoreflect.FileDescriptor)
-	addFD = func(fd protoreflect.FileDescriptor) {
-		if fd == nil || fd.IsPlaceholder() {
-			return
-		}
-		if _, ok := s.byPath[fd.Path()]; ok {
-			return
-		}
-		imps := fd.Imports()
-		for i := 0; i < imps.Len(); i++ {
-			addFD(imps.Get(i).FileDescriptor)
-		}
-		if hasOpt, ok := fd.(interface {
-			OptionImports() protoreflect.FileImports
-		}); ok {
-			oimps := hasOpt.OptionImports()
-			for i := 0; i < oimps.Len(); i++ {
-				odep := oimps.Get(i).FileDescriptor
-				if odep != nil && odep.IsPlaceholder() {
-					if resolved, err := filesReg.FindFileByPath(odep.Path()); err == nil {
-						odep = resolved
-					}
-				}
-				addFD(odep)
-			}
-		}
-		var fp *descriptorpb.FileDescriptorProto
-		if raw := protos[fd.Path()]; raw != nil {
-			fp = proto.Clone(raw).(*descriptorpb.FileDescriptorProto)
-		} else {
-			fp = descriptor.ToFileDescriptorProto(fd)
-		}
-		s.byPath[fd.Path()] = len(s.files)
-		s.files = append(s.files, rawSchemaFile{fd: fd, rawProto: fp})
-		s.totalDecls += countFileDecls(fd)
-	}
+	entries := make([]protoreflect.FileDescriptor, 0, len(order))
 	for _, p := range order {
 		fd, err := filesReg.FindFileByPath(p)
 		if err != nil {
 			return nil, fmt.Errorf("file %q missing from compiled files registry: %w", p, err)
 		}
-		addFD(fd)
+		entries = append(entries, fd)
 	}
+	s.appendFiles(descriptor.TopologicalClosure(entries, registryFileLookup(filesReg)), protos)
 	s.collectFeatureExtensions()
 	return s, nil
 }
@@ -214,7 +182,7 @@ func NewSetFromDescriptorSet(fds *descriptorpb.FileDescriptorSet) (*Set, error) 
 	byFileExts := make(map[string]*protoregistry.Types)
 	initialFiles.RangeFiles(func(fd protoreflect.FileDescriptor) bool {
 		fe := new(protoregistry.Types)
-		registerClosureExtensions(fe, fd, initialFiles, make(map[string]bool), nil)
+		registerClosureExtensions(fe, fd, initialFiles, nil)
 		byFileExts[fd.Path()] = fe
 		return true
 	})
@@ -252,80 +220,48 @@ func NewSetFromDescriptorSet(fds *descriptorpb.FileDescriptorSet) (*Set, error) 
 		byPath:      make(map[string]int),
 		featureExts: make(map[protoreflect.FullName]protoreflect.ExtensionType),
 	}
-	var addFD func(fd protoreflect.FileDescriptor)
-	addFD = func(fd protoreflect.FileDescriptor) {
+	entries := make([]protoreflect.FileDescriptor, 0, len(order))
+	for _, p := range order {
+		if fd, err := filesReg.FindFileByPath(p); err == nil {
+			entries = append(entries, fd)
+		}
+	}
+	s.appendFiles(descriptor.TopologicalClosure(entries, registryFileLookup(filesReg)), rawByPath)
+	s.collectFeatureExtensions()
+	return s, nil
+}
+
+func registryFileLookup(reg *protoregistry.Files) func(string) (protoreflect.FileDescriptor, bool) {
+	if reg == nil {
+		return nil
+	}
+	return func(path string) (protoreflect.FileDescriptor, bool) {
+		fd, err := reg.FindFileByPath(path)
+		if err != nil || fd == nil || fd.IsPlaceholder() {
+			return nil, false
+		}
+		return fd, true
+	}
+}
+
+func (s *Set) appendFiles(fds []protoreflect.FileDescriptor, protos map[string]*descriptorpb.FileDescriptorProto) {
+	for _, fd := range fds {
 		if fd == nil || fd.IsPlaceholder() {
-			return
+			continue
 		}
-		if _, ok := s.byPath[fd.Path()]; ok {
-			return
+		if _, exists := s.byPath[fd.Path()]; exists {
+			continue
 		}
-		imps := fd.Imports()
-		for i := 0; i < imps.Len(); i++ {
-			addFD(imps.Get(i).FileDescriptor)
-		}
-		if hasOpt, ok := fd.(interface {
-			OptionImports() protoreflect.FileImports
-		}); ok {
-			oimps := hasOpt.OptionImports()
-			for i := 0; i < oimps.Len(); i++ {
-				odep := oimps.Get(i).FileDescriptor
-				if odep != nil && odep.IsPlaceholder() {
-					if resolved, err := filesReg.FindFileByPath(odep.Path()); err == nil {
-						odep = resolved
-					}
-				}
-				addFD(odep)
-			}
-		}
-		fp := rawByPath[fd.Path()]
-		if fp == nil {
-			fp = descriptor.ToFileDescriptorProto(fd)
+		var fp *descriptorpb.FileDescriptorProto
+		if raw := protos[fd.Path()]; raw != nil {
+			fp = proto.Clone(raw).(*descriptorpb.FileDescriptorProto)
 		} else {
-			fp = proto.Clone(fp).(*descriptorpb.FileDescriptorProto)
+			fp = descriptor.ToFileDescriptorProto(fd)
 		}
 		s.byPath[fd.Path()] = len(s.files)
 		s.files = append(s.files, rawSchemaFile{fd: fd, rawProto: fp})
 		s.totalDecls += countFileDecls(fd)
 	}
-	for _, p := range order {
-		if fd, err := filesReg.FindFileByPath(p); err == nil {
-			addFD(fd)
-		}
-	}
-	s.collectFeatureExtensions()
-	return s, nil
-}
-
-func (s *Set) addDescriptorFile(fd protoreflect.FileDescriptor, filesReg *protoregistry.Files) {
-	if fd == nil || fd.IsPlaceholder() {
-		return
-	}
-	if _, exists := s.byPath[fd.Path()]; exists {
-		return
-	}
-	imps := fd.Imports()
-	for i := 0; i < imps.Len(); i++ {
-		s.addDescriptorFile(imps.Get(i).FileDescriptor, filesReg)
-	}
-	if hasOpt, ok := fd.(interface {
-		OptionImports() protoreflect.FileImports
-	}); ok {
-		oimps := hasOpt.OptionImports()
-		for i := 0; i < oimps.Len(); i++ {
-			odep := oimps.Get(i).FileDescriptor
-			if odep != nil && odep.IsPlaceholder() && filesReg != nil {
-				if resolved, err := filesReg.FindFileByPath(odep.Path()); err == nil {
-					odep = resolved
-				}
-			}
-			s.addDescriptorFile(odep, filesReg)
-		}
-	}
-	fp := descriptor.ToFileDescriptorProto(fd)
-	s.byPath[fd.Path()] = len(s.files)
-	s.files = append(s.files, rawSchemaFile{fd: fd, rawProto: fp})
-	s.totalDecls += countFileDecls(fd)
 }
 
 func countFileDecls(fd protoreflect.FileDescriptor) int {
@@ -580,31 +516,11 @@ func registerClosureExtensions(
 	dst *protoregistry.Types,
 	fd protoreflect.FileDescriptor,
 	reg *protoregistry.Files,
-	seen map[string]bool,
 	choose func(protoreflect.ExtensionDescriptor) protoreflect.ExtensionType,
 ) {
-	if fd == nil || fd.IsPlaceholder() || seen[fd.Path()] {
-		return
-	}
-	seen[fd.Path()] = true
-	registerExtensionsInto(dst, fd, choose)
-	imps := fd.Imports()
-	for i := 0; i < imps.Len(); i++ {
-		registerClosureExtensions(dst, imps.Get(i).FileDescriptor, reg, seen, choose)
-	}
-	if hasOpt, ok := fd.(interface {
-		OptionImports() protoreflect.FileImports
-	}); ok {
-		oimps := hasOpt.OptionImports()
-		for i := 0; i < oimps.Len(); i++ {
-			odep := oimps.Get(i).FileDescriptor
-			if odep != nil && odep.IsPlaceholder() && reg != nil {
-				if resolved, err := reg.FindFileByPath(odep.Path()); err == nil {
-					odep = resolved
-				}
-			}
-			registerClosureExtensions(dst, odep, reg, seen, choose)
-		}
+	closure := descriptor.TopologicalClosure([]protoreflect.FileDescriptor{fd}, registryFileLookup(reg))
+	for i := len(closure) - 1; i >= 0; i-- {
+		registerExtensionsInto(dst, closure[i], choose)
 	}
 }
 
@@ -767,7 +683,7 @@ func buildIsolatedCELFamily(
 	newByFile := make(map[string]*protoregistry.Types, len(newByOrig))
 	for origPath, fd := range newByOrig {
 		fe := new(protoregistry.Types)
-		registerClosureExtensions(fe, fd, newReg, make(map[string]bool), nil)
+		registerClosureExtensions(fe, fd, newReg, nil)
 		for _, sfd := range stdList {
 			registerExtensionsInto(fe, sfd, nil)
 		}
@@ -855,7 +771,7 @@ func buildIsolatedCELFamily(
 		oldByFile := make(map[string]*protoregistry.Types, len(oldByOrig))
 		for origPath, fd := range oldByOrig {
 			fe := new(protoregistry.Types)
-			registerClosureExtensions(fe, fd, oldReg, make(map[string]bool), chooseOldExt)
+			registerClosureExtensions(fe, fd, oldReg, chooseOldExt)
 			for _, sfd := range stdList {
 				registerExtensionsInto(fe, sfd, nil)
 			}

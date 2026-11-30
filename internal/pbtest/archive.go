@@ -12,9 +12,10 @@ import (
 	"github.com/greatliontech/pb/internal/config"
 	"github.com/greatliontech/pb/internal/fetch"
 	"github.com/greatliontech/pb/internal/mod"
+	"github.com/greatliontech/pb/internal/pbtest/gittest"
 )
 
-var DefaultCommitTime = time.Date(2026, 2, 1, 3, 4, 5, 0, time.UTC)
+var DefaultCommitTime = gittest.DefaultCommitTime
 
 // ModuleSpec declaratively specifies an external module version for canonical
 // ZIP packaging, local cache seeding, or hermetic proxy publication.

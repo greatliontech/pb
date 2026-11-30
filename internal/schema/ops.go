@@ -15,7 +15,6 @@ import (
 	"strings"
 
 	"github.com/greatliontech/protoc-go/cst"
-	"github.com/greatliontech/protoc-go/diag"
 	"github.com/greatliontech/protoc-go/span"
 	"github.com/greatliontech/protoc-go/syntax"
 	"google.golang.org/protobuf/encoding/protojson"
@@ -835,15 +834,13 @@ func fileDeclaresMessage(filename string, raw []byte, fqn string) (bool, error) 
 
 func inspectProtoForConvert(filename string, raw []byte, wantFQN string) (declaresTarget bool, hasMsgOrExtend bool, err error) {
 	tree := syntax.Parse(raw, syntax.Options{File: filename})
-	var errMsgs []string
-	li := tree.LineIndex()
-	for _, d := range tree.Diagnostics() {
-		if d.Severity == diag.SeverityError && !syntax.IsAggregateCode(d.Code) {
+	if diags := tree.ProtoDiagnostics(); len(diags) > 0 {
+		errMsgs := make([]string, len(diags))
+		li := tree.LineIndex()
+		for i, d := range diags {
 			pos, _ := li.OffsetToPos(d.Span.Start)
-			errMsgs = append(errMsgs, fmt.Sprintf("%s: %s", span.FormatLocation(filename, pos), d.Message))
+			errMsgs[i] = fmt.Sprintf("%s: %s", span.FormatLocation(filename, pos), d.Message)
 		}
-	}
-	if len(errMsgs) > 0 {
 		return false, false, errors.New(strings.Join(errMsgs, "; "))
 	}
 

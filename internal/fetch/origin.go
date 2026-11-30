@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -16,13 +15,20 @@ import (
 	"strings"
 	"time"
 
+	"github.com/greatliontech/git-go"
+	cfgremote "github.com/greatliontech/git-go/config/remote"
 	"github.com/greatliontech/git-go/credential"
+	"github.com/greatliontech/git-go/object"
+	"github.com/greatliontech/git-go/transport"
 	tssh "github.com/greatliontech/git-go/transport/ssh"
 	"github.com/greatliontech/glob"
 	"github.com/greatliontech/pb/internal/config"
 	"golang.org/x/crypto/ssh/knownhosts"
 	"golang.org/x/net/html"
 )
+
+// ErrNoModulePath indicates no module path was provided and none could be derived from Git `origin`.
+var ErrNoModulePath = errors.New("no module path: pass --module")
 
 const (
 	maxMetaResponseBytes = 1 << 20 // 1 MiB cap for ?pb-get=1 HTML head discovery
@@ -144,8 +150,7 @@ func (l PathMatcherList) Match(modulePath string) bool {
 
 // HTTPSNetrc holds parsed host-exact `.netrc` credentials restricted strictly to HTTPS (`REQ-mod-private-transport`).
 type HTTPSNetrc struct {
-	src     *credential.NetrcSource
-	entries []credential.NetrcEntry
+	src *credential.NetrcSource
 }
 
 // LoadHTTPSNetrc loads `.netrc` from `explicitPath` (failing closed if missing/malformed)
@@ -181,45 +186,31 @@ func LoadHTTPSNetrc(explicitPath, homeDir string) (*HTTPSNetrc, error) {
 		return &HTTPSNetrc{}, nil
 	}
 
-	entries, err := credential.ParseNetrc(data)
-	if err != nil {
-		return nil, fmt.Errorf("parsing netrc: %w", err)
-	}
 	src, err := credential.NewNetrcSource(data, credential.NetrcOptions{
 		Name:         "netrc",
 		AllowDefault: false,
 	})
 	if err != nil {
-		return nil, fmt.Errorf("constructing netrc credential source: %w", err)
+		return nil, fmt.Errorf("parsing netrc: %w", err)
 	}
-	return &HTTPSNetrc{src: src, entries: entries}, nil
+	return &HTTPSNetrc{src: src}, nil
 }
 
 // LookupHTTPS returns `(login, password, true)` iff `u` uses `https` and has a host-exact
 // non-`default` entry in `.netrc`. Cleartext `http` ALWAYS returns `("", "", false)`.
 func (n *HTTPSNetrc) LookupHTTPS(u *url.URL) (login, password string, ok bool) {
-	if n == nil || u == nil || !strings.EqualFold(u.Scheme, "https") {
+	if n == nil || n.src == nil || u == nil || !strings.EqualFold(u.Scheme, "https") || u.Host == "" {
 		return "", "", false
 	}
-	wantHost := strings.ToLower(u.Hostname())
-	wantHostPort := strings.ToLower(u.Host)
-	if wantHost == "" {
+	dest, err := credential.NewDestination("https", u.Host, u.Path)
+	if err != nil {
 		return "", "", false
 	}
-	for _, e := range n.entries {
-		if e.Default {
-			continue
-		}
-		m := strings.ToLower(strings.TrimSpace(e.Machine))
-		if m != wantHost && m != wantHostPort {
-			continue
-		}
-		if e.Login == "" && e.Password == "" {
-			continue
-		}
-		return e.Login, e.Password, true
+	cred, found, err := n.src.Get(context.Background(), credential.Request{Destination: dest})
+	if err != nil || !found {
+		return "", "", false
 	}
-	return "", "", false
+	return cred.Username(), cred.Password(), true
 }
 
 // GitCredentialSource adapts `HTTPSNetrc` into a `git-go` `credential.Source`
@@ -289,18 +280,7 @@ func buildKnownHostsVerifier(sshKnownHostsEnv, homeDir string) (tssh.HostKeyVeri
 	if err != nil {
 		return nil, fmt.Errorf("parsing known_hosts: %w", err)
 	}
-	return tssh.HostKeyVerifierFunc(func(_ context.Context, req tssh.HostKeyCheckRequest) error {
-		port := req.Port
-		if port == 0 {
-			port = tssh.DefaultSSHPort
-		}
-		hostPort := knownhosts.Normalize(net.JoinHostPort(req.Host, fmt.Sprintf("%d", port)))
-		remote := req.RemoteAddr
-		if remote == nil {
-			remote = &net.TCPAddr{IP: net.IPv4zero, Port: port}
-		}
-		return cb(hostPort, remote, req.PublicKey)
-	}), nil
+	return tssh.HostKeyCallbackVerifier(cb), nil
 }
 
 // newEnvSSHAgentDialer connects to `SSH_AUTH_SOCK` via Unix domain socket (`REQ-mod-private-transport`).
@@ -308,10 +288,140 @@ func newEnvSSHAgentDialer(sshAuthSock string) tssh.AgentDialer {
 	if strings.TrimSpace(sshAuthSock) == "" {
 		return nil
 	}
-	return tssh.AgentDialerFunc(func(ctx context.Context) (io.ReadWriteCloser, error) {
-		var d net.Dialer
-		return d.DialContext(ctx, "unix", sshAuthSock)
+	return tssh.UnixAgentDialer(sshAuthSock)
+}
+
+// OriginPath derives the canonical `pb` module path for `dir` from the enclosing Git repository's
+// `origin` remote URL and `dir`'s path relative to the repository worktree root via `git-go`.
+func OriginPath(ctx context.Context, dir string, getenv func(string) string) (string, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if getenv == nil {
+		getenv = os.Getenv
+	}
+	absDir, err := config.EvalExistingPath(dir)
+	if err != nil {
+		return "", fmt.Errorf("%w: %v", ErrNoModulePath, err)
+	}
+
+	discOpts, err := ResolveGitDiscoveryOptions(ctx, getenv)
+	if err != nil {
+		return "", fmt.Errorf("%w: %v", ErrNoModulePath, err)
+	}
+
+	layout, err := git.Discover(ctx, absDir, discOpts)
+	if err != nil {
+		return "", fmt.Errorf("%w: %v", ErrNoModulePath, err)
+	}
+	if layout.WorktreeRoot == "" {
+		return "", fmt.Errorf("%w: bare Git repository has no worktree", ErrNoModulePath)
+	}
+
+	wtRoot, err := config.EvalExistingPath(layout.WorktreeRoot)
+	if err != nil {
+		wtRoot = filepath.Clean(layout.WorktreeRoot)
+	}
+	rel, err := filepath.Rel(wtRoot, absDir)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return "", fmt.Errorf("%w: %s lies outside Git worktree %s", ErrNoModulePath, absDir, wtRoot)
+	}
+	relSlash := filepath.ToSlash(rel)
+	if relSlash == "." {
+		relSlash = ""
+	}
+
+	store := cfgremote.NewRepositoryConfigStore(cfgremote.RepositoryConfigStoreOptions{
+		CommonDir: layout.CommonDir,
+		GitDir:    layout.GitDir,
 	})
+	objFmt := layout.Format.ObjectFormat
+	if !objFmt.Valid() {
+		objFmt = object.SHA1
+	}
+	remotes, err := store.ListRemotes(ctx, objFmt)
+	if err != nil {
+		return "", fmt.Errorf("%w: reading Git remotes: %v", ErrNoModulePath, err)
+	}
+	var urls []string
+	for _, r := range remotes {
+		if r.Name == "origin" {
+			urls = r.FetchURLs
+			break
+		}
+	}
+	if len(urls) == 0 {
+		rawURLs, rErr := store.ReadRawRemoteURLs(ctx, "origin", false)
+		if rErr != nil {
+			return "", fmt.Errorf("%w: reading Git origin remote: %v", ErrNoModulePath, rErr)
+		}
+		urls = rawURLs
+	}
+	if len(urls) == 0 {
+		return "", fmt.Errorf("%w: Git repository has no origin remote URL", ErrNoModulePath)
+	}
+
+	basePath, err := SpellOrigin(urls[0])
+	if err != nil {
+		return "", fmt.Errorf("%w: %v", ErrNoModulePath, err)
+	}
+	fullPath := basePath
+	if relSlash != "" {
+		fullPath = basePath + "/" + relSlash
+	}
+	if err := config.ValidateModulePath(fullPath); err != nil {
+		return "", fmt.Errorf("%w: origin %s: %v", ErrNoModulePath, urls[0], err)
+	}
+	return fullPath, nil
+}
+
+// SpellOrigin converts a Git remote URL (`https://github.com/o/r.git`, `ssh://git@github.com/o/r`,
+// or SCP-style `git@github.com:o/r.git`) into a canonical `pb` module path (`github.com/o/r`),
+// rejecting ports, query strings, fragments, and invalid module path segments.
+func SpellOrigin(raw string) (string, error) {
+	if strings.Contains(raw, "#") || strings.Contains(raw, "?") {
+		return "", fmt.Errorf("origin %s: module path cannot carry a query or fragment", raw)
+	}
+	var host, p string
+	if strings.Contains(raw, "://") {
+		u, err := url.Parse(raw)
+		if err != nil {
+			return "", fmt.Errorf("origin %s: %v", raw, err)
+		}
+		switch strings.ToLower(u.Scheme) {
+		case "https", "http", "ssh", "git":
+		default:
+			return "", fmt.Errorf("origin %s: unsupported URL scheme %q", raw, u.Scheme)
+		}
+		if u.Port() != "" || strings.HasSuffix(u.Host, ":") {
+			return "", fmt.Errorf("origin %s: module path cannot carry a port", raw)
+		}
+		if u.RawQuery != "" || u.ForceQuery {
+			return "", fmt.Errorf("origin %s: module path cannot carry a query or fragment", raw)
+		}
+		host, p = u.Hostname(), u.EscapedPath()
+	} else {
+		addr, err := transport.ParseAddressWithSyntax(raw, transport.PathSyntaxPOSIX)
+		if err != nil {
+			return "", fmt.Errorf("origin %s: %v", raw, err)
+		}
+		if !addr.IsSCP() {
+			return "", fmt.Errorf("origin %s: expected URL or user@host:path", raw)
+		}
+		if addr.HasPort() {
+			return "", fmt.Errorf("origin %s: module path cannot carry a port", raw)
+		}
+		if addr.HasQuery() {
+			return "", fmt.Errorf("origin %s: module path cannot carry a query or fragment", raw)
+		}
+		host, p = addr.Host(), addr.Path()
+	}
+	p = strings.TrimSuffix(strings.Trim(p, "/"), ".git")
+	mp := strings.ToLower(host) + "/" + p
+	if err := config.ValidateModulePath(mp); err != nil {
+		return "", fmt.Errorf("origin %s: %v", raw, err)
+	}
+	return mp, nil
 }
 
 // OriginDiscoveryOptions configures `DiscoverOrigin`.

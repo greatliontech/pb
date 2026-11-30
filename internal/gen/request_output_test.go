@@ -39,6 +39,7 @@ import (
 
 	"github.com/greatliontech/pb/internal/config"
 	"github.com/greatliontech/pb/internal/pbtest"
+	"github.com/greatliontech/pb/internal/pbtest/ocitest"
 	"github.com/greatliontech/pb/internal/schema"
 )
 
@@ -1700,7 +1701,7 @@ func TestDaemonlessPluginBuildAndPushReproducibility(t *testing.T) {
 	// Test `--base <os>/<arch>=<ref>@<digest>`, `PushPlugin` (direct & `--from`), idempotent re-push,
 	// `ocifs.ErrTagTaken` tag collision refusal, and `--force` overwrite!
 	regHandler := registry.New(registry.Logger(log.New(io.Discard, "", 0)))
-	rt := &hostBoundTransport{host: "reg.pb.invalid", handler: regHandler}
+	rt := newHostBoundTransport("reg.pb.invalid", regHandler)
 
 	// Seed a digest-pinned base image on `reg.pb.invalid/base/static`.
 	baseLyr := static.NewLayer(makeSimpleTar(t, "etc/ssl/certs.pem", "root-ca"), types.OCIUncompressedLayer)
@@ -2179,80 +2180,8 @@ func makeSimpleTar(t testing.TB, relPath, content string) []byte {
 	return buf.Bytes()
 }
 
-type hostBoundTransport struct {
-	host    string
-	handler http.Handler
-	mu      sync.Mutex
-	offline bool
-}
-
-func (t *hostBoundTransport) setOffline(off bool) {
-	t.mu.Lock()
-	t.offline = off
-	t.mu.Unlock()
-}
-
-func (t *hostBoundTransport) RoundTrip(req *http.Request) (*http.Response, error) {
-	t.mu.Lock()
-	off := t.offline
-	t.mu.Unlock()
-	if off {
-		if req.Body != nil {
-			_ = req.Body.Close()
-		}
-		return nil, errors.New("simulated offline registry transport")
-	}
-	if req.URL.Host != t.host {
-		if req.Body != nil {
-			_ = req.Body.Close()
-		}
-		return nil, fmt.Errorf("unexpected outbound host %q (want %s)", req.URL.Host, t.host)
-	}
-	cloned := req.Clone(req.Context())
-	if cloned.Body == nil {
-		cloned.Body = http.NoBody
-	} else {
-		raw, err := io.ReadAll(req.Body)
-		_ = req.Body.Close()
-		if err != nil {
-			return nil, err
-		}
-		cloned.Body = io.NopCloser(bytes.NewReader(raw))
-		cloned.ContentLength = int64(len(raw))
-	}
-	rec := newBufferedResponseRecorder()
-	t.handler.ServeHTTP(rec, cloned)
-	resp := rec.result()
-	resp.Request = req
-	return resp, nil
-}
-
-type bufferedResponseRecorder struct {
-	hdr  http.Header
-	body bytes.Buffer
-	code int
-}
-
-func newBufferedResponseRecorder() *bufferedResponseRecorder {
-	return &bufferedResponseRecorder{hdr: make(http.Header), code: http.StatusOK}
-}
-
-func (r *bufferedResponseRecorder) Header() http.Header { return r.hdr }
-func (r *bufferedResponseRecorder) WriteHeader(statusCode int) {
-	r.code = statusCode
-}
-func (r *bufferedResponseRecorder) Write(b []byte) (int, error) {
-	return r.body.Write(b)
-}
-func (r *bufferedResponseRecorder) result() *http.Response {
-	raw := r.body.Bytes()
-	return &http.Response{
-		StatusCode:    r.code,
-		Status:        fmt.Sprintf("%d %s", r.code, http.StatusText(r.code)),
-		Header:        r.hdr.Clone(),
-		Body:          io.NopCloser(bytes.NewReader(raw)),
-		ContentLength: int64(len(raw)),
-	}
+func newHostBoundTransport(host string, handler http.Handler) *ocitest.HostBoundTransport {
+	return ocitest.NewHostBoundTransport(host, handler)
 }
 
 func layoutsByteIdentical(dirA, dirB string) (bool, error) {

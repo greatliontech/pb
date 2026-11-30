@@ -14,6 +14,7 @@ import (
 	"strings"
 
 	"github.com/google/go-containerregistry/pkg/authn"
+	"github.com/greatliontech/protoc-go/descriptor"
 	"github.com/greatliontech/provenance"
 	"github.com/greatliontech/sandbox"
 	"google.golang.org/protobuf/proto"
@@ -75,12 +76,13 @@ type generateUnit struct {
 }
 
 type preparedPluginTask struct {
-	spec     config.PluginSpec
-	label    string
-	req      *pluginpb.CodeGeneratorRequest
-	reqBytes []byte
-	resolved *ResolvedOCIPlugin
-	override *LoadedOverride
+	spec            config.PluginSpec
+	label           string
+	req             *pluginpb.CodeGeneratorRequest
+	filesToGenerate []*descriptor.File
+	reqBytes        []byte
+	resolved        *ResolvedOCIPlugin
+	override        *LoadedOverride
 }
 
 type preparedUnitPlan struct {
@@ -261,7 +263,7 @@ func Generate(ctx context.Context, opts GenerateOptions) (*GenerateReport, error
 		var tasks []preparedPluginTask
 		var activeSpecs []config.PluginSpec
 		for _, p := range u.job.Plugins {
-			req, rErr := BuildCodeGeneratorRequest(inputs, p)
+			req, targetFiles, rErr := buildCodeGeneratorRequestAndFiles(inputs, p)
 			if rErr != nil {
 				return nil, rErr
 			}
@@ -279,10 +281,11 @@ func Generate(ctx context.Context, opts GenerateOptions) (*GenerateReport, error
 				label = strings.Join(p.Local, " ")
 			}
 			t := preparedPluginTask{
-				spec:     p,
-				label:    label,
-				req:      req,
-				reqBytes: reqBytes,
+				spec:            p,
+				label:           label,
+				req:             req,
+				filesToGenerate: targetFiles,
+				reqBytes:        reqBytes,
 			}
 			if p.Ref != "" {
 				if ov, ok := loadedOverrides[p.Ref]; ok {
@@ -443,7 +446,7 @@ func Generate(ctx context.Context, opts GenerateOptions) (*GenerateReport, error
 				return nil, runErr
 			}
 			totalRuns++
-			if err := plans[pi].staging.RecordPluginResponse(ti, task.label, task.req, res.Stdout); err != nil {
+			if err := plans[pi].staging.recordPluginResponseWithFiles(ti, task.label, task.req, task.filesToGenerate, res.Stdout); err != nil {
 				return nil, err
 			}
 		}

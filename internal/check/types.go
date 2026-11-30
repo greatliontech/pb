@@ -17,6 +17,7 @@ import (
 
 	"cel.dev/cel-go/cel"
 	"cel.dev/cel-go/common/types"
+	"github.com/greatliontech/protoc-go/token"
 
 	"github.com/greatliontech/pb/internal/config"
 )
@@ -611,11 +612,13 @@ func (l *ProtoLine) markCode(i int) {
 	l.Code = true
 }
 
-// ScanProtoLines lexically scans `src` once, tracking string literals, multi-line `/* ... */`
-// block comments, and `//` line comments (`REQ-rule-suppressions`, `REQ-mig-rules-and-comments`).
+// ScanProtoLines lexically scans `src` once via `protoc-go/token.NewLexer`, tracking string
+// literals, multi-line `/* ... */` block comments, and `//` line comments (`REQ-rule-suppressions`, `REQ-mig-rules-and-comments`).
 func ScanProtoLines(src []byte) []ProtoLine {
+	if len(src) == 0 {
+		return nil
+	}
 	var lines []ProtoLine
-	inBlock := false
 	for start := 0; start < len(src); {
 		end := bytes.IndexByte(src[start:], '\n')
 		next := len(src)
@@ -628,55 +631,78 @@ func ScanProtoLines(src []byte) []ProtoLine {
 		if end > start && src[end-1] == '\r' {
 			end--
 		}
-		l := ProtoLine{Start: start, End: end, First: -1, Comment: -1}
-		pending := inBlock
-		i := start
-		for i < end || pending {
-			if inBlock {
-				pending = false
-				seg := ByteSpan{Start: i, End: end}
-				if closeIdx := bytes.Index(src[i:end], []byte("*/")); closeIdx >= 0 {
-					seg.End = i + closeIdx
-					inBlock = false
-				}
-				l.Blocks = append(l.Blocks, seg)
-				if inBlock {
-					i = end
-				} else {
-					i = seg.End + 2
-				}
-				continue
+		lines = append(lines, ProtoLine{Start: start, End: end, First: -1, Comment: -1})
+		start = next
+	}
+
+	lineCursor := 0
+	lineAt := func(off int) int {
+		for lineCursor+1 < len(lines) && off >= lines[lineCursor+1].Start {
+			lineCursor++
+		}
+		return lineCursor
+	}
+
+	recordTrivia := func(tr token.Trivia) {
+		s, e := tr.Span.Start, tr.Span.End
+		if s >= len(src) && len(lines) > 0 {
+			return
+		}
+		switch tr.Kind {
+		case token.TriviaWhitespace, token.TriviaNewline:
+		case token.TriviaBOM:
+			if e-s != 3 || src[s] != 0xEF || src[s+1] != 0xBB || src[s+2] != 0xBF {
+				li := lineAt(s)
+				lines[li].markCode(s)
 			}
-			c := src[i]
-			switch {
-			case c == ' ' || c == '\t' || c == '\r' || c == '\v' || c == '\f':
-				i++
-			case c == '"' || c == '\'':
-				l.markCode(i)
-				i++
-				for i < end && src[i] != c {
-					if src[i] == '\\' && i+1 < end {
-						i++
-					}
-					i++
-				}
-				if i < end {
-					i++
-				}
-			case c == '/' && i+1 < end && src[i+1] == '*':
-				inBlock, pending = true, true
-				i += 2
-			case c == '/' && i+1 < end && src[i+1] == '/':
-				l.Comment = i
-				i = end
-			default:
-				l.markCode(i)
-				i++
+		case token.TriviaInvalidControl:
+			li := lineAt(s)
+			if s < lines[li].End {
+				lines[li].markCode(s)
+			}
+		case token.TriviaLineComment:
+			li := lineAt(s)
+			if lines[li].Comment < 0 {
+				lines[li].Comment = s
+			}
+		case token.TriviaBlockComment:
+			startLine := lineAt(s)
+			endLine := startLine
+			if e > s {
+				endLine = lineAt(min(e-1, len(src)-1))
+			}
+			bodyStart := min(s+2, e)
+			bodyEnd := e
+			if e-s >= 4 && src[e-2] == '*' && src[e-1] == '/' {
+				bodyEnd = e - 2
+			}
+			for k := startLine; k <= endLine; k++ {
+				ln := &lines[k]
+				segStart := min(max(bodyStart, ln.Start), ln.End)
+				segEnd := min(max(bodyEnd, ln.Start), ln.End)
+				ln.Blocks = append(ln.Blocks, ByteSpan{Start: segStart, End: segEnd})
 			}
 		}
-		l.Blank = !l.Code && !l.HasAnyComment()
-		lines = append(lines, l)
-		start = next
+	}
+
+	lx := token.NewLexer(src, token.DefaultOptions())
+	for {
+		tok := lx.Next()
+		for _, tr := range tok.Leading {
+			recordTrivia(tr)
+		}
+		if tok.Kind == token.KindEOF {
+			break
+		}
+		li := lineAt(tok.Span.Start)
+		lines[li].markCode(tok.Span.Start)
+		for _, tr := range tok.Trailing {
+			recordTrivia(tr)
+		}
+	}
+
+	for i := range lines {
+		lines[i].Blank = !lines[i].Code && !lines[i].HasAnyComment()
 	}
 	return lines
 }

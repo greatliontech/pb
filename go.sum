@@ -25,8 +25,6 @@ github.com/google/go-containerregistry v0.22.0 h1:eGbCiPeYxAH/7WLLq6zTBALP0tUIFs
 github.com/google/go-containerregistry v0.22.0/go.mod h1:bJR35SK8XgisYmhg/FMQ/5RK0S/XrOAqLBV5/LR2XE0=
 github.com/google/uuid v1.6.0 h1:NIvaJDMOsjHA8n1jAhLSgzrAzy1Hgr+hNrb57e+94F0=
 github.com/google/uuid v1.6.0/go.mod h1:TIyPZe4MgqvfeYDBFedMoGGpEw/LqOeaOT+nhxU+yHo=
-github.com/greatliontech/git-go v0.1.0 h1:bPz/kiE5NkLpqtVP8/IW4jEKkcgvzujzyRq3fdEUvY4=
-github.com/greatliontech/git-go v0.1.0/go.mod h1:wzXaTHbOOxVQbMb3dMpB6vEvCC1OR8Ejyir54atVjvQ=
 github.com/greatliontech/glob v0.3.0 h1:g0igML8qpf1gom0KVef4Jf1hFmD+O2WAAKexQNLk/kc=
 github.com/greatliontech/glob v0.3.0/go.mod h1:2GCLEmzSHTM+1L3ZxH7gr4CEAOwPM1N1SEyk8R25Ke0=
 github.com/greatliontech/gmdb v0.5.4 h1:+SEdjIJKoTrmMPY9/dp/UflOwHstv+IFRPeUE1QUDnk=
@@ -37,8 +35,6 @@ github.com/greatliontech/lsp v0.2.0 h1:+ZSr6C/BMiE01ninL+eNPd2G3wiQI5KpK+0gKzrl0
 github.com/greatliontech/lsp v0.2.0/go.mod h1:qc5OoXeOUHM2ziyxkHZTO6L/ApQ0fzbF5sMdYiHX7wg=
 github.com/greatliontech/ocifs v0.13.1 h1:eOGURx4yYQqUYQR8PBBhO+XCBOXQAOGsSBZRYhDT7MM=
 github.com/greatliontech/ocifs v0.13.1/go.mod h1:mRTmjJ3W5Iloth6MNuOMw8me6jc02aVcHxrl2CkphKg=
-github.com/greatliontech/protoc-go v0.3.0 h1:yDqYsat8yiAds5pwBt0kmdULH1cW94Ap+o2UeIglyRs=
-github.com/greatliontech/protoc-go v0.3.0/go.mod h1:exr6WvaKhH2MV6Ida3YB/EemvUgb2pqMYhhxIMZvRJY=
 github.com/greatliontech/provenance v0.1.1 h1:aVj1mj+eQhyW/IXKQXLWsjKcpruiQuut2EQVyAzuk64=
 github.com/greatliontech/provenance v0.1.1/go.mod h1:sqkBoBQiKVSNdGOMQOX03yM28Lxqd3uNKaVrTfZtGSQ=
 github.com/greatliontech/sandbox v0.10.0 h1:YFY9vbDt7vdbVS6yAyktz+tzfGz5x5cg6beAh/UsT1A=

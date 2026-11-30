@@ -650,6 +650,29 @@ func TestArchiveValidationMaterializationAndTreeBinding(t *testing.T) {
 			if err := mod.VerifyTreeBinding(format, lzCommit, "services/billing", "api/proto", [][]byte{leadingZeroTree.Bytes(), servicesTreeRaw, billingTreeRaw, apiTreeRaw}, bytes.NewReader(modZip.Bytes()), int64(modZip.Len())); !errors.Is(err, mod.ErrTreeMismatch) {
 				t.Fatalf("expected ErrTreeMismatch on leading-zero mode 040000, got %v", err)
 			}
+
+			// Adversarial Attack D: unsorted raw Git tree entries and null-OID tree entries MUST fail closed!
+			var unsortedTree bytes.Buffer
+			unsortedTree.WriteString("100644 zzz\x00")
+			unsortedTree.Write(pbBlobOID)
+			unsortedTree.WriteString("40000 services\x00")
+			unsortedTree.Write(servicesTreeOID)
+			unsortedID, _ := object.ComputeID(context.Background(), gf, object.KindTree, object.NewBytesContent(unsortedTree.Bytes()))
+			unsortedCommit := []byte("tree " + unsortedID.String() + "\n\nmsg\n")
+			if err := mod.VerifyTreeBinding(format, unsortedCommit, "services/billing", "api/proto", [][]byte{unsortedTree.Bytes(), servicesTreeRaw, billingTreeRaw, apiTreeRaw}, bytes.NewReader(modZip.Bytes()), int64(modZip.Len())); !errors.Is(err, mod.ErrTreeMismatch) {
+				t.Fatalf("expected ErrTreeMismatch on unsorted Git tree entries, got %v", err)
+			}
+
+			var nullOIDTree bytes.Buffer
+			nullOIDTree.WriteString("100644 a_null\x00")
+			nullOIDTree.Write(bytes.Repeat([]byte{0}, gf.RawSize()))
+			nullOIDTree.WriteString("40000 services\x00")
+			nullOIDTree.Write(servicesTreeOID)
+			nullTreeID, _ := object.ComputeID(context.Background(), gf, object.KindTree, object.NewBytesContent(nullOIDTree.Bytes()))
+			nullCommit := []byte("tree " + nullTreeID.String() + "\n\nmsg\n")
+			if err := mod.VerifyTreeBinding(format, nullCommit, "services/billing", "api/proto", [][]byte{nullOIDTree.Bytes(), servicesTreeRaw, billingTreeRaw, apiTreeRaw}, bytes.NewReader(modZip.Bytes()), int64(modZip.Len())); !errors.Is(err, mod.ErrTreeMismatch) {
+				t.Fatalf("expected ErrTreeMismatch on null-OID Git tree entry, got %v", err)
+			}
 		})
 	}
 }
