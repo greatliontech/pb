@@ -117,7 +117,17 @@ func ResolveInputPopulation(
 	inputs []config.InputSpec,
 	cliTargets []string,
 ) (*Population, error) {
-	return resolveInputPopulationScoped(ctx, world, baseDir, overlay, inputs, cliTargets, "", false)
+	return resolveInputPopulationScoped(ctx, world, baseDir, overlay, inputs, cliTargets, "", false, nil)
+}
+
+// DefaultOwnedImportPaths returns the sorted owned `.proto` logical import paths
+// selected by default when `lint.inputs` and CLI `targets` are empty.
+func DefaultOwnedImportPaths(world *schema.World) ([]string, error) {
+	if world == nil {
+		return nil, fmt.Errorf("%w: nil schema world", ErrConfig)
+	}
+	checked, _, err := defaultOwnedCheckedPaths(world, nil, "", false)
+	return checked, err
 }
 
 func resolveInputPopulationScoped(
@@ -129,6 +139,7 @@ func resolveInputPopulationScoped(
 	cliTargets []string,
 	ownedRelDir string,
 	hasOwnedRelDir bool,
+	precompiled *Set,
 ) (*Population, error) {
 	if world == nil {
 		return nil, fmt.Errorf("%w: nil schema world", ErrConfig)
@@ -139,54 +150,7 @@ func resolveInputPopulationScoped(
 
 	// Default population: owned files only (`REQ-rule-selection-and-inputs`).
 	if len(inputs) == 0 {
-		ownedHostPaths, err := world.SelectOwnedHostPaths(cliTargets)
-		if err != nil {
-			return nil, err
-		}
-		hostSet := make(map[string]bool, len(ownedHostPaths))
-		for _, hp := range ownedHostPaths {
-			hostSet[filepath.Clean(hp)] = true
-		}
-		hostByImport := make(map[string]string, len(ownedHostPaths))
-		var checked []string
-		seenImp := make(map[string]bool, len(ownedHostPaths))
-		for _, src := range world.Sources {
-			if !src.IsOwned() {
-				continue
-			}
-			if hasOwnedRelDir && src.RelDir != ownedRelDir {
-				continue
-			}
-			for _, imp := range src.SortedProtos() {
-				hp := filepath.Clean(src.ProtoHostPath[imp])
-				if hostSet[hp] && !seenImp[imp] {
-					seenImp[imp] = true
-					checked = append(checked, imp)
-					hostByImport[imp] = hp
-				}
-			}
-		}
-		sort.Strings(checked)
-
-		res, err := world.CompileEntries(ctx, checked)
-		if err != nil {
-			return nil, err
-		}
-		providers, err := world.Providers()
-		if err != nil {
-			return nil, err
-		}
-		return &Population{
-			Set:          NewSetFromResult(res),
-			CheckedPaths: checked,
-			SrcLookup: func(p string) ([]byte, error) {
-				if idx, ok := providers[p]; ok {
-					return world.Sources[idx].ProtoFiles[p], nil
-				}
-				return nil, fs.ErrNotExist
-			},
-			HostByImport: hostByImport,
-		}, nil
+		return defaultOwnedPopulation(ctx, world, cliTargets, ownedRelDir, hasOwnedRelDir, precompiled)
 	}
 
 	// Explicit `inputs` population (`REQ-rule-selection-and-inputs`, matching `generate.inputs`).
@@ -236,6 +200,83 @@ func resolveInputPopulationScoped(
 			return nil, fs.ErrNotExist
 		},
 		HostByImport: resolved.HostByImport,
+	}, nil
+}
+
+func defaultOwnedCheckedPaths(
+	world *schema.World,
+	cliTargets []string,
+	ownedRelDir string,
+	hasOwnedRelDir bool,
+) ([]string, map[string]string, error) {
+	ownedHostPaths, err := world.SelectOwnedHostPaths(cliTargets)
+	if err != nil {
+		return nil, nil, err
+	}
+	hostSet := make(map[string]bool, len(ownedHostPaths))
+	for _, hp := range ownedHostPaths {
+		hostSet[filepath.Clean(hp)] = true
+	}
+	hostByImport := make(map[string]string, len(ownedHostPaths))
+	var checked []string
+	seenImp := make(map[string]bool, len(ownedHostPaths))
+	for _, src := range world.Sources {
+		if !src.IsOwned() {
+			continue
+		}
+		if hasOwnedRelDir && src.RelDir != ownedRelDir {
+			continue
+		}
+		for _, imp := range src.SortedProtos() {
+			hp := filepath.Clean(src.ProtoHostPath[imp])
+			if hostSet[hp] && !seenImp[imp] {
+				seenImp[imp] = true
+				checked = append(checked, imp)
+				hostByImport[imp] = hp
+			}
+		}
+	}
+	sort.Strings(checked)
+	return checked, hostByImport, nil
+}
+
+func defaultOwnedPopulation(
+	ctx context.Context,
+	world *schema.World,
+	cliTargets []string,
+	ownedRelDir string,
+	hasOwnedRelDir bool,
+	precompiled *Set,
+) (*Population, error) {
+	checked, hostByImport, err := defaultOwnedCheckedPaths(world, cliTargets, ownedRelDir, hasOwnedRelDir)
+	if err != nil {
+		return nil, err
+	}
+
+	var set *Set
+	if precompiled != nil && precompiled.matchesEntryClosure(checked) {
+		set = precompiled
+	} else {
+		res, cErr := world.CompileEntries(ctx, checked)
+		if cErr != nil {
+			return nil, cErr
+		}
+		set = NewSetFromResult(res)
+	}
+	providers, err := world.Providers()
+	if err != nil {
+		return nil, err
+	}
+	return &Population{
+		Set:          set,
+		CheckedPaths: checked,
+		SrcLookup: func(p string) ([]byte, error) {
+			if idx, ok := providers[p]; ok {
+				return world.Sources[idx].ProtoFiles[p], nil
+			}
+			return nil, fs.ErrNotExist
+		},
+		HostByImport: hostByImport,
 	}, nil
 }
 
@@ -841,7 +882,7 @@ func resolveHistoricalWorldPopulation(ctx context.Context, oldWorld *schema.Worl
 					if src.Manifest != nil && src.Manifest.Breaking != nil {
 						oldInputs = src.Manifest.Breaking.Inputs
 					}
-					return resolveInputPopulationScoped(ctx, oldWorld, src.ModuleDir, nil, oldInputs, nil, wantRel, true)
+					return resolveInputPopulationScoped(ctx, oldWorld, src.ModuleDir, nil, oldInputs, nil, wantRel, true, nil)
 				}
 			}
 			// Member was newly added in `new` and did not exist in the historical workspace.
@@ -1312,6 +1353,7 @@ type LintOptions struct {
 	Targets        []string
 	ConfigOverride *config.Manifest // optional `--config <path>` override
 	ConfigDir      string           // base directory of `ConfigOverride`
+	PrecompiledSet *Set             // optional pre-compiled owned closure when Targets and lint.inputs are empty
 	Fix            bool             // `pb lint --fix`
 	Overlay        *schema.Overlay
 	Cache          *fetch.Cache
@@ -1634,6 +1676,7 @@ func Lint(ctx context.Context, opts LintOptions) (*Report, error) {
 	// and fixed findings are cleared (`REQ-rule-params-and-fixes`, `REQ-rule-selection-and-inputs`).
 	reloadOpts := opts
 	reloadOpts.World = nil
+	reloadOpts.PrecompiledSet = nil
 	reloadOpts.Fix = false
 	reloadOpts.WorkingDir = world.WorkingDir
 	postReport, err := Lint(ctx, reloadOpts)
@@ -1664,7 +1707,11 @@ func runLintPass(ctx context.Context, world *schema.World, opts LintOptions) (*R
 			lintCfg = *u.manifest.Lint
 		}
 
-		pop, pErr := resolveInputPopulationScoped(ctx, world, u.baseDir, opts.Overlay, lintCfg.Inputs, u.targets, u.ownedRelDir, u.hasOwnedRelDir)
+		var precompiled *Set
+		if opts.World != nil && !opts.Fix && len(opts.Targets) == 0 && len(lintCfg.Inputs) == 0 && len(u.targets) == 0 && len(units) == 1 {
+			precompiled = opts.PrecompiledSet
+		}
+		pop, pErr := resolveInputPopulationScoped(ctx, world, u.baseDir, opts.Overlay, lintCfg.Inputs, u.targets, u.ownedRelDir, u.hasOwnedRelDir, precompiled)
 		if pErr != nil {
 			return nil, nil, nil, pErr
 		}
@@ -1862,7 +1909,7 @@ func runBreakingUnit(
 		brkCfg = *u.manifest.Breaking
 	}
 
-	newPop, pErr := resolveInputPopulationScoped(ctx, world, u.baseDir, opts.Overlay, brkCfg.Inputs, u.targets, u.ownedRelDir, u.hasOwnedRelDir)
+	newPop, pErr := resolveInputPopulationScoped(ctx, world, u.baseDir, opts.Overlay, brkCfg.Inputs, u.targets, u.ownedRelDir, u.hasOwnedRelDir, nil)
 	if pErr != nil {
 		return nil, pErr
 	}

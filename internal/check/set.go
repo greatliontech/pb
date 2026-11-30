@@ -5,10 +5,12 @@ import (
 	"slices"
 	"sort"
 	"strconv"
+	"sync"
 
 	"cel.dev/cel-go/cel"
 	"github.com/greatliontech/protoc-go/descriptor"
 	"github.com/greatliontech/protoc-go/wkt"
+	"github.com/greatliontech/protoc-go/workspace"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/reflect/protoreflect"
 	"google.golang.org/protobuf/reflect/protoregistry"
@@ -128,6 +130,75 @@ func NewSetFromResult(res *schema.Result) *Set {
 		return NewSet(nil)
 	}
 	return s
+}
+
+// NewSetFromWorkspaceCompile constructs an immutable `Set` directly from a
+// clean `*workspace.CompileResult` without re-parsing or re-linking `.proto` sources.
+func NewSetFromWorkspaceCompile(entries []string, res *workspace.CompileResult) *Set {
+	if res == nil || res.Set() == nil {
+		return NewSet(nil)
+	}
+	dset := res.Set()
+	roots := make([]protoreflect.FileDescriptor, 0, len(entries))
+	for _, entryPath := range entries {
+		if fd, err := dset.FindFileByPath(entryPath); err == nil && fd != nil {
+			roots = append(roots, fd)
+		}
+	}
+	topo := descriptor.TopologicalClosure(roots, func(path string) (protoreflect.FileDescriptor, bool) {
+		fd, err := dset.FindFileByPath(path)
+		return fd, err == nil && fd != nil
+	})
+	order := make([]string, 0, len(topo))
+	protos := make(map[string]*descriptorpb.FileDescriptorProto, len(topo))
+	for _, fd := range topo {
+		p := fd.Path()
+		order = append(order, p)
+		if fp := res.SourceProto(p); fp != nil {
+			protos[p] = fp
+		}
+	}
+	s, err := NewSetFromFilesRegistry(order, dset.ProtoRegistry(), protos)
+	if err != nil {
+		return NewSet(nil)
+	}
+	return s
+}
+
+// matchesEntryClosure reports whether `s` contains the exact topological import
+// closure (including `option_dependency`) of `entries` in matching order, with no
+// extra unreferenced files.
+func (s *Set) matchesEntryClosure(entries []string) bool {
+	if s == nil {
+		return false
+	}
+	if len(entries) == 0 {
+		return len(s.files) == 0
+	}
+	roots := make([]protoreflect.FileDescriptor, 0, len(entries))
+	for _, entryPath := range entries {
+		idx, ok := s.byPath[entryPath]
+		if !ok {
+			return false
+		}
+		roots = append(roots, s.files[idx].fd)
+	}
+	topo := descriptor.TopologicalClosure(roots, func(path string) (protoreflect.FileDescriptor, bool) {
+		idx, ok := s.byPath[path]
+		if !ok {
+			return nil, false
+		}
+		return s.files[idx].fd, true
+	})
+	if len(topo) != len(s.files) {
+		return false
+	}
+	for i, fd := range topo {
+		if fd != s.files[i].fd {
+			return false
+		}
+	}
+	return true
 }
 
 // NewSetFromFilesRegistry constructs an immutable `Set` directly from an already-linked
@@ -395,14 +466,15 @@ func celDescriptorPath(origPath, sidePfx string) string {
 	return sidePfx + origPath
 }
 
-// compileEmbeddedLanguageFeatures builds all non-runtime embedded WKTs (`cpp_features.proto`,
-// `java_features.proto`, `go_features.proto`, `c_sharp_features.proto`, etc.) over
-// `descriptorpb.File_google_protobuf_descriptor_proto` with synthetic paths so `cel-go`
-// never probes `protoregistry.GlobalFiles` (`REQ-schema-wkt-authority`, `REQ-schema-registry-isolation`).
-func compileEmbeddedLanguageFeatures() (map[string]protoreflect.FileDescriptor, []protoreflect.FileDescriptor, error) {
+type embeddedLangFeaturesBundle struct {
+	byOrig map[string]protoreflect.FileDescriptor
+	list   []protoreflect.FileDescriptor
+}
+
+var getEmbeddedLanguageFeatures = sync.OnceValues(func() (embeddedLangFeaturesBundle, error) {
 	reg := new(protoregistry.Files)
 	if err := reg.RegisterFile(descriptorpb.File_google_protobuf_descriptor_proto); err != nil {
-		return nil, nil, err
+		return embeddedLangFeaturesBundle{}, err
 	}
 	wktFiles := wkt.DescriptorSet().Files()
 	byOrig := make(map[string]protoreflect.FileDescriptor, len(wktFiles))
@@ -414,6 +486,7 @@ func compileEmbeddedLanguageFeatures() (map[string]protoreflect.FileDescriptor, 
 		}
 		fdp := descriptor.ToFileDescriptorProto(f)
 		fdp.Name = proto.String(celDescriptorPath(origPath, syntheticWKTPfx))
+		fdp.SourceCodeInfo = nil
 		for i, dep := range fdp.Dependency {
 			fdp.Dependency[i] = celDescriptorPath(dep, syntheticWKTPfx)
 		}
@@ -422,15 +495,27 @@ func compileEmbeddedLanguageFeatures() (map[string]protoreflect.FileDescriptor, 
 		}
 		rebuilt, err := descriptor.BuildFile(fdp, reg, descriptor.DefaultBuildOptions(), nil)
 		if err != nil {
-			return nil, nil, fmt.Errorf("building embedded WKT %s: %w", origPath, err)
+			return embeddedLangFeaturesBundle{}, fmt.Errorf("building embedded WKT %s: %w", origPath, err)
 		}
 		if err := reg.RegisterFile(rebuilt); err != nil {
-			return nil, nil, err
+			return embeddedLangFeaturesBundle{}, err
 		}
 		byOrig[origPath] = rebuilt
 		out = append(out, rebuilt)
 	}
-	return byOrig, out, nil
+	return embeddedLangFeaturesBundle{byOrig: byOrig, list: out}, nil
+})
+
+// compileEmbeddedLanguageFeatures returns the memoized non-runtime embedded WKTs
+// (`cpp_features.proto`, `java_features.proto`, `go_features.proto`, `c_sharp_features.proto`, etc.)
+// built over `descriptorpb.File_google_protobuf_descriptor_proto` with synthetic paths so `cel-go`
+// never probes `protoregistry.GlobalFiles` (`REQ-schema-wkt-authority`, `REQ-schema-registry-isolation`).
+func compileEmbeddedLanguageFeatures() (map[string]protoreflect.FileDescriptor, []protoreflect.FileDescriptor, error) {
+	b, err := getEmbeddedLanguageFeatures()
+	if err != nil {
+		return nil, nil, err
+	}
+	return b.byOrig, b.list, nil
 }
 
 // isolatedFamilyResolver resolves custom extensions and Any messages strictly within the
@@ -583,14 +668,32 @@ func buildIsolatedCELFamily(
 				byOrig[origPath] = sf
 				continue
 			}
-			fdpCopy := proto.Clone(rf.rawProto).(*descriptorpb.FileDescriptorProto)
 			synName := celDescriptorPath(origPath, sidePfx)
-			fdpCopy.Name = proto.String(synName)
-			for i, dep := range fdpCopy.Dependency {
-				fdpCopy.Dependency[i] = celDescriptorPath(dep, sidePfx)
+			deps := make([]string, len(rf.rawProto.Dependency))
+			for i, dep := range rf.rawProto.Dependency {
+				deps[i] = celDescriptorPath(dep, sidePfx)
 			}
-			for i, odep := range fdpCopy.OptionDependency {
-				fdpCopy.OptionDependency[i] = celDescriptorPath(odep, sidePfx)
+			var optDeps []string
+			if len(rf.rawProto.OptionDependency) > 0 {
+				optDeps = make([]string, len(rf.rawProto.OptionDependency))
+				for i, odep := range rf.rawProto.OptionDependency {
+					optDeps[i] = celDescriptorPath(odep, sidePfx)
+				}
+			}
+			fdpCopy := &descriptorpb.FileDescriptorProto{
+				Name:             proto.String(synName),
+				Package:          rf.rawProto.Package,
+				Dependency:       deps,
+				PublicDependency: rf.rawProto.PublicDependency,
+				WeakDependency:   rf.rawProto.WeakDependency,
+				OptionDependency: optDeps,
+				MessageType:      rf.rawProto.MessageType,
+				EnumType:         rf.rawProto.EnumType,
+				Service:          rf.rawProto.Service,
+				Extension:        rf.rawProto.Extension,
+				Options:          rf.rawProto.Options,
+				Syntax:           rf.rawProto.Syntax,
+				Edition:          rf.rawProto.Edition,
 			}
 			newFD, err := descriptor.BuildFile(fdpCopy, reg, descriptor.DefaultBuildOptions(), nil)
 			if err != nil {

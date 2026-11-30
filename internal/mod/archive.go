@@ -854,10 +854,14 @@ type parsedTreeEntry struct {
 	id   object.ID
 }
 
+var strictTreePolicy = func() objpolicy.Config {
+	pol := objpolicy.FsckDefaultConfig()
+	pol.Strict = true
+	return pol
+}()
+
 func parseCanonicalGitTree(gitFmt object.Format, raw []byte) (map[string]parsedTreeEntry, error) {
-	strictPol := objpolicy.FsckDefaultConfig()
-	strictPol.Strict = true
-	rep, err := objpolicy.CheckRawObject(context.Background(), gitFmt, []byte("tree"), object.NewBytesContent(raw), strictPol)
+	rep, err := objpolicy.CheckRawObject(context.Background(), gitFmt, []byte("tree"), object.NewBytesContent(raw), strictTreePolicy)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrTreeMismatch, err)
 	}

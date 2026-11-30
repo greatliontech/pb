@@ -17,6 +17,8 @@ import (
 	"github.com/greatliontech/git-go/object"
 	"github.com/greatliontech/git-go/reference"
 	"github.com/greatliontech/git-go/reference/reflog"
+	"github.com/greatliontech/protoc-go/source"
+	"github.com/greatliontech/protoc-go/workspace"
 	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/reflect/protodesc"
@@ -4376,5 +4378,270 @@ breaking:
 	}
 	if len(rep.Findings) != 1 || rep.Findings[0].Rule != "r:NO_MSG_DEL" {
 		t.Fatalf("expected 1 r:NO_MSG_DEL finding, got %+v", rep.Findings)
+	}
+}
+
+func TestNewSetFromWorkspaceCompileAndPrecompiledLint(t *testing.T) {
+	ctx := context.Background()
+	sb := pbtest.NewSandbox(t)
+
+	const aProto = `edition = "2024";
+package acme.v1;
+
+import "google/protobuf/timestamp.proto";
+
+export message BadOrder {
+  google.protobuf.Timestamp created_at = 1;
+}
+`
+	const bProto = `edition = "2024";
+package acme.v1;
+
+export message BadItem {
+  string sku = 1;
+}
+`
+	sb.WriteFiles(t, map[string]string{
+		"pb.yaml": `module: example.com/acme/app
+lint:
+  rulesets:
+    - alias: r
+      path: ./rules
+`,
+		"rules/style.rules.yaml": `celEnv: 1
+rules:
+  - id: MSG_GOOD
+    kind: lint
+    target: message
+    severity: error
+    cel: message.name == "GoodOrder" || message.name == "GoodItem"
+    message: message must be GoodOrder or GoodItem
+    fix:
+      replacement_cel: 'message.name == "BadOrder" ? "GoodOrder" : "GoodItem"'
+`,
+		"acme/v1/a.proto": aProto,
+		"acme/v1/b.proto": bProto,
+	})
+
+	world, err := schema.LoadWorld(ctx, schema.WorldOptions{
+		WorkingDir: sb.WorkDir,
+		Getenv:     sb.Getenv,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	srcMap, err := source.NewMap(map[string][]byte{
+		"acme/v1/a.proto": []byte(aProto),
+		"acme/v1/b.proto": []byte(bProto),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ws, err := workspace.New(workspace.Options{
+		Resolver:               srcMap,
+		IncludeStandardImports: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	entries := []string{"acme/v1/a.proto", "acme/v1/b.proto"}
+	compRes, err := ws.Snapshot().Compile(entries, workspace.CompileOptions{
+		IncludeImports:      true,
+		IncludeSourceInfo:   true,
+		RetainSourceOptions: true,
+		Partial:             true,
+	})
+	if err != nil || compRes.HasErrors() {
+		t.Fatalf("workspace compile failed (%v): %+v", err, compRes.Diagnostics())
+	}
+
+	wsSet := NewSetFromWorkspaceCompile(entries, compRes)
+	if len(wsSet.files) != 3 { // timestamp.proto + a.proto + b.proto
+		t.Fatalf("NewSetFromWorkspaceCompile files = %d, want 3", len(wsSet.files))
+	}
+
+	// 1. Default lint with PrecompiledSet produces identical findings to fresh compilation.
+	freshRep, err := Lint(ctx, LintOptions{World: world, Getenv: sb.Getenv})
+	if err != nil {
+		t.Fatal(err)
+	}
+	preRep, err := Lint(ctx, LintOptions{World: world, PrecompiledSet: wsSet, Getenv: sb.Getenv})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(freshRep.Findings) != 2 || len(preRep.Findings) != 2 {
+		t.Fatalf("findings mismatch: fresh=%+v pre=%+v", freshRep.Findings, preRep.Findings)
+	}
+	for i := range freshRep.Findings {
+		a, b := freshRep.Findings[i], preRep.Findings[i]
+		if (a.Fix == nil) != (b.Fix == nil) || (a.Fix != nil && *a.Fix != *b.Fix) {
+			t.Fatalf("finding[%d] Fix mismatch: fresh=%+v pre=%+v", i, a.Fix, b.Fix)
+		}
+		a.Fix, b.Fix = nil, nil
+		if a != b {
+			t.Fatalf("finding[%d] mismatch: fresh=%+v pre=%+v", i, a, b)
+		}
+	}
+
+	// Build a second Set (`cleanSet`) over the exact same closure paths (`a.proto`, `b.proto`,
+	// `timestamp.proto`) whose descriptors declare `GoodOrder`/`GoodItem`, and a third Set
+	// (`extraSet`) that also includes an unimported file `ext/unused.proto`.
+	cleanMap, err := source.NewMap(map[string][]byte{
+		"acme/v1/a.proto": []byte(strings.Replace(aProto, "BadOrder", "GoodOrder", 1)),
+		"acme/v1/b.proto": []byte(strings.Replace(bProto, "BadItem", "GoodItem", 1)),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cleanWS, err := workspace.New(workspace.Options{Resolver: cleanMap, IncludeStandardImports: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cleanComp, err := cleanWS.Snapshot().Compile(entries, workspace.CompileOptions{
+		IncludeImports:      true,
+		IncludeSourceInfo:   true,
+		RetainSourceOptions: true,
+		Partial:             true,
+	})
+	if err != nil || cleanComp.HasErrors() {
+		t.Fatalf("clean workspace compile failed (%v): %+v", err, cleanComp.Diagnostics())
+	}
+	cleanSet := NewSetFromWorkspaceCompile(entries, cleanComp)
+
+	extraMap, err := source.NewMap(map[string][]byte{
+		"acme/v1/a.proto":  []byte(strings.Replace(aProto, "BadOrder", "GoodOrder", 1)),
+		"acme/v1/b.proto":  []byte(strings.Replace(bProto, "BadItem", "GoodItem", 1)),
+		"ext/unused.proto": []byte("edition = \"2024\";\npackage ext.v1;\nexport message Unused {}\n"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	extraWS, err := workspace.New(workspace.Options{Resolver: extraMap, IncludeStandardImports: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	extraEntries := []string{"acme/v1/a.proto", "acme/v1/b.proto", "ext/unused.proto"}
+	extraComp, err := extraWS.Snapshot().Compile(extraEntries, workspace.CompileOptions{
+		IncludeImports:      true,
+		IncludeSourceInfo:   true,
+		RetainSourceOptions: true,
+		Partial:             true,
+	})
+	if err != nil || extraComp.HasErrors() {
+		t.Fatalf("extra workspace compile failed (%v): %+v", err, extraComp.Diagnostics())
+	}
+	extraSet := NewSetFromWorkspaceCompile(extraEntries, extraComp)
+
+	// 2. When `World != nil` and closure matches, default Lint reuses `cleanSet` without recompiling `world`.
+	reusedRep, err := Lint(ctx, LintOptions{World: world, PrecompiledSet: cleanSet, Getenv: sb.Getenv})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(reusedRep.Findings) != 0 {
+		t.Fatalf("expected PrecompiledSet reuse to report 0 findings, got %+v", reusedRep.Findings)
+	}
+
+	// 3. `matchesEntryClosure` rejects `extraSet` (which contains unimported `ext/unused.proto`)
+	// and falls back to compiling `world`, catching the 2 `BadOrder`/`BadItem` violations.
+	mismatchRep, err := Lint(ctx, LintOptions{World: world, PrecompiledSet: extraSet, Getenv: sb.Getenv})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(mismatchRep.Findings) != 2 {
+		t.Fatalf("expected mismatched PrecompiledSet to fall back to world compile (2 findings), got %+v", mismatchRep.Findings)
+	}
+
+	// 4. Targeted lint (`Targets: ["acme/v1/a.proto"]`) MUST NOT reuse `cleanSet`.
+	targetRep, err := Lint(ctx, LintOptions{
+		World:          world,
+		Targets:        []string{"acme/v1/a.proto"},
+		PrecompiledSet: cleanSet,
+		Getenv:         sb.Getenv,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(targetRep.Findings) != 1 || targetRep.Findings[0].Path != "acme/v1/a.proto" {
+		t.Fatalf("Targets with cleanSet returned %+v, want 1 finding in acme/v1/a.proto", targetRep.Findings)
+	}
+
+	// 5. Explicit `lint.inputs` MUST NOT reuse `cleanSet` (even when `lint.inputs` selects all owned files!).
+	overrideInputs, err := config.ParseManifest([]byte(`lint:
+  inputs:
+    - path: .
+      files: ["acme/v1/a.proto", "acme/v1/b.proto"]
+  rulesets:
+    - alias: r
+      path: ./rules
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	inputsRep, err := Lint(ctx, LintOptions{
+		World:          world,
+		ConfigOverride: overrideInputs,
+		ConfigDir:      sb.WorkDir,
+		PrecompiledSet: cleanSet,
+		Getenv:         sb.Getenv,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(inputsRep.Findings) != 2 {
+		t.Fatalf("lint.inputs with cleanSet returned %+v, want 2 findings", inputsRep.Findings)
+	}
+
+	// 6. `World == nil` MUST NOT reuse a caller-supplied `cleanSet`.
+	nilWorldRep, err := Lint(ctx, LintOptions{
+		WorkingDir:     sb.WorkDir,
+		PrecompiledSet: cleanSet,
+		Getenv:         sb.Getenv,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(nilWorldRep.Findings) != 2 {
+		t.Fatalf("World==nil with cleanSet returned %+v, want 2 findings", nilWorldRep.Findings)
+	}
+
+	// 7. `Fix: true` (with `World: world`) MUST bypass `cleanSet` on pass 1 AND bypass `wsSet` on reload pass 2!
+	fixCheckWorld, err := schema.LoadWorld(ctx, schema.WorldOptions{WorkingDir: sb.WorkDir, Getenv: sb.Getenv})
+	if err != nil {
+		t.Fatal(err)
+	}
+	fixRep1, err := Lint(ctx, LintOptions{
+		World:          fixCheckWorld,
+		PrecompiledSet: cleanSet, // if reused on pass 1, 0 files would be fixed!
+		Fix:            true,
+		Getenv:         sb.Getenv,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(fixRep1.Findings) != 0 || len(fixRep1.FixedFiles) != 2 {
+		t.Fatalf("Fix pass 1 with cleanSet returned findings=%+v fixed=%+v, want 0 findings and 2 fixed files", fixRep1.Findings, fixRep1.FixedFiles)
+	}
+
+	// Restore unfixed files and verify `wsSet` (2 violations) is cleared on pass-2 reload!
+	sb.WriteFiles(t, map[string]string{
+		"acme/v1/a.proto": aProto,
+		"acme/v1/b.proto": bProto,
+	})
+	fixCheckWorld2, err := schema.LoadWorld(ctx, schema.WorldOptions{WorkingDir: sb.WorkDir, Getenv: sb.Getenv})
+	if err != nil {
+		t.Fatal(err)
+	}
+	fixRep2, err := Lint(ctx, LintOptions{
+		World:          fixCheckWorld2,
+		PrecompiledSet: wsSet, // stale pre-fix Set with 2 violations!
+		Fix:            true,
+		Getenv:         sb.Getenv,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(fixRep2.Findings) != 0 || len(fixRep2.FixedFiles) != 2 {
+		t.Fatalf("Fix pass 2 with stale wsSet returned findings=%+v fixed=%+v, want 0 findings and 2 fixed files", fixRep2.Findings, fixRep2.FixedFiles)
 	}
 }

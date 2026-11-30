@@ -507,15 +507,15 @@ func (s *Server) evaluateLoadedContext(
 		cs.latest = cs.current
 		cs.lastCompiling = cs.current
 		s.validateWorldManifestOverridesCEL(ctx, world, overlay, cfgOverride, cfgPath, cfgDir, snap.enc, dc)
-		s.runLiveLint(ctx, world, overlay, cfgOverride, cfgDir, providers, snap.enc, dc)
+		s.runLiveLint(ctx, world, overlay, cfgOverride, cfgDir, providers, nil, snap.enc, dc)
 		return cs
 	}
 
-	_, compileOK := s.compileEntriesForDiagnostics(ctx, world, wsSnap, descSet, providers, entries, snap.enc, dc)
+	compRes, compileOK := s.compileEntriesForDiagnostics(ctx, world, wsSnap, descSet, providers, entries, snap.enc, dc)
 	if !compileOK {
 		s.validateWorldManifestOverridesCEL(ctx, world, overlay, cfgOverride, cfgPath, cfgDir, snap.enc, dc)
 		if world.Mode == schema.ModeWorkspace && cfgOverride == nil {
-			s.runLiveLint(ctx, world, overlay, cfgOverride, cfgDir, providers, snap.enc, dc)
+			s.runLiveLint(ctx, world, overlay, cfgOverride, cfgDir, providers, nil, snap.enc, dc)
 		}
 		return cs
 	}
@@ -525,8 +525,15 @@ func (s *Server) evaluateLoadedContext(
 
 	s.validateWorldManifestOverridesCEL(ctx, world, overlay, cfgOverride, cfgPath, cfgDir, snap.enc, dc)
 
+	var precompiledSet *check.Set
+	if compRes != nil && descSet == nil && world.Mode != schema.ModeWorkspace {
+		if lintEntries, lErr := check.DefaultOwnedImportPaths(world); lErr == nil {
+			precompiledSet = check.NewSetFromWorkspaceCompile(lintEntries, compRes)
+		}
+	}
+
 	// Run live `pb lint` over the compiled world (`REQ-editor-diagnostics`).
-	s.runLiveLint(ctx, world, overlay, cfgOverride, cfgDir, providers, snap.enc, dc)
+	s.runLiveLint(ctx, world, overlay, cfgOverride, cfgDir, providers, precompiledSet, snap.enc, dc)
 
 	return cs
 }
@@ -1478,15 +1485,17 @@ func (s *Server) runLiveLint(
 	cfgOverride *config.Manifest,
 	cfgDir string,
 	providers map[string]int,
+	precompiledSet *check.Set,
 	enc protocol.PositionEncodingKind,
 	dc *diagCollector,
 ) {
-	runUnit := func(targets []string, unitManifestPath string, disallow bool) {
+	runUnit := func(targets []string, unitManifestPath string, disallow bool, pre *check.Set) {
 		rep, err := check.Lint(ctx, check.LintOptions{
 			World:          world,
 			Targets:        targets,
 			ConfigOverride: cfgOverride,
 			ConfigDir:      cfgDir,
+			PrecompiledSet: pre,
 			Overlay:        overlay,
 			Cache:          s.modCache,
 			TrustedRoot:    s.trustedRoot,
@@ -1595,7 +1604,7 @@ func (s *Server) runLiveLint(
 			}
 			disallow := src.Manifest != nil && src.Manifest.Lint != nil && src.Manifest.Lint.DisallowCommentIgnores
 			mPath := filepath.Join(src.ModuleDir, config.ManifestFileName)
-			runUnit([]string{src.IncludeDir}, mPath, disallow)
+			runUnit([]string{src.IncludeDir}, mPath, disallow, nil)
 		}
 		return
 	}
@@ -1613,5 +1622,5 @@ func (s *Server) runLiveLint(
 			}
 		}
 	}
-	runUnit(nil, mPath, disallow)
+	runUnit(nil, mPath, disallow, precompiledSet)
 }

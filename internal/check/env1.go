@@ -975,12 +975,13 @@ func (e *Env) toCELVal(m proto.Message) ref.Val {
 	return e.adapter.NativeToValue(m)
 }
 
+var overloadTypeReplacer = strings.NewReplacer(".", "_", "(", "_", ")", "", ",", "_", " ", "")
+
 func unaryOverload(name string, paramTypes []*cel.Type, ret *cel.Type, fn func(ref.Val) ref.Val) cel.EnvOption {
 	opts := make([]cel.FunctionOpt, 0, len(paramTypes)+1)
 	opts = append(opts, cel.Overload(name+"_null", []*cel.Type{cel.NullType}, cel.NullType, cel.UnaryBinding(fn)))
-	repl := strings.NewReplacer(".", "_", "(", "_", ")", "", ",", "_", " ", "")
 	for _, t := range paramTypes {
-		id := name + "_" + repl.Replace(t.String())
+		id := name + "_" + overloadTypeReplacer.Replace(t.String())
 		opts = append(opts, cel.Overload(id, []*cel.Type{t}, ret, cel.UnaryBinding(fn)))
 	}
 	return cel.Function(name, opts...)

@@ -178,26 +178,30 @@ func Graph(roots []RootModule, ownedModules map[string]bool, load LoadFunc) ([]E
 		path string
 		ver  string
 	}
-	var edges []Edge
-	visited := make(map[node]bool)
-	var queue []Edge
+	est := max(len(roots)*4, 16)
+	edges := make([]Edge, 0, est)
+	visited := make(map[node]bool, est)
+	queue := make([]Edge, 0, est)
 
-	sortedRoots := slices.Clone(roots)
-	slices.SortFunc(sortedRoots, func(a, b RootModule) int { return strings.Compare(a.Name, b.Name) })
+	sortedRoots := roots
+	if len(roots) > 1 && !slices.IsSortedFunc(roots, func(a, b RootModule) int { return strings.Compare(a.Name, b.Name) }) {
+		sortedRoots = slices.Clone(roots)
+		slices.SortFunc(sortedRoots, func(a, b RootModule) int { return strings.Compare(a.Name, b.Name) })
+	}
 	for _, rm := range sortedRoots {
-		for _, req := range sortRequirements(rm.Requirements) {
+		for _, req := range sortedRequirementsView(rm.Requirements) {
 			queue = append(queue, Edge{Requirer: rm.Name, Path: req.Path, Version: req.Version})
 		}
 	}
 
-	for len(queue) > 0 {
-		e := queue[0]
-		queue = queue[1:]
+	for head := 0; head < len(queue); head++ {
+		e := queue[head]
 		edges = append(edges, e)
 		if ownedModules[e.Path] {
 			continue
 		}
-		n := node{path: e.Path, ver: e.Version.String()}
+		verStr := e.Version.String()
+		n := node{path: e.Path, ver: verStr}
 		if visited[n] {
 			continue
 		}
@@ -208,10 +212,13 @@ func Graph(roots []RootModule, ownedModules map[string]bool, load LoadFunc) ([]E
 			if reqFrom == "" {
 				reqFrom = "root"
 			}
-			return nil, fmt.Errorf("loading requirements of %s@%s (required by %s): %w", e.Path, e.Version, reqFrom, err)
+			return nil, fmt.Errorf("loading requirements of %s@%s (required by %s): %w", e.Path, verStr, reqFrom, err)
 		}
-		requirer := e.Path + "@" + e.Version.String()
-		for _, r := range sortRequirements(reqs) {
+		if len(reqs) == 0 {
+			continue
+		}
+		requirer := e.Path + "@" + verStr
+		for _, r := range sortedRequirementsView(reqs) {
 			queue = append(queue, Edge{Requirer: requirer, Path: r.Path, Version: r.Version})
 		}
 	}
@@ -448,9 +455,8 @@ func findViolatingChain(ownerName, displayOwner string, gr GetRequest, sel Versi
 	}
 	q := []state{{node: ownerName, chain: []string{displayOwner}}}
 	seen := map[string]bool{ownerName: true}
-	for len(q) > 0 {
-		cur := q[0]
-		q = q[1:]
+	for head := 0; head < len(q); head++ {
+		cur := q[head]
 		for _, e := range adj[cur.node] {
 			root := cur.root
 			if root == "" {
@@ -470,22 +476,28 @@ func findViolatingChain(ownerName, displayOwner string, gr GetRequest, sel Versi
 	return "", []string{displayOwner, gr.Path + "@" + sel.String()}
 }
 
+func cmpRequirement(a, b Requirement) int {
+	if c := strings.Compare(a.Path, b.Path); c != 0 {
+		return c
+	}
+	return Compare(a.Version, b.Version)
+}
+
 func mapToRequirements(m map[string]Version) []Requirement {
 	out := make([]Requirement, 0, len(m))
 	for p, v := range m {
 		out = append(out, Requirement{Path: p, Version: v})
 	}
-	return sortRequirements(out)
+	slices.SortFunc(out, cmpRequirement)
+	return out
 }
 
-func sortRequirements(reqs []Requirement) []Requirement {
+func sortedRequirementsView(reqs []Requirement) []Requirement {
+	if len(reqs) <= 1 || slices.IsSortedFunc(reqs, cmpRequirement) {
+		return reqs
+	}
 	out := slices.Clone(reqs)
-	slices.SortFunc(out, func(a, b Requirement) int {
-		if c := strings.Compare(a.Path, b.Path); c != 0 {
-			return c
-		}
-		return Compare(a.Version, b.Version)
-	})
+	slices.SortFunc(out, cmpRequirement)
 	return out
 }
 
@@ -549,9 +561,8 @@ func WhyChain(roots []string, edges []Edge, targetPath string) []string {
 		q = append(q, item{node: r, chain: []string{label}})
 	}
 
-	for len(q) > 0 {
-		cur := q[0]
-		q = q[1:]
+	for head := 0; head < len(q); head++ {
+		cur := q[head]
 		for _, e := range adj[cur.node] {
 			nodeLabel := e.Path + "@" + e.Version.String()
 			nextChain := append(slices.Clone(cur.chain), nodeLabel)

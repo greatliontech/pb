@@ -846,3 +846,54 @@ func TestTreeBindingProperty(t *testing.T) {
 }
 
 func protoBytesClone(b []byte) []byte { return slices.Clone(b) }
+
+func TestGraphUnsortedInputsDoNotMutateCallerSlices(t *testing.T) {
+	v1 := mustVer(t, "v1.0.0")
+	v2 := mustVer(t, "v1.2.0")
+
+	rootBReqs := []mod.Requirement{
+		{Path: "example.com/mod/z", Version: v2},
+		{Path: "example.com/mod/a", Version: v1},
+	}
+	rootAReqs := []mod.Requirement{
+		{Path: "example.com/mod/m", Version: v1},
+	}
+	roots := []mod.RootModule{
+		{Name: "example.com/root/b", Requirements: rootBReqs},
+		{Name: "example.com/root/a", Requirements: rootAReqs},
+	}
+	depAReqs := []mod.Requirement{
+		{Path: "example.com/mod/z", Version: v1},
+		{Path: "example.com/mod/c", Version: v1},
+	}
+
+	edges, err := mod.Graph(roots, map[string]bool{
+		"example.com/root/a": true,
+		"example.com/root/b": true,
+	}, func(p string, v mod.Version) ([]mod.Requirement, error) {
+		if p == "example.com/mod/a" && v == v1 {
+			return depAReqs, nil
+		}
+		return nil, nil
+	})
+	if err != nil {
+		t.Fatalf("Graph: %v", err)
+	}
+
+	// Caller slices must remain in their original unsorted order.
+	if roots[0].Name != "example.com/root/b" || rootBReqs[0].Path != "example.com/mod/z" || depAReqs[0].Path != "example.com/mod/z" {
+		t.Fatalf("Graph mutated caller slices: roots=%+v rootBReqs=%+v depAReqs=%+v", roots, rootBReqs, depAReqs)
+	}
+
+	// Emitted BFS edges must be deterministically sorted by root name and requirement path/version.
+	want := []mod.Edge{
+		{Requirer: "example.com/root/a", Path: "example.com/mod/m", Version: v1},
+		{Requirer: "example.com/root/b", Path: "example.com/mod/a", Version: v1},
+		{Requirer: "example.com/root/b", Path: "example.com/mod/z", Version: v2},
+		{Requirer: "example.com/mod/a@v1.0.0", Path: "example.com/mod/c", Version: v1},
+		{Requirer: "example.com/mod/a@v1.0.0", Path: "example.com/mod/z", Version: v1},
+	}
+	if !slices.Equal(edges, want) {
+		t.Fatalf("Graph edges = %+v, want %+v", edges, want)
+	}
+}

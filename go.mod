@@ -6,11 +6,11 @@ require (
 	cel.dev/cel-go v0.32.0
 	github.com/goccy/go-yaml v1.19.2
 	github.com/google/go-containerregistry v0.22.0
-	github.com/greatliontech/git-go v0.1.0
+	github.com/greatliontech/git-go v0.2.0
 	github.com/greatliontech/glob v0.3.0
 	github.com/greatliontech/lsp v0.2.0
 	github.com/greatliontech/ocifs v0.13.1
-	github.com/greatliontech/protoc-go v0.3.0
+	github.com/greatliontech/protoc-go v0.4.0
 	github.com/greatliontech/provenance v0.1.1
 	github.com/greatliontech/sandbox v0.10.0
 	github.com/greatliontech/stipulator/stipulate/structural v0.3.1
@@ -51,9 +51,4 @@ require (
 	golang.org/x/text v0.44.0 // indirect
 	google.golang.org/genproto/googleapis/api v0.0.0-20260727163830-6c54dddc4772 // indirect
 	google.golang.org/genproto/googleapis/rpc v0.0.0-20260720155508-bb71a54f79dc // indirect
-)
-
-replace (
-	github.com/greatliontech/git-go => ../git-go
-	github.com/greatliontech/protoc-go => ../protoc-go
 )

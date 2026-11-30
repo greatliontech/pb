@@ -3534,3 +3534,76 @@ rules:
 	}
 	sess2.cleanShutdown(t)
 }
+
+func TestLSPManifestFreeIncludeDirDoesNotLeakUnimportedIntoLintSet(t *testing.T) {
+	sb := pbtest.NewSandbox(t)
+	extDir := filepath.Join(sb.BaseDir, "ext_inc")
+	cfgDir := filepath.Join(sb.BaseDir, "cfg")
+	cfgPath := filepath.Join(cfgDir, "lint.pb.yaml")
+
+	pbtest.WriteFilesIn(t, extDir, map[string]string{
+		"ext/unused.proto": "edition = \"2024\";\npackage ext.v1;\nexport message Unused {\n  string id = 1;\n}\n",
+		"ext/used.proto":   "edition = \"2024\";\npackage ext.v1;\nexport message Used {\n  string id = 1;\n}\n",
+	})
+	pbtest.WriteFilesIn(t, cfgDir, map[string]string{
+		"lint.pb.yaml": `lint:
+  rulesets:
+    - alias: r
+      path: ./rules
+`,
+		"rules/closure.rules.yaml": `celEnv: 1
+rules:
+  - id: NO_UNIMPORTED_LEAK
+    kind: lint
+    target: file
+    severity: error
+    cel: 'fileByName("ext/unused.proto") == null && resolve("ext.v1.Unused") == null && fileByName("ext/used.proto") != null'
+    message: unimported -I file leaked into live lint Set
+`,
+	})
+	appSrc := "edition = \"2024\";\npackage app.v1;\nimport \"ext/used.proto\";\nexport message Order {\n  ext.v1.Used used = 1;\n}\n"
+	sb.WriteFiles(t, map[string]string{
+		"app.proto": appSrc,
+	})
+
+	sess := startSession(t, lsp.Options{
+		IncludeDirs: []string{extDir, sb.WorkDir},
+		ConfigPath:  cfgPath,
+		Cache:       sb.Cache,
+		Getenv:      sb.Getenv,
+	})
+	defer sess.cleanShutdown(t)
+
+	if _, err := sess.peer.Initialize(sess.ctx, &protocol.InitializeParams{
+		WorkspaceFoldersInitializeParams: protocol.WorkspaceFoldersInitializeParams{
+			WorkspaceFolders: protocol.NewNullable([]protocol.WorkspaceFolder{{URI: fileURI(sb.WorkDir), Name: "work"}}),
+		},
+	}); err != nil {
+		t.Fatalf("Initialize: %v", err)
+	}
+	if err := sess.peer.Initialized(sess.ctx, &protocol.InitializedParams{}); err != nil {
+		t.Fatalf("Initialized: %v", err)
+	}
+	sess.waitEval(t)
+
+	appURI := fileURI(filepath.Join(sb.WorkDir, "app.proto"))
+	if diags := sess.client.diagsFor(appURI); len(diags) != 0 {
+		t.Fatalf("expected 0 lint diagnostics on initial eval, got %+v", diags)
+	}
+
+	if err := sess.peer.DidOpen(sess.ctx, &protocol.DidOpenTextDocumentParams{
+		TextDocument: protocol.TextDocumentItem{
+			URI:        appURI,
+			LanguageID: "protobuf",
+			Version:    1,
+			Text:       appSrc + "// edit\n",
+		},
+	}); err != nil {
+		t.Fatalf("DidOpen: %v", err)
+	}
+	sess.waitEval(t)
+
+	if diags := sess.client.diagsFor(appURI); len(diags) != 0 {
+		t.Fatalf("expected 0 lint diagnostics after DidOpen, got %+v", diags)
+	}
+}

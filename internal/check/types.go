@@ -17,6 +17,7 @@ import (
 
 	"cel.dev/cel-go/cel"
 	"cel.dev/cel-go/common/types"
+	"github.com/greatliontech/protoc-go/diag"
 	"github.com/greatliontech/protoc-go/token"
 
 	"github.com/greatliontech/pb/internal/config"
@@ -618,7 +619,7 @@ func ScanProtoLines(src []byte) []ProtoLine {
 	if len(src) == 0 {
 		return nil
 	}
-	var lines []ProtoLine
+	lines := make([]ProtoLine, 0, bytes.Count(src, []byte{'\n'})+1)
 	for start := 0; start < len(src); {
 		end := bytes.IndexByte(src[start:], '\n')
 		next := len(src)
@@ -685,7 +686,8 @@ func ScanProtoLines(src []byte) []ProtoLine {
 		}
 	}
 
-	lx := token.NewLexer(src, token.DefaultOptions())
+	var bag diag.Bag
+	lx := token.NewLexer(src, token.Options{Mode: token.ModeProto, Bag: &bag})
 	for {
 		tok := lx.Next()
 		for _, tr := range tok.Leading {
