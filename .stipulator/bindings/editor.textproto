@@ -43,8 +43,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-editor-snapshot-overlays"
-  content_hash: "ac0ab2e1cfce8ad2559347675e3433751e3ef0ffae3ced98de34face061dae40"
-  source_hash: "4388c4a868ea968f4d4cca07a25a4697f249eb13e87f8e251691c76db5974801"
+  content_hash: "0da5a8ea01c520b620b200cedc9029b2a24fce0d0b348626e8a4a9f8b8402b22"
+  source_hash: "3ad20b983d429fc946d83fabf354dc9f9e72a2c5dfd0edc6e1b82998b495e246"
   backend: "go"
   symbol: "github.com/greatliontech/pb/internal/lsp.Snapshot.BuildOverlay"
   role: BINDING_ROLE_IMPLEMENTS
@@ -53,8 +53,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-editor-snapshot-overlays"
-  content_hash: "ac0ab2e1cfce8ad2559347675e3433751e3ef0ffae3ced98de34face061dae40"
-  source_hash: "4388c4a868ea968f4d4cca07a25a4697f249eb13e87f8e251691c76db5974801"
+  content_hash: "0da5a8ea01c520b620b200cedc9029b2a24fce0d0b348626e8a4a9f8b8402b22"
+  source_hash: "3ad20b983d429fc946d83fabf354dc9f9e72a2c5dfd0edc6e1b82998b495e246"
   backend: "go"
   symbol: "github.com/greatliontech/pb/internal/lsp.Server.DidOpen"
   role: BINDING_ROLE_IMPLEMENTS
@@ -63,8 +63,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-editor-snapshot-overlays"
-  content_hash: "ac0ab2e1cfce8ad2559347675e3433751e3ef0ffae3ced98de34face061dae40"
-  source_hash: "4388c4a868ea968f4d4cca07a25a4697f249eb13e87f8e251691c76db5974801"
+  content_hash: "0da5a8ea01c520b620b200cedc9029b2a24fce0d0b348626e8a4a9f8b8402b22"
+  source_hash: "3ad20b983d429fc946d83fabf354dc9f9e72a2c5dfd0edc6e1b82998b495e246"
   backend: "go"
   symbol: "github.com/greatliontech/pb/internal/lsp.Server.DidChange"
   role: BINDING_ROLE_IMPLEMENTS
@@ -73,8 +73,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-editor-snapshot-overlays"
-  content_hash: "ac0ab2e1cfce8ad2559347675e3433751e3ef0ffae3ced98de34face061dae40"
-  source_hash: "4388c4a868ea968f4d4cca07a25a4697f249eb13e87f8e251691c76db5974801"
+  content_hash: "0da5a8ea01c520b620b200cedc9029b2a24fce0d0b348626e8a4a9f8b8402b22"
+  source_hash: "3ad20b983d429fc946d83fabf354dc9f9e72a2c5dfd0edc6e1b82998b495e246"
   backend: "go"
   symbol: "github.com/greatliontech/pb/internal/lsp.Server.DidClose"
   role: BINDING_ROLE_IMPLEMENTS
@@ -83,8 +83,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-editor-snapshot-overlays"
-  content_hash: "ac0ab2e1cfce8ad2559347675e3433751e3ef0ffae3ced98de34face061dae40"
-  source_hash: "4388c4a868ea968f4d4cca07a25a4697f249eb13e87f8e251691c76db5974801"
+  content_hash: "0da5a8ea01c520b620b200cedc9029b2a24fce0d0b348626e8a4a9f8b8402b22"
+  source_hash: "3ad20b983d429fc946d83fabf354dc9f9e72a2c5dfd0edc6e1b82998b495e246"
   backend: "go"
   symbol: "github.com/greatliontech/pb/internal/lsp.Server.DidCreateFiles"
   role: BINDING_ROLE_IMPLEMENTS
@@ -93,8 +93,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-editor-snapshot-overlays"
-  content_hash: "ac0ab2e1cfce8ad2559347675e3433751e3ef0ffae3ced98de34face061dae40"
-  source_hash: "4388c4a868ea968f4d4cca07a25a4697f249eb13e87f8e251691c76db5974801"
+  content_hash: "0da5a8ea01c520b620b200cedc9029b2a24fce0d0b348626e8a4a9f8b8402b22"
+  source_hash: "3ad20b983d429fc946d83fabf354dc9f9e72a2c5dfd0edc6e1b82998b495e246"
   backend: "go"
   symbol: "github.com/greatliontech/pb/internal/lsp.Server.DidDeleteFiles"
   role: BINDING_ROLE_IMPLEMENTS
@@ -103,8 +103,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-editor-snapshot-overlays"
-  content_hash: "ac0ab2e1cfce8ad2559347675e3433751e3ef0ffae3ced98de34face061dae40"
-  source_hash: "4388c4a868ea968f4d4cca07a25a4697f249eb13e87f8e251691c76db5974801"
+  content_hash: "0da5a8ea01c520b620b200cedc9029b2a24fce0d0b348626e8a4a9f8b8402b22"
+  source_hash: "3ad20b983d429fc946d83fabf354dc9f9e72a2c5dfd0edc6e1b82998b495e246"
   backend: "go"
   symbol: "github.com/greatliontech/pb/internal/lsp.Server.DidRenameFiles"
   role: BINDING_ROLE_IMPLEMENTS
@@ -113,8 +113,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-editor-snapshot-overlays"
-  content_hash: "ac0ab2e1cfce8ad2559347675e3433751e3ef0ffae3ced98de34face061dae40"
-  source_hash: "4388c4a868ea968f4d4cca07a25a4697f249eb13e87f8e251691c76db5974801"
+  content_hash: "0da5a8ea01c520b620b200cedc9029b2a24fce0d0b348626e8a4a9f8b8402b22"
+  source_hash: "3ad20b983d429fc946d83fabf354dc9f9e72a2c5dfd0edc6e1b82998b495e246"
   backend: "go"
   symbol: "github.com/greatliontech/pb/internal/lsp.TestSnapshotOverlayProperty"
   role: BINDING_ROLE_TESTS
@@ -123,8 +123,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-editor-diagnostics"
-  content_hash: "3201f0695bcf8382ebce63c4cd0b8b5c265f044eea70ac7876e141e459b84a8c"
-  source_hash: "a7e7d383a671f7c7afb5a7dee3cfaa5f370dcd40fded65a7f52242d2ddd43d32"
+  content_hash: "a3f45189fbd9a105aadabe00c87bf7718d2b310d57a1c7de1e1d1fc16d2a5146"
+  source_hash: "ec536bf2c6e295ff0e387fe62d6c8ac369a43ff7c6a14bd323ee6e2374664490"
   backend: "go"
   symbol: "github.com/greatliontech/pb/internal/lsp.Server.runEvaluation"
   role: BINDING_ROLE_IMPLEMENTS
@@ -133,8 +133,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-editor-diagnostics"
-  content_hash: "3201f0695bcf8382ebce63c4cd0b8b5c265f044eea70ac7876e141e459b84a8c"
-  source_hash: "a7e7d383a671f7c7afb5a7dee3cfaa5f370dcd40fded65a7f52242d2ddd43d32"
+  content_hash: "a3f45189fbd9a105aadabe00c87bf7718d2b310d57a1c7de1e1d1fc16d2a5146"
+  source_hash: "ec536bf2c6e295ff0e387fe62d6c8ac369a43ff7c6a14bd323ee6e2374664490"
   backend: "go"
   symbol: "github.com/greatliontech/pb/internal/lsp.TestLiveDiagnosticsAndSupersededTurnDropping"
   role: BINDING_ROLE_TESTS
@@ -193,8 +193,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-editor-intelligence"
-  content_hash: "65e56b560e55c37b8b81f1c56962f866213ad8f2c4c57a2b0c4e8ee66a243c5d"
-  source_hash: "66ab818f669e4048eae2d0b8b69707412f003ecc0a2820dbeccc122bf0a89856"
+  content_hash: "40870bbfc65c965b77584f3af434020bdd11293f2ab7944b754e7dac2c7dc0e4"
+  source_hash: "cb356e2f9af0fe6078a01bd1bcc3a24b52da5248019b3443a49bd30f61eacb67"
   backend: "go"
   symbol: "github.com/greatliontech/pb/internal/lsp.Server.Hover"
   role: BINDING_ROLE_IMPLEMENTS
@@ -203,8 +203,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-editor-intelligence"
-  content_hash: "65e56b560e55c37b8b81f1c56962f866213ad8f2c4c57a2b0c4e8ee66a243c5d"
-  source_hash: "66ab818f669e4048eae2d0b8b69707412f003ecc0a2820dbeccc122bf0a89856"
+  content_hash: "40870bbfc65c965b77584f3af434020bdd11293f2ab7944b754e7dac2c7dc0e4"
+  source_hash: "cb356e2f9af0fe6078a01bd1bcc3a24b52da5248019b3443a49bd30f61eacb67"
   backend: "go"
   symbol: "github.com/greatliontech/pb/internal/lsp.Server.Completion"
   role: BINDING_ROLE_IMPLEMENTS
@@ -213,8 +213,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-editor-intelligence"
-  content_hash: "65e56b560e55c37b8b81f1c56962f866213ad8f2c4c57a2b0c4e8ee66a243c5d"
-  source_hash: "66ab818f669e4048eae2d0b8b69707412f003ecc0a2820dbeccc122bf0a89856"
+  content_hash: "40870bbfc65c965b77584f3af434020bdd11293f2ab7944b754e7dac2c7dc0e4"
+  source_hash: "cb356e2f9af0fe6078a01bd1bcc3a24b52da5248019b3443a49bd30f61eacb67"
   backend: "go"
   symbol: "github.com/greatliontech/pb/internal/lsp.Server.SemanticTokensFull"
   role: BINDING_ROLE_IMPLEMENTS
@@ -223,8 +223,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-editor-intelligence"
-  content_hash: "65e56b560e55c37b8b81f1c56962f866213ad8f2c4c57a2b0c4e8ee66a243c5d"
-  source_hash: "66ab818f669e4048eae2d0b8b69707412f003ecc0a2820dbeccc122bf0a89856"
+  content_hash: "40870bbfc65c965b77584f3af434020bdd11293f2ab7944b754e7dac2c7dc0e4"
+  source_hash: "cb356e2f9af0fe6078a01bd1bcc3a24b52da5248019b3443a49bd30f61eacb67"
   backend: "go"
   symbol: "github.com/greatliontech/pb/internal/lsp.Server.FoldingRanges"
   role: BINDING_ROLE_IMPLEMENTS
@@ -233,8 +233,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-editor-intelligence"
-  content_hash: "65e56b560e55c37b8b81f1c56962f866213ad8f2c4c57a2b0c4e8ee66a243c5d"
-  source_hash: "66ab818f669e4048eae2d0b8b69707412f003ecc0a2820dbeccc122bf0a89856"
+  content_hash: "40870bbfc65c965b77584f3af434020bdd11293f2ab7944b754e7dac2c7dc0e4"
+  source_hash: "cb356e2f9af0fe6078a01bd1bcc3a24b52da5248019b3443a49bd30f61eacb67"
   backend: "go"
   symbol: "github.com/greatliontech/pb/internal/lsp.Server.Formatting"
   role: BINDING_ROLE_IMPLEMENTS
@@ -243,8 +243,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-editor-intelligence"
-  content_hash: "65e56b560e55c37b8b81f1c56962f866213ad8f2c4c57a2b0c4e8ee66a243c5d"
-  source_hash: "66ab818f669e4048eae2d0b8b69707412f003ecc0a2820dbeccc122bf0a89856"
+  content_hash: "40870bbfc65c965b77584f3af434020bdd11293f2ab7944b754e7dac2c7dc0e4"
+  source_hash: "cb356e2f9af0fe6078a01bd1bcc3a24b52da5248019b3443a49bd30f61eacb67"
   backend: "go"
   symbol: "github.com/greatliontech/pb/internal/lsp.TestNavigationIntelligenceAndLastCompilingFallback"
   role: BINDING_ROLE_TESTS
@@ -323,10 +323,30 @@ bindings {
 
 bindings {
   requirement_id: "REQ-editor-diagnostics"
-  content_hash: "3201f0695bcf8382ebce63c4cd0b8b5c265f044eea70ac7876e141e459b84a8c"
-  source_hash: "a7e7d383a671f7c7afb5a7dee3cfaa5f370dcd40fded65a7f52242d2ddd43d32"
+  content_hash: "a3f45189fbd9a105aadabe00c87bf7718d2b310d57a1c7de1e1d1fc16d2a5146"
+  source_hash: "ec536bf2c6e295ff0e387fe62d6c8ac369a43ff7c6a14bd323ee6e2374664490"
   backend: "go"
   symbol: "github.com/greatliontech/pb/internal/lsp.TestReplaceIsolationDefaultEnumGroupRenameAndSiblingLint"
   role: BINDING_ROLE_TESTS
   shape_hash: "fc5b639bb0e309d81227f26ac5a516aa1aba6173c04bb772106813b8cf54d006"
+}
+
+bindings {
+  requirement_id: "REQ-editor-diagnostics"
+  content_hash: "a3f45189fbd9a105aadabe00c87bf7718d2b310d57a1c7de1e1d1fc16d2a5146"
+  source_hash: "ec536bf2c6e295ff0e387fe62d6c8ac369a43ff7c6a14bd323ee6e2374664490"
+  backend: "go"
+  symbol: "github.com/greatliontech/pb/internal/lsp.TestLSPTestYAMLAndMachineConfigDiagnosticsCompletionAndFormatting"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "5a1f1af4df11374658903b2a8674e6eb70b37f9d4c992d86481064d2e46215fb"
+}
+
+bindings {
+  requirement_id: "REQ-editor-intelligence"
+  content_hash: "40870bbfc65c965b77584f3af434020bdd11293f2ab7944b754e7dac2c7dc0e4"
+  source_hash: "cb356e2f9af0fe6078a01bd1bcc3a24b52da5248019b3443a49bd30f61eacb67"
+  backend: "go"
+  symbol: "github.com/greatliontech/pb/internal/lsp.TestLSPTestYAMLAndMachineConfigDiagnosticsCompletionAndFormatting"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "5a1f1af4df11374658903b2a8674e6eb70b37f9d4c992d86481064d2e46215fb"
 }

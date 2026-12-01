@@ -16,6 +16,14 @@ func buildCmd(env *cliEnv) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "build [targets...]",
 		Short: "Compile .proto closure into a deterministic FileDescriptorSet",
+		Long: `Compile target .proto schemas (proto2, proto3, and Editions 2023..2026) and their
+transitive import closure in pure Go into a topologically ordered, deterministic
+binary FileDescriptorSet written to -o / --output ('-' for stdout).`,
+		Example: `  # Write compiled FileDescriptorSet to descriptors.binpb
+  pb build -o descriptors.binpb
+
+  # Compile manifest-free .proto files retaining source-retention options
+  pb build -I proto --retain-options -o api.binpb`,
 		RunE: func(c *cobra.Command, args []string) error {
 			mc, err := env.loadMachineContext()
 			if err != nil {
@@ -42,7 +50,7 @@ func buildCmd(env *cliEnv) *cobra.Command {
 	cmd.Flags().BoolVar(&excludeSourceInfo, "exclude-source-info", false, "omit SourceCodeInfo from output descriptors")
 	cmd.Flags().BoolVar(&retainOptions, "retain-options", false, "retain RETENTION_SOURCE options in output descriptors")
 	cmd.Flags().StringArrayVarP(&includeDirs, "include", "I", nil, "manifest-free include root directory (repeatable)")
-	cmd.Flags().StringVar(&configPath, "config", "", "explicit pb.yaml configuration file for manifest-free runs")
+	cmd.Flags().StringVar(&configPath, "config", "", "explicit pb.yaml configuration file")
 	cmd.Flags().BoolVar(&locked, "locked", false, "fail if pb.lock is missing or out of date")
 	return cmd
 }
@@ -55,7 +63,15 @@ func exportCmd(env *cliEnv) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "export <dir> [targets...]",
 		Short: "Materialize compiled .proto files into <dir>",
-		Args:  cobra.MinimumNArgs(1),
+		Long: `Verify compilation of the active .proto closure and materialize canonical import
+paths into <dir> (owned .proto files by default, or all non-WKT owned and
+external dependency .proto files when --all is set).`,
+		Example: `  # Export owned module .proto files into ./dist/proto
+  pb export ./dist/proto
+
+  # Export full non-WKT dependency closure excluding googleapis
+  pb export ./dist/proto --all --exclude github.com/googleapis/googleapis`,
+		Args: cobra.MinimumNArgs(1),
 		RunE: func(c *cobra.Command, args []string) error {
 			mc, err := env.loadMachineContext()
 			if err != nil {
@@ -78,7 +94,7 @@ func exportCmd(env *cliEnv) *cobra.Command {
 	cmd.Flags().BoolVar(&all, "all", false, "materialize all non-WKT .proto files across owned and dependency modules")
 	cmd.Flags().StringArrayVar(&excludes, "exclude", nil, "exclude non-replaced external dependency module path (repeatable)")
 	cmd.Flags().StringArrayVarP(&includeDirs, "include", "I", nil, "manifest-free include root directory (repeatable)")
-	cmd.Flags().StringVar(&configPath, "config", "", "explicit pb.yaml configuration file for manifest-free runs")
+	cmd.Flags().StringVar(&configPath, "config", "", "explicit pb.yaml configuration file")
 	cmd.Flags().BoolVar(&locked, "locked", false, "fail if pb.lock is missing or out of date")
 	return cmd
 }
@@ -91,6 +107,14 @@ func convertCmd(env *cliEnv) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "convert [targets...]",
 		Short: "Transcode Protobuf payloads between bin, json, and textproto",
+		Long: `Transcode a Protobuf message payload (--type <fqn>) between binary wire format
+(bin), canonical ProtoJSON (json), and textproto using an isolated dynamic
+descriptor registry compiled from the active project or --descriptor-set.`,
+		Example: `  # Convert JSON on stdin to binary wire format
+  pb convert --type acme.orders.v1.Order --from json --to bin < order.json > order.bin
+
+  # Convert binary payload to JSON using a pre-compiled FileDescriptorSet
+  pb convert --descriptor-set api.binpb --type acme.orders.v1.Order --from bin --to json --input order.bin`,
 		RunE: func(c *cobra.Command, args []string) error {
 			mc, err := env.loadMachineContext()
 			if err != nil {
@@ -123,7 +147,7 @@ func convertCmd(env *cliEnv) *cobra.Command {
 	cmd.Flags().StringVar(&descriptorSet, "descriptor-set", "", "pre-compiled FileDescriptorSet (.binpb) instead of .proto sources")
 	cmd.Flags().BoolVar(&allowUnknown, "allow-unknown", false, "discard unknown fields during decoding")
 	cmd.Flags().StringArrayVarP(&includeDirs, "include", "I", nil, "manifest-free include root directory (repeatable)")
-	cmd.Flags().StringVar(&configPath, "config", "", "explicit pb.yaml configuration file for manifest-free runs")
+	cmd.Flags().StringVar(&configPath, "config", "", "explicit pb.yaml configuration file")
 	cmd.Flags().BoolVar(&locked, "locked", false, "fail if pb.lock is missing or out of date")
 	_ = cmd.MarkFlagRequired("type")
 	_ = cmd.MarkFlagRequired("from")
@@ -139,6 +163,9 @@ func lsFilesCmd(env *cliEnv) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "ls-files [targets...]",
 		Short: "List owned .proto files in deterministic lexical order",
+		Long:  "List all owned .proto files in the target module, workspace, or include root in deterministic lexical order.",
+		Example: `  pb ls-files
+  pb ls-files proto/acme/v1`,
 		RunE: func(c *cobra.Command, args []string) error {
 			mc, err := env.loadMachineContext()
 			if err != nil {
@@ -156,7 +183,7 @@ func lsFilesCmd(env *cliEnv) *cobra.Command {
 		},
 	}
 	cmd.Flags().StringArrayVarP(&includeDirs, "include", "I", nil, "manifest-free include root directory (repeatable)")
-	cmd.Flags().StringVar(&configPath, "config", "", "explicit pb.yaml configuration file for manifest-free runs")
+	cmd.Flags().StringVar(&configPath, "config", "", "explicit pb.yaml configuration file")
 	cmd.Flags().BoolVar(&locked, "locked", false, "fail if pb.lock is missing or out of date")
 	return cmd
 }
@@ -167,7 +194,18 @@ func fmtCmd(env *cliEnv) *cobra.Command {
 
 	cmd := &cobra.Command{
 		Use:   "fmt [paths...]",
-		Short: "Format .proto, pb.yaml, pb.work, and *.rules.yaml files canonically",
+		Short: "Format .proto, pb.yaml, pb.work, *.rules.yaml, and *.test.yaml files canonically",
+		Long: `Format Protobuf source files (proto2, proto3, and Editions) and pb YAML contract
+files (pb.yaml, pb.work, *.rules.yaml, *.test.yaml, and explicit pb/config.yaml)
+into one zero-configuration canonical form while preserving all comments.`,
+		Example: `  # Rewrite all files under the current directory atomically in place
+  pb fmt -w
+
+  # Check formatting and print unified diffs in CI (exits 1 if unformatted)
+  pb fmt --check -d
+
+  # Format stdin as pb.yaml to stdout
+  pb fmt --stdin-name pb.yaml - < pb.yaml`,
 		RunE: func(c *cobra.Command, args []string) error {
 			mc, err := env.loadMachineContext()
 			if err != nil {

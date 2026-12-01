@@ -1,0 +1,514 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://greatliontech.github.io/pb/schemas/pb.schema.json",
+  "title": "pb project manifest (pb.yaml)",
+  "description": "Configuration schema for pb standalone module and consumer project manifests (pb.yaml).",
+  "type": "object",
+  "additionalProperties": false,
+  "dependentRequired": {
+    "root": ["module"]
+  },
+  "allOf": [
+    {
+      "if": {
+        "not": { "required": ["module"] }
+      },
+      "then": {
+        "properties": {
+          "generate": {
+            "allOf": [
+              {
+                "if": { "required": ["plugins"] },
+                "then": { "required": ["inputs"] }
+              },
+              {
+                "properties": {
+                  "jobs": {
+                    "type": "object",
+                    "additionalProperties": {
+                      "required": ["inputs"]
+                    }
+                  }
+                }
+              }
+            ]
+          }
+        }
+      }
+    }
+  ],
+  "properties": {
+    "module": {
+      "$ref": "#/$defs/modulePath",
+      "description": "Canonical module path (<host>/<owner>/<repo>[/<subpath>][/vN]); omit for non-published consumer projects."
+    },
+    "root": {
+      "$ref": "#/$defs/cleanRelDir",
+      "description": "Relative .proto root directory under the manifest directory (defaults to '.'; permitted only when module is set)."
+    },
+    "deps": {
+      "type": "object",
+      "description": "Direct module dependencies mapped from canonical module path to SemVer release or pseudo-version.",
+      "propertyNames": { "$ref": "#/$defs/modulePath" },
+      "additionalProperties": { "$ref": "#/$defs/semver" }
+    },
+    "replace": {
+      "$ref": "#/$defs/replaceMap",
+      "description": "Root-only dependency replacements mapping module paths to local directories or <module>@<version>."
+    },
+    "lint": {
+      "$ref": "#/$defs/lintConfig",
+      "description": "Lint inputs, rulesets, rule selection, severities, parameters, and suppressions."
+    },
+    "breaking": {
+      "$ref": "#/$defs/breakingConfig",
+      "description": "Breaking-change baseline, inputs, rulesets, rule selection, severities, parameters, and suppressions."
+    },
+    "generate": {
+      "$ref": "#/$defs/generateConfig",
+      "description": "Sandboxed and OCI plugin code generation inputs, file-option overrides, plugins, and named jobs."
+    },
+    "trust": {
+      "$ref": "#/$defs/trustConfig",
+      "description": "Cryptographic provenance posture, local plugin gate, sandbox isolation floor, and prefix trust rules."
+    }
+  },
+  "$defs": {
+    "singleLineNonEmpty": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "^[^\\x00-\\x1f\\x7f]+$"
+    },
+    "identifier": {
+      "type": "string",
+      "pattern": "^[A-Za-z][A-Za-z0-9_]*$"
+    },
+    "modulePath": {
+      "type": "string",
+      "minLength": 4,
+      "pattern": "^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+(/[A-Za-z0-9_~-]([A-Za-z0-9._~-]*[A-Za-z0-9_~-])?)+$"
+    },
+    "semver": {
+      "type": "string",
+      "pattern": "^v(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\\.[0-9A-Za-z-]+)*)?$"
+    },
+    "cleanSubpath": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "^[^/\\\\\\x00-\\x1f\\x7f]+(/[^/\\\\\\x00-\\x1f\\x7f]+)*$",
+      "not": {
+        "pattern": "(^[A-Za-z]:|(^|/)\\.\\.?($|/))"
+      }
+    },
+    "cleanRelDir": {
+      "oneOf": [
+        { "const": "." },
+        { "$ref": "#/$defs/cleanSubpath" }
+      ]
+    },
+    "localOrAbsDir": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "^(\\.\\.?|(\\.\\.?/|[A-Za-z]:/|/)[^\\\\\\x00-\\x1f\\x7f]*)$"
+    },
+    "ociPluginRef": {
+      "type": "string",
+      "minLength": 5,
+      "pattern": "^(localhost(:(0|[1-9][0-9]*))?|[a-z0-9]([a-z0-9-]*[a-z0-9])?(:(0|[1-9][0-9]*)|(\\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+(:(0|[1-9][0-9]*))?))(/[a-z0-9._-]+)+:[A-Za-z0-9._-]+$",
+      "not": {
+        "pattern": "(^[^/]+/(.*/)?\\.\\.?(/|:)|^docker\\.io/[^/:]+:)"
+      }
+    },
+    "globList": {
+      "type": "array",
+      "minItems": 1,
+      "items": { "$ref": "#/$defs/singleLineNonEmpty" }
+    },
+    "replaceMap": {
+      "type": "object",
+      "propertyNames": { "$ref": "#/$defs/modulePath" },
+      "additionalProperties": { "$ref": "#/$defs/singleLineNonEmpty" }
+    },
+    "paramValue": {
+      "oneOf": [
+        { "type": "boolean" },
+        { "type": "number" },
+        { "type": "string" },
+        {
+          "type": "array",
+          "items": { "$ref": "#/$defs/paramValue" }
+        },
+        {
+          "type": "object",
+          "additionalProperties": { "$ref": "#/$defs/paramValue" }
+        }
+      ]
+    },
+    "inputSpec": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "module": { "$ref": "#/$defs/modulePath" },
+        "path": { "$ref": "#/$defs/cleanRelDir" },
+        "descriptor_set": { "$ref": "#/$defs/cleanSubpath" },
+        "files": { "$ref": "#/$defs/globList" }
+      },
+      "oneOf": [
+        { "required": ["module"] },
+        { "required": ["path"] },
+        { "required": ["descriptor_set"] }
+      ]
+    },
+    "rulesetImport": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["path", "alias"],
+      "properties": {
+        "path": {
+          "oneOf": [
+            { "$ref": "#/$defs/localOrAbsDir" },
+            { "$ref": "#/$defs/modulePath" }
+          ]
+        },
+        "version": { "$ref": "#/$defs/semver" },
+        "alias": { "$ref": "#/$defs/identifier" }
+      },
+      "if": {
+        "properties": { "path": { "$ref": "#/$defs/localOrAbsDir" } }
+      },
+      "then": {
+        "not": { "required": ["version"] }
+      }
+    },
+    "severityMap": {
+      "type": "object",
+      "propertyNames": {
+        "type": "string",
+        "minLength": 1,
+        "pattern": "^[^ \\t\\r\\n]+$"
+      },
+      "additionalProperties": {
+        "type": "string",
+        "enum": ["error", "warning"]
+      }
+    },
+    "ruleParamsMap": {
+      "type": "object",
+      "propertyNames": {
+        "type": "string",
+        "minLength": 1,
+        "pattern": "^[^ \\t\\r\\n]+$"
+      },
+      "additionalProperties": {
+        "type": "object",
+        "minProperties": 1,
+        "propertyNames": {
+          "type": "string",
+          "pattern": "^[A-Za-z][A-Za-z0-9_]*$"
+        },
+        "additionalProperties": { "$ref": "#/$defs/paramValue" }
+      }
+    },
+    "ignoreEntry": {
+      "oneOf": [
+        { "$ref": "#/$defs/singleLineNonEmpty" },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["paths"],
+          "properties": {
+            "paths": { "$ref": "#/$defs/globList" },
+            "rules": {
+              "type": "array",
+              "minItems": 1,
+              "items": { "$ref": "#/$defs/singleLineNonEmpty" }
+            }
+          }
+        }
+      ]
+    },
+    "lintConfig": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "inputs": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "$ref": "#/$defs/inputSpec" }
+        },
+        "rulesets": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/rulesetImport" }
+        },
+        "enable": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/singleLineNonEmpty" }
+        },
+        "exclude": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "$ref": "#/$defs/singleLineNonEmpty" }
+        },
+        "severity": { "$ref": "#/$defs/severityMap" },
+        "params": { "$ref": "#/$defs/ruleParamsMap" },
+        "ignore": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/ignoreEntry" }
+        },
+        "disallow_comment_ignores": { "type": "boolean" }
+      }
+    },
+    "breakingConfig": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "against": { "$ref": "#/$defs/singleLineNonEmpty" },
+        "inputs": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "$ref": "#/$defs/inputSpec" }
+        },
+        "rulesets": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/rulesetImport" }
+        },
+        "enable": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/singleLineNonEmpty" }
+        },
+        "exclude": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "$ref": "#/$defs/singleLineNonEmpty" }
+        },
+        "severity": { "$ref": "#/$defs/severityMap" },
+        "params": { "$ref": "#/$defs/ruleParamsMap" },
+        "ignore": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/ignoreEntry" }
+        }
+      }
+    },
+    "pluginSpec": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["out"],
+      "properties": {
+        "ref": { "$ref": "#/$defs/ociPluginRef" },
+        "local": {
+          "oneOf": [
+            { "$ref": "#/$defs/singleLineNonEmpty" },
+            {
+              "type": "array",
+              "minItems": 1,
+              "items": { "$ref": "#/$defs/singleLineNonEmpty" }
+            }
+          ]
+        },
+        "out": { "$ref": "#/$defs/cleanRelDir" },
+        "opt": {
+          "oneOf": [
+            { "type": "string" },
+            { "type": "boolean" },
+            { "type": "number" }
+          ]
+        },
+        "files": { "$ref": "#/$defs/globList" },
+        "include_imports": { "type": "boolean" },
+        "include_wkt": { "type": "boolean" },
+        "clean": { "type": "boolean" }
+      },
+      "oneOf": [
+        { "required": ["ref"] },
+        { "required": ["local"] }
+      ],
+      "allOf": [
+        {
+          "if": {
+            "properties": { "include_wkt": { "const": true } },
+            "required": ["include_wkt"]
+          },
+          "then": {
+            "properties": { "include_imports": { "const": true } },
+            "required": ["include_imports"]
+          }
+        }
+      ]
+    },
+    "overrideSpec": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["files", "option"],
+      "not": { "required": ["module", "except"] },
+      "properties": {
+        "files": { "$ref": "#/$defs/globList" },
+        "module": { "$ref": "#/$defs/modulePath" },
+        "except": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": { "$ref": "#/$defs/modulePath" }
+        },
+        "option": { "$ref": "#/$defs/singleLineNonEmpty" },
+        "preserve": { "const": true },
+        "value": {
+          "oneOf": [
+            { "type": "string" },
+            { "type": "boolean" },
+            { "type": "number" }
+          ]
+        },
+        "cel": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "\\S"
+        }
+      },
+      "oneOf": [
+        { "required": ["preserve"] },
+        { "required": ["value"] },
+        { "required": ["cel"] }
+      ]
+    },
+    "generateJob": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["plugins"],
+      "properties": {
+        "inputs": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "$ref": "#/$defs/inputSpec" }
+        },
+        "clean": { "type": "boolean" },
+        "plugins": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "$ref": "#/$defs/pluginSpec" }
+        },
+        "overrides": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/overrideSpec" }
+        }
+      }
+    },
+    "generateConfig": {
+      "type": "object",
+      "additionalProperties": false,
+      "anyOf": [
+        { "required": ["plugins"] },
+        { "required": ["jobs"] }
+      ],
+      "properties": {
+        "inputs": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "$ref": "#/$defs/inputSpec" }
+        },
+        "clean": { "type": "boolean" },
+        "plugins": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "$ref": "#/$defs/pluginSpec" }
+        },
+        "overrides": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/overrideSpec" }
+        },
+        "jobs": {
+          "type": "object",
+          "minProperties": 1,
+          "propertyNames": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9_-]+$"
+          },
+          "additionalProperties": { "$ref": "#/$defs/generateJob" }
+        }
+      }
+    },
+    "moduleTrustRule": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["prefix"],
+      "dependentRequired": {
+        "issuer": ["san"],
+        "san": ["issuer"]
+      },
+      "not": {
+        "anyOf": [
+          { "required": ["issuer", "keys"] },
+          { "required": ["san", "keys"] }
+        ]
+      },
+      "if": {
+        "properties": { "posture": { "const": "allow-unsigned" } },
+        "required": ["posture"]
+      },
+      "then": {
+        "not": {
+          "anyOf": [
+            { "required": ["issuer"] },
+            { "required": ["san"] },
+            { "required": ["keys"] }
+          ]
+        }
+      },
+      "properties": {
+        "prefix": { "$ref": "#/$defs/singleLineNonEmpty" },
+        "posture": {
+          "type": "string",
+          "enum": ["allow-unsigned", "require-provenance"]
+        },
+        "issuer": { "$ref": "#/$defs/singleLineNonEmpty" },
+        "san": { "$ref": "#/$defs/singleLineNonEmpty" },
+        "keys": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "pattern": "\\S"
+          }
+        }
+      }
+    },
+    "pluginTrustRule": {
+      "$ref": "#/$defs/moduleTrustRule",
+      "if": {
+        "not": {
+          "properties": { "posture": { "const": "allow-unsigned" } },
+          "required": ["posture"]
+        }
+      },
+      "then": {
+        "anyOf": [
+          { "required": ["issuer", "san"] },
+          { "required": ["keys"] }
+        ]
+      }
+    },
+    "trustConfig": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "posture": {
+          "type": "string",
+          "enum": ["allow-unsigned", "require-provenance"]
+        },
+        "allow_local": { "type": "boolean" },
+        "min_tier": {
+          "type": "string",
+          "enum": ["OS", "Strong"]
+        },
+        "modules": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/moduleTrustRule" }
+        },
+        "plugins": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/pluginTrustRule" }
+        }
+      }
+    }
+  }
+}

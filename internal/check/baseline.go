@@ -849,6 +849,7 @@ func materializeLocalDirBaseline(ctx context.Context, raw, baseDir string, opts 
 		ClientOptions: opts.ClientOptions,
 		TrustedRoot:   opts.TrustedRoot,
 		OfflineOnly:   opts.OfflineOnly,
+		Getenv:        opts.Getenv,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("%w: loading baseline directory %q: %v", ErrBaseline, raw, err)
@@ -1284,6 +1285,7 @@ func materializeTreeFSBaseline(ctx context.Context, treeFS *object.TreeFS, relSu
 		ClientOptions: opts.ClientOptions,
 		TrustedRoot:   opts.TrustedRoot,
 		OfflineOnly:   opts.OfflineOnly,
+		Getenv:        opts.Getenv,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("%w: loading historical project at %q: %v", ErrBaseline, label, err)

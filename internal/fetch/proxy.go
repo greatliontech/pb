@@ -10,7 +10,6 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"net/url"
 	"slices"
 	"strings"
 	"time"
@@ -31,50 +30,21 @@ const (
 var errProxyNotFound = errors.New("module version not found on proxy (HTTP 404/410)")
 
 // ProxyKind classifies one entry in a comma-separated `proxy` configuration (`REQ-mod-proxy-protocol`).
-type ProxyKind uint8
+type ProxyKind = config.ProxyKind
 
 const (
-	ProxyDirect ProxyKind = iota + 1
-	ProxyOff
-	ProxyHTTPS
+	ProxyDirect = config.ProxyDirect
+	ProxyOff    = config.ProxyOff
+	ProxyHTTPS  = config.ProxyHTTPS
 )
 
 // ProxySource represents one parsed entry in `proxy` (`direct`, `off`, or `https://<host>[/<base>]`).
-type ProxySource struct {
-	Kind    ProxyKind
-	BaseURL string
-}
+type ProxySource = config.ProxySource
 
 // ParseProxyList parses a comma-separated `proxy` setting (`REQ-mod-proxy-protocol`).
 // Empty string defaults to `direct`.
 func ParseProxyList(raw string) ([]ProxySource, error) {
-	if strings.TrimSpace(raw) == "" {
-		return []ProxySource{{Kind: ProxyDirect}}, nil
-	}
-	var out []ProxySource
-	for item := range strings.SplitSeq(raw, ",") {
-		tok := strings.TrimSpace(item)
-		if tok == "" {
-			continue
-		}
-		switch tok {
-		case "direct":
-			out = append(out, ProxySource{Kind: ProxyDirect})
-		case "off":
-			out = append(out, ProxySource{Kind: ProxyOff})
-		default:
-			u, err := url.Parse(tok)
-			if err != nil || !strings.EqualFold(u.Scheme, "https") || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
-				return nil, fmt.Errorf("invalid proxy entry %q: must be 'direct', 'off', or an https:// URL without credentials, query, or fragment", tok)
-			}
-			base := "https://" + strings.ToLower(u.Host) + strings.TrimRight(u.Path, "/")
-			out = append(out, ProxySource{Kind: ProxyHTTPS, BaseURL: base})
-		}
-	}
-	if len(out) == 0 {
-		return nil, errors.New("proxy setting contains no valid entries")
-	}
-	return out, nil
+	return config.ParseProxyList(raw)
 }
 
 // httpProxyOptions configures `HTTPProxyClient`.

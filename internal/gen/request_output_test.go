@@ -670,18 +670,20 @@ message Payload {
 	// 1. Naming a module absent from the build in `module`/`except`, omitting/duplicating override modes,
 	// or supplying an ill-typed/invalid/null `cel` expression MUST fail closed with `ErrOverride`!
 	for _, badOv := range []config.OverrideSpec{
-		{Files: "**", Module: "github.com/unknown/absent", Option: "go_package", Value: "x", HasValue: true},
-		{Files: "**", Except: []string{"github.com/unknown/absent"}, Option: "go_package", Value: "x", HasValue: true},
-		{Files: "**", Option: "go_package"},
-		{Files: "**", Option: "go_package", Preserve: true, Value: "x", HasValue: true},
-		{Files: "**", Option: "go_package", Value: "x", HasValue: true, CEL: "'y'"},
-		{Files: "**", Option: "go_package", CEL: "   "},
-		{Files: "nonexistent/**", Option: "go_package", CEL: "1 + 'bad'"},
-		{Files: "nonexistent/**", Option: "go_package", CEL: "true"},
-		{Files: "nonexistent/**", Option: "go_package", CEL: "null"},
-		{Files: "**", Option: "(dep.v1.custom_meta).tier", CEL: "9999999999"},
-		{Files: "**", Option: "optimize_for", CEL: "'NOT_AN_ENUM_VALUE'"},
-		{Files: "**", Option: "optimize_for", CEL: "999"},
+		{Option: "go_package", Value: "x", HasValue: true},
+		{Files: []string{"   "}, Option: "go_package", Value: "x", HasValue: true},
+		{Files: []string{"**"}, Module: "github.com/unknown/absent", Option: "go_package", Value: "x", HasValue: true},
+		{Files: []string{"**"}, Except: []string{"github.com/unknown/absent"}, Option: "go_package", Value: "x", HasValue: true},
+		{Files: []string{"**"}, Option: "go_package"},
+		{Files: []string{"**"}, Option: "go_package", Preserve: true, Value: "x", HasValue: true},
+		{Files: []string{"**"}, Option: "go_package", Value: "x", HasValue: true, CEL: "'y'"},
+		{Files: []string{"**"}, Option: "go_package", CEL: "   "},
+		{Files: []string{"nonexistent/**"}, Option: "go_package", CEL: "1 + 'bad'"},
+		{Files: []string{"nonexistent/**"}, Option: "go_package", CEL: "true"},
+		{Files: []string{"nonexistent/**"}, Option: "go_package", CEL: "null"},
+		{Files: []string{"**"}, Option: "(dep.v1.custom_meta).tier", CEL: "9999999999"},
+		{Files: []string{"**"}, Option: "optimize_for", CEL: "'NOT_AN_ENUM_VALUE'"},
+		{Files: []string{"**"}, Option: "optimize_for", CEL: "999"},
 	} {
 		if err := ApplyOverrides(inputs, []config.OverrideSpec{badOv}); !errors.Is(err, ErrOverride) {
 			t.Fatalf("expected invalid override %+v to fail with ErrOverride, got %v", badOv, err)
@@ -693,66 +695,66 @@ message Payload {
 	// `preserve: true`, and `module`/`except` scopes!
 	overrides := []config.OverrideSpec{
 		{
-			Files:  "**",
+			Files:  []string{"**"},
 			Except: []string{"github.com/acme/depmod"},
 			Option: "go_package",
 			CEL:    `'github.com/acme/gen/go/' + dir(file)`,
 		},
 		{
-			Files:  "**",
+			Files:  []string{"**"},
 			Option: "java_package",
 			CEL:    `file.package == "" ? optional.none() : optional.of("com.acme." + file.package + ".pb")`,
 		},
 		{
-			Files:  "**",
+			Files:  []string{"**"},
 			Option: "csharp_namespace",
 			CEL:    `file.package == "" ? optional.none() : optional.of("Acme.Gen." + file.package.split(".").map(p, case(p, "pascal")).join("."))`,
 		},
 		{
-			Files:  "**",
+			Files:  []string{"**"},
 			Option: "ruby_package",
 			CEL:    `file.package == "" ? optional.none() : optional.of(file.package.split(".").map(p, case(p, "pascal")).join("::") + "::Rpc")`,
 		},
 		{
-			Files:  "**",
+			Files:  []string{"**"},
 			Option: "java_outer_classname",
 			CEL:    `cel.bind(idx, file.name.lastIndexOf("/"), case((idx < 0 ? file.name : file.name.substring(idx + 1)).replace(".proto", ""), "pascal"))`,
 		},
 		{
-			Files:  "google/**",
+			Files:  []string{"unmatched_first/**", "google/**"},
 			Option: "objc_class_prefix",
 			CEL:    `size(messages(file)) == 1 ? "GPX" : "BAD"`,
 		},
 		{
 			// Verify `cel` observes the pre-override `file.options.go_package` ("authored.example/keepme;keepme")
 			// even AFTER `go_package` was overridden above!
-			Files:  "billing_service/**",
+			Files:  []string{"billing_service/**"},
 			Option: "php_namespace",
 			CEL:    `file.options.go_package == "authored.example/keepme;keepme" ? "Acme\\Billing\\V2beta1" : "WRONG"`,
 		},
-		{Files: "google/**", Option: "optimize_for", CEL: "google.protobuf.FileOptions.OptimizeMode.SPEED"},
-		{Files: "billing_service/**", Option: "optimize_for", CEL: "'CODE_SIZE'"},
-		{Files: "**", Option: "cc_enable_arenas", CEL: "syntax(file) == 'editions'"},
-		{Files: "**", Module: "github.com/acme/mainmod", Option: "(dep.v1.file_tag)", Value: "overridden-tag", HasValue: true},
-		{Files: "**", Module: "github.com/acme/mainmod", Option: "(dep.v1.custom_meta).owner", Value: "platform-team", HasValue: true},
-		{Files: "**", Module: "github.com/acme/mainmod", Option: "(dep.v1.custom_meta).tier", CEL: "size(messages(file)) + 2"},
+		{Files: []string{"google/**"}, Option: "optimize_for", CEL: "google.protobuf.FileOptions.OptimizeMode.SPEED"},
+		{Files: []string{"billing_service/**"}, Option: "optimize_for", CEL: "'CODE_SIZE'"},
+		{Files: []string{"**"}, Option: "cc_enable_arenas", CEL: "syntax(file) == 'editions'"},
+		{Files: []string{"**"}, Module: "github.com/acme/mainmod", Option: "(dep.v1.file_tag)", Value: "overridden-tag", HasValue: true},
+		{Files: []string{"**"}, Module: "github.com/acme/mainmod", Option: "(dep.v1.custom_meta).owner", Value: "platform-team", HasValue: true},
+		{Files: []string{"**"}, Module: "github.com/acme/mainmod", Option: "(dep.v1.custom_meta).tier", CEL: "size(messages(file)) + 2"},
 		// Verify `proto.getExt` custom extension access in `cel` and `preserve: true` on `legacy/msgset.proto` (`message_set_wire_format = true`)!
 		{
-			Files:  "preserved/**",
+			Files:  []string{"preserved/**"},
 			Option: "ruby_package",
 			CEL:    `proto.hasExt(file.options, dep.v1.file_tag) ? proto.getExt(file.options, dep.v1.file_tag) : "MISSING"`,
 		},
 		// Narrower `preserve: true` restores `.proto`-authored values (or clears unset ones)!
-		{Files: "preserved/**", Option: "go_package", Preserve: true},
-		{Files: "preserved/**", Option: "(dep.v1.file_tag)", Preserve: true},
-		{Files: "preserved/**", Option: "(dep.v1.custom_meta).tier", Preserve: true},
-		{Files: "preserved/**", Option: "(dep.v1.custom_meta).owner", Preserve: true},
-		{Files: "bare/no_pkg.proto", Option: "cc_enable_arenas", Preserve: true},
-		{Files: "bare/no_pkg.proto", Option: "go_package", Preserve: true},
-		{Files: "bare/no_pkg.proto", Option: "java_outer_classname", Preserve: true},
-		{Files: "bare/no_pkg.proto", Option: "(dep.v1.file_tag)", Preserve: true},
-		{Files: "bare/no_pkg.proto", Option: "(dep.v1.custom_meta).owner", Preserve: true},
-		{Files: "bare/no_pkg.proto", Option: "(dep.v1.custom_meta).tier", Preserve: true},
+		{Files: []string{"preserved/**"}, Option: "go_package", Preserve: true},
+		{Files: []string{"preserved/**"}, Option: "(dep.v1.file_tag)", Preserve: true},
+		{Files: []string{"preserved/**"}, Option: "(dep.v1.custom_meta).tier", Preserve: true},
+		{Files: []string{"preserved/**"}, Option: "(dep.v1.custom_meta).owner", Preserve: true},
+		{Files: []string{"bare/no_pkg.proto"}, Option: "cc_enable_arenas", Preserve: true},
+		{Files: []string{"bare/no_pkg.proto"}, Option: "go_package", Preserve: true},
+		{Files: []string{"bare/no_pkg.proto"}, Option: "java_outer_classname", Preserve: true},
+		{Files: []string{"bare/no_pkg.proto"}, Option: "(dep.v1.file_tag)", Preserve: true},
+		{Files: []string{"bare/no_pkg.proto"}, Option: "(dep.v1.custom_meta).owner", Preserve: true},
+		{Files: []string{"bare/no_pkg.proto"}, Option: "(dep.v1.custom_meta).tier", Preserve: true},
 	}
 	if vErrs := ValidateOverridesCEL(inputs, overrides); len(vErrs) != 0 {
 		t.Fatalf("ValidateOverridesCEL(inputs, valid overrides) reported unexpected errors: %v", vErrs)
@@ -760,9 +762,9 @@ message Payload {
 	// Verify `ValidateOverridesCEL(nil, ...)` catches CEL syntax errors and built-in subfield type errors
 	// while suppressing uncompiled custom extension symbol errors!
 	nilModeErrs := ValidateOverridesCEL(nil, []config.OverrideSpec{
-		{Files: "**", Option: "(dep.v1.file_tag)", CEL: `proto.getExt(file.options, dep.v1.file_tag)`},
-		{Files: "**", Option: "features.field_presence", CEL: `true`},
-		{Files: "**", Option: "go_package", CEL: `1 +`},
+		{Files: []string{"**"}, Option: "(dep.v1.file_tag)", CEL: `proto.getExt(file.options, dep.v1.file_tag)`},
+		{Files: []string{"**"}, Option: "features.field_presence", CEL: `true`},
+		{Files: []string{"**"}, Option: "go_package", CEL: `1 +`},
 	})
 	if _, hasFalsePos := nilModeErrs[0]; hasFalsePos {
 		t.Fatalf("ValidateOverridesCEL(nil) reported false-positive error on custom extension: %v", nilModeErrs[0])

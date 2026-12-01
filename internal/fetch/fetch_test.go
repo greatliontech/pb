@@ -10,8 +10,10 @@ import (
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/hex"
+	"encoding/pem"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -20,6 +22,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -539,7 +542,7 @@ func TestPrivateTransportNetrcAndSSH(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	sshMatchers, err := CompilePathMatchers("github.com/private-org/*")
+	sshMatchers, err := CompileSSHMatchers("github.com/private-org/*")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -3099,5 +3102,594 @@ func TestOriginPathSHA256BracketedSCPAndDialRemoteRepoFailClosed(t *testing.T) {
 		}
 	}); err == nil {
 		t.Fatal("DialRemoteRepo must fail closed on malformed SSH_KNOWN_HOSTS")
+	}
+}
+
+func TestPrivateGitSSHEndpointOverridesMergedAuthAndHTTPSMetaSkip(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	// 1. Specificity and validation matrix for `CompileSSHMatchers` & `SSHMatcherList.Resolve`.
+	sm, err := CompileSSHMatchers(strings.Join([]string{
+		"*=fallback@10.0.0.1:2200",
+		"github.com/*=ssh.github.com:443",
+		"github.com/acme/*=deploy@git.acme.internal:2222",
+		"github.com/acme/exact=exact@127.0.0.1:2223",
+		"ipv6.example.com/*=git@[::1]:2224",
+		"plain.example.com/*",
+	}, ","))
+	if err != nil {
+		t.Fatalf("CompileSSHMatchers(valid): %v", err)
+	}
+	for _, tc := range []struct {
+		mod    string
+		wantOK bool
+		wantEP SSHEndpoint
+	}{
+		{"github.com/other/repo", true, SSHEndpoint{Host: "ssh.github.com", Port: 443}},
+		{"github.com/acme/orders/sub", true, SSHEndpoint{User: "deploy", Host: "git.acme.internal", Port: 2222}},
+		{"github.com/acme/exact/v2", true, SSHEndpoint{User: "exact", Host: "127.0.0.1", Port: 2223}},
+		{"ipv6.example.com/team/api", true, SSHEndpoint{User: "git", Host: "::1", Port: 2224}},
+		{"plain.example.com/team/api", true, SSHEndpoint{}},
+		{"gitlab.com/org/repo", true, SSHEndpoint{User: "fallback", Host: "10.0.0.1", Port: 2200}},
+	} {
+		ep, ok := sm.Resolve(tc.mod)
+		if ok != tc.wantOK || ep != tc.wantEP {
+			t.Fatalf("Resolve(%q) = (%+v, %v), want (%+v, %v)", tc.mod, ep, ok, tc.wantEP, tc.wantOK)
+		}
+	}
+	origIPv6 := Origin{Host: "ipv6.example.com", RepoPath: "team/api", DialRepoPath: "team/api"}
+	epIPv6, _ := sm.Resolve("ipv6.example.com/team/api")
+	if got := origIPv6.SSHDialURLWithEndpoint(epIPv6, ""); got != "ssh://git@[::1]:2224/team/api" {
+		t.Fatalf("SSHDialURLWithEndpoint(IPv6) = %q, want ssh://git@[::1]:2224/team/api", got)
+	}
+
+	for _, badSSH := range []string{
+		",",
+		"=ssh.github.com:443",
+		"github.com/*=",
+		"github.com/*=:2222",
+		"github.com/*=ssh.github.com:0",
+		"github.com/*=ssh.github.com:70000",
+		"github.com/*=ssh.github.com:+22",
+		"github.com/*=-badhost:22",
+		"github.com/*=-baduser@ssh.github.com:22",
+		"github.com/*=::1:2222",
+		"github.com/*=[not-ipv6]:2222",
+	} {
+		if _, err := CompileSSHMatchers(badSSH); err == nil {
+			t.Fatalf("CompileSSHMatchers(%q) succeeded, want error", badSSH)
+		}
+	}
+
+	// 2. Windows named-pipe validator matrix (`validateWindowsNamedPipePath`).
+	for _, validPipe := range []string{
+		DefaultWindowsOpenSSHAgentPipe,
+		`\\.\pipe\custom\agent_1`,
+		`//./pipe/openssh-ssh-agent`,
+	} {
+		if _, err := validateWindowsNamedPipePath(validPipe); err != nil {
+			t.Fatalf("validateWindowsNamedPipePath(%q) failed: %v", validPipe, err)
+		}
+	}
+	for _, invalidPipe := range []string{
+		"",
+		`/tmp/agent.sock`,
+		`\\remote-server\pipe\openssh-ssh-agent`,
+		`\\.\C:\Windows\System32\cmd.exe`,
+		`\\.\pipe\`,
+		`\\.\pipe\..\escape`,
+		"\\\\.\\pipe\\bad\x00nul",
+	} {
+		if _, err := validateWindowsNamedPipePath(invalidPipe); err == nil {
+			t.Fatalf("validateWindowsNamedPipePath(%q) succeeded, want error", invalidPipe)
+		}
+	}
+
+	// 3. Merged SSH auth (agent with unauthorized Key A + encrypted ~/.ssh/id_rsa + authorized ~/.ssh/id_ed25519 Key B),
+	// real `PBSSH="github.com/acme/*=deploy@127.0.0.1:<port>"` endpoint override (no SSHDialHostOverride!),
+	// AND zero `?pb-get=1` HTTPS hits when `PBSSH` matches!
+	sshSigningKey := provtest.NewSSHKey(t)
+	sshRepo := newTestGitRepo(t, object.SHA1)
+	subTree := sshRepo.buildTree([]repoFile{
+		{path: "apis/pb.yaml", mode: object.ModeRegular, data: []byte("module: github.com/acme/subrepo/apis\n")},
+		{path: "apis/acme/v1/item.proto", mode: object.ModeRegular, data: []byte("syntax = \"proto3\";\npackage acme.v1;\nmessage Item { string id = 1; }\n")},
+	})
+	commitTime := time.Date(2026, 7, 1, 12, 0, 0, 0, time.UTC)
+	cm := sshRepo.persistRawCommit(formatUnsignedCommitPayload(subTree.ID(), nil, commitTime, "release apis v1.0.0\n"))
+	peeledID := cm.ID()
+	sshRepo.setRef("HEAD", cm.ID(), nil)
+	sshRepo.setRef("refs/heads/main", cm.ID(), nil)
+	signedTagPayload := sshSigningKey.SignedTag(t, formatUnsignedTagPayload(cm.ID(), "apis/v1.0.0", commitTime, "tag apis/v1.0.0\n"), provtest.SSHOptions{})
+	tagObj := sshRepo.persistRawTag(signedTagPayload)
+	sshRepo.setRef("refs/tags/apis/v1.0.0", tagObj.ID(), &peeledID)
+
+	_, unauthAgentPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, encryptedPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, authDiskPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	authDiskSigner, err := gossh.NewSignerFromKey(authDiskPriv)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Start Unix SSH agent holding ONLY `unauthAgentPriv`.
+	sockDir, err := os.MkdirTemp("", "pb-ssh-m-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+	sockPath := filepath.Join(sockDir, "a.sock")
+	keyring := sshagent.NewKeyring()
+	if err := keyring.Add(sshagent.AddedKey{PrivateKey: unauthAgentPriv}); err != nil {
+		t.Fatal(err)
+	}
+	agentLn, err := net.Listen("unix", sockPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = agentLn.Close() })
+	go func() {
+		for {
+			conn, aErr := agentLn.Accept()
+			if aErr != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				_ = sshagent.ServeAgent(keyring, c)
+			}(conn)
+		}
+	}()
+
+	// Populate fake `$HOME/.ssh` with passphrase-encrypted `id_rsa` and unencrypted authorized `id_ed25519`.
+	fakeHome := t.TempDir()
+	sshDir := filepath.Join(fakeHome, ".ssh")
+	if err := os.MkdirAll(sshDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	encBlock, err := gossh.MarshalPrivateKeyWithPassphrase(encryptedPriv, "enc", []byte("hunter2"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(sshDir, "id_rsa"), pem.EncodeToMemory(encBlock), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	authBlock, err := gossh.MarshalPrivateKey(authDiskPriv, "auth")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(sshDir, "id_ed25519"), pem.EncodeToMemory(authBlock), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Start loopback TCP SSH server requiring user == "deploy" AND `authDiskSigner`.
+	_, hostPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hostSigner, err := gossh.NewSignerFromKey(hostPriv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var sawAgentAttempt atomic.Int32
+	sshCfg := &gossh.ServerConfig{
+		PublicKeyCallback: func(meta gossh.ConnMetadata, pub gossh.PublicKey) (*gossh.Permissions, error) {
+			if meta.User() != "deploy" {
+				return nil, fmt.Errorf("unexpected ssh user %q (want deploy)", meta.User())
+			}
+			if bytes.Equal(pub.Marshal(), authDiskSigner.PublicKey().Marshal()) {
+				return &gossh.Permissions{}, nil
+			}
+			sawAgentAttempt.Add(1)
+			return nil, errors.New("key not authorized")
+		},
+	}
+	sshCfg.AddHostKey(hostSigner)
+
+	sshLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = sshLn.Close() })
+	srvCtx, cancelSrv := context.WithCancel(ctx)
+	t.Cleanup(cancelSrv)
+	go func() {
+		for {
+			tcpConn, lErr := sshLn.Accept()
+			if lErr != nil {
+				return
+			}
+			go func(c net.Conn) {
+				sopts := tssh.DefaultServerConnOptions()
+				sopts.ServerConfig = sshCfg
+				sopts.Handler = transport.ServiceHandlerFunc(func(sCtx context.Context, req transport.ServiceServerRequest, streams *transport.ServiceStreams) error {
+					p := strings.TrimSuffix(strings.Trim(req.RepositoryPath, "/"), ".git")
+					if p != "acme/subrepo" {
+						return fmt.Errorf("unexpected repository path %q", req.RepositoryPath)
+					}
+					return sshRepo.serviceHandler().ServeGitService(sCtx, req, streams)
+				})
+				_ = tssh.ServeConn(srvCtx, c, sopts)
+			}(tcpConn)
+		}
+	}()
+
+	sshAddr := sshLn.Addr().String()
+	knownHostsPath := filepath.Join(sshDir, "known_hosts")
+	khLine := knownhosts.Line([]string{knownhosts.Normalize(sshAddr)}, hostSigner.PublicKey()) + "\n"
+	if err := os.WriteFile(knownHostsPath, []byte(khLine), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	pbsshRule := "github.com/acme/*=deploy@" + sshAddr
+	getenv := func(k string) string {
+		switch k {
+		case "HOME":
+			return fakeHome
+		case "SSH_AUTH_SOCK":
+			return sockPath
+		case "SSH_KNOWN_HOSTS":
+			return knownHostsPath
+		case "PBSSH":
+			return pbsshRule
+		default:
+			return ""
+		}
+	}
+
+	var metaHits atomic.Int32
+	metaSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		metaHits.Add(1)
+		http.Error(w, "should never be called when PBSSH matches", http.StatusInternalServerError)
+	}))
+	t.Cleanup(metaSrv.Close)
+
+	boot, err := BootstrapEnv(BootstrapOptions{
+		CacheDir: t.TempDir(),
+		Getenv:   getenv,
+	})
+	if err != nil {
+		t.Fatalf("BootstrapEnv: %v", err)
+	}
+	copts, err := ClientOptionsFromMachineSettings(boot.MachineSettings, boot.Cache, boot.TrustedRoot, &ClientOptions{
+		RootCAs: serverRootPool(t, metaSrv),
+		TrustConfig: &config.TrustConfig{
+			Posture: config.PostureRequireProvenance,
+			Modules: []config.TrustRule{{
+				Prefix:  "github.com/acme",
+				Posture: config.PostureRequireProvenance,
+				Keys:    []string{sshSigningKey.Public()},
+			}},
+		},
+		MetaURLMapper: func(string) string {
+			return metaSrv.URL + "/acme/subrepo/apis?pb-get=1"
+		},
+	}, getenv)
+	if err != nil {
+		t.Fatalf("ClientOptionsFromMachineSettings: %v", err)
+	}
+	cl, err := NewClient(*copts)
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+
+	vers, err := cl.ListVersions(ctx, "github.com/acme/subrepo/apis")
+	if err != nil || len(vers) != 1 || vers[0].String() != "v1.0.0" {
+		t.Fatalf("ListVersions over SSH endpoint override = (%v, %v), want [v1.0.0]", vers, err)
+	}
+	if gotHits := metaHits.Load(); gotHits != 0 {
+		t.Fatalf("PBSSH match MUST skip HTTPS ?pb-get=1 discovery, got %d HTTP hits", gotHits)
+	}
+	if sawAgentAttempt.Load() == 0 {
+		t.Fatal("expected SSH handshake to offer agent key first and continue to ~/.ssh/id_ed25519 within single publickey method")
+	}
+
+	latestVer, err := cl.Latest(ctx, "github.com/acme/subrepo/apis")
+	if err != nil || latestVer.Version.String() != "v1.0.0" {
+		t.Fatalf("Latest over SSH endpoint override = (%v, %v), want v1.0.0", latestVer, err)
+	}
+	revVer, err := cl.ResolveQuery(ctx, "github.com/acme/subrepo/apis", "main")
+	if err != nil || revVer.Version.String() != "v1.0.0" {
+		t.Fatalf("ResolveQuery(main) over SSH endpoint override = (%v, %v), want v1.0.0", revVer, err)
+	}
+	_, _, pin, err := cl.Fetch(ctx, FetchRequest{
+		ModulePath: "github.com/acme/subrepo/apis",
+		Version:    mustVer(t, "v1.0.0"),
+	})
+	if err != nil {
+		t.Fatalf("Fetch over SSH endpoint override failed: %v", err)
+	}
+	if pin.Provenance.Repo != "https://github.com/acme/subrepo" {
+		t.Fatalf("pin.Provenance.Repo = %q, want https://github.com/acme/subrepo", pin.Provenance.Repo)
+	}
+
+	// Verify `DialRemoteRepo` ALSO rewrites `ssh://git@github.com/acme/subrepo.git` to `deploy@127.0.0.1:<port>`!
+	peer, err := DialRemoteRepo(ctx, "ssh://git@github.com/acme/subrepo.git", copts, getenv)
+	if err != nil {
+		t.Fatalf("DialRemoteRepo with PBSSH endpoint override failed: %v", err)
+	}
+	refsRes, err := peer.ListRefs(ctx, transport.DefaultListRefsOptions())
+	_ = peer.Close()
+	if err != nil || len(refsRes.Refs) == 0 {
+		t.Fatalf("DialRemoteRepo ListRefs failed: res=%+v, err=%v", refsRes, err)
+	}
+
+	// Verify `DialRemoteRepo` preserves an explicit SSH username (`deploy`) when `PBSSH`
+	// overrides only `<host>:<port>` (`ep.User == ""`), and STILL fails closed on disallowed
+	// cleartext `http://` and `git://` remotes even when `PBSSH` matches `*`!
+	hostOnlyMatchers, err := config.CompileSSHMatchers("*=" + sshAddr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hostOnlyOpts := *copts
+	hostOnlyOpts.SSHMatchers = hostOnlyMatchers
+	hostOnlyGetenv := func(k string) string {
+		if k == "PBSSH" {
+			return "*=" + sshAddr
+		}
+		return getenv(k)
+	}
+	for _, disallowedURL := range []string{
+		"http://github.com/acme/subrepo.git",
+		"git://github.com/acme/subrepo.git",
+	} {
+		if badPeer, dErr := DialRemoteRepo(ctx, disallowedURL, &hostOnlyOpts, hostOnlyGetenv); dErr == nil {
+			_ = badPeer.Close()
+			t.Fatalf("DialRemoteRepo(%q) with PBSSH=* MUST fail closed on disallowed scheme", disallowedURL)
+		}
+	}
+	for _, explicitUserSSH := range []string{
+		"ssh://deploy@github.com/acme/subrepo.git",
+		"deploy@github.com:acme/subrepo.git",
+	} {
+		uPeer, dErr := DialRemoteRepo(ctx, explicitUserSSH, &hostOnlyOpts, hostOnlyGetenv)
+		if dErr != nil {
+			t.Fatalf("DialRemoteRepo(%q) failed to preserve explicit SSH username: %v", explicitUserSSH, dErr)
+		}
+		uRefs, rErr := uPeer.ListRefs(ctx, transport.DefaultListRefsOptions())
+		_ = uPeer.Close()
+		if rErr != nil || len(uRefs.Refs) == 0 {
+			t.Fatalf("DialRemoteRepo(%q) ListRefs failed: %v", explicitUserSSH, rErr)
+		}
+	}
+
+	// Verify `dialWindowsNamedPipe` retries transient `ERROR_PIPE_BUSY`-class errors until ready,
+	// and respects `ctx` cancellation cleanly.
+	errBusy := errors.New("pipe busy")
+	var pipeAttempts atomic.Int32
+	rwc, err := dialWindowsNamedPipe(ctx, `\\.\pipe\openssh-ssh-agent`, func(string) (io.ReadWriteCloser, error) {
+		if pipeAttempts.Add(1) < 3 {
+			return nil, errBusy
+		}
+		return struct {
+			io.Reader
+			io.Writer
+			io.Closer
+		}{Reader: bytes.NewReader(nil), Writer: io.Discard, Closer: io.NopCloser(nil)}, nil
+	}, func(e error) bool { return errors.Is(e, errBusy) })
+	if err != nil || rwc == nil || pipeAttempts.Load() != 3 {
+		t.Fatalf("dialWindowsNamedPipe transient busy retry = (%v, %v), attempts=%d", rwc, err, pipeAttempts.Load())
+	}
+	_ = rwc.Close()
+
+	cancelCtx, cancelNow := context.WithTimeout(ctx, 15*time.Millisecond)
+	defer cancelNow()
+	if _, err := dialWindowsNamedPipe(cancelCtx, `\\.\pipe\openssh-ssh-agent`, func(string) (io.ReadWriteCloser, error) {
+		return nil, errBusy
+	}, func(e error) bool { return errors.Is(e, errBusy) }); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("dialWindowsNamedPipe persistent busy expected DeadlineExceeded, got %v", err)
+	}
+}
+
+func TestPrivateGitHTTPSCredentialHelperAndGitCredentialsFallback(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	repo := newTestGitRepo(t, object.SHA1)
+	tr := repo.buildTree([]repoFile{
+		{path: "pb.yaml", mode: object.ModeRegular, data: []byte("module: priv.example/team/proto\n")},
+	})
+	cm := repo.persistRawCommit(formatUnsignedCommitPayload(tr.ID(), nil, time.Date(2026, 7, 2, 0, 0, 0, 0, time.UTC), "init\n"))
+	repo.setRef("HEAD", cm.ID(), nil)
+	gitHandler := repo.httpHandler("/team/proto.git")
+
+	var lastAuthUser string
+	tlsSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/public/open.git/info/refs" {
+			gitHandler.ServeHTTP(w, r)
+			return
+		}
+		u, p, ok := r.BasicAuth()
+		if !ok || (u == "netrc-u" && p != "netrc-p") || (u == "helper-u" && p != "helper-p") || (u == "cred-u" && p != "cred-p") ||
+			(u != "netrc-u" && u != "helper-u" && u != "cred-u") {
+			w.Header().Set("WWW-Authenticate", `Basic realm="git"`)
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		lastAuthUser = u
+		gitHandler.ServeHTTP(w, r)
+	}))
+	t.Cleanup(tlsSrv.Close)
+
+	srvURL, err := url.Parse(tlsSrv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	baseOpts := &ClientOptions{RootCAs: serverRootPool(t, tlsSrv)}
+
+	// 1. `.git-credentials` authenticates HTTPS, is never mutated on disk, and refuses cleartext `http://`.
+	home1 := t.TempDir()
+	credFile := filepath.Join(home1, ".git-credentials")
+	origCredBytes := []byte(fmt.Sprintf("https://cred-u:cred-p@%s\nhttp://cred-u:cred-p@127.0.0.1\n", srvURL.Host))
+	if err := os.WriteFile(credFile, origCredBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(home1, ".gitconfig"), []byte("[credential]\n\thelper = store\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	getenv1 := func(k string) string {
+		if k == "HOME" {
+			return home1
+		}
+		return ""
+	}
+	peer, err := DialRemoteRepo(ctx, tlsSrv.URL+"/team/proto.git", baseOpts, getenv1)
+	if err != nil {
+		t.Fatalf("DialRemoteRepo(.git-credentials): %v", err)
+	}
+	if _, err := peer.ListRefs(ctx, transport.DefaultListRefsOptions()); err != nil {
+		_ = peer.Close()
+		t.Fatalf("ListRefs(.git-credentials): %v", err)
+	}
+	_ = peer.Close()
+	if lastAuthUser != "cred-u" {
+		t.Fatalf("expected .git-credentials user cred-u, got %q", lastAuthUser)
+	}
+	afterCredBytes, err := os.ReadFile(credFile)
+	if err != nil || !bytes.Equal(afterCredBytes, origCredBytes) {
+		t.Fatalf(".git-credentials was mutated on disk: got %q, want %q", afterCredBytes, origCredBytes)
+	}
+
+	// Verify `httpsReadOnlyGitSource` refuses cleartext `http://` and ignores `ReportOutcome`.
+	srcs, err := buildHTTPSGitCredentialSources(ctx, nil, getenv1)
+	if err != nil || len(srcs) == 0 {
+		t.Fatalf("expected non-empty HTTPS Git credential sources for home1, len=%d err=%v", len(srcs), err)
+	}
+	httpDest, err := credential.NewDestination("http", "127.0.0.1", "/team/proto.git")
+	if err != nil {
+		t.Fatal(err)
+	}
+	httpsDest, err := credential.NewDestination("https", srvURL.Host, "/team/proto.git")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, s := range srcs {
+		if _, found, gErr := s.Get(ctx, credential.Request{Destination: httpDest}); gErr != nil || found {
+			t.Fatalf("HTTPS Git credential source MUST refuse cleartext http://, got found=%v err=%v", found, gErr)
+		}
+		if rErr := s.ReportOutcome(ctx, credential.Outcome{Kind: credential.OutcomeApproved, Destination: httpsDest}); rErr != nil {
+			t.Fatalf("read-only ReportOutcome returned error: %v", rErr)
+		}
+	}
+	afterReportBytes, _ := os.ReadFile(credFile)
+	if !bytes.Equal(afterReportBytes, origCredBytes) {
+		t.Fatal("ReportOutcome mutated .git-credentials despite read-only wrapper")
+	}
+
+	// 2. Precedence (`.netrc` > `credential.helper` > `.git-credentials`) and `get`-only helper execution.
+	if _, shErr := os.Stat("/bin/sh"); shErr == nil {
+		home2 := t.TempDir()
+		helperLog := filepath.Join(home2, "helper-actions.log")
+		if err := os.WriteFile(filepath.Join(home2, ".git-credentials"), origCredBytes, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		gitCfg := fmt.Sprintf("[credential]\n\thelper = \"!/bin/sh -c 'echo \\\"$1\\\" >> %s; if [ \\\"$1\\\" = get ]; then printf \\\"username=helper-u\\\\npassword=helper-p\\\\n\\\"; fi' --\"\n",
+			filepath.ToSlash(helperLog))
+		if err := os.WriteFile(filepath.Join(home2, ".gitconfig"), []byte(gitCfg), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		// Without `.netrc`, `credential.helper` wins over `.git-credentials`!
+		lastAuthUser = ""
+		peer2, err := DialRemoteRepo(ctx, tlsSrv.URL+"/team/proto.git", baseOpts, func(k string) string {
+			if k == "HOME" {
+				return home2
+			}
+			return ""
+		})
+		if err != nil {
+			t.Fatalf("DialRemoteRepo(credential.helper): %v", err)
+		}
+		if _, err := peer2.ListRefs(ctx, transport.DefaultListRefsOptions()); err != nil {
+			_ = peer2.Close()
+			t.Fatalf("ListRefs(credential.helper): %v", err)
+		}
+		_ = peer2.Close()
+		if lastAuthUser != "helper-u" {
+			t.Fatalf("expected credential.helper user helper-u to beat .git-credentials, got %q", lastAuthUser)
+		}
+		actionsRaw, _ := os.ReadFile(helperLog)
+		for _, line := range strings.Split(strings.TrimSpace(string(actionsRaw)), "\n") {
+			if line != "" && line != "get" {
+				t.Fatalf("credential.helper MUST only be invoked with 'get', got %q", line)
+			}
+		}
+
+		// With `.netrc` present, `.netrc` wins over `credential.helper`!
+		if err := os.WriteFile(filepath.Join(home2, ".netrc"), fmt.Appendf(nil, "machine %s login netrc-u password netrc-p\n", srvURL.Hostname()), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		lastAuthUser = ""
+		peer3, err := DialRemoteRepo(ctx, tlsSrv.URL+"/team/proto.git", baseOpts, func(k string) string {
+			if k == "HOME" {
+				return home2
+			}
+			return ""
+		})
+		if err != nil {
+			t.Fatalf("DialRemoteRepo(.netrc > helper): %v", err)
+		}
+		if _, err := peer3.ListRefs(ctx, transport.DefaultListRefsOptions()); err != nil {
+			_ = peer3.Close()
+			t.Fatalf("ListRefs(.netrc > helper): %v", err)
+		}
+		_ = peer3.Close()
+		if lastAuthUser != "netrc-u" {
+			t.Fatalf("expected .netrc user netrc-u to beat credential.helper, got %q", lastAuthUser)
+		}
+
+		// 3. Global helper exiting `1` (like `gh auth git-credential` for unknown hosts) declines cleanly
+		//    and falls through to `.git-credentials`!
+		home3 := t.TempDir()
+		if err := os.WriteFile(filepath.Join(home3, ".git-credentials"), origCredBytes, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		failingHelperCfg := "[credential]\n\thelper = \"!/bin/sh -c 'exit 1' --\"\n\thelper = store\n"
+		if err := os.WriteFile(filepath.Join(home3, ".gitconfig"), []byte(failingHelperCfg), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		lastAuthUser = ""
+		peer4, err := DialRemoteRepo(ctx, tlsSrv.URL+"/team/proto.git", baseOpts, func(k string) string {
+			if k == "HOME" {
+				return home3
+			}
+			return ""
+		})
+		if err != nil {
+			t.Fatalf("DialRemoteRepo(failing helper -> .git-credentials): %v", err)
+		}
+		if _, err := peer4.ListRefs(ctx, transport.DefaultListRefsOptions()); err != nil {
+			_ = peer4.Close()
+			t.Fatalf("ListRefs(failing helper -> .git-credentials): %v", err)
+		}
+		_ = peer4.Close()
+		if lastAuthUser != "cred-u" {
+			t.Fatalf("expected failing helper to fall through to .git-credentials (cred-u), got %q", lastAuthUser)
+		}
+	}
+
+	// 4. Verify `splitSimpleWindowsHelperCmd` allows `--key=value` arguments while rejecting
+	//    command-word `VAR=val` assignments and shell metacharacters.
+	if prog, args, ok := splitSimpleWindowsHelperCmd(`gh auth git-credential --hostname=git.acme.internal get`); !ok ||
+		prog != "gh" || !slices.Equal(args, []string{"auth", "git-credential", "--hostname=git.acme.internal", "get"}) {
+		t.Fatalf("splitSimpleWindowsHelperCmd(--hostname=...) = (%q, %v, %v)", prog, args, ok)
+	}
+	for _, badCmd := range []string{
+		`FOO=bar gh auth git-credential get`,
+		`gh auth git-credential && whoami`,
+		`gh "unterminated`,
+	} {
+		if prog, args, ok := splitSimpleWindowsHelperCmd(badCmd); ok {
+			t.Fatalf("splitSimpleWindowsHelperCmd(%q) unexpectedly succeeded: (%q, %v)", badCmd, prog, args)
+		}
 	}
 }

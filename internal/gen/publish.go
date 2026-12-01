@@ -36,6 +36,7 @@ type BuildPluginOptions struct {
 	Bases     map[string]string
 	Transport http.RoundTripper
 	Keychain  authn.Keychain
+	Getenv    func(string) string
 }
 
 // PushPluginOptions configures `PushPlugin` (`pb plugin push <ref>`).
@@ -49,6 +50,18 @@ type PushPluginOptions struct {
 	Force       bool
 	Transport   http.RoundTripper
 	Keychain    authn.Keychain
+	Getenv      func(string) string
+}
+
+func resolvePublishKeychain(kc authn.Keychain, getenv func(string) string) authn.Keychain {
+	if kc != nil {
+		return kc
+	}
+	opts := []ocifs.Option{ocifs.WithEnableDefaultKeychain()}
+	if getenv != nil {
+		opts = append(opts, ocifs.WithGetenv(getenv))
+	}
+	return ocifs.NewKeychain(opts...)
 }
 
 // ParsePlatformFlag parses a `<os>/<arch>=<value>` CLI flag argument (used by
@@ -116,7 +129,7 @@ func BuildPlugin(ctx context.Context, opts BuildPluginOptions) (*ocifs.BuiltInde
 		return nil, fmt.Errorf("%w: stat %s: %v", ErrPublish, absOut, lErr)
 	}
 
-	req, err := assembleBuildRequest(opts.Entrypoint, opts.Executables, opts.Platforms, opts.Bases, opts.Transport, opts.Keychain)
+	req, err := assembleBuildRequest(opts.Entrypoint, opts.Executables, opts.Platforms, opts.Bases, opts.Transport, resolvePublishKeychain(opts.Keychain, opts.Getenv))
 	if err != nil {
 		return nil, err
 	}
@@ -168,7 +181,7 @@ func PushPlugin(ctx context.Context, opts PushPluginOptions) (*ocifs.Published, 
 		return pushPluginFromLayoutDir(ctx, opts)
 	}
 
-	buildReq, err := assembleBuildRequest(opts.Entrypoint, opts.Executables, opts.Platforms, opts.Bases, opts.Transport, opts.Keychain)
+	buildReq, err := assembleBuildRequest(opts.Entrypoint, opts.Executables, opts.Platforms, opts.Bases, opts.Transport, resolvePublishKeychain(opts.Keychain, opts.Getenv))
 	if err != nil {
 		return nil, err
 	}
@@ -209,10 +222,7 @@ func pushPluginFromLayoutDir(ctx context.Context, opts PushPluginOptions) (*ocif
 		return nil, fmt.Errorf("%w: verifying OCI layout %s: %v", ErrPublish, opts.FromDir, err)
 	}
 
-	kc := opts.Keychain
-	if kc == nil {
-		kc = authn.DefaultKeychain
-	}
+	kc := resolvePublishKeychain(opts.Keychain, opts.Getenv)
 	remoteOpts := []remote.Option{
 		remote.WithContext(ctx),
 		remote.WithAuthFromKeychain(kc),

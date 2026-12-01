@@ -45,7 +45,6 @@ type cliEnv struct {
 
 func defaultCLIEnv() *cliEnv {
 	return &cliEnv{
-		getenv: os.Getenv,
 		stdin:  os.Stdin,
 		stdout: os.Stdout,
 		stderr: os.Stderr,
@@ -64,6 +63,13 @@ func (e *cliEnv) envFunc() func(string) string {
 		return e.getenv
 	}
 	return os.Getenv
+}
+
+func (e *cliEnv) rawGetenv() func(string) string {
+	if e != nil {
+		return e.getenv
+	}
+	return nil
 }
 
 func main() {
@@ -117,8 +123,24 @@ func rootCmdWithEnv(env *cliEnv) *cobra.Command {
 		env = defaultCLIEnv()
 	}
 	root := &cobra.Command{
-		Use:           "pb",
-		Short:         "Pure-Go Protocol Buffers module manager and toolchain",
+		Use:   "pb",
+		Short: "Pure-Go Protocol Buffers module manager and toolchain",
+		Long: `pb is a single static pure-Go Protocol Buffers toolchain for decentralized Git
+module management (MVS + cryptographic provenance), parameterized CEL linting
+and breaking-change detection, sandboxed OCI code generation, deterministic AST
+formatting, one-shot Buf migration, and LSP 3.18 editor integration.
+
+Projects are governed by pb.yaml and pb.lock at the module root (plus pb.work
+when composing multi-module workspaces). Machine settings resolve across CLI
+flags, PB* environment variables, and <UserConfigDir>/pb/config.yaml.`,
+		Example: `  # Initialize a new module and reconcile dependencies into pb.lock
+  pb init github.com/acme/payments
+  pb dep tidy
+
+  # Format, lint, check breaking changes, and run code generation
+  pb fmt -w
+  pb check --against main
+  pb generate`,
 		SilenceUsage:  true,
 		SilenceErrors: true,
 	}
@@ -160,7 +182,7 @@ func (e *cliEnv) loadMachineContext() (*machineContext, error) {
 	if err != nil {
 		return nil, err
 	}
-	getenv := e.envFunc()
+	getenv := e.rawGetenv()
 	boot, err := fetch.BootstrapEnv(fetch.BootstrapOptions{
 		Getenv: getenv,
 	})
@@ -202,7 +224,7 @@ func (mc *machineContext) worldOptions(
 		ClientOptions:  mc.clientOpts,
 		TrustedRoot:    mc.trustedRoot,
 		Locked:         locked,
-		Getenv:         env.envFunc(),
+		Getenv:         env.rawGetenv(),
 	}, cfgOverride, cfgDir, nil
 }
 
@@ -233,7 +255,15 @@ func initCmd(env *cliEnv) *cobra.Command {
 	return &cobra.Command{
 		Use:   "init [<module-path>]",
 		Short: "Initialize a canonical pb.yaml in the current directory",
-		Args:  cobra.MaximumNArgs(1),
+		Long: `Write a canonical pb.yaml in the current directory. When <module-path> is
+omitted, pb derives the module path from the enclosing Git repository's origin
+remote URL and relative worktree subdirectory. Fails if pb.yaml already exists.`,
+		Example: `  # Derive the module path from Git origin
+  pb init
+
+  # Initialize with an explicit module path
+  pb init github.com/acme/orders`,
+		Args: cobra.MaximumNArgs(1),
 		RunE: func(c *cobra.Command, args []string) error {
 			wd, err := env.effectiveWorkDir()
 			if err != nil {
@@ -243,7 +273,7 @@ func initCmd(env *cliEnv) *cobra.Command {
 			if len(args) == 1 {
 				explicitMod = args[0]
 			}
-			modPath, err := dep.InitManifest(c.Context(), wd, explicitMod, env.envFunc())
+			modPath, err := dep.InitManifest(c.Context(), wd, explicitMod, env.rawGetenv())
 			if err != nil {
 				return err
 			}
@@ -258,7 +288,15 @@ func cleanCmd(env *cliEnv) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "clean",
 		Short: "Remove cached modules and/or OCI plugins while respecting active locks",
-		Args:  cobra.NoArgs,
+		Long: `Evict cached module artifacts and/or OCI plugin images and provenance carriers
+under PBCACHE (<UserCacheDir>/pb by default) while respecting active ocifs
+holds and cache lockfiles. Cleans both caches when neither flag is specified.`,
+		Example: `  # Evict both module and plugin caches
+  pb clean
+
+  # Evict only cached OCI plugin images and signature carriers
+  pb clean --plugincache`,
+		Args: cobra.NoArgs,
 		RunE: func(c *cobra.Command, _ []string) error {
 			mc, err := env.loadMachineContext()
 			if err != nil {
@@ -281,7 +319,17 @@ func lspCmd(env *cliEnv) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "lsp",
 		Short: "Start the LSP 3.18 language server over stdio",
-		Args:  cobra.NoArgs,
+		Long: `Start pb's Language Server Protocol 3.18 server over stdio (Content-Length
+JSON-RPC 2.0), providing live diagnostics, go-to-definition, find-references,
+hover, completions, semantic tokens, cross-file rename, quick-fixes, CodeLens
+rule testing, and formatting across .proto, pb.yaml, pb.work, *.rules.yaml,
+*.test.yaml, and pb/config.yaml without mutating project files on disk.`,
+		Example: `  # Launch pb lsp over stdio from an editor client
+  pb lsp
+
+  # Launch with explicit manifest-free include roots
+  pb lsp -I proto -I third_party`,
+		Args: cobra.NoArgs,
 		RunE: func(c *cobra.Command, _ []string) error {
 			mc, err := env.loadMachineContext()
 			if err != nil {
@@ -306,7 +354,7 @@ func lspCmd(env *cliEnv) *cobra.Command {
 				Cache:           mc.cache,
 				MachineSettings: mc.ms,
 				TrustedRoot:     mc.trustedRoot,
-				Getenv:          env.envFunc(),
+				Getenv:          env.rawGetenv(),
 			})
 			if err != nil {
 				return err
@@ -318,15 +366,17 @@ func lspCmd(env *cliEnv) *cobra.Command {
 		},
 	}
 	cmd.Flags().StringArrayVarP(&includeDirs, "include", "I", nil, "manifest-free include root directory (repeatable)")
-	cmd.Flags().StringVar(&configPath, "config", "", "explicit pb.yaml configuration file path")
+	cmd.Flags().StringVar(&configPath, "config", "", "explicit pb.yaml configuration file")
 	return cmd
 }
 
 func versionCmd() *cobra.Command {
 	return &cobra.Command{
-		Use:   "version",
-		Short: "Print the pb version",
-		Args:  cobra.NoArgs,
+		Use:     "version",
+		Short:   "Print the pb version",
+		Long:    "Print the installed pb binary version to stdout.",
+		Example: "  pb version",
+		Args:    cobra.NoArgs,
 		RunE: func(c *cobra.Command, _ []string) error {
 			_, err := fmt.Fprintf(c.OutOrStdout(), "pb %s\n", resolvedVersion())
 			return err
@@ -336,8 +386,14 @@ func versionCmd() *cobra.Command {
 
 func completionCmd() *cobra.Command {
 	return &cobra.Command{
-		Use:       "completion [bash|zsh|fish|powershell]",
-		Short:     "Generate shell completion script",
+		Use:   "completion [bash|zsh|fish|powershell]",
+		Short: "Generate shell completion script",
+		Long:  "Write a shell tab-completion script for bash, zsh, fish, or powershell to stdout.",
+		Example: `  # Install zsh completions
+  pb completion zsh > ~/.local/share/zsh/site-functions/_pb
+
+  # Load bash completions in the current session
+  source <(pb completion bash)`,
 		ValidArgs: []string{"bash", "zsh", "fish", "powershell"},
 		Args:      cobra.ExactArgs(1),
 		RunE: func(c *cobra.Command, args []string) error {

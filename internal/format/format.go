@@ -1,7 +1,8 @@
 // Package format rewrites Protobuf source files (proto2, proto3, and editions
-// 2023..2026) and pb YAML contract files (pb.yaml, pb.work, *.rules.yaml) into
-// their zero-configuration canonical form (docs/specs/formatting.md),
-// delegating .proto formatting to github.com/greatliontech/protoc-go/format.
+// 2023..2026) and pb YAML contract files (pb.yaml, pb.work, *.rules.yaml,
+// *.test.yaml, and machine pb/config.yaml) into their zero-configuration
+// canonical form (docs/specs/formatting.md), delegating .proto formatting to
+// github.com/greatliontech/protoc-go/format.
 package format
 
 import (

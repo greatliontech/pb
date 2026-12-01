@@ -81,7 +81,8 @@ breaking:
 
 generate:
   overrides:
-    - files: "**/*.proto"
+    - files:
+        - "**/*.proto"
       option: go_package
       value: github.com/acme/payments/gen
   plugins:

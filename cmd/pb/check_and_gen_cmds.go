@@ -67,6 +67,16 @@ func lintCmd(env *cliEnv) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "lint [targets...]",
 		Short: "Run parameterized CEL lint rules over .proto schemas",
+		Long: `Evaluate local *.rules.yaml and imported external CEL lint rulesets over the
+target .proto schemas. Text findings are written to stderr (or NDJSON to stdout
+with --format json), exiting 1 when any error-severity finding is reported.
+Pass --fix to apply deterministic rule quick-fixes atomically in place.`,
+		Example: `  # Lint the enclosing module or workspace
+  pb lint
+
+  # Apply deterministic quick-fixes and emit JSON findings in CI
+  pb lint --fix
+  pb lint --locked --format json`,
 		RunE: func(c *cobra.Command, args []string) error {
 			if outFormat != "" && outFormat != "text" && outFormat != "json" {
 				return fmt.Errorf("invalid --format %q (expected text or json)", outFormat)
@@ -91,7 +101,7 @@ func lintCmd(env *cliEnv) *cobra.Command {
 				TrustedRoot:    mc.trustedRoot,
 				Locked:         locked,
 				UpdateLock:     !locked && cfgOverride == nil,
-				Getenv:         env.envFunc(),
+				Getenv:         env.rawGetenv(),
 			})
 			if err != nil {
 				return err
@@ -115,6 +125,17 @@ func breakingCmd(env *cliEnv) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "breaking [targets...]",
 		Short: "Detect breaking Protobuf schema changes against a baseline",
+		Long: `Compare current .proto descriptors against a baseline schema (--against or
+breaking.against in pb.yaml) using CEL breaking-change rulesets. Supported
+baselines are local Git revisions (main, HEAD~1, v1.2.0), remote Git refs
+(<https-or-ssh-url>.git#<ref>), remote module versions (<module-path>@<version>),
+local directories, pre-compiled .binpb descriptor sets, and 'pinned' (the exact
+version recorded in pb.lock).`,
+		Example: `  # Check against the local main branch
+  pb breaking --against main
+
+  # Check against a remote repository tag in shallow CI clones
+  pb breaking --locked --against https://github.com/acme/orders.git#v1.2.0`,
 		RunE: func(c *cobra.Command, args []string) error {
 			if outFormat != "" && outFormat != "text" && outFormat != "json" {
 				return fmt.Errorf("invalid --format %q (expected text or json)", outFormat)
@@ -139,7 +160,7 @@ func breakingCmd(env *cliEnv) *cobra.Command {
 				TrustedRoot:    mc.trustedRoot,
 				Locked:         locked,
 				UpdateLock:     !locked && cfgOverride == nil,
-				Getenv:         env.envFunc(),
+				Getenv:         env.rawGetenv(),
 			})
 			if err != nil {
 				return err
@@ -163,6 +184,13 @@ func checkCmd(env *cliEnv) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "check [targets...]",
 		Short: "Run lint rules and (when --against or breaking.against is set) breaking-change checks",
+		Long: `Run lint rules and — whenever --against or breaking.against in pb.yaml is
+configured — breaking-change checks in a single unified pass.`,
+		Example: `  # Run lint and configured breaking checks
+  pb check
+
+  # Gate CI with lockfile verification and explicit baseline
+  pb check --locked --against origin/main`,
 		RunE: func(c *cobra.Command, args []string) error {
 			if outFormat != "" && outFormat != "text" && outFormat != "json" {
 				return fmt.Errorf("invalid --format %q (expected text or json)", outFormat)
@@ -187,7 +215,7 @@ func checkCmd(env *cliEnv) *cobra.Command {
 				TrustedRoot:    mc.trustedRoot,
 				Locked:         locked,
 				UpdateLock:     !locked && cfgOverride == nil,
-				Getenv:         env.envFunc(),
+				Getenv:         env.rawGetenv(),
 			})
 			if err != nil {
 				return err
@@ -211,6 +239,14 @@ func testCmd(env *cliEnv) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "test [targets...]",
 		Short: "Run declarative *_test.proto and *.test.yaml rule suites",
+		Long: `Discover and execute declarative *_test.proto inline-expectation fixtures and
+*.test.yaml lint, breaking, parameter, and quick-fix test suites paired with
+local *.rules.yaml files.`,
+		Example: `  # Run all rule test suites in the module or workspace
+  pb test
+
+  # Run tests for a single rule ID inside rules/
+  pb test --rule ENUM_ZERO_UNSPECIFIED ./rules`,
 		RunE: func(c *cobra.Command, args []string) error {
 			mc, err := env.loadMachineContext()
 			if err != nil {
@@ -231,7 +267,7 @@ func testCmd(env *cliEnv) *cobra.Command {
 				ClientOptions:  mc.clientOpts,
 				TrustedRoot:    mc.trustedRoot,
 				Locked:         locked,
-				Getenv:         env.envFunc(),
+				Getenv:         env.rawGetenv(),
 			})
 			if runErr != nil {
 				if summary != nil && errors.Is(runErr, check.ErrTestFailure) {
@@ -259,6 +295,18 @@ func generateCmd(env *cliEnv) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "generate [targets...]",
 		Short: "Run sandboxed OCI or local code-generation plugins",
+		Long: `Compile configured generation inputs, apply declarative and CEL file-option
+overrides, verify OCI plugin digests and provenance against pb.lock and trust
+policy, execute plugins inside an isolated networkless OS sandbox (or container
+fallback), splice insertion points, and commit generated files atomically.`,
+		Example: `  # Run the default generate recipe in pb.yaml
+  pb generate
+
+  # Run a named job under strict CI lockfile and offline cache enforcement
+  pb generate --job sdk --locked --plugin-pull never
+
+  # Test a local plugin build without modifying pb.lock
+  pb generate --plugin-override ghcr.io/acme/protoc-gen-go:v1.0.0=./bin/protoc-gen-go`,
 		RunE: func(c *cobra.Command, args []string) error {
 			mc, err := env.loadMachineContext()
 			if err != nil {
@@ -300,7 +348,7 @@ func generateCmd(env *cliEnv) *cobra.Command {
 				ClientOptions:   mc.clientOpts,
 				TrustedRoot:     mc.trustedRoot,
 				OCITransport:    env.ociTransport,
-				Getenv:          env.envFunc(),
+				Getenv:          env.rawGetenv(),
 				Locked:          locked,
 				UpdateLock:      !locked && cfgOverride == nil,
 			})
@@ -321,6 +369,11 @@ func pluginCmd(env *cliEnv) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "plugin",
 		Short: "Build and publish reproducible multi-platform OCI plugin images",
+		Long: `Build bit-for-bit reproducible multi-platform OCI plugin image indexes without a
+container daemon and publish them to OCI registries with immutable tag protection.`,
+		Example: `  pb plugin build --out ./dist/oci --entrypoint /protoc-gen-acme --executable protoc-gen-acme \
+    --platform linux/amd64=./dist/linux_amd64 --platform darwin/arm64=./dist/darwin_arm64
+  pb plugin push ghcr.io/acme/protoc-gen-acme:v1.0.0 --from ./dist/oci`,
 	}
 	cmd.AddCommand(pluginBuildCmd(env), pluginPushCmd(env))
 	return cmd
@@ -362,7 +415,15 @@ func pluginBuildCmd(env *cliEnv) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "build",
 		Short: "Build a reproducible multi-platform OCI Image Layout directory",
-		Args:  cobra.NoArgs,
+		Long: `Assemble per-platform rootfs directories (and optional digest-pinned --base
+images) into a bit-for-bit reproducible multi-platform OCI Image Layout at
+--out <dir> without a container daemon, printing the sha256 index digest.`,
+		Example: `  pb plugin build --out ./dist/oci \
+    --entrypoint /protoc-gen-acme \
+    --executable protoc-gen-acme \
+    --platform linux/amd64=./dist/linux_amd64 \
+    --platform darwin/arm64=./dist/darwin_arm64`,
+		Args: cobra.NoArgs,
 		RunE: func(c *cobra.Command, _ []string) error {
 			wd, err := env.effectiveWorkDir()
 			if err != nil {
@@ -383,6 +444,7 @@ func pluginBuildCmd(env *cliEnv) *cobra.Command {
 				Platforms:   plats,
 				Bases:       bases,
 				Transport:   env.ociTransport,
+				Getenv:      env.rawGetenv(),
 			})
 			if err != nil {
 				return err
@@ -396,6 +458,7 @@ func pluginBuildCmd(env *cliEnv) *cobra.Command {
 	cmd.Flags().StringArrayVar(&executables, "executable", nil, "rootfs-relative path marked 0755 executable (repeatable)")
 	cmd.Flags().StringArrayVar(&rawPlatforms, "platform", nil, "<os>/<arch>=<rootfs-dir> platform entry (repeatable)")
 	cmd.Flags().StringArrayVar(&rawBases, "base", nil, "<os>/<arch>=<repo>@sha256:<hex> optional base image (repeatable)")
+	_ = cmd.MarkFlagRequired("out")
 	return cmd
 }
 
@@ -407,7 +470,19 @@ func pluginPushCmd(env *cliEnv) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "push <ref>",
 		Short: "Build and push (or push --from layout) a multi-platform OCI plugin image",
-		Args:  cobra.ExactArgs(1),
+		Long: `Build and push a multi-platform OCI plugin image index (or push an existing OCI
+Image Layout directory built by 'pb plugin build' via --from) to <registry>/<repo>:<tag>,
+authenticating via Docker/Podman/OCI credential helpers and refusing to overwrite
+an existing tag pointing to a different digest unless --force is given.`,
+		Example: `  # Push a pre-built OCI Image Layout directory
+  pb plugin push ghcr.io/acme/protoc-gen-acme:v1.0.0 --from ./dist/oci
+
+  # Build and push in one step
+  pb plugin push ghcr.io/acme/protoc-gen-acme:v1.0.0 \
+    --entrypoint /protoc-gen-acme \
+    --executable protoc-gen-acme \
+    --platform linux/amd64=./dist/linux_amd64`,
+		Args: cobra.ExactArgs(1),
 		RunE: func(c *cobra.Command, args []string) error {
 			wd, err := env.effectiveWorkDir()
 			if err != nil {
@@ -433,6 +508,7 @@ func pluginPushCmd(env *cliEnv) *cobra.Command {
 				Bases:       bases,
 				Force:       force,
 				Transport:   env.ociTransport,
+				Getenv:      env.rawGetenv(),
 			})
 			if err != nil {
 				return err

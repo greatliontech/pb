@@ -17,6 +17,7 @@ import (
 	"github.com/google/go-containerregistry/pkg/name"
 	"github.com/google/go-containerregistry/pkg/v1/remote"
 	"github.com/greatliontech/glob"
+	"github.com/greatliontech/ocifs"
 
 	"github.com/greatliontech/pb/internal/config"
 )
@@ -113,24 +114,28 @@ func inPluginCatalog(bsrName string) bool {
 // pluginTagLister lists OCI tags for a plugin repository (`<registry>/<repo>`).
 type pluginTagLister func(ctx context.Context, repository string) ([]string, error)
 
-// newRemoteTagLister constructs an OCI registry `TagLister` using optional transport and auth overrides.
-func newRemoteTagLister(rt http.RoundTripper, ociAuth map[string]authn.AuthConfig) pluginTagLister {
+// newRemoteTagLister constructs an OCI registry `TagLister` using optional transport, auth, and environment overrides.
+func newRemoteTagLister(rt http.RoundTripper, ociAuth map[string]authn.AuthConfig, getenv func(string) string) pluginTagLister {
+	kcOpts := []ocifs.Option{ocifs.WithEnableDefaultKeychain()}
+	if getenv != nil {
+		kcOpts = append(kcOpts, ocifs.WithGetenv(getenv))
+	}
+	for _, host := range slices.Sorted(maps.Keys(ociAuth)) {
+		kcOpts = append(kcOpts, ocifs.WithAuthSource(host, ociAuth[host]))
+	}
+	kc := ocifs.NewKeychain(kcOpts...)
+
 	return func(ctx context.Context, repository string) ([]string, error) {
 		repo, err := name.NewRepository(repository, name.StrictValidation)
 		if err != nil {
 			return nil, err
 		}
-		opts := []remote.Option{remote.WithContext(ctx)}
+		opts := []remote.Option{
+			remote.WithContext(ctx),
+			remote.WithAuthFromKeychain(kc),
+		}
 		if rt != nil {
 			opts = append(opts, remote.WithTransport(rt))
-		}
-		if len(ociAuth) > 0 {
-			host := repo.RegistryStr()
-			if cfg, ok := ociAuth[host]; ok {
-				opts = append(opts, remote.WithAuth(authn.FromConfig(cfg)))
-			}
-		} else {
-			opts = append(opts, remote.WithAuthFromKeychain(authn.DefaultKeychain))
 		}
 		return remote.List(repo, opts...)
 	}
@@ -780,7 +785,7 @@ func (s overrideScope) meet(t overrideScope) (overrideScope, bool) {
 
 func (s overrideScope) toSpec(option string) config.OverrideSpec {
 	return config.OverrideSpec{
-		Files:  scopePathGlob(s.path),
+		Files:  []string{scopePathGlob(s.path)},
 		Module: s.module,
 		Option: option,
 	}
@@ -1266,11 +1271,11 @@ func translateManagedOverrides(fileName, targetPrefix string, m *bufManaged, l *
 			pres.Preserve = true
 			out = append(out, emittedOverride{spec: pres, scope: pdScope, key: pd.key})
 			if len(surviving) == 0 {
-				report(mapped(pd.key, fmt.Sprintf("%s.overrides: files %s option %s preserve: true", targetPrefix, pres.Files, baseOpt)))
+				report(mapped(pd.key, fmt.Sprintf("%s.overrides: files [%s] option %s preserve: true", targetPrefix, strings.Join(pres.Files, ", "), baseOpt)))
 			} else {
 				remOut, _ := evalManagedRuleSequence(targetPrefix, surviving, pd.module)
 				out = append(out, remOut...)
-				report(mapped(pd.key, fmt.Sprintf("%s.overrides: files %s option %s preserve: true + surviving rules", targetPrefix, pres.Files, baseOpt)))
+				report(mapped(pd.key, fmt.Sprintf("%s.overrides: files [%s] option %s preserve: true + surviving rules", targetPrefix, strings.Join(pres.Files, ", "), baseOpt)))
 			}
 		}
 	}
@@ -1293,7 +1298,7 @@ func evalManagedRuleSequence(targetPrefix string, rules []managedRule, forModule
 	}
 	spellSpec := func(eo emittedOverride) string {
 		s := eo.spec
-		t := targetPrefix + ".overrides: files " + s.Files
+		t := targetPrefix + ".overrides: files [" + strings.Join(s.Files, ", ") + "]"
 		if s.Module != "" {
 			t += " module " + s.Module
 		}
@@ -1320,7 +1325,7 @@ func evalManagedRuleSequence(targetPrefix string, rules []managedRule, forModule
 				covered = out[j].spec.Option == m.spec.Option && out[j].scope.contains(m.scope)
 			}
 			if covered {
-				replaced = append(replaced, m.key+" ("+m.spec.Option+" on "+m.spec.Files+")")
+				replaced = append(replaced, m.key+" ("+m.spec.Option+" on ["+strings.Join(m.spec.Files, ", ")+"])")
 				continue
 			}
 			kept = append(kept, m)

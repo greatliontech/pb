@@ -35,8 +35,8 @@ github.com/greatliontech/go-x-tools v0.50.1-0.20261009182129-f5608c7b7b28 h1:e+G
 github.com/greatliontech/go-x-tools v0.50.1-0.20261009182129-f5608c7b7b28/go.mod h1:Vd8lReLcZTopDeGvhvDnzfCLHrLBYnA7f42bvAF87XQ=
 github.com/greatliontech/lsp v0.2.0 h1:+ZSr6C/BMiE01ninL+eNPd2G3wiQI5KpK+0gKzrl0Uw=
 github.com/greatliontech/lsp v0.2.0/go.mod h1:qc5OoXeOUHM2ziyxkHZTO6L/ApQ0fzbF5sMdYiHX7wg=
-github.com/greatliontech/ocifs v0.13.1 h1:eOGURx4yYQqUYQR8PBBhO+XCBOXQAOGsSBZRYhDT7MM=
-github.com/greatliontech/ocifs v0.13.1/go.mod h1:mRTmjJ3W5Iloth6MNuOMw8me6jc02aVcHxrl2CkphKg=
+github.com/greatliontech/ocifs v0.14.0 h1:yS47UCxwTVEbaUj+rd1eDNmC1za9vqvi2gDKLGf8df0=
+github.com/greatliontech/ocifs v0.14.0/go.mod h1:mRTmjJ3W5Iloth6MNuOMw8me6jc02aVcHxrl2CkphKg=
 github.com/greatliontech/protoc-go v0.4.0 h1:lJ2psznLfjQjMvPJ2ZME1I3Px4yJoSLfWlB2/s5Bs2k=
 github.com/greatliontech/protoc-go v0.4.0/go.mod h1:exr6WvaKhH2MV6Ida3YB/EemvUgb2pqMYhhxIMZvRJY=
 github.com/greatliontech/provenance v0.1.1 h1:aVj1mj+eQhyW/IXKQXLWsjKcpruiQuut2EQVyAzuk64=

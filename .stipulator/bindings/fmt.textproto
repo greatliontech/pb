@@ -3,8 +3,8 @@
 
 bindings {
   requirement_id: "REQ-fmt-verb"
-  content_hash: "481dc07a70fd685cfa1ad32475bcf40d009b293b2001e562039a0aa0d42aacd4"
-  source_hash: "8d0e2c8d1b8fd52e16f00fb3eda9e41903b36003cc9553431a0b2fb3b5dc4120"
+  content_hash: "995f9fd27f29b632fa7bd51f43c507406f78518856549a017f227d674702d688"
+  source_hash: "e36d46c47c8050b02e71657d598c64b614b5d5c818997986eb16fa0df713c226"
   backend: "go"
   symbol: "github.com/greatliontech/pb/internal/format.Run"
   role: BINDING_ROLE_IMPLEMENTS
@@ -13,8 +13,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-fmt-verb"
-  content_hash: "481dc07a70fd685cfa1ad32475bcf40d009b293b2001e562039a0aa0d42aacd4"
-  source_hash: "8d0e2c8d1b8fd52e16f00fb3eda9e41903b36003cc9553431a0b2fb3b5dc4120"
+  content_hash: "995f9fd27f29b632fa7bd51f43c507406f78518856549a017f227d674702d688"
+  source_hash: "e36d46c47c8050b02e71657d598c64b614b5d5c818997986eb16fa0df713c226"
   backend: "go"
   symbol: "github.com/greatliontech/pb/internal/format.FormatFile"
   role: BINDING_ROLE_IMPLEMENTS
@@ -23,8 +23,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-fmt-verb"
-  content_hash: "481dc07a70fd685cfa1ad32475bcf40d009b293b2001e562039a0aa0d42aacd4"
-  source_hash: "8d0e2c8d1b8fd52e16f00fb3eda9e41903b36003cc9553431a0b2fb3b5dc4120"
+  content_hash: "995f9fd27f29b632fa7bd51f43c507406f78518856549a017f227d674702d688"
+  source_hash: "e36d46c47c8050b02e71657d598c64b614b5d5c818997986eb16fa0df713c226"
   backend: "go"
   symbol: "github.com/greatliontech/pb/internal/format.TestRunVerbModesAndSafety"
   role: BINDING_ROLE_TESTS
@@ -33,8 +33,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-fmt-verb"
-  content_hash: "481dc07a70fd685cfa1ad32475bcf40d009b293b2001e562039a0aa0d42aacd4"
-  source_hash: "8d0e2c8d1b8fd52e16f00fb3eda9e41903b36003cc9553431a0b2fb3b5dc4120"
+  content_hash: "995f9fd27f29b632fa7bd51f43c507406f78518856549a017f227d674702d688"
+  source_hash: "e36d46c47c8050b02e71657d598c64b614b5d5c818997986eb16fa0df713c226"
   backend: "go"
   symbol: "github.com/greatliontech/pb/internal/format.TestPureProperty"
   role: BINDING_ROLE_TESTS
@@ -43,12 +43,22 @@ bindings {
 
 bindings {
   requirement_id: "REQ-fmt-verb"
-  content_hash: "481dc07a70fd685cfa1ad32475bcf40d009b293b2001e562039a0aa0d42aacd4"
-  source_hash: "8d0e2c8d1b8fd52e16f00fb3eda9e41903b36003cc9553431a0b2fb3b5dc4120"
+  content_hash: "995f9fd27f29b632fa7bd51f43c507406f78518856549a017f227d674702d688"
+  source_hash: "e36d46c47c8050b02e71657d598c64b614b5d5c818997986eb16fa0df713c226"
   backend: "go"
   symbol: "github.com/greatliontech/pb/internal/format.TestYAMLIdempotenceProperty"
   role: BINDING_ROLE_TESTS
   shape_hash: "76f2701654e4751b32b521caa3d186b5812594a3675dfe87ae59ff7997cb4b2f"
+}
+
+bindings {
+  requirement_id: "REQ-fmt-verb"
+  content_hash: "995f9fd27f29b632fa7bd51f43c507406f78518856549a017f227d674702d688"
+  source_hash: "e36d46c47c8050b02e71657d598c64b614b5d5c818997986eb16fa0df713c226"
+  backend: "go"
+  symbol: "github.com/greatliontech/pb/internal/format.TestFormatTestSuiteAndExplicitMachineConfig"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "4d43195e59b097cfcec21e760d041854045368e195341a0105a51f6ea63f815c"
 }
 
 bindings {

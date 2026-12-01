@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"maps"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 
@@ -164,7 +165,7 @@ func formatHoverFeatures(fs *descriptorpb.FeatureSet, kind compile.SymbolKind, d
 }
 
 // Completion serves context-aware completions across `.proto`, `pb.yaml`, `pb.work`,
-// and `*.rules.yaml` buffers (`REQ-editor-intelligence`).
+// `*.rules.yaml`, `*.test.yaml`, and `pb/config.yaml` buffers (`REQ-editor-intelligence`).
 func (s *Server) Completion(ctx context.Context, params *protocol.CompletionParams) (protocol.CompletionResult, error) {
 	if params == nil {
 		return protocol.CompletionItemSlice{}, nil
@@ -187,13 +188,32 @@ func (s *Server) Completion(ctx context.Context, params *protocol.CompletionPara
 		return protocol.CompletionItemSlice(completeManifestYAML(raw, offset, linePrefix)), nil
 	case base == config.WorkFileName:
 		return protocol.CompletionItemSlice(completeWorkYAML(linePrefix)), nil
-	case strings.HasSuffix(base, ".rules.yaml"):
+	case config.IsRuleFileName(base):
 		return protocol.CompletionItemSlice(completeRulesYAML(raw, offset, linePrefix)), nil
+	case config.IsTestFileName(base):
+		return protocol.CompletionItemSlice(completeTestYAML(raw, offset, linePrefix)), nil
+	case s.isMachineConfigFile(absPath):
+		return protocol.CompletionItemSlice(completeMachineConfigYAML(linePrefix)), nil
 	case strings.HasSuffix(base, ".proto") || strings.HasSuffix(string(cu), ".proto"):
 		return protocol.CompletionItemSlice(s.completeProto(snap, cu, raw, mapper, offset, linePrefix)), nil
 	default:
 		return protocol.CompletionItemSlice{}, nil
 	}
+}
+
+func (s *Server) isMachineConfigFile(absPath string) bool {
+	if absPath == "" {
+		return false
+	}
+	if config.IsMachineConfigPath(absPath) {
+		return true
+	}
+	if defCfg, hasDef, err := config.DefaultMachineConfigPath(runtime.GOOS, s.getenv); err == nil && hasDef {
+		if cleanDef, cErr := canonicalFilePath(defCfg); cErr == nil && cleanDef == absPath {
+			return true
+		}
+	}
+	return false
 }
 
 func linePrefixBeforeOffset(text []byte, offset int) string {
@@ -218,6 +238,105 @@ func completeWorkYAML(linePrefix string) []protocol.CompletionItem {
 		{"replace", "Workspace-wide dependency replacements"},
 		{"trust", "Workspace-wide provenance trust floor"},
 	})
+}
+
+func completeMachineConfigYAML(linePrefix string) []protocol.CompletionItem {
+	trimmed := strings.TrimSpace(linePrefix)
+	if strings.HasPrefix(linePrefix, " ") || strings.HasPrefix(linePrefix, "\t") {
+		return nil
+	}
+	if key, _, hasColon := strings.Cut(trimmed, ":"); hasColon {
+		switch strings.TrimSpace(key) {
+		case "runner":
+			return []protocol.CompletionItem{
+				{Label: "auto", Kind: protocol.CompletionItemKindEnumMember, Detail: protocol.NewOptional("Prefer native OS sandbox, falling back to Docker/Podman (`default`)")},
+				{Label: "native", Kind: protocol.CompletionItemKindEnumMember, Detail: protocol.NewOptional("Require native OS sandbox without container fallback")},
+				{Label: "docker", Kind: protocol.CompletionItemKindEnumMember, Detail: protocol.NewOptional("Run OCI plugins in Docker")},
+				{Label: "podman", Kind: protocol.CompletionItemKindEnumMember, Detail: protocol.NewOptional("Run OCI plugins in Podman")},
+			}
+		case "plugin_pull":
+			return []protocol.CompletionItem{
+				{Label: "if-not-present", Kind: protocol.CompletionItemKindEnumMember, Detail: protocol.NewOptional("Pull plugin image only when absent from local store (`default`)")},
+				{Label: "always", Kind: protocol.CompletionItemKindEnumMember, Detail: protocol.NewOptional("Resolve and verify plugin manifest on every run")},
+				{Label: "never", Kind: protocol.CompletionItemKindEnumMember, Detail: protocol.NewOptional("Never contact registries; require cached plugin image")},
+			}
+		case "proxy":
+			return []protocol.CompletionItem{
+				{Label: "direct", Kind: protocol.CompletionItemKindEnumMember, Detail: protocol.NewOptional("Fetch modules directly from VCS origins (`default`)")},
+				{Label: "off", Kind: protocol.CompletionItemKindEnumMember, Detail: protocol.NewOptional("Forbid network module fetches")},
+			}
+		}
+		return nil
+	}
+	return makeYAMLKeyItems([]yamlKeyDoc{
+		{"proxy", "Comma-separated module proxy URLs, `direct`, or `off` (`PBPROXY`)"},
+		{"noproxy", "Comma-separated module path-prefix globs bypassing proxies (`PBNOPROXY`)"},
+		{"cache", "Module and OCI plugin cache directory (`PBCACHE`)"},
+		{"trusted_root", "Custom Sigstore `trusted_root.json` path (`PBTRUSTEDROOT`)"},
+		{"netrc", "Custom `.netrc` path for HTTPS module/proxy auth (`PBNETRC`)"},
+		{"ssh", "Comma-separated `<glob>[=[<user>@]<host>[:<port>]]` SSH Git rules (`PBSSH`)"},
+		{"runner", "Plugin execution backend (`auto` | `native` | `docker` | `podman`, `PBRUNNER`)"},
+		{"plugin_pull", "OCI plugin pull policy (`if-not-present` | `always` | `never`, `PBPLUGINPULL`)"},
+	})
+}
+
+func completeTestYAML(raw []byte, offset int, linePrefix string) []protocol.CompletionItem {
+	indent := len(linePrefix) - len(strings.TrimLeft(linePrefix, " \t"))
+	if indent == 0 {
+		if strings.Contains(strings.TrimSpace(linePrefix), ":") {
+			return nil
+		}
+		return makeYAMLKeyItems([]yamlKeyDoc{
+			{"rules", "Default enabled rule IDs or tags for the suite"},
+			{"cases", "Declarative lint and breaking test cases"},
+		})
+	}
+	if isInsideTestWantSection(raw, offset, indent) {
+		return makeYAMLKeyItems([]yamlKeyDoc{
+			{"rule", "Expected rule ID (`<ID>`)"},
+			{"severity", "Expected diagnostic severity (`error` | `warning`)"},
+			{"path", "Expected `.proto` path (`a/v1/foo.proto`)"},
+			{"line", "Expected 1-based start line"},
+			{"column", "Expected 1-based UTF-32 start column"},
+			{"end_line", "Expected 1-based end line"},
+			{"end_column", "Expected 1-based UTF-32 end column"},
+			{"message", "Expected single-line diagnostic message"},
+			{"base", "Expect diagnostic anchored on baseline schema (`true` for deleted entities)"},
+		})
+	}
+	return makeYAMLKeyItems([]yamlKeyDoc{
+		{"name", "Unique test case name within the suite"},
+		{"rules", "Case-specific enabled rule IDs or tags"},
+		{"severity", "Per-rule or per-tag severity overrides (`error` | `warning`)"},
+		{"params", "Rule parameter overrides (`{param: val}` or `{RULE: {param: val}}`)"},
+		{"files", "Checked `.proto` file map for a lint case (`path.proto: | ...`)"},
+		{"deps_files", "Unchecked imported dependency `.proto` files for a lint case"},
+		{"old_files", "Baseline checked `.proto` file map for a breaking case"},
+		{"old_deps_files", "Baseline dependency `.proto` files for a breaking case"},
+		{"new_files", "Candidate checked `.proto` file map for a breaking case"},
+		{"new_deps_files", "Candidate dependency `.proto` files for a breaking case"},
+		{"want", "Expected diagnostics (`rule`, `severity`, `path`, `line`, `column`, `message`, `base`)"},
+		{"want_fixed", "Expected `--fix` output `.proto` file map for a lint case"},
+	})
+}
+
+func isInsideTestWantSection(raw []byte, offset int, curIndent int) bool {
+	prefix := string(raw[:min(len(raw), max(0, offset))])
+	lines := strings.Split(strings.ReplaceAll(prefix, "\r\n", "\n"), "\n")
+	for i := len(lines) - 2; i >= 0; i-- {
+		l := lines[i]
+		if strings.TrimSpace(l) == "" || strings.HasPrefix(strings.TrimSpace(l), "#") {
+			continue
+		}
+		_, keyCol, rest := yamlLineKeyColumnAndText(l)
+		if keyCol >= curIndent {
+			continue
+		}
+		if key, _, ok := strings.Cut(rest, ":"); ok {
+			return strings.TrimSpace(key) == "want"
+		}
+	}
+	return false
 }
 
 type yamlKeyDoc struct {
@@ -941,7 +1060,7 @@ func computeYAMLFoldingRanges(raw []byte) []protocol.FoldingRange {
 }
 
 // Formatting runs `pb fmt` (`format.FormatFile`) over `.proto`, `pb.yaml`, `pb.work`,
-// and `*.rules.yaml` buffers without mutating disk (`REQ-editor-intelligence`).
+// `*.rules.yaml`, `*.test.yaml`, and machine `pb/config.yaml` buffers without mutating disk (`REQ-editor-intelligence`).
 func (s *Server) Formatting(ctx context.Context, params *protocol.DocumentFormattingParams) ([]protocol.TextEdit, error) {
 	if params == nil {
 		return []protocol.TextEdit{}, nil

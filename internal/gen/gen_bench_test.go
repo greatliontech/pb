@@ -65,6 +65,7 @@ service OrderService {
 	manifest, _ := sb.ReadManifest(b, ".")
 	overrides := []config.OverrideSpec{
 		{
+			Files:    []string{"**"},
 			Option:   "go_package",
 			CEL:      `"github.com/acme/orders/gen/" + file.package.replace(".", "/")`,
 			HasValue: false,

@@ -31,6 +31,18 @@ func IsRuleFileName(name string) bool {
 	return len(leaf) > len(".rules.yaml") && strings.HasSuffix(leaf, ".rules.yaml")
 }
 
+// IsTestFileName reports whether name's base filename is a non-empty `*.test.yaml` file (`<stem>.test.yaml`).
+func IsTestFileName(name string) bool {
+	leaf := pathLeaf(name)
+	return len(leaf) > len(".test.yaml") && strings.HasSuffix(leaf, ".test.yaml")
+}
+
+// IsMachineConfigPath reports whether p is a slash- or backslash-separated `pb/config.yaml` path.
+func IsMachineConfigPath(p string) bool {
+	slash := strings.ReplaceAll(p, "\\", "/")
+	return slash == "pb/config.yaml" || strings.HasSuffix(slash, "/pb/config.yaml")
+}
+
 // IsConfigFileName reports whether name's base filename is one of `pb.yaml`, `pb.work`, or `pb.lock`.
 func IsConfigFileName(name string) bool {
 	leaf := pathLeaf(name)
@@ -63,8 +75,12 @@ func ValidateModulePath(p string) error {
 }
 
 func validateDNSHost(host string) error {
+	return validateDNSLabels(host, 2)
+}
+
+func validateDNSLabels(host string, minLabels int) error {
 	labels := strings.Split(host, ".")
-	if len(labels) < 2 {
+	if len(labels) < minLabels {
 		return errors.New("hostname requires at least two dot-separated labels")
 	}
 	for _, l := range labels {
@@ -288,18 +304,20 @@ func ValidateOCIPluginRef(ref string) error {
 
 func validateRegistryHost(host string) error {
 	name := host
+	minLabels := 2
 	if h, port, hasPort := strings.Cut(host, ":"); hasPort {
 		if h == "" || !isCanonicalDigits(port) {
 			return fmt.Errorf("invalid registry host:port %q", host)
 		}
 		name = h
+		minLabels = 1
 	} else if name != "localhost" && !strings.Contains(name, ".") {
 		return fmt.Errorf("registry host %q must contain a '.', a ':port', or be 'localhost'", host)
 	}
 	if name == "localhost" {
 		return nil
 	}
-	return validateDNSHost(name)
+	return validateDNSLabels(name, minLabels)
 }
 
 // ValidateH1Digest validates `h1:<44-char canonical standard base64 SHA-256>`.

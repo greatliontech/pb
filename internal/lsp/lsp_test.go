@@ -3,6 +3,7 @@ package lsp_test
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"io/fs"
 	"maps"
@@ -40,6 +41,7 @@ type testClient struct {
 	diagnostics   map[uri.URI][]protocol.Diagnostic
 	publishCount  map[uri.URI]int
 	registrations []protocol.Registration
+	regCh         chan struct{}
 	notifyCh      chan struct{}
 }
 
@@ -47,6 +49,7 @@ func newTestClient() *testClient {
 	return &testClient{
 		diagnostics:  make(map[uri.URI][]protocol.Diagnostic),
 		publishCount: make(map[uri.URI]int),
+		regCh:        make(chan struct{}, 8),
 		notifyCh:     make(chan struct{}, 64),
 	}
 }
@@ -68,6 +71,10 @@ func (c *testClient) RegisterCapability(_ context.Context, params *protocol.Regi
 	c.mu.Lock()
 	c.registrations = append(c.registrations, params.Registrations...)
 	c.mu.Unlock()
+	select {
+	case c.regCh <- struct{}{}:
+	default:
+	}
 	return nil
 }
 
@@ -1607,7 +1614,8 @@ generate:
     - local: protoc-gen-go
       out: gen
   overrides:
-    - files: "**"
+    - files:
+        - "**"
       option: (core.v1.custom_tag)
       cel: "proto.getExt(file.options, core.v1.custom_tag)"
     - cel: |
@@ -1615,7 +1623,8 @@ generate:
           && true
       except:
         - github.com/acme/edge
-      files: "**"
+      files:
+        - "**"
       option: features.field_presence
 `
 	_ = sess.peer.DidOpen(sess.ctx, &protocol.DidOpenTextDocumentParams{
@@ -1723,10 +1732,12 @@ generate:
     - local: protoc-gen-go
       out: gen
   overrides:
-    - files: "**"
+    - files:
+        - "**"
       option: (core.v1.custom_tag)
       cel: "proto.getExt(file.options, core.v1.custom_tag)"
-    - files: "**"
+    - files:
+        - "**"
       option: go_package
       cel: "proto.getExt(file.options, core.v1.missing_ext)"
 `
@@ -3605,5 +3616,231 @@ rules:
 
 	if diags := sess.client.diagsFor(appURI); len(diags) != 0 {
 		t.Fatalf("expected 0 lint diagnostics after DidOpen, got %+v", diags)
+	}
+}
+
+func TestLSPTestYAMLAndMachineConfigDiagnosticsCompletionAndFormatting(t *testing.T) {
+	t.Parallel()
+	wsDir := t.TempDir()
+	xdgCfg := t.TempDir()
+	machineCfgPath := filepath.Join(xdgCfg, "pb", "config.yaml")
+	suitePath := filepath.Join(wsDir, "rules", "suite.test.yaml")
+	if err := os.MkdirAll(filepath.Dir(machineCfgPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Dir(suitePath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	sess := startSession(t, lsp.Options{
+		CacheDir: t.TempDir(),
+		Getenv: func(k string) string {
+			if k == "XDG_CONFIG_HOME" || k == "AppData" {
+				return xdgCfg
+			}
+			return ""
+		},
+	})
+	defer sess.cleanShutdown(t)
+
+	dynTrue := true
+	initRes, err := sess.peer.Initialize(sess.ctx, &protocol.InitializeParams{
+		Capabilities: protocol.ClientCapabilities{
+			Workspace: &protocol.WorkspaceClientCapabilities{
+				DidChangeWatchedFiles: &protocol.DidChangeWatchedFilesClientCapabilities{
+					DynamicRegistration: &dynTrue,
+				},
+			},
+		},
+		WorkspaceFoldersInitializeParams: protocol.WorkspaceFoldersInitializeParams{
+			WorkspaceFolders: protocol.NewNullable([]protocol.WorkspaceFolder{
+				{URI: fileURI(wsDir), Name: "ws"},
+				{URI: fileURI(xdgCfg), Name: "xdg"},
+			}),
+		},
+	})
+	if err != nil {
+		t.Fatalf("Initialize: %v", err)
+	}
+	if initRes.Capabilities.Workspace == nil || initRes.Capabilities.Workspace.FileOperations == nil ||
+		!slices.ContainsFunc(initRes.Capabilities.Workspace.FileOperations.DidCreate.Filters, func(f protocol.FileOperationFilter) bool {
+			return f.Pattern.Glob == "**/pb/config.yaml"
+		}) {
+		t.Fatalf("expected Initialize FileOperations filters to include **/pb/config.yaml, got %+v", initRes.Capabilities.Workspace)
+	}
+	if err := sess.peer.Initialized(sess.ctx, &protocol.InitializedParams{}); err != nil {
+		t.Fatalf("Initialized: %v", err)
+	}
+	sess.waitEval(t)
+
+	select {
+	case <-sess.client.regCh:
+	case <-time.After(10 * time.Second):
+		t.Fatal("timed out waiting for dynamic RegisterCapability from Initialized")
+	}
+	sess.client.mu.Lock()
+	regs := slices.Clone(sess.client.registrations)
+	sess.client.mu.Unlock()
+	regJSON, _ := json.Marshal(regs)
+	if !strings.Contains(string(regJSON), "**/pb/config.yaml") || !strings.Contains(string(regJSON), "**/*.test.yaml") {
+		t.Fatalf("expected dynamic watcher registration to include **/pb/config.yaml and **/*.test.yaml, got %s", regJSON)
+	}
+
+	suiteURI := fileURI(suitePath)
+	cfgURI := fileURI(machineCfgPath)
+
+	// 1. Open invalid `suite.test.yaml` and invalid `pb/config.yaml` -> expect `pb config` diagnostics on both!
+	if err := sess.peer.DidOpen(sess.ctx, &protocol.DidOpenTextDocumentParams{
+		TextDocument: protocol.TextDocumentItem{
+			URI:        suiteURI,
+			LanguageID: "yaml",
+			Version:    1,
+			Text:       "cases:\n  - name: missing_files\n",
+		},
+	}); err != nil {
+		t.Fatalf("DidOpen(suite): %v", err)
+	}
+	sess.waitEval(t)
+
+	if err := sess.peer.DidOpen(sess.ctx, &protocol.DidOpenTextDocumentParams{
+		TextDocument: protocol.TextDocumentItem{
+			URI:        cfgURI,
+			LanguageID: "yaml",
+			Version:    1,
+			Text:       "ssh: github.com/acme/*=:badport\n",
+		},
+	}); err != nil {
+		t.Fatalf("DidOpen(machine config): %v", err)
+	}
+	sess.waitEval(t)
+
+	if diags := sess.client.diagsFor(suiteURI); len(diags) == 0 {
+		t.Fatal("expected schema diagnostic on invalid suite.test.yaml")
+	}
+	if diags := sess.client.diagsFor(cfgURI); len(diags) == 0 {
+		t.Fatal("expected schema diagnostic on invalid pb/config.yaml")
+	}
+
+	// 2. Fix both via DidChange (in unformatted key order) -> diagnostics withdraw cleanly!
+	validUnfmtSuite := "cases:\n  - want:\n      - message: bad\n        rule: R1\n    files:\n      a.proto: \"syntax = \\\"proto3\\\";\\nmessage A {}\\n\"\n    name: ok_case\nrules: [R1]\n"
+	if err := sess.peer.DidChange(sess.ctx, &protocol.DidChangeTextDocumentParams{
+		TextDocument: protocol.VersionedTextDocumentIdentifier{
+			TextDocumentIdentifier: protocol.TextDocumentIdentifier{URI: suiteURI},
+			Version:                2,
+		},
+		ContentChanges: []protocol.TextDocumentContentChangeEvent{
+			&protocol.TextDocumentContentChangeWholeDocument{Text: validUnfmtSuite},
+		},
+	}); err != nil {
+		t.Fatalf("DidChange(suite): %v", err)
+	}
+	sess.waitEval(t)
+
+	validUnfmtCfg := "ssh: github.com/acme/*=ssh.github.com:443\nrunner: docker\nproxy: direct\n"
+	if err := sess.peer.DidChange(sess.ctx, &protocol.DidChangeTextDocumentParams{
+		TextDocument: protocol.VersionedTextDocumentIdentifier{
+			TextDocumentIdentifier: protocol.TextDocumentIdentifier{URI: cfgURI},
+			Version:                2,
+		},
+		ContentChanges: []protocol.TextDocumentContentChangeEvent{
+			&protocol.TextDocumentContentChangeWholeDocument{Text: validUnfmtCfg},
+		},
+	}); err != nil {
+		t.Fatalf("DidChange(machine config): %v", err)
+	}
+	sess.waitEval(t)
+
+	if diags := sess.client.diagsFor(suiteURI); len(diags) != 0 {
+		t.Fatalf("expected 0 diagnostics on valid suite.test.yaml, got %+v", diags)
+	}
+	if diags := sess.client.diagsFor(cfgURI); len(diags) != 0 {
+		t.Fatalf("expected 0 diagnostics on valid pb/config.yaml, got %+v", diags)
+	}
+
+	// 3. Completions on `suite.test.yaml` (top-level, case-level, and `want:`-level) and `pb/config.yaml`!
+	wantComp, err := sess.peer.Completion(sess.ctx, &protocol.CompletionParams{
+		TextDocumentPositionParams: protocol.TextDocumentPositionParams{
+			TextDocument: protocol.TextDocumentIdentifier{URI: suiteURI},
+			Position:     protocol.Position{Line: 2, Character: 8},
+		},
+	})
+	if err != nil {
+		t.Fatalf("Completion(suite want): %v", err)
+	}
+	wantItems := wantComp.(protocol.CompletionItemSlice)
+	if !slices.ContainsFunc(wantItems, func(it protocol.CompletionItem) bool { return it.Label == "end_column" }) {
+		t.Fatalf("expected want-section completion 'end_column', got %+v", wantItems)
+	}
+
+	cfgKeyComp, err := sess.peer.Completion(sess.ctx, &protocol.CompletionParams{
+		TextDocumentPositionParams: protocol.TextDocumentPositionParams{
+			TextDocument: protocol.TextDocumentIdentifier{URI: cfgURI},
+			Position:     protocol.Position{Line: 0, Character: 0},
+		},
+	})
+	if err != nil {
+		t.Fatalf("Completion(pb/config.yaml keys): %v", err)
+	}
+	cfgKeyItems := cfgKeyComp.(protocol.CompletionItemSlice)
+	if !slices.ContainsFunc(cfgKeyItems, func(it protocol.CompletionItem) bool { return it.Label == "ssh" }) {
+		t.Fatalf("expected pb/config.yaml completion 'ssh', got %+v", cfgKeyItems)
+	}
+
+	cfgEnumComp, err := sess.peer.Completion(sess.ctx, &protocol.CompletionParams{
+		TextDocumentPositionParams: protocol.TextDocumentPositionParams{
+			TextDocument: protocol.TextDocumentIdentifier{URI: cfgURI},
+			Position:     protocol.Position{Line: 1, Character: 8},
+		},
+	})
+	if err != nil {
+		t.Fatalf("Completion(pb/config.yaml runner enum): %v", err)
+	}
+	cfgEnumItems := cfgEnumComp.(protocol.CompletionItemSlice)
+	if !slices.ContainsFunc(cfgEnumItems, func(it protocol.CompletionItem) bool { return it.Label == "podman" }) {
+		t.Fatalf("expected pb/config.yaml runner enum completion 'podman', got %+v", cfgEnumItems)
+	}
+
+	// 4. Formatting on both `suite.test.yaml` and `pb/config.yaml`!
+	suiteEdits, err := sess.peer.Formatting(sess.ctx, &protocol.DocumentFormattingParams{
+		TextDocument: protocol.TextDocumentIdentifier{URI: suiteURI},
+	})
+	if err != nil || len(suiteEdits) != 1 || !strings.HasPrefix(suiteEdits[0].NewText, "rules:\n  - R1\ncases:\n") {
+		t.Fatalf("Formatting(suite.test.yaml) = (%+v, %v)", suiteEdits, err)
+	}
+	cfgEdits, err := sess.peer.Formatting(sess.ctx, &protocol.DocumentFormattingParams{
+		TextDocument: protocol.TextDocumentIdentifier{URI: cfgURI},
+	})
+	if err != nil || len(cfgEdits) != 1 || cfgEdits[0].NewText != "proxy: direct\nssh: github.com/acme/*=ssh.github.com:443\nrunner: docker\n" {
+		t.Fatalf("Formatting(pb/config.yaml) = (%+v, %v)", cfgEdits, err)
+	}
+
+	// 5. Persist valid `pb/config.yaml` on disk, close the buffer (`DidClose` + `waitEval` must keep 0 diagnostics),
+	//    then overwrite disk with invalid YAML and verify `DidChangeWatchedFiles` alone triggers re-evaluation!
+	if err := os.WriteFile(machineCfgPath, []byte("proxy: direct\nrunner: docker\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := sess.peer.DidClose(sess.ctx, &protocol.DidCloseTextDocumentParams{
+		TextDocument: protocol.TextDocumentIdentifier{URI: cfgURI},
+	}); err != nil {
+		t.Fatalf("DidClose(pb/config.yaml): %v", err)
+	}
+	sess.waitEval(t)
+	if diags := sess.client.diagsFor(cfgURI); len(diags) != 0 {
+		t.Fatalf("expected 0 diagnostics on closed valid pb/config.yaml before watched edit, got %+v", diags)
+	}
+	if err := os.WriteFile(machineCfgPath, []byte("runner: bad_runner\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := sess.peer.DidChangeWatchedFiles(sess.ctx, &protocol.DidChangeWatchedFilesParams{
+		Changes: []protocol.FileEvent{{
+			URI:  cfgURI,
+			Type: protocol.FileChangeTypeChanged,
+		}},
+	}); err != nil {
+		t.Fatalf("DidChangeWatchedFiles(pb/config.yaml): %v", err)
+	}
+	sess.waitEval(t)
+	if diags := sess.client.diagsFor(cfgURI); len(diags) == 0 {
+		t.Fatal("expected watched closed-file diagnostic on invalid pb/config.yaml")
 	}
 }

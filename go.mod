@@ -9,7 +9,7 @@ require (
 	github.com/greatliontech/git-go v0.2.0
 	github.com/greatliontech/glob v0.3.0
 	github.com/greatliontech/lsp v0.2.0
-	github.com/greatliontech/ocifs v0.13.1
+	github.com/greatliontech/ocifs v0.14.0
 	github.com/greatliontech/protoc-go v0.4.0
 	github.com/greatliontech/provenance v0.1.1
 	github.com/greatliontech/sandbox v0.10.0

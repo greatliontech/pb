@@ -404,6 +404,8 @@ func (s *Server) Initialize(_ context.Context, params *protocol.InitializeParams
 		{Pattern: protocol.FileOperationPattern{Glob: "**/pb.work"}},
 		{Pattern: protocol.FileOperationPattern{Glob: "**/pb.lock"}},
 		{Pattern: protocol.FileOperationPattern{Glob: "**/*.rules.yaml"}},
+		{Pattern: protocol.FileOperationPattern{Glob: "**/*.test.yaml"}},
+		{Pattern: protocol.FileOperationPattern{Glob: "**/pb/config.yaml"}},
 	}
 
 	caps := protocol.ServerCapabilities{
@@ -514,6 +516,8 @@ func (s *Server) Initialized(_ context.Context, _ *protocol.InitializedParams) e
 							{GlobPattern: protocol.Pattern("**/pb.work")},
 							{GlobPattern: protocol.Pattern("**/pb.lock")},
 							{GlobPattern: protocol.Pattern("**/*.rules.yaml")},
+							{GlobPattern: protocol.Pattern("**/*.test.yaml")},
+							{GlobPattern: protocol.Pattern("**/pb/config.yaml")},
 						},
 					}),
 				}},

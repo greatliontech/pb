@@ -7,14 +7,31 @@ import (
 )
 
 func migrateCmdWithEnv(env *cliEnv) *cobra.Command {
-	var modulePath, configDir string
+	var modulePath, bufDir string
 	var deps, plugins []string
 	var noRewriteComments, removeBuf bool
 
 	cmd := &cobra.Command{
 		Use:   "migrate",
 		Short: "Convert Buf v1, v1beta1, and v2 configuration into pb.yaml and pb.lock",
-		Args:  cobra.NoArgs,
+		Long: `Perform a deterministic one-shot conversion of Buf v1, v1beta1, and v2 files
+(buf.yaml, buf.work.yaml, buf.lock, buf.gen.yaml, and buf.gen.*.yaml) into
+pb.yaml and pb.lock (plus pb.work only when migrating multiple modules).
+
+Single-module repositories (including subdirectory modules via root: <subdir>)
+produce a single root pb.yaml without pb.work. Buf lint/breaking rules map onto
+github.com/greatliontech/buf-rules, BSR dependencies and remote plugins map onto
+Git origins and OCI plugin images (or explicit --dep / --plugin overrides), and
+pb dep tidy runs automatically to pin pb.lock. Exits 0 when every fact maps, or
+1 when any fact is reported as unmapped (!!).`,
+		Example: `  # Migrate Buf files in the current repository and remove buf.* on clean exit
+  pb migrate --remove-buf
+
+  # Migrate Buf configuration located in a subdirectory with explicit overrides
+  pb migrate --dir proto \
+    --dep buf.build/acme/common=github.com/acme/common@v1.4.0 \
+    --plugin buf.build/acme/custom=ghcr.io/acme/protoc-gen-custom:v1.0.0`,
+		Args: cobra.NoArgs,
 		RunE: func(c *cobra.Command, _ []string) error {
 			wd, err := env.effectiveWorkDir()
 			if err != nil {
@@ -37,7 +54,7 @@ func migrateCmdWithEnv(env *cliEnv) *cobra.Command {
 			}
 			return migrate.Run(c.Context(), migrate.Options{
 				Dir:               wd,
-				Config:            configDir,
+				BufDir:            bufDir,
 				ModulePath:        modulePath,
 				Replacements:      repl,
 				NoRewriteComments: noRewriteComments,
@@ -49,11 +66,11 @@ func migrateCmdWithEnv(env *cliEnv) *cobra.Command {
 				MachineSettings:   mc.ms,
 				TrustedRoot:       mc.trustedRoot,
 				OCITransport:      env.ociTransport,
-				Getenv:            env.envFunc(),
+				Getenv:            env.rawGetenv(),
 			})
 		},
 	}
-	cmd.Flags().StringVar(&configDir, "config", "", "directory containing Buf configuration, relative to the working directory")
+	cmd.Flags().StringVar(&bufDir, "dir", "", "directory containing Buf configuration, relative to the working directory")
 	cmd.Flags().StringVar(&modulePath, "module", "", "pb module path of the migrated project (defaults to Git origin)")
 	cmd.Flags().StringArrayVar(&deps, "dep", nil, "<bsr>=<path>[@<version>]: override BSR dependency mapping (repeatable)")
 	cmd.Flags().StringArrayVar(&plugins, "plugin", nil, "<bsr>=<ref>: override BSR plugin mapping (repeatable)")

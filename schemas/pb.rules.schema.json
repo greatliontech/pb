@@ -1,0 +1,200 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://greatliontech.github.io/pb/schemas/pb.rules.schema.json",
+  "title": "pb CEL ruleset file (*.rules.yaml)",
+  "description": "Configuration schema for pb celEnv: 1 lint and breaking ruleset files (*.rules.yaml).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["celEnv", "rules"],
+  "properties": {
+    "celEnv": {
+      "type": "integer",
+      "const": 1,
+      "description": "Required CEL environment version (must be 1)."
+    },
+    "imports": {
+      "type": "array",
+      "description": "External or local helper ruleset imports.",
+      "items": { "$ref": "#/$defs/rulesetImport" }
+    },
+    "functions": {
+      "type": "array",
+      "description": "Reusable non-recursive typed CEL helper functions.",
+      "items": { "$ref": "#/$defs/functionSpec" }
+    },
+    "rules": {
+      "type": "array",
+      "description": "Lint and breaking rule definitions.",
+      "items": { "$ref": "#/$defs/ruleSpec" }
+    }
+  },
+  "$defs": {
+    "singleLineNonEmpty": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "^[^\\x00-\\x1f\\x7f]+$"
+    },
+    "identifier": {
+      "type": "string",
+      "pattern": "^[A-Za-z][A-Za-z0-9_]*$"
+    },
+    "ruleOrTagID": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "^[^ \\t:\\x00-\\x1f\\x7f]+$"
+    },
+    "nonEmptyCEL": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "\\S"
+    },
+    "semver": {
+      "type": "string",
+      "pattern": "^v(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\\.[0-9A-Za-z-]+)*)?$"
+    },
+    "modulePath": {
+      "type": "string",
+      "minLength": 4,
+      "pattern": "^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+(/[A-Za-z0-9_~-]([A-Za-z0-9._~-]*[A-Za-z0-9_~-])?)+$"
+    },
+    "localOrAbsDir": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "^(\\.\\.?|(\\.\\.?/|[A-Za-z]:/|/)[^\\\\\\x00-\\x1f\\x7f]*)$"
+    },
+    "paramValue": {
+      "oneOf": [
+        { "type": "boolean" },
+        { "type": "number" },
+        { "type": "string" },
+        {
+          "type": "array",
+          "items": { "$ref": "#/$defs/paramValue" }
+        },
+        {
+          "type": "object",
+          "additionalProperties": { "$ref": "#/$defs/paramValue" }
+        }
+      ]
+    },
+    "rulesetImport": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["path", "alias"],
+      "properties": {
+        "path": {
+          "oneOf": [
+            { "$ref": "#/$defs/localOrAbsDir" },
+            { "$ref": "#/$defs/modulePath" }
+          ]
+        },
+        "version": { "$ref": "#/$defs/semver" },
+        "alias": { "$ref": "#/$defs/identifier" }
+      },
+      "if": {
+        "properties": { "path": { "$ref": "#/$defs/localOrAbsDir" } }
+      },
+      "then": {
+        "not": { "required": ["version"] }
+      }
+    },
+    "funcParam": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "type"],
+      "properties": {
+        "name": { "$ref": "#/$defs/identifier" },
+        "type": { "$ref": "#/$defs/singleLineNonEmpty" }
+      }
+    },
+    "functionSpec": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "returns", "cel"],
+      "properties": {
+        "name": { "$ref": "#/$defs/identifier" },
+        "params": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/funcParam" }
+        },
+        "returns": { "$ref": "#/$defs/singleLineNonEmpty" },
+        "cel": { "$ref": "#/$defs/nonEmptyCEL" }
+      }
+    },
+    "ruleParamSpec": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "type", "default"],
+      "properties": {
+        "name": { "$ref": "#/$defs/identifier" },
+        "type": { "$ref": "#/$defs/singleLineNonEmpty" },
+        "default": { "$ref": "#/$defs/paramValue" }
+      }
+    },
+    "ruleSpec": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "kind", "target", "severity", "cel", "message"],
+      "properties": {
+        "id": { "$ref": "#/$defs/ruleOrTagID" },
+        "kind": {
+          "type": "string",
+          "enum": ["lint", "breaking"]
+        },
+        "target": {
+          "type": "string",
+          "enum": [
+            "set",
+            "package",
+            "file",
+            "message",
+            "field",
+            "extension",
+            "oneof",
+            "enum",
+            "enum-value",
+            "service",
+            "method"
+          ]
+        },
+        "severity": {
+          "type": "string",
+          "enum": ["error", "warning"]
+        },
+        "tags": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": { "$ref": "#/$defs/ruleOrTagID" }
+        },
+        "params": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "$ref": "#/$defs/ruleParamSpec" }
+        },
+        "cel": { "$ref": "#/$defs/nonEmptyCEL" },
+        "message": {
+          "oneOf": [
+            { "$ref": "#/$defs/singleLineNonEmpty" },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["cel"],
+              "properties": {
+                "cel": { "$ref": "#/$defs/nonEmptyCEL" }
+              }
+            }
+          ]
+        },
+        "fix": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["replacement_cel"],
+          "properties": {
+            "replacement_cel": { "$ref": "#/$defs/nonEmptyCEL" }
+          }
+        }
+      }
+    }
+  }
+}

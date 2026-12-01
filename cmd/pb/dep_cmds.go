@@ -12,6 +12,12 @@ func depCmd(env *cliEnv) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "dep",
 		Short: "Manage module, ruleset, and OCI plugin dependencies and pb.lock",
+		Long: `Manage external .proto modules, CEL rulesets, and OCI code-generation plugins
+across pb.yaml and pb.lock using pure Minimal Version Selection (MVS) and
+offline cryptographic provenance verification.`,
+		Example: `  pb dep get github.com/googleapis/googleapis@latest
+  pb dep tidy
+  pb dep verify`,
 	}
 	cmd.AddCommand(
 		depGetCmd(env),
@@ -34,7 +40,7 @@ func (mc *machineContext) depOptions(env *cliEnv) dep.Options {
 		MachineSettings: mc.ms,
 		TrustedRoot:     mc.trustedRoot,
 		OCITransport:    env.ociTransport,
-		Getenv:          env.envFunc(),
+		Getenv:          env.rawGetenv(),
 	}
 }
 
@@ -43,7 +49,15 @@ func depTidyCmd(env *cliEnv) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "tidy",
 		Short: "Reconcile minimal pb.yaml deps and pin all reachable modules, rulesets, and plugins in pb.lock",
-		Args:  cobra.NoArgs,
+		Long: `Reconcile owned .proto imports against pb.yaml deps, prune unused requirements
+and redundant transitive floors, resolve and verify all reachable modules,
+rulesets, and OCI plugins, and write a pruned, canonical pb.lock.`,
+		Example: `  # Reconcile pb.yaml and pb.lock
+  pb dep tidy
+
+  # Verify in CI that pb.yaml and pb.lock need no changes
+  pb dep tidy --locked`,
+		Args: cobra.NoArgs,
 		RunE: func(c *cobra.Command, _ []string) error {
 			mc, err := env.loadMachineContext()
 			if err != nil {
@@ -58,7 +72,7 @@ func depTidyCmd(env *cliEnv) *cobra.Command {
 				TrustedRoot:     mc.trustedRoot,
 				OCITransport:    env.ociTransport,
 				Locked:          locked,
-				Getenv:          env.envFunc(),
+				Getenv:          env.rawGetenv(),
 			})
 			return err
 		},
@@ -72,7 +86,11 @@ func depDownloadCmd(env *cliEnv) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "download",
 		Short: "Download and verify all declared modules, rulesets, and OCI plugins into the local cache",
-		Args:  cobra.NoArgs,
+		Long: `Populate PBCACHE with verified module archives, rulesets, and OCI plugin images
+declared in pb.yaml and pb.lock without pruning unused dependencies from pb.yaml.`,
+		Example: `  # Warm the local cache in CI before offline steps
+  pb dep download --locked`,
+		Args: cobra.NoArgs,
 		RunE: func(c *cobra.Command, _ []string) error {
 			mc, err := env.loadMachineContext()
 			if err != nil {
@@ -88,7 +106,7 @@ func depDownloadCmd(env *cliEnv) *cobra.Command {
 				OCITransport:    env.ociTransport,
 				DownloadOnly:    true,
 				Locked:          locked,
-				Getenv:          env.envFunc(),
+				Getenv:          env.rawGetenv(),
 			})
 			return err
 		},
@@ -101,7 +119,11 @@ func depVerifyCmd(env *cliEnv) *cobra.Command {
 	return &cobra.Command{
 		Use:   "verify",
 		Short: "Verify cached digests and provenance offline against pb.lock and active trust policy",
-		Args:  cobra.NoArgs,
+		Long: `Recompute archive digests, Git Merkle tree bindings, and cryptographic
+provenance offline across all cached modules, rulesets, and OCI plugins pinned
+in pb.lock against the active trust policy and trusted root.`,
+		Example: "  pb dep verify",
+		Args:    cobra.NoArgs,
 		RunE: func(c *cobra.Command, _ []string) error {
 			mc, err := env.loadMachineContext()
 			if err != nil {
@@ -121,7 +143,10 @@ func depGraphCmd(env *cliEnv) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "graph",
 		Short: "Print deterministic MVS module requirement edges",
-		Args:  cobra.NoArgs,
+		Long:  "Print all resolved MVS module requirement edges (<from> <to>@<version>) in deterministic lexical order.",
+		Example: `  pb dep graph
+  pb dep graph --locked`,
+		Args: cobra.NoArgs,
 		RunE: func(c *cobra.Command, _ []string) error {
 			mc, err := env.loadMachineContext()
 			if err != nil {
@@ -150,9 +175,11 @@ func depGraphCmd(env *cliEnv) *cobra.Command {
 func depWhyCmd(env *cliEnv) *cobra.Command {
 	var locked bool
 	cmd := &cobra.Command{
-		Use:   "why <module-path>",
-		Short: "Print the shortest dependency chain requiring <module-path>",
-		Args:  cobra.ExactArgs(1),
+		Use:     "why <module-path>",
+		Short:   "Print the shortest dependency chain requiring <module-path>",
+		Long:    "Explain why <module-path> is present in the resolved MVS build list by printing the shortest requirement chain from an owned root module.",
+		Example: `  pb dep why github.com/googleapis/googleapis`,
+		Args:    cobra.ExactArgs(1),
 		RunE: func(c *cobra.Command, args []string) error {
 			mc, err := env.loadMachineContext()
 			if err != nil {
@@ -178,7 +205,18 @@ func depGetCmd(env *cliEnv) *cobra.Command {
 	return &cobra.Command{
 		Use:   "get <module>[@<version|latest|branch|commit|none>]...",
 		Short: "Add, upgrade, downgrade, or remove (@none) module dependencies",
-		Args:  cobra.MinimumNArgs(1),
+		Long: `Add, upgrade, explicitly downgrade (lowering owned requirements that exceed the
+target version), or remove (<module>@none) .proto module dependencies in pb.yaml
+and update pb.lock.`,
+		Example: `  # Add or upgrade to the latest tagged release (or HEAD pseudo-version)
+  pb dep get github.com/bufbuild/protovalidate/proto/protovalidate@latest
+
+  # Pin a specific commit or branch as a canonical pseudo-version
+  pb dep get github.com/acme/common@main
+
+  # Remove a dependency
+  pb dep get github.com/acme/legacy@none`,
+		Args: cobra.MinimumNArgs(1),
 		RunE: func(c *cobra.Command, args []string) error {
 			mc, err := env.loadMachineContext()
 			if err != nil {
@@ -193,6 +231,14 @@ func depUpdateCmd(env *cliEnv) *cobra.Command {
 	return &cobra.Command{
 		Use:   "update [<module|ruleset|plugin-ref>[@<version>]...]",
 		Short: "Advance direct modules/rulesets to latest releases or refresh OCI plugin pins",
+		Long: `Advance named (or all, when invoked with no arguments) direct modules and
+external rulesets to their highest available release tags, or explicitly
+re-resolve a named OCI plugin tag (<registry>/<repo>:<tag>) in pb.lock.`,
+		Example: `  # Update all direct modules and rulesets to their latest releases
+  pb dep update
+
+  # Refresh a mutable OCI plugin tag pin explicitly in pb.lock
+  pb dep update ghcr.io/acme/protoc-gen-go:v1.36.0`,
 		RunE: func(c *cobra.Command, args []string) error {
 			mc, err := env.loadMachineContext()
 			if err != nil {

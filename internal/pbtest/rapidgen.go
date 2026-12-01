@@ -240,7 +240,7 @@ func GenManifest() *rapid.Generator[*config.Manifest] {
 					},
 					Overrides: []config.OverrideSpec{
 						{
-							Files:    "**/*.proto",
+							Files:    []string{"**/*.proto"},
 							Option:   "go_package",
 							Value:    "github.com/acme/gen/v1",
 							HasValue: true,

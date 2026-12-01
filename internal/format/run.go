@@ -138,7 +138,7 @@ func Run(opts Options, out io.Writer) error {
 				return fmt.Errorf("fmt: %s is not a regular file", rawArg)
 			}
 			if !IsSupportedFile(argPath) {
-				return fmt.Errorf("fmt: %w: %s: unsupported file type (expected .proto, pb.yaml, pb.work, or *.rules.yaml)", ErrParse, filepath.ToSlash(rawArg))
+				return fmt.Errorf("fmt: %w: %s: unsupported file type (expected .proto, pb.yaml, pb.work, *.rules.yaml, *.test.yaml, or pb/config.yaml)", ErrParse, filepath.ToSlash(rawArg))
 			}
 			addTarget(argPath, displayRelPath(absWorkDir, argPath, rawArg))
 			continue
@@ -162,7 +162,7 @@ func Run(opts Options, out io.Writer) error {
 				}
 				return nil
 			}
-			if !IsSupportedFile(p) {
+			if !IsDirectoryWalkSupportedFile(p) {
 				return nil
 			}
 			fallback := p
@@ -215,7 +215,7 @@ func Run(opts Options, out io.Writer) error {
 		if err != nil {
 			return fmt.Errorf("fmt: %s: %w", tf.displayPath, err)
 		}
-		canonical, err := FormatFile(tf.displayPath, src)
+		canonical, err := formatFileClassified(classifyFile(tf.absPath), tf.displayPath, src)
 		if err != nil {
 			return fmt.Errorf("fmt: %w", err)
 		}

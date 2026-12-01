@@ -433,7 +433,7 @@ func TestSingleModuleTopologiesOriginAndRemoveBuf(t *testing.T) {
 			var out bytes.Buffer
 			err := Run(ctx, Options{
 				Dir:           repoDir,
-				Config:        tc.configArg,
+				BufDir:        tc.configArg,
 				RemoveBuf:     true,
 				Out:           &out,
 				CacheDir:      cacheDir,

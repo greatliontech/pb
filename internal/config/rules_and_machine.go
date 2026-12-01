@@ -475,15 +475,27 @@ type machineSettingDef struct {
 	defaultValue string
 	isPath       bool
 	allowed      []string
+	validate     func(string) error
+}
+
+var canonicalMachineSettingOrder = []MachineSettingKey{
+	KeyProxy,
+	KeyNoProxy,
+	KeyCache,
+	KeyTrustedRoot,
+	KeyNetrc,
+	KeySSH,
+	KeyRunner,
+	KeyPluginPull,
 }
 
 var machineSettingDefs = map[MachineSettingKey]machineSettingDef{
-	KeyProxy:       {env: "PBPROXY", defaultValue: "direct"},
-	KeyNoProxy:     {env: "PBNOPROXY"},
+	KeyProxy:       {env: "PBPROXY", defaultValue: "direct", validate: func(v string) error { _, err := ParseProxyList(v); return err }},
+	KeyNoProxy:     {env: "PBNOPROXY", validate: func(v string) error { _, err := CompilePathMatchers(v); return err }},
 	KeyCache:       {env: "PBCACHE", isPath: true},
 	KeyTrustedRoot: {env: "PBTRUSTEDROOT", isPath: true},
 	KeyNetrc:       {env: "PBNETRC", isPath: true},
-	KeySSH:         {env: "PBSSH"},
+	KeySSH:         {env: "PBSSH", validate: func(v string) error { _, err := CompileSSHMatchers(v); return err }},
 	KeyRunner:      {env: "PBRUNNER", defaultValue: "auto", allowed: []string{"auto", "native", "docker", "podman"}},
 	KeyPluginPull:  {env: "PBPLUGINPULL", defaultValue: "if-not-present", allowed: []string{"if-not-present", "always", "never"}},
 }
@@ -527,6 +539,9 @@ func joinWindowsConfigPath(appData string) string {
 // DefaultMachineConfigPath resolves `<UserConfigDir>/pb/config.yaml`, rejecting relative
 // `$XDG_CONFIG_HOME` / `%AppData%` overrides per `REQ-cfg-machine-settings`.
 func DefaultMachineConfigPath(goos string, getenv func(string) string) (string, bool, error) {
+	if getenv == nil {
+		getenv = os.Getenv
+	}
 	switch goos {
 	case "windows":
 		appData := getenv("AppData")
@@ -567,6 +582,9 @@ func DefaultMachineConfigPath(goos string, getenv func(string) string) (string, 
 // DefaultCacheDir resolves `<UserCacheDir>/pb` across Linux, macOS, and Windows,
 // rejecting relative `$XDG_CACHE_HOME`, `$HOME`, or `%LocalAppData%` paths (`REQ-cfg-machine-settings`).
 func DefaultCacheDir(goos string, getenv func(string) string) (string, error) {
+	if getenv == nil {
+		getenv = os.Getenv
+	}
 	switch goos {
 	case "windows":
 		local := getenv("LocalAppData")
@@ -649,6 +667,83 @@ func LoadMachineSettingsWithEnv(goos string, getenv func(string) string) (*Machi
 	return LoadMachineSettingsFile(path, getenv)
 }
 
+// ParseMachineConfig parses and validates a machine `pb/config.yaml` file (`REQ-cfg-machine-settings`).
+func ParseMachineConfig(data []byte) (map[MachineSettingKey]string, error) {
+	vals, _, err := ParseMachineConfigWithDoc(data, "machine config")
+	return vals, err
+}
+
+// ParseMachineConfigWithDoc parses and validates a machine `pb/config.yaml` file, returning raw
+// authored values (before relative-path expansion) and the root AST mapping.
+func ParseMachineConfigWithDoc(data []byte, layer string) (map[MachineSettingKey]string, *ast.MappingNode, error) {
+	if strings.TrimSpace(layer) == "" {
+		layer = "machine config"
+	}
+	doc, err := Doc(data)
+	if err != nil {
+		return nil, nil, fmt.Errorf("%s: %w", layer, err)
+	}
+	vals := make(map[MachineSettingKey]string)
+	if doc == nil {
+		return vals, nil, nil
+	}
+	for _, kv := range doc.Values {
+		key := MachineSettingKey(kv.Key.(*ast.StringNode).Value)
+		def, ok := machineSettingDefs[key]
+		if !ok {
+			return nil, nil, fmt.Errorf("%w: %s: unknown key %q", ErrInvalidSchema, layer, key)
+		}
+		if _, isStr := kv.Value.(*ast.StringNode); !isStr {
+			return nil, nil, fmt.Errorf("%w: %s: key %q must be a non-empty single-line string", ErrInvalidSchema, layer, key)
+		}
+		val, err := SingleLine(kv.Value, fmt.Sprintf("%s: key %q", layer, key))
+		if err != nil || strings.TrimSpace(val) == "" {
+			return nil, nil, fmt.Errorf("%w: %s: key %q must be a non-empty single-line string without control characters", ErrInvalidSchema, layer, key)
+		}
+		if len(def.allowed) > 0 && !slices.Contains(def.allowed, val) {
+			return nil, nil, fmt.Errorf("%w: %s: key %q has invalid value %q (allowed: %s)", ErrInvalidSchema, layer, key, val, strings.Join(def.allowed, ", "))
+		}
+		if def.validate != nil {
+			if err := def.validate(val); err != nil {
+				return nil, nil, fmt.Errorf("%w: %s: key %q has invalid value %q: %v", ErrInvalidSchema, layer, key, val, err)
+			}
+		}
+		vals[key] = val
+	}
+	return vals, doc, nil
+}
+
+// FormatMachineConfig emits a machine `pb/config.yaml` file canonically and verifies round-trip idempotence.
+func FormatMachineConfig(vals map[MachineSettingKey]string) ([]byte, error) {
+	for k, v := range vals {
+		def, ok := machineSettingDefs[k]
+		if !ok {
+			return nil, fmt.Errorf("%w: machine config: unknown key %q", ErrInvalidSchema, k)
+		}
+		if strings.TrimSpace(v) == "" || strings.ContainsAny(v, "\r\n") {
+			return nil, fmt.Errorf("%w: machine config: key %q must be a non-empty single-line string", ErrInvalidSchema, k)
+		}
+		if len(def.allowed) > 0 && !slices.Contains(def.allowed, v) {
+			return nil, fmt.Errorf("%w: machine config: key %q has invalid value %q", ErrInvalidSchema, k, v)
+		}
+		if def.validate != nil {
+			if err := def.validate(v); err != nil {
+				return nil, fmt.Errorf("%w: machine config: key %q has invalid value %q: %v", ErrInvalidSchema, k, v, err)
+			}
+		}
+	}
+	out := emitMachineConfig(vals, nil, nil)
+	reparsed, _, err := ParseMachineConfigWithDoc(out, "machine config")
+	if err != nil {
+		return nil, err
+	}
+	out2 := emitMachineConfig(reparsed, nil, nil)
+	if !bytes.Equal(out, out2) {
+		return nil, fmt.Errorf("%w: machine config emission is not idempotent", ErrInvalidSchema)
+	}
+	return out, nil
+}
+
 // LoadMachineSettingsFile loads a specific `config.yaml` file (treating ENOENT as empty).
 func LoadMachineSettingsFile(path string, getenv func(string) string) (*MachineSettings, error) {
 	ms := &MachineSettings{
@@ -663,30 +758,12 @@ func LoadMachineSettingsFile(path string, getenv func(string) string) (*MachineS
 	if err != nil {
 		return nil, fmt.Errorf("reading %s: %w", path, err)
 	}
-	doc, err := Doc(data)
+	rawVals, _, err := ParseMachineConfigWithDoc(data, "config file "+path)
 	if err != nil {
-		return nil, fmt.Errorf("config file %s: %w", path, err)
+		return nil, err
 	}
-	if doc == nil {
-		return ms, nil
-	}
-	layer := "config file " + path
-	for _, kv := range doc.Values {
-		key := MachineSettingKey(kv.Key.(*ast.StringNode).Value)
-		def, ok := machineSettingDefs[key]
-		if !ok {
-			return nil, fmt.Errorf("%w: %s: unknown key %q", ErrInvalidSchema, layer, key)
-		}
-		if _, isStr := kv.Value.(*ast.StringNode); !isStr {
-			return nil, fmt.Errorf("%w: %s: key %q must be a non-empty single-line string", ErrInvalidSchema, layer, key)
-		}
-		val, err := SingleLine(kv.Value, fmt.Sprintf("%s: key %q", layer, key))
-		if err != nil || strings.TrimSpace(val) == "" {
-			return nil, fmt.Errorf("%w: %s: key %q must be a non-empty single-line string without control characters", ErrInvalidSchema, layer, key)
-		}
-		if len(def.allowed) > 0 && !slices.Contains(def.allowed, val) {
-			return nil, fmt.Errorf("%w: %s: key %q has invalid value %q (allowed: %s)", ErrInvalidSchema, layer, key, val, strings.Join(def.allowed, ", "))
-		}
+	for key, val := range rawVals {
+		def := machineSettingDefs[key]
 		if def.isPath && !filepath.IsAbs(val) && !isWindowsAbsPath(val) {
 			val = filepath.Join(filepath.Dir(path), filepath.FromSlash(val))
 		}
@@ -696,15 +773,20 @@ func LoadMachineSettingsFile(path string, getenv func(string) string) (*MachineS
 }
 
 // Resolve evaluates `flag > env > config.yaml > default` for key (`REQ-cfg-machine-settings`),
-// validating constrained enum settings at the winning layer and attributing errors to that layer.
+// validating constrained settings at the winning layer and attributing errors to that layer.
 func (ms *MachineSettings) Resolve(key MachineSettingKey, flagVal string, flagSet bool) (ResolvedSetting, error) {
 	def, ok := machineSettingDefs[key]
 	if !ok {
 		return ResolvedSetting{}, fmt.Errorf("%w: unknown setting %q", ErrInvalidSchema, key)
 	}
-	checkEnum := func(val, layer string) (ResolvedSetting, error) {
+	checkVal := func(val, layer string) (ResolvedSetting, error) {
 		if len(def.allowed) > 0 && !slices.Contains(def.allowed, val) {
 			return ResolvedSetting{}, fmt.Errorf("%w: %s: invalid %s value %q (allowed: %s)", ErrInvalidSchema, layer, key, val, strings.Join(def.allowed, ", "))
+		}
+		if val != "" && def.validate != nil {
+			if err := def.validate(val); err != nil {
+				return ResolvedSetting{}, fmt.Errorf("%w: %s: invalid %s value %q: %v", ErrInvalidSchema, layer, key, val, err)
+			}
 		}
 		return ResolvedSetting{Value: val, Layer: layer}, nil
 	}
@@ -712,15 +794,15 @@ func (ms *MachineSettings) Resolve(key MachineSettingKey, flagVal string, flagSe
 		if flagVal == "" {
 			return ResolvedSetting{}, fmt.Errorf("%w: flag --%s must not be empty", ErrInvalidSchema, strings.ReplaceAll(string(key), "_", "-"))
 		}
-		return checkEnum(flagVal, "flag --"+strings.ReplaceAll(string(key), "_", "-"))
+		return checkVal(flagVal, "flag --"+strings.ReplaceAll(string(key), "_", "-"))
 	}
 	if ms.getenv != nil {
 		if ev := ms.getenv(def.env); ev != "" {
-			return checkEnum(ev, "environment variable "+def.env)
+			return checkVal(ev, "environment variable "+def.env)
 		}
 	}
 	if fv, ok := ms.fileValues[key]; ok {
-		return checkEnum(fv, "config file "+ms.configPath)
+		return checkVal(fv, "config file "+ms.configPath)
 	}
 	return ResolvedSetting{Value: def.defaultValue, Layer: "default"}, nil
 }

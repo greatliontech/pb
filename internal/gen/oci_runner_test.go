@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -16,6 +17,7 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1416,5 +1418,117 @@ generate:
 	}
 	if !doc.DialBlocked || !doc.ProbePathMissing || len(doc.EnvKeys) != 0 {
 		t.Fatalf("unexpected OS-row isolation summary: %+v", doc)
+	}
+}
+
+func TestPrivateOCIRegistryGetenvKeychainAuth(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	pluginBin := buildStaticTestPluginBinary(t)
+
+	const regHost = "privoci.pb.invalid"
+	baseReg := newReferrersTestRegistry()
+	var authedHits atomic.Int32
+	authReg := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		u, p, ok := r.BasicAuth()
+		if !ok || u != "oci-bot" || p != "oci-secret" {
+			w.Header().Set("Docker-Distribution-Api-Version", "registry/2.0")
+			w.Header().Set("WWW-Authenticate", `Basic realm="privoci"`)
+			http.Error(w, `{"errors":[{"code":"UNAUTHORIZED","message":"authentication required"}]}`, http.StatusUnauthorized)
+			return
+		}
+		authedHits.Add(1)
+		baseReg.ServeHTTP(w, r)
+	})
+	rt := newHostBoundTransport(regHost, authReg)
+	pluginRef := regHost + "/team/protoc-gen-priv:v1.2.0"
+
+	binData, err := os.ReadFile(pluginBin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	entryName := "/bin/protoc-gen-priv"
+	if runtime.GOOS == "windows" {
+		entryName += ".exe"
+	}
+	rootfsDir := t.TempDir()
+	fullEntry := filepath.Join(rootfsDir, filepath.FromSlash(strings.TrimPrefix(entryName, "/")))
+	if err := os.MkdirAll(filepath.Dir(fullEntry), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(fullEntry, binData, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	platKey := runtime.GOOS + "/" + runtime.GOARCH
+
+	// 1. Unauthenticated PushPlugin (isolated empty Getenv) MUST fail closed against private registry!
+	emptyEnv := func(string) string { return "" }
+	if _, err := PushPlugin(ctx, PushPluginOptions{
+		Reference:  pluginRef,
+		Entrypoint: []string{entryName},
+		Platforms:  map[string]string{platKey: rootfsDir},
+		Force:      true,
+		Transport:  rt,
+		Getenv:     emptyEnv,
+	}); err == nil {
+		t.Fatal("PushPlugin without credentials MUST fail against private registry")
+	}
+
+	// 2. PushPlugin with `DOCKER_AUTH_CONFIG` supplied strictly via `Getenv` (zero `$HOME`) succeeds!
+	basicToken := base64.StdEncoding.EncodeToString([]byte("oci-bot:oci-secret"))
+	dockerAuthJSON := fmt.Sprintf(`{"auths":{%q:{"auth":%q}}}`, regHost, basicToken)
+	authedEnv := func(k string) string {
+		if k == "DOCKER_AUTH_CONFIG" {
+			return dockerAuthJSON
+		}
+		return ""
+	}
+	if _, err := PushPlugin(ctx, PushPluginOptions{
+		Reference:  pluginRef,
+		Entrypoint: []string{entryName},
+		Platforms:  map[string]string{platKey: rootfsDir},
+		Force:      true,
+		Transport:  rt,
+		Getenv:     authedEnv,
+	}); err != nil {
+		t.Fatalf("PushPlugin with DOCKER_AUTH_CONFIG in Getenv failed: %v", err)
+	}
+	if authedHits.Load() == 0 {
+		t.Fatal("expected authenticated registry requests during PushPlugin")
+	}
+
+	// 3. Generate (`fetch.NewAcquirer`) fails closed with empty Getenv and succeeds with `authedEnv`!
+	projDir := t.TempDir()
+	pbtest.WriteFilesIn(t, projDir, map[string]string{
+		"pb.yaml": fmt.Sprintf(`module: github.com/acme/privoci
+generate:
+  plugins:
+    - ref: %s
+      out: gen
+`, pluginRef),
+		"acme/v1/priv.proto": "edition = \"2023\";\npackage acme.v1;\nmessage Priv { string id = 1; }\n",
+	})
+	if _, err := Generate(ctx, GenerateOptions{
+		WorkingDir:   projDir,
+		CacheDir:     t.TempDir(),
+		OCITransport: rt,
+		Getenv:       emptyEnv,
+		UpdateLock:   true,
+	}); err == nil {
+		t.Fatal("Generate without credentials MUST fail pulling private OCI plugin")
+	}
+
+	hitsBeforePull := authedHits.Load()
+	if _, err := Generate(ctx, GenerateOptions{
+		WorkingDir:   projDir,
+		CacheDir:     t.TempDir(),
+		OCITransport: rt,
+		Getenv:       authedEnv,
+		UpdateLock:   true,
+	}); err != nil {
+		t.Fatalf("Generate with DOCKER_AUTH_CONFIG in Getenv failed: %v", err)
+	}
+	if authedHits.Load() <= hitsBeforePull {
+		t.Fatal("expected authenticated registry requests during Generate")
 	}
 }

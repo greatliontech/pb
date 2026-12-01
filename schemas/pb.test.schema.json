@@ -1,0 +1,156 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://greatliontech.github.io/pb/schemas/pb.test.schema.json",
+  "title": "pb declarative rule test suite (*.test.yaml)",
+  "description": "Configuration schema for pb test declarative lint and breaking rule test suites (*.test.yaml).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["cases"],
+  "properties": {
+    "rules": {
+      "type": "array",
+      "description": "Default enabled rule IDs or tags for cases in this suite.",
+      "minItems": 1,
+      "items": { "$ref": "#/$defs/singleLineNonEmpty" }
+    },
+    "cases": {
+      "type": "array",
+      "description": "Non-empty list of isolated lint or breaking test cases.",
+      "minItems": 1,
+      "items": { "$ref": "#/$defs/testCase" }
+    }
+  },
+  "$defs": {
+    "singleLineNonEmpty": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "^[^\\x00-\\x1f\\x7f]+$"
+    },
+    "protoPathKey": {
+      "type": "string",
+      "minLength": 7,
+      "pattern": "^([^/\\\\\\x00-\\x1f\\x7f]+/)*[^/\\\\\\x00-\\x1f\\x7f]*[^/\\\\\\s\\x00-\\x1f\\x7f][^/\\\\\\x00-\\x1f\\x7f]*\\.proto$",
+      "not": {
+        "pattern": "(^[A-Za-z]:|^\\s|(^|/)\\.\\.?($|/))"
+      }
+    },
+    "nonEmptyProtoMap": {
+      "type": "object",
+      "minProperties": 1,
+      "propertyNames": { "$ref": "#/$defs/protoPathKey" },
+      "additionalProperties": { "type": "string" }
+    },
+    "protoMap": {
+      "type": "object",
+      "propertyNames": { "$ref": "#/$defs/protoPathKey" },
+      "additionalProperties": { "type": "string" }
+    },
+    "paramValue": {
+      "oneOf": [
+        { "type": "boolean" },
+        { "type": "number" },
+        { "type": "string" },
+        {
+          "type": "array",
+          "items": { "$ref": "#/$defs/paramValue" }
+        },
+        {
+          "type": "object",
+          "additionalProperties": { "$ref": "#/$defs/paramValue" }
+        }
+      ]
+    },
+    "expectedDiag": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["rule", "message"],
+      "properties": {
+        "rule": { "$ref": "#/$defs/singleLineNonEmpty" },
+        "severity": {
+          "type": "string",
+          "enum": ["error", "warning"]
+        },
+        "path": {
+          "type": "string",
+          "pattern": "^[^\\x00-\\x1f\\x7f]*$"
+        },
+        "line": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "column": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "end_line": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "end_column": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "message": { "$ref": "#/$defs/singleLineNonEmpty" },
+        "base": { "type": "boolean" }
+      }
+    },
+    "testCase": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name"],
+      "oneOf": [
+        {
+          "required": ["files"],
+          "not": {
+            "anyOf": [
+              { "required": ["old_files"] },
+              { "required": ["new_files"] }
+            ]
+          }
+        },
+        {
+          "not": { "required": ["files"] },
+          "anyOf": [
+            { "required": ["old_files"] },
+            { "required": ["new_files"] }
+          ]
+        }
+      ],
+      "properties": {
+        "name": { "$ref": "#/$defs/singleLineNonEmpty" },
+        "rules": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "$ref": "#/$defs/singleLineNonEmpty" }
+        },
+        "severity": {
+          "type": "object",
+          "propertyNames": {
+            "type": "string",
+            "minLength": 1,
+            "pattern": "^[^ \\t\\r\\n]+$"
+          },
+          "additionalProperties": {
+            "type": "string",
+            "enum": ["error", "warning"]
+          }
+        },
+        "params": {
+          "type": "object",
+          "additionalProperties": { "$ref": "#/$defs/paramValue" }
+        },
+        "files": { "$ref": "#/$defs/nonEmptyProtoMap" },
+        "deps_files": { "$ref": "#/$defs/protoMap" },
+        "old_files": { "$ref": "#/$defs/protoMap" },
+        "old_deps_files": { "$ref": "#/$defs/protoMap" },
+        "new_files": { "$ref": "#/$defs/protoMap" },
+        "new_deps_files": { "$ref": "#/$defs/protoMap" },
+        "want": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/expectedDiag" }
+        },
+        "want_fixed": { "$ref": "#/$defs/nonEmptyProtoMap" }
+      }
+    }
+  }
+}

@@ -389,6 +389,9 @@ func NewAcquirer(opts AcquirerOptions) (*Acquirer, error) {
 		ocifs.WithVerifyCachedExports(),
 		ocifs.WithVerifier(a.verifyIdentity),
 	}
+	if opts.Getenv != nil {
+		ocifsOpts = append(ocifsOpts, ocifs.WithGetenv(opts.Getenv))
+	}
 	if opts.Transport != nil {
 		ocifsOpts = append(ocifsOpts, ocifs.WithTransport(opts.Transport))
 	}

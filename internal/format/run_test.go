@@ -70,10 +70,12 @@ generate:
     # CEL override
     - cel: "'github.com/acme/orders/gen/' + dir(file)" # inline cel
       option: go_package
-      files: "**"
+      files:
+        - "**"
     - preserve: true
       option: go_package
-      files: legacy/**
+      files:
+        - legacy/**
   plugins:
     - out: gen/go
       ref: ghcr.io/greatliontech/pb-plugins/protocolbuffers/go:v1.36.12
@@ -705,4 +707,117 @@ func TestRunVerbModesAndSafety(t *testing.T) {
 			t.Fatalf("relative sibling check output = %q, want %q", got, "../sibling/sib.proto\n")
 		}
 	})
+}
+
+func TestFormatTestSuiteAndExplicitMachineConfig(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+
+	// 1. Unformatted `*.test.yaml` inside project tree IS formatted during directory walk,
+	//    preserving `#` comments, block-literal `|` `.proto` files, and empty `new_files: {}`!
+	suitePath := filepath.Join(dir, "rules", "naming.test.yaml")
+	if err := os.MkdirAll(filepath.Dir(suitePath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	rawSuite := []byte(`# suite comment
+cases:
+  - want:
+      - message: "bad msg"
+        line: 2
+        rule: NO_BAD
+    files:
+      b.proto: | # proto comment
+        syntax = "proto3";
+        message Bad {}
+      a.proto: "syntax = \"proto3\";\nmessage Ok {}\n"
+    params: {z_key: 1, a_key: true}
+    severity: {Z_RULE: warning, A_RULE: error}
+    rules: [NO_BAD]
+    name: lint_case
+  - new_files: {}
+    old_files:
+      gone.proto: |
+        syntax = "proto3";
+        message Gone {}
+    name: breaking_empty_new
+rules: [NO_BAD]
+`)
+	if err := os.WriteFile(suitePath, rawSuite, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. An unformatted `sub/pb/config.yaml` inside the walked directory MUST be skipped by directory walk,
+	//    and formatted ONLY when targeted explicitly (or via `--stdin-name pb/config.yaml`)!
+	nestedCfgPath := filepath.Join(dir, "sub", "pb", "config.yaml")
+	if err := os.MkdirAll(filepath.Dir(nestedCfgPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	rawCfg := []byte("# machine settings\nssh: github.com/acme/*=ssh.github.com:443\nproxy: direct # default\n")
+	if err := os.WriteFile(nestedCfgPath, rawCfg, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var out bytes.Buffer
+	if err := Run(Options{WorkingDir: dir, Check: true}, &out); !errors.Is(err, ErrUnformatted) {
+		t.Fatalf("expected ErrUnformatted for rules/naming.test.yaml, got %v", err)
+	}
+	if got := out.String(); got != "rules/naming.test.yaml\n" {
+		t.Fatalf("directory walk listed %q, want ONLY rules/naming.test.yaml (skipping sub/pb/config.yaml)", got)
+	}
+
+	if err := Run(Options{WorkingDir: dir, Write: true}, nil); err != nil {
+		t.Fatalf("Run(Write dir): %v", err)
+	}
+	afterNestedCfg, err := os.ReadFile(nestedCfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(afterNestedCfg, rawCfg) {
+		t.Fatal("directory walk unexpectedly modified sub/pb/config.yaml")
+	}
+
+	formattedSuite, err := os.ReadFile(suitePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, wantSub := range []string{
+		"rules:\n  - NO_BAD\n# suite comment\ncases:\n",
+		"      a.proto: |\n        syntax = \"proto3\";\n        message Ok {}\n",
+		"      b.proto: | # proto comment\n",
+		"    new_files: {}\n",
+	} {
+		if !strings.Contains(string(formattedSuite), wantSub) {
+			t.Fatalf("formatted *.test.yaml missing %q:\n%s", wantSub, formattedSuite)
+		}
+	}
+
+	// 3. Explicit `config.yaml` target from inside `sub/pb` (`WorkingDir: sub/pb, Paths: ["config.yaml"]`)
+	//    AND `--stdin-name pb/config.yaml` format `pb/config.yaml` canonically!
+	if err := Run(Options{
+		WorkingDir: filepath.Dir(nestedCfgPath),
+		Paths:      []string{"config.yaml"},
+		Write:      true,
+	}, nil); err != nil {
+		t.Fatalf("Run(explicit pb/config.yaml from parent dir): %v", err)
+	}
+	formattedCfg, err := os.ReadFile(nestedCfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantCfg := "proxy: direct # default\n# machine settings\nssh: github.com/acme/*=ssh.github.com:443\n"
+	if string(formattedCfg) != wantCfg {
+		t.Fatalf("formatted pb/config.yaml =\n%s\nwant:\n%s", formattedCfg, wantCfg)
+	}
+
+	out.Reset()
+	if err := Run(Options{
+		Paths:     []string{"-"},
+		Stdin:     bytes.NewReader(rawCfg),
+		StdinName: "pb/config.yaml",
+	}, &out); err != nil {
+		t.Fatalf("Run(--stdin-name pb/config.yaml): %v", err)
+	}
+	if out.String() != wantCfg {
+		t.Fatalf("stdin pb/config.yaml =\n%s\nwant:\n%s", out.String(), wantCfg)
+	}
 }

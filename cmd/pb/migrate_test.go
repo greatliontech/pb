@@ -13,13 +13,16 @@ func TestMigrateCommand(t *testing.T) {
 	if err != nil || cmd.Name() != "migrate" {
 		t.Fatalf("migrate: %v", err)
 	}
-	for _, flag := range []string{"config", "module", "dep", "plugin", "no-rewrite-comments", "remove-buf"} {
+	for _, flag := range []string{"dir", "module", "dep", "plugin", "no-rewrite-comments", "remove-buf"} {
 		if cmd.Flags().Lookup(flag) == nil {
 			t.Errorf("no --%s flag", flag)
 		}
 	}
+	if cmd.Flags().Lookup("config") != nil {
+		t.Errorf("unexpected --config flag on pb migrate (want --dir)")
+	}
 	if err := cmd.Flags().Parse([]string{
-		"--config", "proto",
+		"--dir", "proto",
 		"--dep", "a=b",
 		"--dep", "c=d",
 		"--plugin", "p=q",

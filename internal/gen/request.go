@@ -386,6 +386,9 @@ func ApplyOverrides(inputs *CompiledInputs, overrides []config.OverrideSpec) err
 	// Validate module/except scopes and mode exclusivity up front before mutating any descriptors (`REQ-codegen-overrides`).
 	needsCELEnv := false
 	for i, ov := range overrides {
+		if len(ov.Files) == 0 {
+			return fmt.Errorf("%w: overrides[%d].files must not be empty", ErrOverride, i)
+		}
 		if ov.Module != "" && len(ov.Except) > 0 {
 			return fmt.Errorf("%w: overrides[%d] cannot specify both module and except", ErrOverride, i)
 		}
@@ -461,10 +464,17 @@ func ApplyOverrides(inputs *CompiledInputs, overrides []config.OverrideSpec) err
 	}
 
 	for i, ov := range overrides {
-		cleanPat := strings.TrimPrefix(strings.TrimSpace(ov.Files), "./")
-		pat, err := glob.Compile(cleanPat)
-		if err != nil {
-			return fmt.Errorf("%w: overrides[%d].files: invalid glob %q: %v", ErrOverride, i, ov.Files, err)
+		pats := make([]*glob.Pattern, 0, len(ov.Files))
+		for _, rawPat := range ov.Files {
+			cleanPat := strings.TrimPrefix(strings.TrimSpace(rawPat), "./")
+			if cleanPat == "" {
+				return fmt.Errorf("%w: overrides[%d].files: empty glob pattern", ErrOverride, i)
+			}
+			pat, err := glob.Compile(cleanPat)
+			if err != nil {
+				return fmt.Errorf("%w: overrides[%d].files: invalid glob %q: %v", ErrOverride, i, rawPat, err)
+			}
+			pats = append(pats, pat)
 		}
 		targetOpt, err := resolveOptionTarget(ov.Option, extLookup, inputs.TypesReg)
 		if err != nil {
@@ -483,7 +493,17 @@ func ApplyOverrides(inputs *CompiledInputs, overrides []config.OverrideSpec) err
 		}
 
 		for _, p := range inputs.Order {
-			if schema.IsWellKnownImport(p) || !pat.Match(p) {
+			if schema.IsWellKnownImport(p) {
+				continue
+			}
+			matchedFile := false
+			for _, pat := range pats {
+				if pat.Match(p) {
+					matchedFile = true
+					break
+				}
+			}
+			if !matchedFile {
 				continue
 			}
 			modPath := inputs.FileModule[p]

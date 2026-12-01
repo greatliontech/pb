@@ -1,10 +1,10 @@
 # pb — deterministic AST formatting (`pb fmt`)
 
-`pb fmt` rewrites Protobuf source files (`proto2`, `proto3`, and `editions`) and `pb` YAML contract files (`pb.yaml`, `pb.work`, `*.rules.yaml`) into one zero-configuration canonical form that preserves all tokens, semantics, and comments.
+`pb fmt` rewrites Protobuf source files (`proto2`, `proto3`, and `editions`) and `pb` YAML contract files (`pb.yaml`, `pb.work`, `*.rules.yaml`, `*.test.yaml`, and explicit `pb/config.yaml`) into one zero-configuration canonical form that preserves all tokens, semantics, and comments.
 
 ## Invocation and file safety
 
-**REQ-fmt-verb** (behavior): `pb fmt` (accepting optional path arguments defaulting to `.`, stdin-to-stdout when `-` is given, `-w` / `--write` for atomic mode-preserving in-place rewrites, `-d` / `--diff` for 3-line unified diffs, and `--check` / `--exit-code` to exit `1` when any target file is unformatted) MUST parse and verify every target file before modifying disk, refuse to overwrite symbolic links, skip external dependency caches, and produce output that is a pure idempotent function of each file's token stream and comment attachments (`fmt(fmt(x)) == fmt(x)`).
+**REQ-fmt-verb** (behavior): `pb fmt` (accepting optional path arguments defaulting to `.`, stdin-to-stdout when `-` is given, `--stdin-name <name>` to select `.proto` vs YAML schema dispatch on stdin, `-w` / `--write` for atomic mode-preserving in-place rewrites, `-d` / `--diff` for 3-line unified diffs, and `--check` / `--exit-code` to exit `1` when any target file is unformatted) MUST walk `.proto`, `pb.yaml`, `pb.work`, `*.rules.yaml`, and `*.test.yaml` in directory targets (plus explicit `pb/config.yaml` file targets without matching unrelated `config.yaml` files during directory walks), parse and verify every target file before modifying disk, refuse to overwrite symbolic links, skip external dependency caches, and produce output that is a pure idempotent function of each file's token stream and comment attachments (`fmt(fmt(x)) == fmt(x)`).
 
 ## Header, declaration, and expression normalization
 

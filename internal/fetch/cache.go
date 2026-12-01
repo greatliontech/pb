@@ -474,20 +474,22 @@ func (c *Cache) Clean(ctx context.Context, opts CleanOptions) error {
 
 // ClientOptions configures `Client`.
 type ClientOptions struct {
-	Cache         *Cache
-	ProxySources  []ProxySource
-	NoProxy       PathMatcherList
-	SSHMatchers   PathMatcherList
-	SSHCarrier    transport.Carrier
-	Netrc         *HTTPSNetrc
-	TrustedRoot   *provenance.TrustedRoot
-	TrustConfig   *config.TrustConfig
-	Replacements  map[string]mod.ResolvedReplace
-	Direct        *DirectGitSource
-	HTTPClient    *http.Client
-	TLSConfig     *tls.Config
-	RootCAs       *x509.CertPool
-	MetaURLMapper func(modulePath string) string
+	Cache              *Cache
+	ProxySources       []ProxySource
+	NoProxy            PathMatcherList
+	SSHMatchers        SSHMatcherList
+	SSHCarrier         transport.Carrier
+	Netrc              *HTTPSNetrc
+	EnableHostGitCreds bool
+	Getenv             func(string) string
+	TrustedRoot        *provenance.TrustedRoot
+	TrustConfig        *config.TrustConfig
+	Replacements       map[string]mod.ResolvedReplace
+	Direct             *DirectGitSource
+	HTTPClient         *http.Client
+	TLSConfig          *tls.Config
+	RootCAs            *x509.CertPool
+	MetaURLMapper      func(modulePath string) string
 }
 
 // ClientOptionsFromMachineSettings populates a `*ClientOptions` template from
@@ -500,21 +502,23 @@ func ClientOptionsFromMachineSettings(
 	base *ClientOptions,
 	getenv func(string) string,
 ) (*ClientOptions, error) {
-	if getenv == nil {
-		getenv = os.Getenv
+	envLookup := getenv
+	if envLookup == nil {
+		envLookup = os.Getenv
 	}
 	var copts ClientOptions
 	if base != nil {
 		copts = *base
 	}
 	copts.Cache = modCache
+	copts.EnableHostGitCreds = true
+	if copts.Getenv == nil {
+		copts.Getenv = getenv
+	}
 	if copts.TrustedRoot == nil {
 		copts.TrustedRoot = tr
 	}
-	homeDir := getenv("HOME")
-	if homeDir == "" {
-		homeDir, _ = os.UserHomeDir()
-	}
+	homeDir := resolveHomeDir(getenv)
 	if len(copts.ProxySources) == 0 && ms != nil {
 		pRes, err := ms.Resolve(config.KeyProxy, "", false)
 		if err != nil {
@@ -553,14 +557,14 @@ func ClientOptionsFromMachineSettings(
 		if err != nil {
 			return nil, err
 		}
-		sm, err := CompilePathMatchers(sRes.Value)
+		sm, err := CompileSSHMatchers(sRes.Value)
 		if err != nil {
 			return nil, err
 		}
 		copts.SSHMatchers = sm
 	}
 	if !copts.SSHMatchers.IsZero() && copts.SSHCarrier == nil {
-		sc, err := DefaultSSHCarrier(getenv("SSH_AUTH_SOCK"), getenv("SSH_KNOWN_HOSTS"), homeDir)
+		sc, err := DefaultSSHCarrier(envLookup("SSH_AUTH_SOCK"), envLookup("SSH_KNOWN_HOSTS"), homeDir)
 		if err != nil {
 			return nil, err
 		}
@@ -683,7 +687,7 @@ type Client struct {
 	cache         *Cache
 	sources       []ProxySource
 	noProxy       PathMatcherList
-	sshMatchers   PathMatcherList
+	sshMatchers   SSHMatcherList
 	netrc         *HTTPSNetrc
 	trustedRoot   *provenance.TrustedRoot
 	trustConfig   *config.TrustConfig
@@ -715,17 +719,26 @@ func NewClient(opts ClientOptions) (*Client, error) {
 	direct := opts.Direct
 	if direct == nil {
 		direct = NewDirectGitSource(DirectGitOptions{
-			Netrc:       opts.Netrc,
-			RootCAs:     opts.RootCAs,
-			SSHCarrier:  opts.SSHCarrier,
-			SSHMatchers: opts.SSHMatchers,
+			Netrc:              opts.Netrc,
+			EnableHostGitCreds: opts.EnableHostGitCreds,
+			Getenv:             opts.Getenv,
+			RootCAs:            opts.RootCAs,
+			SSHCarrier:         opts.SSHCarrier,
+			SSHMatchers:        opts.SSHMatchers,
 		})
 	}
+	tlsCfg := opts.TLSConfig
+	if tlsCfg == nil && opts.RootCAs != nil {
+		tlsCfg = &tls.Config{
+			MinVersion: tls.VersionTLS12,
+			RootCAs:    opts.RootCAs,
+		}
+	}
 	httpClient := opts.HTTPClient
-	if httpClient == nil && opts.TLSConfig != nil {
+	if httpClient == nil && tlsCfg != nil {
 		if defTr, ok := http.DefaultTransport.(*http.Transport); ok {
 			cloned := defTr.Clone()
-			cloned.TLSClientConfig = opts.TLSConfig.Clone()
+			cloned.TLSClientConfig = tlsCfg.Clone()
 			httpClient = &http.Client{Transport: cloned}
 		}
 	}
@@ -747,7 +760,7 @@ func NewClient(opts ClientOptions) (*Client, error) {
 		replacements:  reps,
 		direct:        direct,
 		httpClient:    httpClient,
-		tlsConfig:     opts.TLSConfig,
+		tlsConfig:     tlsCfg,
 		metaURLMapper: opts.MetaURLMapper,
 	}, nil
 }
@@ -927,6 +940,7 @@ func (c *Client) resolveProxyKnownOrigin(ctx context.Context, req FetchRequest) 
 			HTTPClient:    c.httpClient,
 			TLSRootCAs:    c.tlsConfig,
 			Netrc:         c.netrc,
+			SSHMatchers:   c.sshMatchers,
 			MetaURLMapper: c.metaURLMapper,
 		})
 		if metaErr != nil {

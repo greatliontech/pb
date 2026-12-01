@@ -619,6 +619,55 @@ func (e *yamlEmitter) scalar(key, val string, nc nodeComments) {
 	e.emitFoot(nc)
 }
 
+func canEmitBlockLiteral(val string) bool {
+	if val == "" || !strings.ContainsRune(val, '\n') || strings.Trim(val, "\n") == "" {
+		return false
+	}
+	if val[0] <= ' ' || strings.HasSuffix(val, "\n\n") || strings.Contains(val, "\n\n\n") {
+		return false
+	}
+	for _, r := range val {
+		if r == '\n' {
+			continue
+		}
+		if r < 0x20 || r == 0x7f || r == '\ufeff' {
+			return false
+		}
+	}
+	for line := range strings.SplitSeq(val, "\n") {
+		if strings.HasSuffix(line, " ") {
+			return false
+		}
+	}
+	return true
+}
+
+func (e *yamlEmitter) multilineOrScalar(key, val string, nc nodeComments) {
+	if !canEmitBlockLiteral(val) {
+		e.scalar(key, val, nc)
+		return
+	}
+	indicator := "|-"
+	body := val
+	if strings.HasSuffix(val, "\n") {
+		indicator = "|"
+		body = strings.TrimSuffix(val, "\n")
+	}
+	e.emitHead(nc)
+	e.b.WriteString(e.linePrefix() + Spell(key) + ": " + indicator + suffixComment(nc.inline) + "\n")
+	indent := strings.Repeat("  ", e.depth+1)
+	for line := range strings.SplitSeq(body, "\n") {
+		if line == "" {
+			e.b.WriteByte('\n')
+		} else {
+			e.b.WriteString(indent + line + "\n")
+		}
+	}
+	e.atStart = false
+	e.afterHeader = false
+	e.emitFoot(nc)
+}
+
 func (e *yamlEmitter) literal(key, raw string, nc nodeComments) {
 	e.emitHead(nc)
 	e.b.WriteString(e.linePrefix() + Spell(key) + ": " + raw + suffixComment(nc.inline) + "\n")
@@ -1266,7 +1315,7 @@ func emitGenerateJobBody(e *yamlEmitter, sub map[string]*ast.MappingValueNode, j
 			for i, ov := range job.Overrides {
 				osub := indexMapping(seqMappingAt(seq, i))
 				e.mapItem(ann.seqElemAt(seq, i), func() {
-					e.scalar("files", ov.Files, ann.kvOf(osub["files"]))
+					emitOrderedStrings(e, "files", ov.Files, osub["files"], ann)
 					if ov.Module != "" {
 						e.scalar("module", ov.Module, ann.kvOf(osub["module"]))
 					} else {
@@ -1519,6 +1568,188 @@ func emitRuleFile(rf *RuleFile, doc *ast.MappingNode, ann *yamlAnn) []byte {
 			}
 		})
 	}
+
+	return e.finish(ann)
+}
+
+// FormatMachineConfigSource parses `src` once as `pb/config.yaml` and formats it canonically while
+// preserving all YAML `#` comments.
+func FormatMachineConfigSource(src []byte) ([]byte, error) {
+	vals, doc, err := ParseMachineConfigWithDoc(src, "machine config")
+	if err != nil {
+		return nil, err
+	}
+	ann := buildYAMLAnnotations(src, doc)
+	out := emitMachineConfig(vals, doc, ann)
+	if bytes.Equal(out, src) {
+		return out, nil
+	}
+	if _, _, err := ParseMachineConfigWithDoc(out, "machine config"); err != nil {
+		return nil, fmt.Errorf("formatted output invalid: %w", err)
+	}
+	return out, nil
+}
+
+func emitMachineConfig(vals map[MachineSettingKey]string, doc *ast.MappingNode, ann *yamlAnn) []byte {
+	idx := indexMapping(doc)
+	e := newYAMLEmitter()
+	for _, key := range canonicalMachineSettingOrder {
+		if val, ok := vals[key]; ok {
+			e.scalar(string(key), val, ann.kvOf(idx[string(key)]))
+		} else {
+			e.carry(ann.kvOf(idx[string(key)]))
+		}
+	}
+	return e.finish(ann)
+}
+
+// FormatTestSuiteSource parses `src` once as `*.test.yaml` and formats it canonically while
+// preserving all YAML `#` comments and clean block-literal `.proto` fixtures.
+func FormatTestSuiteSource(src []byte) ([]byte, error) {
+	ts, doc, err := ParseTestSuiteWithDoc(src, "test suite")
+	if err != nil {
+		return nil, err
+	}
+	ann := buildYAMLAnnotations(src, doc)
+	out := emitTestSuite(ts, doc, ann)
+	if bytes.Equal(out, src) {
+		return out, nil
+	}
+	if _, _, err := ParseTestSuiteWithDoc(out, "test suite"); err != nil {
+		return nil, fmt.Errorf("formatted output invalid: %w", err)
+	}
+	return out, nil
+}
+
+func emitTestProtoFileMap(e *yamlEmitter, key string, fm map[string]string, kv *ast.MappingValueNode, ann *yamlAnn, keepEmpty bool) {
+	nc := ann.kvOf(kv)
+	if len(fm) == 0 {
+		if keepEmpty && fm != nil {
+			mp := kvMapping(kv)
+			if mp != nil {
+				for _, childKV := range mp.Values {
+					mergeCollapsedChild(&nc, ann.kvOf(childKV))
+				}
+			}
+			e.literal(key, "{}", nc)
+		} else {
+			e.carry(nc)
+		}
+		return
+	}
+	sub := indexMapping(kvMapping(kv))
+	keys := make([]string, 0, len(fm))
+	for k := range fm {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+	e.mapping(key, nc, func() {
+		for _, k := range keys {
+			e.multilineOrScalar(k, fm[k], ann.kvOf(sub[k]))
+		}
+	})
+}
+
+func emitTestSuite(ts *TestSuite, doc *ast.MappingNode, ann *yamlAnn) []byte {
+	idx := indexMapping(doc)
+	e := newYAMLEmitter()
+
+	emitOrderedStrings(e, "rules", ts.Rules, idx["rules"], ann)
+
+	ckv := idx["cases"]
+	seq := kvSequence(ckv)
+	e.sequenceHeader("cases", ann.kvOf(ckv), func() {
+		for i, tc := range ts.Cases {
+			csub := indexMapping(seqMappingAt(seq, i))
+			e.mapItem(ann.seqElemAt(seq, i), func() {
+				e.scalar("name", tc.Name, ann.kvOf(csub["name"]))
+				emitOrderedStrings(e, "rules", tc.Rules, csub["rules"], ann)
+				if len(tc.Severity) == 0 {
+					e.carry(ann.kvOf(csub["severity"]))
+				} else {
+					skv := csub["severity"]
+					sidx := indexMapping(kvMapping(skv))
+					skeys := make([]string, 0, len(tc.Severity))
+					for k := range tc.Severity {
+						skeys = append(skeys, k)
+					}
+					slices.Sort(skeys)
+					e.mapping("severity", ann.kvOf(skv), func() {
+						for _, k := range skeys {
+							e.scalar(k, tc.Severity[k], ann.kvOf(sidx[k]))
+						}
+					})
+				}
+				if !tc.HasParams || len(tc.Params.Map) == 0 {
+					e.carry(ann.kvOf(csub["params"]))
+				} else {
+					pkv := csub["params"]
+					var pval ast.Node
+					if pkv != nil {
+						pval = pkv.Value
+					}
+					emitParamNode(e, "params", pkv, pval, tc.Params, ann)
+				}
+				emitTestProtoFileMap(e, "files", tc.Files, csub["files"], ann, false)
+				emitTestProtoFileMap(e, "deps_files", tc.DepsFiles, csub["deps_files"], ann, false)
+				emitTestProtoFileMap(e, "old_files", tc.OldFiles, csub["old_files"], ann, true)
+				emitTestProtoFileMap(e, "old_deps_files", tc.OldDepsFiles, csub["old_deps_files"], ann, false)
+				emitTestProtoFileMap(e, "new_files", tc.NewFiles, csub["new_files"], ann, true)
+				emitTestProtoFileMap(e, "new_deps_files", tc.NewDepsFiles, csub["new_deps_files"], ann, false)
+				if len(tc.Want) == 0 {
+					e.carry(ann.kvOf(csub["want"]))
+				} else {
+					wkv := csub["want"]
+					wseq := kvSequence(wkv)
+					e.sequenceHeader("want", ann.kvOf(wkv), func() {
+						for j, wd := range tc.Want {
+							wsub := indexMapping(seqMappingAt(wseq, j))
+							e.mapItem(ann.seqElemAt(wseq, j), func() {
+								e.scalar("rule", wd.Rule, ann.kvOf(wsub["rule"]))
+								if wd.Severity != "" {
+									e.scalar("severity", wd.Severity, ann.kvOf(wsub["severity"]))
+								} else {
+									e.carry(ann.kvOf(wsub["severity"]))
+								}
+								if wd.Path != "" {
+									e.scalar("path", wd.Path, ann.kvOf(wsub["path"]))
+								} else {
+									e.carry(ann.kvOf(wsub["path"]))
+								}
+								if wd.HasLine {
+									e.literal("line", strconv.Itoa(wd.Line), ann.kvOf(wsub["line"]))
+								} else {
+									e.carry(ann.kvOf(wsub["line"]))
+								}
+								if wd.HasColumn {
+									e.literal("column", strconv.Itoa(wd.Column), ann.kvOf(wsub["column"]))
+								} else {
+									e.carry(ann.kvOf(wsub["column"]))
+								}
+								if wd.HasEndLine {
+									e.literal("end_line", strconv.Itoa(wd.EndLine), ann.kvOf(wsub["end_line"]))
+								} else {
+									e.carry(ann.kvOf(wsub["end_line"]))
+								}
+								if wd.HasEndColumn {
+									e.literal("end_column", strconv.Itoa(wd.EndColumn), ann.kvOf(wsub["end_column"]))
+								} else {
+									e.carry(ann.kvOf(wsub["end_column"]))
+								}
+								e.scalar("message", wd.Message, ann.kvOf(wsub["message"]))
+								if wd.Base {
+									e.literal("base", "true", ann.kvOf(wsub["base"]))
+								} else {
+									e.carry(ann.kvOf(wsub["base"]))
+								}
+							})
+						}
+					})
+				}
+				emitTestProtoFileMap(e, "want_fixed", tc.WantFixed, csub["want_fixed"], ann, false)
+			})
+		}
+	})
 
 	return e.finish(ann)
 }

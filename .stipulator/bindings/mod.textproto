@@ -223,8 +223,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-mod-origin-discovery"
-  content_hash: "393bc85392c17ecbac6cd1c7215a1c3656d94f1b7e67edc7593dedf8367acf2a"
-  source_hash: "2fca0229d2e58bc904897837e6d4cc730a50d6d0261871db578d5be75347ed18"
+  content_hash: "c105d123ff14ceec9fcf9f98901ed7f4ba3b0672b5592118eb1b7fd138ba72ee"
+  source_hash: "7884045f1d301b00c277e09fa868973b6bc138fdbad52250b837c15102188944"
   backend: "go"
   symbol: "github.com/greatliontech/pb/internal/fetch.discoverOrigin"
   role: BINDING_ROLE_IMPLEMENTS
@@ -233,8 +233,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-mod-origin-discovery"
-  content_hash: "393bc85392c17ecbac6cd1c7215a1c3656d94f1b7e67edc7593dedf8367acf2a"
-  source_hash: "2fca0229d2e58bc904897837e6d4cc730a50d6d0261871db578d5be75347ed18"
+  content_hash: "c105d123ff14ceec9fcf9f98901ed7f4ba3b0672b5592118eb1b7fd138ba72ee"
+  source_hash: "7884045f1d301b00c277e09fa868973b6bc138fdbad52250b837c15102188944"
   backend: "go"
   symbol: "github.com/greatliontech/pb/internal/fetch.TestOriginDiscovery"
   role: BINDING_ROLE_TESTS
@@ -243,8 +243,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-mod-private-transport"
-  content_hash: "027d5bced0b4c36ca5ce6b26d9ec55e28969d3f8f09118aeec6d24bd7bcfbf7c"
-  source_hash: "1ab0de5ddebe762e0691604bc62e2e22b70b04a24fdd502df5ecfbeac1110e23"
+  content_hash: "5987b8772e855ac518dea745d546003cee6979087bda1f7b9df9448841758927"
+  source_hash: "f525ac569fc7d14213906d2d55caf19d161c2f1c9902bc6a0a164a903d5b06c0"
   backend: "go"
   symbol: "github.com/greatliontech/pb/internal/fetch.LoadHTTPSNetrc"
   role: BINDING_ROLE_IMPLEMENTS
@@ -253,8 +253,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-mod-private-transport"
-  content_hash: "027d5bced0b4c36ca5ce6b26d9ec55e28969d3f8f09118aeec6d24bd7bcfbf7c"
-  source_hash: "1ab0de5ddebe762e0691604bc62e2e22b70b04a24fdd502df5ecfbeac1110e23"
+  content_hash: "5987b8772e855ac518dea745d546003cee6979087bda1f7b9df9448841758927"
+  source_hash: "f525ac569fc7d14213906d2d55caf19d161c2f1c9902bc6a0a164a903d5b06c0"
   backend: "go"
   symbol: "github.com/greatliontech/pb/internal/fetch.DefaultSSHCarrier"
   role: BINDING_ROLE_IMPLEMENTS
@@ -263,12 +263,52 @@ bindings {
 
 bindings {
   requirement_id: "REQ-mod-private-transport"
-  content_hash: "027d5bced0b4c36ca5ce6b26d9ec55e28969d3f8f09118aeec6d24bd7bcfbf7c"
-  source_hash: "1ab0de5ddebe762e0691604bc62e2e22b70b04a24fdd502df5ecfbeac1110e23"
+  content_hash: "5987b8772e855ac518dea745d546003cee6979087bda1f7b9df9448841758927"
+  source_hash: "f525ac569fc7d14213906d2d55caf19d161c2f1c9902bc6a0a164a903d5b06c0"
   backend: "go"
   symbol: "github.com/greatliontech/pb/internal/fetch.TestPrivateTransportNetrcAndSSH"
   role: BINDING_ROLE_TESTS
   shape_hash: "c5e4fe587f1c021345537a71bb845ed49fd68737b6be0bd5ffa93c41ff5a4497"
+}
+
+bindings {
+  requirement_id: "REQ-mod-private-transport"
+  content_hash: "5987b8772e855ac518dea745d546003cee6979087bda1f7b9df9448841758927"
+  source_hash: "f525ac569fc7d14213906d2d55caf19d161c2f1c9902bc6a0a164a903d5b06c0"
+  backend: "go"
+  symbol: "github.com/greatliontech/pb/internal/config.CompileSSHMatchers"
+  role: BINDING_ROLE_IMPLEMENTS
+  shape_hash: "1e6241cd844af49352189197673350f51393e49fe0badb02dfe8fc4929c9464e"
+}
+
+bindings {
+  requirement_id: "REQ-mod-private-transport"
+  content_hash: "5987b8772e855ac518dea745d546003cee6979087bda1f7b9df9448841758927"
+  source_hash: "f525ac569fc7d14213906d2d55caf19d161c2f1c9902bc6a0a164a903d5b06c0"
+  backend: "go"
+  symbol: "github.com/greatliontech/pb/internal/fetch.buildHTTPSGitCredentialSources"
+  role: BINDING_ROLE_IMPLEMENTS
+  shape_hash: "49dd9e01f83aed7afa7f4c102dcd0da9ca867ea5498489e6cc808b7dcc7a2ae4"
+}
+
+bindings {
+  requirement_id: "REQ-mod-private-transport"
+  content_hash: "5987b8772e855ac518dea745d546003cee6979087bda1f7b9df9448841758927"
+  source_hash: "f525ac569fc7d14213906d2d55caf19d161c2f1c9902bc6a0a164a903d5b06c0"
+  backend: "go"
+  symbol: "github.com/greatliontech/pb/internal/fetch.TestPrivateGitSSHEndpointOverridesMergedAuthAndHTTPSMetaSkip"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "6348d8201d1090a7e881b1aad840daa20249638a24d65a3bdd2dbb272dad9980"
+}
+
+bindings {
+  requirement_id: "REQ-mod-private-transport"
+  content_hash: "5987b8772e855ac518dea745d546003cee6979087bda1f7b9df9448841758927"
+  source_hash: "f525ac569fc7d14213906d2d55caf19d161c2f1c9902bc6a0a164a903d5b06c0"
+  backend: "go"
+  symbol: "github.com/greatliontech/pb/internal/fetch.TestPrivateGitHTTPSCredentialHelperAndGitCredentialsFallback"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "cdc96e20d8b317c58d17182978c480dc0f0306143ae14bbb45ede66bd7dc025d"
 }
 
 bindings {
@@ -298,7 +338,7 @@ bindings {
   backend: "go"
   symbol: "github.com/greatliontech/pb/internal/fetch.Client"
   role: BINDING_ROLE_IMPLEMENTS
-  shape_hash: "a7c9f34c87ac30ca14feb84fe7fbf44fd11e5ded1ec8d7d337e48d93e70e8f1c"
+  shape_hash: "9c3cfbe3be8055298b99f6d92da9a12c058695b2e1106fc89ec2f5c3715b0d8b"
 }
 
 bindings {

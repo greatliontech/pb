@@ -10,6 +10,7 @@ import (
 	"maps"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -263,8 +264,25 @@ func (s *Server) runEvaluation(ctx context.Context, gen uint64, snap *Snapshot) 
 	}
 
 	// Also check any standalone `*.rules.yaml` files inside workspace folders or open buffers
-	// that were not already part of an evaluated project's ruleset!
+	// that were not already part of an evaluated project's ruleset, plus `*.test.yaml` suites
+	// and machine `pb/config.yaml`.
 	s.checkStandaloneRuleFiles(ctx, snap, overlay, cfgOverride, cfgDir, dc, checkedRuleFiles)
+	var ownedProjectDirs []string
+	for _, item := range loaded {
+		if item.cs != nil && item.cs.world != nil {
+			for _, src := range item.cs.world.Sources {
+				if src.IsOwned() {
+					if src.ModuleDir != "" {
+						ownedProjectDirs = append(ownedProjectDirs, src.ModuleDir)
+					}
+					if src.IncludeDir != "" && src.IncludeDir != src.ModuleDir {
+						ownedProjectDirs = append(ownedProjectDirs, src.IncludeDir)
+					}
+				}
+			}
+		}
+	}
+	s.validateTestSuiteAndMachineConfigFiles(snap, overlay, ownedProjectDirs, dc)
 
 	if ctx.Err() != nil {
 		return
@@ -1009,6 +1027,118 @@ func (s *Server) checkStandaloneRuleFiles(
 		}
 		if len(ruleBytes) > 0 {
 			s.validateRuleFileSet(ctx, nil, dir, dir, true, ruleBytes, ruleHosts, overlay, cfgOverride, cfgDir, snap.enc, dc)
+		}
+	}
+}
+
+func (s *Server) validateTestSuiteAndMachineConfigFiles(
+	snap *Snapshot,
+	overlay *schema.Overlay,
+	ownedProjectDirs []string,
+	dc *diagCollector,
+) {
+	cleanCache := canonicalDirPath(s.cacheDir)
+	isUnderCache := func(dir string) bool {
+		if cleanCache == "" {
+			return false
+		}
+		rel, err := filepath.Rel(cleanCache, dir)
+		return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
+	}
+
+	testFiles := make(map[string]bool)
+	addTestCandidate := func(absFile string) {
+		clean, err := canonicalFilePath(absFile)
+		if err != nil || testFiles[clean] || isUnderCache(filepath.Dir(clean)) {
+			return
+		}
+		if config.IsTestFileName(clean) {
+			testFiles[clean] = true
+		}
+	}
+
+	for _, absPath := range slices.Sorted(maps.Keys(snap.openDocs)) {
+		addTestCandidate(absPath)
+	}
+	scanDirs := make([]string, 0, len(snap.workspaceFolders)+len(ownedProjectDirs))
+	seenDir := make(map[string]bool)
+	for _, rawDir := range slices.Concat(snap.workspaceFolders, ownedProjectDirs) {
+		dir := canonicalDirPath(rawDir)
+		if dir == "" || seenDir[dir] || isUnderCache(dir) {
+			continue
+		}
+		seenDir[dir] = true
+		scanDirs = append(scanDirs, dir)
+	}
+	for _, dir := range scanDirs {
+		if walked, err := overlay.WalkRegularFiles(dir, func(absSub, _ string) (bool, error) {
+			b := filepath.Base(absSub)
+			return b == ".git" || b == "@v" || b == "node_modules" || isUnderCache(absSub), nil
+		}); err == nil {
+			for rel, of := range walked {
+				if config.IsTestFileName(rel) {
+					addTestCandidate(of.HostPath)
+				}
+			}
+		}
+	}
+
+	for _, absFile := range slices.Sorted(maps.Keys(testFiles)) {
+		raw, exists, isSym, err := overlay.ReadRegularFile(absFile)
+		if err != nil || !exists || isSym {
+			continue
+		}
+		if _, _, pErr := config.ParseTestSuiteWithDoc(raw, filepath.Base(absFile)); pErr != nil {
+			l1, c1, msg := cleanYAMLDiagnosticMessage(pErr)
+			dc.add(filePathToURI(absFile), publishedDiagnostic{
+				diag: protocol.Diagnostic{
+					Range:    rangeFrom1BasedUTF32(raw, l1, c1, 0, 0, snap.enc),
+					Severity: protocol.DiagnosticSeverityError,
+					Source:   protocol.NewOptional("pb config"),
+					Message:  protocol.String(msg),
+				},
+				projectRoot: filepath.Dir(absFile),
+			})
+		}
+	}
+
+	machineCfgFiles := make(map[string]bool)
+	if defCfg, hasDef, err := config.DefaultMachineConfigPath(runtime.GOOS, s.getenv); err == nil && hasDef {
+		if cleanDef, cErr := canonicalFilePath(defCfg); cErr == nil {
+			if _, isOpen := snap.openDocs[cleanDef]; isOpen {
+				machineCfgFiles[cleanDef] = true
+			} else {
+				for _, rawFolder := range snap.workspaceFolders {
+					folder := canonicalDirPath(rawFolder)
+					if rel, rErr := filepath.Rel(folder, cleanDef); rErr == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+						machineCfgFiles[cleanDef] = true
+						break
+					}
+				}
+			}
+		}
+	}
+	for _, absPath := range slices.Sorted(maps.Keys(snap.openDocs)) {
+		if !isUnderCache(filepath.Dir(absPath)) && config.IsMachineConfigPath(absPath) {
+			machineCfgFiles[absPath] = true
+		}
+	}
+	for _, absCfg := range slices.Sorted(maps.Keys(machineCfgFiles)) {
+		raw, exists, isSym, err := overlay.ReadRegularFile(absCfg)
+		if err != nil || !exists || isSym {
+			continue
+		}
+		if _, _, pErr := config.ParseMachineConfigWithDoc(raw, "config file "+absCfg); pErr != nil {
+			l1, c1, msg := cleanYAMLDiagnosticMessage(pErr)
+			dc.add(filePathToURI(absCfg), publishedDiagnostic{
+				diag: protocol.Diagnostic{
+					Range:    rangeFrom1BasedUTF32(raw, l1, c1, 0, 0, snap.enc),
+					Severity: protocol.DiagnosticSeverityError,
+					Source:   protocol.NewOptional("pb config"),
+					Message:  protocol.String(msg),
+				},
+				projectRoot: filepath.Dir(absCfg),
+			})
 		}
 	}
 }

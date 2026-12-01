@@ -2,16 +2,19 @@ package fetch
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/tls"
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"time"
 
@@ -21,7 +24,6 @@ import (
 	"github.com/greatliontech/git-go/object"
 	"github.com/greatliontech/git-go/transport"
 	tssh "github.com/greatliontech/git-go/transport/ssh"
-	"github.com/greatliontech/glob"
 	"github.com/greatliontech/pb/internal/config"
 	"golang.org/x/crypto/ssh/knownhosts"
 	"golang.org/x/net/html"
@@ -38,21 +40,38 @@ const (
 // Origin describes the resolved canonical HTTPS Git repository and repository-relative
 // `<subpath>` for a module path (`REQ-mod-origin-discovery`, `REQ-mod-private-transport`).
 type Origin struct {
-	CanonicalRepoURL string // `https://<host>/<repo-path>` without `.git` or trailing `/`
-	HTTPSDialURL     string // `https://<host>/<repo-path>[.git]` preserving explicit `.git` for HTTP transport
-	Host             string // lowercase repository hostname
-	RepoPath         string // clean `<repo-path>` without leading/trailing `/` or `.git`
-	DialRepoPath     string // `<repo-path>[.git]` preserving explicit `.git` for SSH transport
-	Subpath          string // clean repository-relative `<subpath>` (`""` at repository root)
+	CanonicalRepoURL string      // `https://<host>/<repo-path>` without `.git` or trailing `/`
+	HTTPSDialURL     string      // `https://<host>/<repo-path>[.git]` preserving explicit `.git` for HTTP transport
+	Host             string      // lowercase repository hostname
+	RepoPath         string      // clean `<repo-path>` without leading/trailing `/` or `.git`
+	DialRepoPath     string      // `<repo-path>[.git]` preserving explicit `.git` for SSH transport
+	Subpath          string      // clean repository-relative `<subpath>` (`""` at repository root)
+	SSHEndpoint      SSHEndpoint // optional user/host/port override from matching `ssh` / `PBSSH` rule
 }
 
-// SSHDialURL formats `ssh://git@<host>/<repo-path>` (or `ssh://git@<host>:<port>/<repo-path>` when `sshHostOverride` carries a port).
+// SSHDialURL formats `ssh://<user>@<host>[:<port>]/<repo-path>`, applying `o.SSHEndpoint`
+// and any explicit `sshHostOverride` (`host` or `host:port`).
 func (o Origin) SSHDialURL(sshHostOverride string) string {
-	host := o.Host
-	if sshHostOverride != "" {
-		host = sshHostOverride
+	return o.SSHDialURLWithEndpoint(o.SSHEndpoint, sshHostOverride)
+}
+
+// SSHDialURLWithEndpoint formats `ssh://<user>@<host>[:<port>]/<repo-path>` using `ep`
+// (defaulting user to `"git"` and host to `o.Host`) and optional `sshHostOverride`.
+func (o Origin) SSHDialURLWithEndpoint(ep SSHEndpoint, sshHostOverride string) string {
+	user := cmp.Or(ep.User, "git")
+	targetHost := cmp.Or(ep.Host, o.Host)
+	var hostPort string
+	switch {
+	case sshHostOverride != "":
+		hostPort = sshHostOverride
+	case ep.Port > 0:
+		hostPort = net.JoinHostPort(targetHost, strconv.Itoa(ep.Port))
+	case strings.Contains(targetHost, ":") && !strings.HasPrefix(targetHost, "["):
+		hostPort = "[" + targetHost + "]"
+	default:
+		hostPort = targetHost
 	}
-	return "ssh://git@" + host + "/" + o.DialRepoPath
+	return "ssh://" + user + "@" + hostPort + "/" + o.DialRepoPath
 }
 
 // ParseCanonicalRepoURL validates an `https://` Git repository URL (rejecting cleartext HTTP,
@@ -88,64 +107,13 @@ func ParseCanonicalRepoURL(raw string) (canonicalURL, dialURL, host, repoPath, d
 	return canonicalURL, dialURL, lowerHost, cleanRepoPath, trimmedPath, nil
 }
 
-// PathMatcherList matches module paths against comma-separated `noproxy` or `ssh`
+// PathMatcherList matches module paths against comma-separated `noproxy`
 // path-prefix globs (`REQ-mod-private-transport`, `REQ-mod-proxy-protocol`).
-type PathMatcherList struct {
-	matchAll bool
-	matchers []*glob.Pattern
-}
+type PathMatcherList = config.PathMatcherList
 
 // CompilePathMatchers compiles a comma-separated list of path-prefix globs.
 func CompilePathMatchers(raw string) (PathMatcherList, error) {
-	if strings.TrimSpace(raw) == "" {
-		return PathMatcherList{}, nil
-	}
-	var out PathMatcherList
-	for item := range strings.SplitSeq(raw, ",") {
-		pat := strings.TrimSpace(item)
-		if pat == "" {
-			continue
-		}
-		if pat == "*" {
-			out.matchAll = true
-			continue
-		}
-		pat = strings.TrimSuffix(pat, "/")
-		m, err := glob.Compile(pat)
-		if err != nil {
-			return PathMatcherList{}, fmt.Errorf("invalid path-prefix glob %q: %w", pat, err)
-		}
-		out.matchers = append(out.matchers, m)
-	}
-	return out, nil
-}
-
-// IsZero reports whether `l` has zero configured patterns.
-func (l PathMatcherList) IsZero() bool {
-	return !l.matchAll && len(l.matchers) == 0
-}
-
-// Match reports whether `modulePath` (or any `/` segment prefix of `modulePath`,
-// starting at the hostname) matches at least one configured pattern.
-func (l PathMatcherList) Match(modulePath string) bool {
-	if l.matchAll {
-		return true
-	}
-	if len(l.matchers) == 0 || modulePath == "" {
-		return false
-	}
-	for i := 0; i <= len(modulePath); i++ {
-		if i < len(modulePath) && modulePath[i] != '/' {
-			continue
-		}
-		prefix := modulePath[:i]
-		for _, m := range l.matchers {
-			if m.Match(prefix) {
-				return true
-			}
-		}
-	}
-	return false
+	return config.CompilePathMatchers(raw)
 }
 
 // HTTPSNetrc holds parsed host-exact `.netrc` credentials restricted strictly to HTTPS (`REQ-mod-private-transport`).
@@ -283,14 +251,6 @@ func buildKnownHostsVerifier(sshKnownHostsEnv, homeDir string) (tssh.HostKeyVeri
 	return tssh.HostKeyCallbackVerifier(cb), nil
 }
 
-// newEnvSSHAgentDialer connects to `SSH_AUTH_SOCK` via Unix domain socket (`REQ-mod-private-transport`).
-func newEnvSSHAgentDialer(sshAuthSock string) tssh.AgentDialer {
-	if strings.TrimSpace(sshAuthSock) == "" {
-		return nil
-	}
-	return tssh.UnixAgentDialer(sshAuthSock)
-}
-
 // OriginPath derives the canonical `pb` module path for `dir` from the enclosing Git repository's
 // `origin` remote URL and `dir`'s path relative to the repository worktree root via `git-go`.
 func OriginPath(ctx context.Context, dir string, getenv func(string) string) (string, error) {
@@ -424,12 +384,62 @@ func SpellOrigin(raw string) (string, error) {
 	return mp, nil
 }
 
+// parseSSHAddressForMatcher extracts `(modulePath, user, host, repoPath, dialRepoPath, true)`
+// solely from explicit `ssh://[<user>@]<host>/<repo-path>[.git]` URLs and SCP-style
+// `[<user>@]<host>:<repo-path>[.git]` SSH addresses that carry no port, password, query, or
+// fragment. Non-SSH schemes (`http://`, `git://`, `https://`, `file://`) return `ok == false`
+// so `DialRemoteRepo` never rewrites disallowed cleartext schemes into `ssh://`.
+func parseSSHAddressForMatcher(raw string) (modPath, user, host, repoPath, dialRepoPath string, ok bool) {
+	if strings.Contains(raw, "#") || strings.Contains(raw, "?") {
+		return "", "", "", "", "", false
+	}
+	var rawPath string
+	if strings.Contains(raw, "://") {
+		u, err := url.Parse(raw)
+		if err != nil || !strings.EqualFold(u.Scheme, "ssh") {
+			return "", "", "", "", "", false
+		}
+		if u.Port() != "" || strings.HasSuffix(u.Host, ":") || u.RawQuery != "" || u.ForceQuery {
+			return "", "", "", "", "", false
+		}
+		if u.User != nil {
+			if _, hasPass := u.User.Password(); hasPass {
+				return "", "", "", "", "", false
+			}
+			user = u.User.Username()
+		}
+		host = strings.ToLower(u.Hostname())
+		rawPath = strings.Trim(u.EscapedPath(), "/")
+	} else {
+		addr, err := transport.ParseAddressWithSyntax(raw, transport.PathSyntaxPOSIX)
+		if err != nil || !addr.IsSCP() || addr.HasPort() || addr.HasQuery() {
+			return "", "", "", "", "", false
+		}
+		user = addr.User()
+		host = strings.ToLower(addr.Host())
+		rawPath = strings.Trim(addr.Path(), "/")
+	}
+	if rawPath == "" {
+		return "", "", "", "", "", false
+	}
+	repoPath = strings.TrimSuffix(rawPath, ".git")
+	dialRepoPath = repoPath
+	if strings.HasSuffix(rawPath, ".git") {
+		dialRepoPath += ".git"
+	}
+	modPath = host + "/" + repoPath
+	if err := config.ValidateModulePath(modPath); err != nil {
+		return "", "", "", "", "", false
+	}
+	return modPath, user, host, repoPath, dialRepoPath, true
+}
+
 // originDiscoveryOptions configures `DiscoverOrigin`.
 type originDiscoveryOptions struct {
 	HTTPClient    *http.Client // optional TLS-configured HTTP client (must still use Jar == nil)
 	TLSRootCAs    *tls.Config  // optional TLS config for custom roots in tests
 	Netrc         *HTTPSNetrc
-	SSHMatchers   PathMatcherList
+	SSHMatchers   SSHMatcherList
 	ProbeGitRepo  func(ctx context.Context, origin Origin, useSSH bool) (bool, error)
 	MetaURLMapper func(modulePath string) string // optional test hook mapping `modulePath` to `https://<test-host>/<path>?pb-get=1`
 }
@@ -437,7 +447,7 @@ type originDiscoveryOptions struct {
 // discoverOrigin resolves `modulePath` to its canonical HTTPS Git repository URL and
 // repository-relative `<subpath>` under strict `REQ-mod-origin-discovery` precedence:
 //  1. Explicit `.git` path segment.
-//  2. `GET https://<module-path>?pb-get=1` `<meta name="pb-import" content="<prefix> git <https-repo-url>">` inside `<head>`.
+//  2. Unless `SSHMatchers` matches `modulePath`, `GET https://<module-path>?pb-get=1` `<meta name="pb-import" content="<prefix> git <https-repo-url>">` inside `<head>`.
 //  3. Increasing-prefix `ls-remote` probing via `git-go` (never probing bare hostname).
 func discoverOrigin(ctx context.Context, modulePath string, opts originDiscoveryOptions) (Origin, error) {
 	if err := config.ValidateModulePath(modulePath); err != nil {
@@ -446,6 +456,7 @@ func discoverOrigin(ctx context.Context, modulePath string, opts originDiscovery
 	if err := ctx.Err(); err != nil {
 		return Origin{}, err
 	}
+	sshEndpoint, useSSH := opts.SSHMatchers.Resolve(modulePath)
 	host, rest, _ := strings.Cut(modulePath, "/")
 	segs := strings.Split(rest, "/")
 
@@ -462,24 +473,26 @@ func discoverOrigin(ctx context.Context, modulePath string, opts originDiscovery
 				RepoPath:         cleanRepoPath,
 				DialRepoPath:     dialRepoPath,
 				Subpath:          subpath,
+				SSHEndpoint:      sshEndpoint,
 			}, nil
 		}
 	}
 
-	// 2. HTTPS `GET https://<module-path>?pb-get=1` `<head>` meta-tag discovery.
-	metaOrigin, foundMeta, metaErr := discoverViaMetaTag(ctx, modulePath, opts)
-	if metaErr != nil {
-		return Origin{}, metaErr
-	}
-	if foundMeta {
-		return metaOrigin, nil
+	// 2. HTTPS `GET https://<module-path>?pb-get=1` `<head>` meta-tag discovery (skipped when SSH routing matches `modulePath`).
+	if !useSSH {
+		metaOrigin, foundMeta, metaErr := discoverViaMetaTag(ctx, modulePath, opts)
+		if metaErr != nil {
+			return Origin{}, metaErr
+		}
+		if foundMeta {
+			return metaOrigin, nil
+		}
 	}
 
 	// 3. Prefix `ls-remote` probing in increasing segment length (never probing bare hostname).
 	if opts.ProbeGitRepo == nil {
 		return Origin{}, fmt.Errorf("%w: no Git repository found for %q", ErrOriginNotFound, modulePath)
 	}
-	useSSH := opts.SSHMatchers.Match(modulePath)
 	var probeErrs []error
 	for k := 1; k <= len(segs); k++ {
 		if err := ctx.Err(); err != nil {
@@ -494,6 +507,7 @@ func discoverOrigin(ctx context.Context, modulePath string, opts originDiscovery
 			RepoPath:         repoPath,
 			DialRepoPath:     repoPath,
 			Subpath:          subpath,
+			SSHEndpoint:      sshEndpoint,
 		}
 		ok, err := opts.ProbeGitRepo(ctx, cand, useSSH)
 		if err != nil {

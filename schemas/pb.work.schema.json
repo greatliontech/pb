@@ -1,0 +1,138 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://greatliontech.github.io/pb/schemas/pb.work.schema.json",
+  "title": "pb multi-module workspace file (pb.work)",
+  "description": "Configuration schema for pb multi-project workspaces (pb.work).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["use"],
+  "properties": {
+    "use": {
+      "type": "array",
+      "description": "Non-empty list of unique clean relative member directories within the workspace root.",
+      "minItems": 1,
+      "uniqueItems": true,
+      "items": { "$ref": "#/$defs/cleanRelDir" }
+    },
+    "replace": {
+      "type": "object",
+      "description": "Workspace-wide dependency replacements mapping module paths to local directories or <module>@<version>.",
+      "propertyNames": { "$ref": "#/$defs/modulePath" },
+      "additionalProperties": { "$ref": "#/$defs/singleLineNonEmpty" }
+    },
+    "trust": {
+      "$ref": "#/$defs/trustConfig",
+      "description": "Workspace-wide cryptographic provenance posture, local plugin gate, sandbox floor, and prefix trust rules."
+    }
+  },
+  "$defs": {
+    "singleLineNonEmpty": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "^[^\\x00-\\x1f\\x7f]+$"
+    },
+    "modulePath": {
+      "type": "string",
+      "minLength": 4,
+      "pattern": "^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+(/[A-Za-z0-9_~-]([A-Za-z0-9._~-]*[A-Za-z0-9_~-])?)+$"
+    },
+    "cleanSubpath": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "^[^/\\\\\\x00-\\x1f\\x7f]+(/[^/\\\\\\x00-\\x1f\\x7f]+)*$",
+      "not": {
+        "pattern": "(^[A-Za-z]:|(^|/)\\.\\.?($|/))"
+      }
+    },
+    "cleanRelDir": {
+      "oneOf": [
+        { "const": "." },
+        { "$ref": "#/$defs/cleanSubpath" }
+      ]
+    },
+    "moduleTrustRule": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["prefix"],
+      "dependentRequired": {
+        "issuer": ["san"],
+        "san": ["issuer"]
+      },
+      "not": {
+        "anyOf": [
+          { "required": ["issuer", "keys"] },
+          { "required": ["san", "keys"] }
+        ]
+      },
+      "if": {
+        "properties": { "posture": { "const": "allow-unsigned" } },
+        "required": ["posture"]
+      },
+      "then": {
+        "not": {
+          "anyOf": [
+            { "required": ["issuer"] },
+            { "required": ["san"] },
+            { "required": ["keys"] }
+          ]
+        }
+      },
+      "properties": {
+        "prefix": { "$ref": "#/$defs/singleLineNonEmpty" },
+        "posture": {
+          "type": "string",
+          "enum": ["allow-unsigned", "require-provenance"]
+        },
+        "issuer": { "$ref": "#/$defs/singleLineNonEmpty" },
+        "san": { "$ref": "#/$defs/singleLineNonEmpty" },
+        "keys": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "pattern": "\\S"
+          }
+        }
+      }
+    },
+    "pluginTrustRule": {
+      "$ref": "#/$defs/moduleTrustRule",
+      "if": {
+        "not": {
+          "properties": { "posture": { "const": "allow-unsigned" } },
+          "required": ["posture"]
+        }
+      },
+      "then": {
+        "anyOf": [
+          { "required": ["issuer", "san"] },
+          { "required": ["keys"] }
+        ]
+      }
+    },
+    "trustConfig": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "posture": {
+          "type": "string",
+          "enum": ["allow-unsigned", "require-provenance"]
+        },
+        "allow_local": { "type": "boolean" },
+        "min_tier": {
+          "type": "string",
+          "enum": ["OS", "Strong"]
+        },
+        "modules": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/moduleTrustRule" }
+        },
+        "plugins": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/pluginTrustRule" }
+        }
+      }
+    }
+  }
+}

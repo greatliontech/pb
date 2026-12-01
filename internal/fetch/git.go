@@ -58,9 +58,11 @@ type FetchedArtifact struct {
 // DirectGitOptions configures `DirectGitSource` over `git-go`.
 type DirectGitOptions struct {
 	Netrc               *HTTPSNetrc
+	EnableHostGitCreds  bool
+	Getenv              func(string) string
 	RootCAs             *x509.CertPool
 	SSHCarrier          transport.Carrier
-	SSHMatchers         PathMatcherList
+	SSHMatchers         SSHMatcherList
 	HTTPSDialURLMapper  func(origin Origin) string // optional test hook mapping `https://<host>/<path>` to local TLS test server
 	SSHDialHostOverride string                     // optional `host:port` override for local SSH test server
 	CustomDial          func(ctx context.Context, origin Origin, useSSH bool) (transport.Peer, error)
@@ -77,7 +79,21 @@ func NewDirectGitSource(opts DirectGitOptions) *DirectGitSource {
 	return &DirectGitSource{opts: opts}
 }
 
-func (s *DirectGitSource) dial(ctx context.Context, origin Origin, useSSH bool) (transport.Peer, error) {
+func (s *DirectGitSource) dialModule(ctx context.Context, modulePath string, origin Origin, fallbackUseSSH bool) (transport.Peer, error) {
+	useSSH := fallbackUseSSH
+	ep := origin.SSHEndpoint
+	if modulePath != "" {
+		if resolvedEP, ok := s.opts.SSHMatchers.Resolve(modulePath); ok {
+			useSSH = true
+			ep = resolvedEP
+		}
+	} else if useSSH && ep.IsZero() && origin.Host != "" && origin.RepoPath != "" {
+		if resolvedEP, ok := s.opts.SSHMatchers.Resolve(origin.Host + "/" + origin.RepoPath); ok {
+			ep = resolvedEP
+		}
+	}
+	origin.SSHEndpoint = ep
+
 	if s.opts.CustomDial != nil {
 		return s.opts.CustomDial(ctx, origin, useSSH)
 	}
@@ -106,8 +122,16 @@ func (s *DirectGitSource) dial(ctx context.Context, origin Origin, useSSH bool) 
 	dialOpts.Format = object.FormatUnset
 	dialOpts.Carriers = transport.NewCarrierSet(entries...)
 	dialOpts.SchemePolicy = transport.AllowSchemes("https", "ssh")
-	if credSrc := s.opts.Netrc.GitCredentialSource(); credSrc != nil {
-		dialOpts.Credentials = []credential.Source{credSrc}
+	if !useSSH {
+		if s.opts.EnableHostGitCreds {
+			creds, cErr := buildHTTPSGitCredentialSources(ctx, s.opts.Netrc, s.opts.Getenv)
+			if cErr != nil {
+				return nil, cErr
+			}
+			dialOpts.Credentials = creds
+		} else if credSrc := s.opts.Netrc.GitCredentialSource(); credSrc != nil {
+			dialOpts.Credentials = []credential.Source{credSrc}
+		}
 	}
 
 	rawAddr := origin.HTTPSDialURL
@@ -115,7 +139,7 @@ func (s *DirectGitSource) dial(ctx context.Context, origin Origin, useSSH bool) 
 		if s.opts.SSHCarrier == nil {
 			return nil, fmt.Errorf("SSH routing matched %s, but no SSH carrier is configured", origin.CanonicalRepoURL)
 		}
-		rawAddr = origin.SSHDialURL(s.opts.SSHDialHostOverride)
+		rawAddr = origin.SSHDialURLWithEndpoint(ep, s.opts.SSHDialHostOverride)
 	} else if s.opts.HTTPSDialURLMapper != nil {
 		rawAddr = s.opts.HTTPSDialURLMapper(origin)
 	}
@@ -124,7 +148,7 @@ func (s *DirectGitSource) dial(ctx context.Context, origin Origin, useSSH bool) 
 
 // ProbeRepo checks whether `origin` answers `git-upload-pack` reference discovery (`REQ-mod-origin-discovery`).
 func (s *DirectGitSource) ProbeRepo(ctx context.Context, origin Origin, useSSH bool) (bool, error) {
-	peer, err := s.dial(ctx, origin, useSSH)
+	peer, err := s.dialModule(ctx, "", origin, useSSH)
 	if err != nil {
 		return false, err
 	}
@@ -232,8 +256,7 @@ func collectValidOriginTags(
 
 // ListVersions returns all valid SemVer release/prerelease versions for `(modulePath, origin)` sorted ascending (`@v/list`).
 func (s *DirectGitSource) ListVersions(ctx context.Context, modulePath string, origin Origin) ([]mod.Version, error) {
-	useSSH := s.opts.SSHMatchers.Match(modulePath)
-	peer, err := s.dial(ctx, origin, useSSH)
+	peer, err := s.dialModule(ctx, modulePath, origin, false)
 	if err != nil {
 		return nil, err
 	}
@@ -271,8 +294,7 @@ func (s *DirectGitSource) ListVersions(ctx context.Context, modulePath string, o
 // Latest resolves `@latest` for `(modulePath, origin)`: highest release tag, else highest prerelease tag,
 // else canonical pseudo-version of `HEAD` (`REQ-mod-git-layouts`, `REQ-mod-pseudo-versions`).
 func (s *DirectGitSource) Latest(ctx context.Context, modulePath string, origin Origin) (VersionInfo, error) {
-	useSSH := s.opts.SSHMatchers.Match(modulePath)
-	peer, err := s.dial(ctx, origin, useSSH)
+	peer, err := s.dialModule(ctx, modulePath, origin, false)
 	if err != nil {
 		return VersionInfo{}, err
 	}
@@ -373,7 +395,7 @@ func (s *DirectGitSource) ResolveRevision(ctx context.Context, modulePath string
 		return VersionInfo{Version: v, RawVer: v.String()}, nil
 	}
 
-	peer, err := s.dial(ctx, origin, s.opts.SSHMatchers.Match(modulePath))
+	peer, err := s.dialModule(ctx, modulePath, origin, false)
 	if err != nil {
 		return VersionInfo{}, err
 	}
@@ -518,8 +540,7 @@ func (s *DirectGitSource) FetchModule(ctx context.Context, req DirectFetchReques
 	if err := validateTrustPosture(req.TrustRule.Posture); err != nil {
 		return nil, err
 	}
-	useSSH := s.opts.SSHMatchers.Match(req.ModulePath)
-	peer, err := s.dial(ctx, req.Origin, useSSH)
+	peer, err := s.dialModule(ctx, req.ModulePath, req.Origin, false)
 	if err != nil {
 		return nil, err
 	}
@@ -1220,12 +1241,26 @@ func DialRemoteRepo(
 	base *ClientOptions,
 	getenv func(string) string,
 ) (transport.Peer, error) {
-	if getenv == nil {
-		getenv = os.Getenv
-	}
 	var co ClientOptions
 	if base != nil {
 		co = *base
+	}
+	if getenv == nil && co.Getenv != nil {
+		getenv = co.Getenv
+	}
+	envLookup := getenv
+	if envLookup == nil {
+		envLookup = os.Getenv
+	}
+
+	parsedAddr, err := transport.ParseAddress(rawRepoURL)
+	if err != nil {
+		return nil, err
+	}
+	switch parsedAddr.Kind() {
+	case transport.AddressHTTPS, transport.AddressSSH, transport.AddressFile, transport.AddressLocal:
+	default:
+		return nil, fmt.Errorf("disallowed Git remote scheme %q in %q (allowed: https, ssh, file)", parsedAddr.Kind(), parsedAddr.Redacted())
 	}
 
 	httpSettings := transport.DefaultHTTPClientSettings()
@@ -1240,57 +1275,68 @@ func DialRemoteRepo(
 	if err != nil {
 		return nil, err
 	}
-	lowerURL := strings.ToLower(rawRepoURL)
-	isFileURL := strings.HasPrefix(lowerURL, "file://")
-	isHTTPSURL := strings.HasPrefix(lowerURL, "https://")
+	isFileURL := parsedAddr.Kind() == transport.AddressFile || parsedAddr.Kind() == transport.AddressLocal
+	isHTTPSURL := parsedAddr.Kind() == transport.AddressHTTPS
 
 	sshMatchers := co.SSHMatchers
 	netrc := co.Netrc
 	sshCarrier := co.SSHCarrier
 
 	if !isFileURL {
-		homeDir := getenv("HOME")
-		if homeDir == "" {
-			homeDir, _ = os.UserHomeDir()
-		}
+		homeDir := resolveHomeDir(getenv)
 		var ms *config.MachineSettings
 		if netrc == nil || sshMatchers.IsZero() {
 			var mErr error
-			ms, mErr = config.LoadMachineSettingsWithEnv(runtime.GOOS, getenv)
+			ms, mErr = config.LoadMachineSettingsWithEnv(runtime.GOOS, envLookup)
 			if mErr != nil {
 				return nil, mErr
 			}
 		}
-		if isHTTPSURL {
-			if sshMatchers.IsZero() && ms != nil {
-				sshSetting, sErr := ms.Resolve(config.KeySSH, "", false)
-				if sErr != nil {
-					return nil, sErr
-				}
-				if sshSetting.Value != "" {
-					parsed, cErr := CompilePathMatchers(sshSetting.Value)
-					if cErr != nil {
-						return nil, cErr
-					}
-					sshMatchers = parsed
-				}
+		if sshMatchers.IsZero() && ms != nil {
+			sshSetting, sErr := ms.Resolve(config.KeySSH, "", false)
+			if sErr != nil {
+				return nil, sErr
 			}
+			if sshSetting.Value != "" {
+				parsed, cErr := CompileSSHMatchers(sshSetting.Value)
+				if cErr != nil {
+					return nil, cErr
+				}
+				sshMatchers = parsed
+			}
+		}
+		if isHTTPSURL {
 			if canonicalURL, dialURL, host, repoPath, dialRepoPath, pErr := ParseCanonicalRepoURL(rawRepoURL); pErr == nil {
-				if sshMatchers.Match(host + "/" + repoPath) {
+				if ep, ok := sshMatchers.Resolve(host + "/" + repoPath); ok {
 					origin := Origin{
 						CanonicalRepoURL: canonicalURL,
 						HTTPSDialURL:     dialURL,
 						Host:             host,
 						RepoPath:         repoPath,
 						DialRepoPath:     dialRepoPath,
+						SSHEndpoint:      ep,
 					}
-					rawRepoURL = origin.SSHDialURL("")
+					rawRepoURL = origin.SSHDialURLWithEndpoint(ep, "")
 					isHTTPSURL = false
 				}
 			}
+		} else if modPath, origUser, host, repoPath, dialRepoPath, ok := parseSSHAddressForMatcher(rawRepoURL); ok {
+			if ep, matched := sshMatchers.Resolve(modPath); matched && !ep.IsZero() {
+				effectiveEP := ep
+				if effectiveEP.User == "" {
+					effectiveEP.User = origUser
+				}
+				origin := Origin{
+					Host:         host,
+					RepoPath:     repoPath,
+					DialRepoPath: dialRepoPath,
+					SSHEndpoint:  effectiveEP,
+				}
+				rawRepoURL = origin.SSHDialURLWithEndpoint(effectiveEP, "")
+			}
 		}
 		if !isHTTPSURL && sshCarrier == nil {
-			sc, sErr := DefaultSSHCarrier(getenv("SSH_AUTH_SOCK"), getenv("SSH_KNOWN_HOSTS"), homeDir)
+			sc, sErr := DefaultSSHCarrier(envLookup("SSH_AUTH_SOCK"), envLookup("SSH_KNOWN_HOSTS"), homeDir)
 			if sErr != nil {
 				return nil, sErr
 			}
@@ -1323,9 +1369,11 @@ func DialRemoteRepo(
 	dialOpts.Carriers = transport.NewCarrierSet(entries...)
 	dialOpts.SchemePolicy = transport.AllowSchemes("https", "ssh", "file")
 	if isHTTPSURL {
-		if credSrc := netrc.GitCredentialSource(); credSrc != nil {
-			dialOpts.Credentials = []credential.Source{credSrc}
+		creds, cErr := buildHTTPSGitCredentialSources(ctx, netrc, getenv)
+		if cErr != nil {
+			return nil, cErr
 		}
+		dialOpts.Credentials = creds
 	}
 	return transport.Dial(ctx, rawRepoURL, dialOpts)
 }
@@ -1522,19 +1570,19 @@ func ResolveGitDiscoveryOptions(ctx context.Context, getenv func(string) string)
 	return opts, nil
 }
 
-// DefaultSSHCarrier constructs an in-process SSH `transport.Carrier` using the running
-// SSH agent (`SSH_AUTH_SOCK`) and `known_hosts` verification (`REQ-mod-private-transport`).
+// DefaultSSHCarrier constructs an in-process SSH `transport.Carrier` combining the
+// host SSH agent (`SSH_AUTH_SOCK` Unix socket or Windows named pipe, defaulting
+// opportunistically to `\\.\pipe\openssh-ssh-agent` when `sshAuthSock` is empty on
+// Windows) with readable unencrypted `~/.ssh/{id_ed25519,id_ecdsa,id_rsa}` keys in
+// a single deduplicated `publickey` method and `known_hosts` verification (`REQ-mod-private-transport`).
 func DefaultSSHCarrier(sshAuthSock, sshKnownHostsEnv, homeDir string) (transport.Carrier, error) {
 	verifier, err := buildKnownHostsVerifier(sshKnownHostsEnv, homeDir)
 	if err != nil {
 		return nil, err
 	}
-	agentDialer := newEnvSSHAgentDialer(sshAuthSock)
-	agentOpts := tssh.DefaultAgentAuthOptions()
-	agentOpts.Dialer = agentDialer
-
+	agentDialer, opportunistic := resolveHostSSHAgentDialer(runtime.GOOS, sshAuthSock)
 	copts := tssh.DefaultCarrierOptions()
 	copts.HostKeyVerifier = verifier
-	copts.Auth = tssh.NewAgentAuthProvider(agentOpts)
+	copts.Auth = newMergedSSHAuthProvider(agentDialer, opportunistic, homeDir, defaultSSHAgentIdleTimeout)
 	return tssh.NewCarrier(copts), nil
 }

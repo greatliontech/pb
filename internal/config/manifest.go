@@ -112,7 +112,7 @@ type PluginSpec struct {
 
 // OverrideSpec configures one declarative or CEL file-option override.
 type OverrideSpec struct {
-	Files    string
+	Files    []string
 	Module   string
 	Except   []string
 	Option   string
@@ -1008,14 +1008,11 @@ func parseOverrideSpecs(n ast.Node, where string) ([]OverrideSpec, error) {
 		var ov OverrideSpec
 		err := WalkMapping(item, iw, nil,
 			Field{Name: "files", Required: true, Read: func(v ast.Node) error {
-				s, err := SingleLine(v, iw+".files")
+				globs, err := parseGlobs(v, iw+".files")
 				if err != nil {
 					return err
 				}
-				if _, err := glob.Compile(s); err != nil {
-					return fmt.Errorf("%w: %s.files: invalid glob %q: %v", ErrInvalidSchema, iw, s, err)
-				}
-				ov.Files = s
+				ov.Files = globs
 				return nil
 			}},
 			Field{Name: "module", Read: func(v ast.Node) error {

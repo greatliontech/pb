@@ -1,0 +1,51 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://greatliontech.github.io/pb/schemas/pb.config.schema.json",
+  "title": "pb machine configuration (pb/config.yaml)",
+  "description": "Configuration schema for host-scoped pb settings ($XDG_CONFIG_HOME/pb/config.yaml, ~/Library/Application Support/pb/config.yaml, %AppData%\\pb\\config.yaml).",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "proxy": {
+      "$ref": "#/$defs/nonWhitespaceLine",
+      "description": "Comma-separated module proxy URLs (https://...), 'direct', or 'off' (PBPROXY; default 'direct')."
+    },
+    "noproxy": {
+      "$ref": "#/$defs/nonWhitespaceLine",
+      "description": "Comma-separated module path-prefix globs bypassing module proxies (PBNOPROXY)."
+    },
+    "cache": {
+      "$ref": "#/$defs/nonWhitespaceLine",
+      "description": "Module and OCI plugin cache directory; relative paths resolve against config.yaml's directory (PBCACHE)."
+    },
+    "trusted_root": {
+      "$ref": "#/$defs/nonWhitespaceLine",
+      "description": "Custom Sigstore trusted_root.json path; relative paths resolve against config.yaml's directory (PBTRUSTEDROOT)."
+    },
+    "netrc": {
+      "$ref": "#/$defs/nonWhitespaceLine",
+      "description": "Custom .netrc file path for HTTPS module and proxy authentication (PBNETRC)."
+    },
+    "ssh": {
+      "$ref": "#/$defs/nonWhitespaceLine",
+      "description": "Comma-separated '<glob>[=[<user>@]<host>[:<port>]]' SSH Git transport routing rules (PBSSH)."
+    },
+    "runner": {
+      "type": "string",
+      "enum": ["auto", "native", "docker", "podman"],
+      "description": "Plugin execution backend (PBRUNNER / --runner; default 'auto')."
+    },
+    "plugin_pull": {
+      "type": "string",
+      "enum": ["if-not-present", "always", "never"],
+      "description": "OCI plugin image pull policy (PBPLUGINPULL; default 'if-not-present')."
+    }
+  },
+  "$defs": {
+    "nonWhitespaceLine": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "^[^\\x00-\\x1f\\x7f]*\\S[^\\x00-\\x1f\\x7f]*$"
+    }
+  }
+}

@@ -565,7 +565,7 @@ func readSource(rootDir, cfgRel string) (*bufSource, *bufGen, []genTemplate, *bu
 // Options configures `Run` (`pb migrate`, `REQ-mig-invocation`).
 type Options struct {
 	Dir               string // resolution root where `pb.yaml` / `pb.work` / `pb.lock` are written (defaults to cwd)
-	Config            string // `--config <dir>` relative to `Dir` (defaults to ".")
+	BufDir            string // `--dir <dir>` containing Buf configuration relative to `Dir` (defaults to ".")
 	ModulePath        string // `--module <path>` (optional; derived from Git `origin` when empty)
 	Replacements      Replacements
 	NoRewriteComments bool // `--no-rewrite-comments`
@@ -595,7 +595,8 @@ func Run(ctx context.Context, opts Options) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	getenv := opts.Getenv
+	rawGetenv := opts.Getenv
+	getenv := rawGetenv
 	if getenv == nil {
 		getenv = os.Getenv
 	}
@@ -619,10 +620,10 @@ func Run(ctx context.Context, opts Options) error {
 	rootDir = absRoot
 
 	cfgRel := "."
-	if opts.Config != "" {
-		c, cErr := cleanRelUnder(filepath.ToSlash(opts.Config), "the project root")
+	if opts.BufDir != "" {
+		c, cErr := cleanRelUnder(filepath.ToSlash(opts.BufDir), "the project root")
 		if cErr != nil {
-			return fmt.Errorf("--config: %w", cErr)
+			return fmt.Errorf("--dir: %w", cErr)
 		}
 		cfgRel = c
 	}
@@ -657,7 +658,7 @@ func Run(ctx context.Context, opts Options) error {
 		TrustedRoot:     opts.TrustedRoot,
 		Cache:           opts.Cache,
 		CacheDir:        opts.CacheDir,
-		Getenv:          getenv,
+		Getenv:          rawGetenv,
 	})
 	if err != nil {
 		return err
@@ -670,7 +671,7 @@ func Run(ctx context.Context, opts Options) error {
 	client := opts.Client
 	if disc == nil {
 		if client == nil {
-			client, err = fetch.NewClientFromSettings(ms, env.Cache, tr, nil, nil, opts.ClientOptions, getenv)
+			client, err = fetch.NewClientFromSettings(ms, env.Cache, tr, nil, nil, opts.ClientOptions, rawGetenv)
 			if err != nil {
 				return err
 			}
@@ -680,7 +681,7 @@ func Run(ctx context.Context, opts Options) error {
 
 	tagLister := opts.pluginTags
 	if tagLister == nil {
-		tagLister = newRemoteTagLister(opts.OCITransport, opts.OCIAuth)
+		tagLister = newRemoteTagLister(opts.OCITransport, opts.OCIAuth, rawGetenv)
 	}
 
 	facts := slices.Clone(l.Facts)

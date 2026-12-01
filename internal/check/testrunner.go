@@ -15,7 +15,6 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/goccy/go-yaml/ast"
 	"github.com/greatliontech/provenance"
 
 	"github.com/greatliontech/pb/internal/config"
@@ -74,25 +73,22 @@ type expectedDiag struct {
 	Base         bool
 }
 
-type yamlTestSuite struct {
-	Rules []string
-	Cases []yamlTestCase
-}
-
-type yamlTestCase struct {
-	Name          string
-	Rules         []string
-	Severity      map[string]string
-	RawParamsNode *ast.MappingNode
-	ParamsWhere   string
-	Files         map[string]string
-	DepsFiles     map[string]string
-	OldFiles      map[string]string
-	OldDepsFiles  map[string]string
-	NewFiles      map[string]string
-	NewDepsFiles  map[string]string
-	Want          []expectedDiag
-	WantFixed     map[string]string
+func toExpectedDiag(d config.ExpectedDiag) expectedDiag {
+	return expectedDiag{
+		Rule:         d.Rule,
+		Severity:     Severity(d.Severity),
+		Path:         d.Path,
+		Line:         d.Line,
+		HasColumn:    d.HasColumn,
+		Column:       d.Column,
+		HasEndLine:   d.HasEndLine,
+		EndLine:      d.EndLine,
+		HasEndColumn: d.HasEndColumn,
+		EndColumn:    d.EndColumn,
+		HasMessage:   d.HasMessage,
+		Message:      d.Message,
+		Base:         d.Base,
+	}
 }
 
 type discoveredTestRoot struct {
@@ -830,297 +826,22 @@ func findWantMessageColon(s string) int {
 
 // --- `*.test.yaml` Declarative Suite Parsing & Execution ---
 
-func parseYAMLTestSuite(data []byte, fileLabel string) (*yamlTestSuite, error) {
-	doc, err := config.Doc(data)
-	if err != nil {
-		return nil, fmt.Errorf("%w: %s: %w", ErrTestFailure, fileLabel, err)
-	}
-	if doc == nil {
-		return nil, fmt.Errorf("%w: %s: missing required key: cases", ErrTestFailure, fileLabel)
-	}
-	suite := &yamlTestSuite{}
-	err = config.WalkMapping(doc, fileLabel, nil,
-		config.Field{Name: "rules", Read: func(n ast.Node) error {
-			list, lErr := config.SingleLineList(n, fileLabel+".rules", false)
-			if lErr != nil {
-				return lErr
-			}
-			suite.Rules = list
-			return nil
-		}},
-		config.Field{Name: "cases", Required: true, Read: func(n ast.Node) error {
-			seq, ok := n.(*ast.SequenceNode)
-			if !ok || len(seq.Values) == 0 {
-				return fmt.Errorf("%w: %s.cases must be a non-empty list", config.ErrInvalidSchema, fileLabel)
-			}
-			seenCase := make(map[string]bool, len(seq.Values))
-			for i, item := range seq.Values {
-				where := fmt.Sprintf("%s.cases[%d]", fileLabel, i)
-				tc, cErr := parseYAMLTestCase(item, where)
-				if cErr != nil {
-					return cErr
-				}
-				if seenCase[tc.Name] {
-					return fmt.Errorf("%w: %s: duplicate test case name %q", config.ErrInvalidSchema, where, tc.Name)
-				}
-				seenCase[tc.Name] = true
-				suite.Cases = append(suite.Cases, tc)
-			}
-			return nil
-		}},
-	)
+func parseYAMLTestSuite(data []byte, fileLabel string) (*config.TestSuite, error) {
+	suite, _, err := config.ParseTestSuiteWithDoc(data, fileLabel)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %w", ErrTestFailure, err)
 	}
 	return suite, nil
 }
 
-func parseYAMLTestCase(n ast.Node, where string) (yamlTestCase, error) {
-	var tc yamlTestCase
-	err := config.WalkMapping(n, where, nil,
-		config.Field{Name: "name", Required: true, Read: func(v ast.Node) error {
-			s, err := config.SingleLine(v, where+".name")
-			if err != nil {
-				return err
-			}
-			tc.Name = s
-			return nil
-		}},
-		config.Field{Name: "rules", Read: func(v ast.Node) error {
-			list, err := config.SingleLineList(v, where+".rules", false)
-			if err != nil {
-				return err
-			}
-			tc.Rules = list
-			return nil
-		}},
-		config.Field{Name: "severity", Read: func(v ast.Node) error {
-			m, ok := v.(*ast.MappingNode)
-			if !ok {
-				return fmt.Errorf("%w: %s.severity must be a mapping", config.ErrInvalidSchema, where)
-			}
-			tc.Severity = make(map[string]string, len(m.Values))
-			for _, kv := range m.Values {
-				k := kv.Key.(*ast.StringNode).Value
-				sv, sErr := config.SingleLine(kv.Value, where+".severity."+k)
-				if sErr != nil {
-					return sErr
-				}
-				tc.Severity[k] = sv
-			}
-			return nil
-		}},
-		config.Field{Name: "params", Read: func(v ast.Node) error {
-			m, ok := v.(*ast.MappingNode)
-			if !ok {
-				return fmt.Errorf("%w: %s.params must be a mapping", config.ErrInvalidSchema, where)
-			}
-			tc.RawParamsNode = m
-			tc.ParamsWhere = where + ".params"
-			return nil
-		}},
-		config.Field{Name: "files", Read: func(v ast.Node) error {
-			fm, err := parseProtoFileMap(v, where+".files", false)
-			if err != nil {
-				return err
-			}
-			tc.Files = fm
-			return nil
-		}},
-		config.Field{Name: "deps_files", Read: func(v ast.Node) error {
-			fm, err := parseProtoFileMap(v, where+".deps_files", true)
-			if err != nil {
-				return err
-			}
-			tc.DepsFiles = fm
-			return nil
-		}},
-		config.Field{Name: "old_files", Read: func(v ast.Node) error {
-			fm, err := parseProtoFileMap(v, where+".old_files", true)
-			if err != nil {
-				return err
-			}
-			tc.OldFiles = fm
-			return nil
-		}},
-		config.Field{Name: "old_deps_files", Read: func(v ast.Node) error {
-			fm, err := parseProtoFileMap(v, where+".old_deps_files", true)
-			if err != nil {
-				return err
-			}
-			tc.OldDepsFiles = fm
-			return nil
-		}},
-		config.Field{Name: "new_files", Read: func(v ast.Node) error {
-			fm, err := parseProtoFileMap(v, where+".new_files", true)
-			if err != nil {
-				return err
-			}
-			tc.NewFiles = fm
-			return nil
-		}},
-		config.Field{Name: "new_deps_files", Read: func(v ast.Node) error {
-			fm, err := parseProtoFileMap(v, where+".new_deps_files", true)
-			if err != nil {
-				return err
-			}
-			tc.NewDepsFiles = fm
-			return nil
-		}},
-		config.Field{Name: "want", Read: func(v ast.Node) error {
-			seq, ok := v.(*ast.SequenceNode)
-			if !ok {
-				return fmt.Errorf("%w: %s.want must be a list", config.ErrInvalidSchema, where)
-			}
-			for i, item := range seq.Values {
-				wd, wErr := parseYAMLWantDiag(item, fmt.Sprintf("%s.want[%d]", where, i))
-				if wErr != nil {
-					return wErr
-				}
-				tc.Want = append(tc.Want, wd)
-			}
-			return nil
-		}},
-		config.Field{Name: "want_fixed", Read: func(v ast.Node) error {
-			fm, err := parseProtoFileMap(v, where+".want_fixed", false)
-			if err != nil {
-				return err
-			}
-			tc.WantFixed = fm
-			return nil
-		}},
-	)
-	if err != nil {
-		return yamlTestCase{}, err
-	}
-
-	hasLintFiles := len(tc.Files) > 0
-	hasBrkFiles := tc.OldFiles != nil || tc.NewFiles != nil
-	if hasLintFiles == hasBrkFiles {
-		return yamlTestCase{}, fmt.Errorf("%w: %s (%s): must specify either `files` (for lint) or `old_files`/`new_files` (for breaking), not both or neither",
-			config.ErrInvalidSchema, where, tc.Name)
-	}
-	return tc, nil
-}
-
-func parseProtoFileMap(n ast.Node, where string, allowEmpty bool) (map[string]string, error) {
-	m, ok := n.(*ast.MappingNode)
-	if !ok {
-		return nil, fmt.Errorf("%w: %s must be a mapping of .proto paths to contents", config.ErrInvalidSchema, where)
-	}
-	if !allowEmpty && len(m.Values) == 0 {
-		return nil, fmt.Errorf("%w: %s must not be empty", config.ErrInvalidSchema, where)
-	}
-	out := make(map[string]string, len(m.Values))
-	for _, kv := range m.Values {
-		p := kv.Key.(*ast.StringNode).Value
-		if strings.TrimSpace(p) == "" || !strings.HasSuffix(p, ".proto") {
-			return nil, fmt.Errorf("%w: %s: key %q must be a non-empty .proto path", config.ErrInvalidSchema, where, p)
-		}
-		txt, ok := config.TextScalar(kv.Value, false)
-		if !ok {
-			return nil, fmt.Errorf("%w: %s[%s] must be a string scalar", config.ErrInvalidSchema, where, p)
-		}
-		out[p] = txt
-	}
-	return out, nil
-}
-
-func parseYAMLWantDiag(n ast.Node, where string) (expectedDiag, error) {
-	var wd expectedDiag
-	err := config.WalkMapping(n, where, nil,
-		config.Field{Name: "rule", Required: true, Read: func(v ast.Node) error {
-			s, err := config.SingleLine(v, where+".rule")
-			if err != nil {
-				return err
-			}
-			wd.Rule = s
-			return nil
-		}},
-		config.Field{Name: "severity", Read: func(v ast.Node) error {
-			s, err := config.SingleLine(v, where+".severity")
-			if err != nil {
-				return err
-			}
-			sev, ok := parseSeverity(s)
-			if !ok {
-				return fmt.Errorf("%w: %s.severity: invalid severity %q", config.ErrInvalidSchema, where, s)
-			}
-			wd.Severity = sev
-			return nil
-		}},
-		config.Field{Name: "path", Read: func(v ast.Node) error {
-			s, ok := config.TextScalar(v, false)
-			if !ok {
-				return fmt.Errorf("%w: %s.path must be a string", config.ErrInvalidSchema, where)
-			}
-			wd.Path = s
-			return nil
-		}},
-		config.Field{Name: "line", Read: func(v ast.Node) error {
-			u, err := config.StrictUint(v, where+".line")
-			if err != nil {
-				return err
-			}
-			wd.Line = int(u)
-			return nil
-		}},
-		config.Field{Name: "column", Read: func(v ast.Node) error {
-			u, err := config.StrictUint(v, where+".column")
-			if err != nil {
-				return err
-			}
-			wd.HasColumn = true
-			wd.Column = int(u)
-			return nil
-		}},
-		config.Field{Name: "end_line", Read: func(v ast.Node) error {
-			u, err := config.StrictUint(v, where+".end_line")
-			if err != nil {
-				return err
-			}
-			wd.HasEndLine = true
-			wd.EndLine = int(u)
-			return nil
-		}},
-		config.Field{Name: "end_column", Read: func(v ast.Node) error {
-			u, err := config.StrictUint(v, where+".end_column")
-			if err != nil {
-				return err
-			}
-			wd.HasEndColumn = true
-			wd.EndColumn = int(u)
-			return nil
-		}},
-		config.Field{Name: "message", Required: true, Read: func(v ast.Node) error {
-			s, err := config.SingleLine(v, where+".message")
-			if err != nil {
-				return err
-			}
-			wd.HasMessage = true
-			wd.Message = s
-			return nil
-		}},
-		config.Field{Name: "base", Read: func(v ast.Node) error {
-			b, err := config.StrictBool(v, where+".base")
-			if err != nil {
-				return err
-			}
-			wd.Base = b
-			return nil
-		}},
-	)
-	return wd, err
-}
-
 func resolveYAMLCaseParams(
-	m *ast.MappingNode,
+	tc config.TestCase,
 	where string,
 	enableList []string,
 	kind Kind,
 	ruleset *Ruleset,
 ) (map[string]map[string]config.ParamValue, error) {
-	if m == nil || len(m.Values) == 0 {
+	if !tc.HasParams || len(tc.Params.Map) == 0 {
 		return nil, nil
 	}
 	knownSelectors := make(map[string]map[string]bool) // selector -> declared param names
@@ -1153,9 +874,8 @@ func resolveYAMLCaseParams(
 	allValuesAreMappings := true
 	allKeysAreKnownSelectors := true
 	innerKeysMatchDeclaredParams := true
-	for _, kv := range m.Values {
-		k := kv.Key.(*ast.StringNode).Value
-		inner, isMap := kv.Value.(*ast.MappingNode)
+	for k, v := range tc.Params.Map {
+		isMap := v.Kind == config.ParamMap
 		if !isMap {
 			allValuesAreMappings = false
 		}
@@ -1163,8 +883,7 @@ func resolveYAMLCaseParams(
 		if !isSel {
 			allKeysAreKnownSelectors = false
 		} else if isMap {
-			for _, ikv := range inner.Values {
-				ik := ikv.Key.(*ast.StringNode).Value
+			for ik := range v.Map {
 				if !declParams[ik] {
 					innerKeysMatchDeclaredParams = false
 				}
@@ -1178,8 +897,7 @@ func resolveYAMLCaseParams(
 	}
 	allTopKeysAreSingleRuleParams := len(singleRuleDeclaredParams) > 0
 	if allTopKeysAreSingleRuleParams {
-		for _, kv := range m.Values {
-			k := kv.Key.(*ast.StringNode).Value
+		for k := range tc.Params.Map {
 			if !singleRuleDeclaredParams[k] {
 				allTopKeysAreSingleRuleParams = false
 				break
@@ -1188,68 +906,27 @@ func resolveYAMLCaseParams(
 	}
 
 	useNested := allValuesAreMappings && allKeysAreKnownSelectors && (!allTopKeysAreSingleRuleParams || innerKeysMatchDeclaredParams)
-	if useNested {
-		out := make(map[string]map[string]config.ParamValue, len(m.Values))
-		for _, kv := range m.Values {
-			selKey := kv.Key.(*ast.StringNode).Value
-			inner := kv.Value.(*ast.MappingNode)
-			sub := make(map[string]config.ParamValue, len(inner.Values))
-			for _, ikv := range inner.Values {
-				pk := ikv.Key.(*ast.StringNode).Value
-				pv, pErr := config.ParseParamValue(ikv.Value, fmt.Sprintf("%s.%s.%s", where, selKey, pk))
-				if pErr != nil {
-					return nil, pErr
-				}
-				sub[pk] = pv
-			}
-			out[selKey] = sub
+	if useNested || (len(enableList) != 1 && allValuesAreMappings) {
+		out := make(map[string]map[string]config.ParamValue, len(tc.Params.Map))
+		for selKey, v := range tc.Params.Map {
+			out[selKey] = maps.Clone(v.Map)
 		}
 		return out, nil
 	}
-
-	// If any value is a mapping and keys are neither single-rule params nor valid selectors, decide whether
-	// caller intended nested `{BAD_RULE: {...}}` (when `len(enableList) != 1`) or flat `{param: val}`.
 	if len(enableList) != 1 {
-		if allValuesAreMappings {
-			out := make(map[string]map[string]config.ParamValue, len(m.Values))
-			for _, kv := range m.Values {
-				selKey := kv.Key.(*ast.StringNode).Value
-				inner := kv.Value.(*ast.MappingNode)
-				sub := make(map[string]config.ParamValue, len(inner.Values))
-				for _, ikv := range inner.Values {
-					pk := ikv.Key.(*ast.StringNode).Value
-					pv, pErr := config.ParseParamValue(ikv.Value, fmt.Sprintf("%s.%s.%s", where, selKey, pk))
-					if pErr != nil {
-						return nil, pErr
-					}
-					sub[pk] = pv
-				}
-				out[selKey] = sub
-			}
-			return out, nil
-		}
 		return nil, fmt.Errorf("%w: %s: flat params mapping requires exactly 1 enabled rule selector, got %d",
 			ErrTestFailure, where, len(enableList))
 	}
 
-	flat := make(map[string]config.ParamValue, len(m.Values))
-	for _, kv := range m.Values {
-		pk := kv.Key.(*ast.StringNode).Value
-		pv, pErr := config.ParseParamValue(kv.Value, where+"."+pk)
-		if pErr != nil {
-			return nil, pErr
-		}
-		flat[pk] = pv
-	}
 	return map[string]map[string]config.ParamValue{
-		enableList[0]: flat,
+		enableList[0]: maps.Clone(tc.Params.Map),
 	}, nil
 }
 
 func runYAMLSuiteCases(
 	ctx context.Context,
 	suitePath string,
-	suite *yamlTestSuite,
+	suite *config.TestSuite,
 	hasPairedRuleFile bool,
 	pairedLintRules []string,
 	pairedBrkRules []string,
@@ -1259,7 +936,7 @@ func runYAMLSuiteCases(
 ) ([]TestCaseResult, error) {
 	var out []TestCaseResult
 
-	for _, tc := range suite.Cases {
+	for caseIdx, tc := range suite.Cases {
 		kind := KindLint
 		if tc.OldFiles != nil || tc.NewFiles != nil {
 			kind = KindBreaking
@@ -1300,7 +977,8 @@ func runYAMLSuiteCases(
 			}
 		}
 
-		paramsMap, pErr := resolveYAMLCaseParams(tc.RawParamsNode, tc.ParamsWhere, enableList, kind, ruleset)
+		paramsWhere := fmt.Sprintf("%s.cases[%d].params", suitePath, caseIdx)
+		paramsMap, pErr := resolveYAMLCaseParams(tc, paramsWhere, enableList, kind, ruleset)
 		if pErr != nil {
 			return nil, fmt.Errorf("%w: %s (%s): %w", ErrTestFailure, suitePath, tc.Name, pErr)
 		}
@@ -1426,8 +1104,9 @@ func runYAMLSuiteCases(
 		for _, r := range selected {
 			resolvedByID[r.ID] = r
 		}
-		wants := slices.Clone(tc.Want)
-		for i := range wants {
+		wants := make([]expectedDiag, len(tc.Want))
+		for i, wd := range tc.Want {
+			wants[i] = toExpectedDiag(wd)
 			if wants[i].Severity == "" {
 				if r := resolvedByID[wants[i].Rule]; r != nil {
 					wants[i].Severity = r.Severity
