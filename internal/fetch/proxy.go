@@ -32,6 +32,7 @@ var errProxyNotFound = errors.New("module version not found on proxy (HTTP 404/4
 // ProxyKind classifies one entry in a comma-separated `proxy` configuration (`REQ-mod-proxy-protocol`).
 type ProxyKind = config.ProxyKind
 
+// Supported ProxyKind values.
 const (
 	ProxyDirect = config.ProxyDirect
 	ProxyOff    = config.ProxyOff

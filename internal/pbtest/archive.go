@@ -15,6 +15,7 @@ import (
 	"github.com/greatliontech/pb/internal/pbtest/gittest"
 )
 
+// DefaultCommitTime is the canonical deterministic UTC commit timestamp used across test fixtures.
 var DefaultCommitTime = gittest.DefaultCommitTime
 
 // ModuleSpec declaratively specifies an external module version for canonical

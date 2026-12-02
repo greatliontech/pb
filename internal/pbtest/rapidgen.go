@@ -436,9 +436,10 @@ func GenRuleFile() *rapid.Generator[*config.RuleFile] {
 
 // --- Multi-Syntax .proto Closure & Whitespace Generators ---
 
-// ProtoSyntax enumerates the four Protobuf language modes supported by pb.
+// ProtoSyntax enumerates the Protobuf language modes exercised by property generators.
 type ProtoSyntax string
 
+// Supported ProtoSyntax generator modes.
 const (
 	SyntaxProto2      ProtoSyntax = "proto2"
 	SyntaxProto3      ProtoSyntax = "proto3"

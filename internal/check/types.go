@@ -41,6 +41,7 @@ const Version = 1
 // Kind classifies a rule as `lint` or `breaking`.
 type Kind string
 
+// Supported Kind values.
 const (
 	KindLint     Kind = "lint"
 	KindBreaking Kind = "breaking"
@@ -49,6 +50,7 @@ const (
 // Severity classifies a diagnostic as `error` or `warning`.
 type Severity string
 
+// Supported Severity values.
 const (
 	SeverityError   Severity = "error"
 	SeverityWarning Severity = "warning"
@@ -57,6 +59,7 @@ const (
 // Target names the schema entity bound for a rule evaluation (`REQ-rule-env1-vocabulary`).
 type Target string
 
+// Supported Target values.
 const (
 	TargetFile      Target = "file"
 	TargetPackage   Target = "package"

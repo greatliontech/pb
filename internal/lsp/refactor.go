@@ -991,7 +991,7 @@ func (s *Server) ExecuteCommand(ctx context.Context, params *protocol.ExecuteCom
 			Cache:           s.modCache,
 			ClientOptions:   s.opts.ClientOptions,
 			MachineSettings: s.opts.MachineSettings,
-			TrustedRoot:     s.trustedRoot,
+			TrustedRoot:     s.opts.TrustedRoot,
 			OCITransport:    s.opts.OCITransport,
 			DownloadOnly:    params.Command == "pb.dep.download",
 			Getenv:          s.getenv,
@@ -1111,19 +1111,9 @@ func (s *Server) ExecuteCommand(ctx context.Context, params *protocol.ExecuteCom
 			workDir = layout.RootDir
 		}
 
-		var cfgOverride *config.Manifest
-		var cfgDir string
-		if strings.TrimSpace(snap.configPath) != "" {
-			if absCfg, cErr := canonicalFilePath(snap.configPath); cErr == nil {
-				cfgDir = filepath.Dir(absCfg)
-				if raw, exists, _, rErr := overlay.ReadRegularFile(absCfg); rErr == nil && exists {
-					m, pErr := config.ParseManifest(raw)
-					if pErr != nil {
-						return nil, jsonrpc2.NewError(jsonrpc2.InternalError, pErr.Error())
-					}
-					cfgOverride = m
-				}
-			}
+		cfgOverride, _, cfgDir, _, cfgErr := resolveSnapshotConfigOverride(snap.configPath, overlay)
+		if cfgErr != nil {
+			return nil, jsonrpc2.NewError(jsonrpc2.InternalError, cfgErr.Error())
 		}
 
 		summary, runErr := check.RunTests(ctx, check.TestOptions{

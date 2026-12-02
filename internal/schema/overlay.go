@@ -38,20 +38,7 @@ func cleanAbsFilePath(p string) (string, error) {
 	if strings.TrimSpace(p) == "" {
 		return "", errors.New("overlay path must not be empty")
 	}
-	abs, err := filepath.Abs(p)
-	if err != nil {
-		return "", err
-	}
-	abs = filepath.Clean(abs)
-	parent := filepath.Dir(abs)
-	if parent == abs {
-		return abs, nil
-	}
-	resolvedParent, err := config.EvalExistingPath(parent)
-	if err != nil {
-		return "", err
-	}
-	return filepath.Join(resolvedParent, filepath.Base(abs)), nil
+	return config.CanonicalFilePath(p)
 }
 
 // cleanAbsDirPath canonicalizes a directory path including symlinked ancestors (`macOS /var -> /private/var`, etc.).

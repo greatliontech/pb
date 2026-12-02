@@ -78,7 +78,7 @@ If `PBTRUSTEDROOT` / `trusted_root` is configured and unreadable or malformed, `
 
 ## Lockfile No-Downgrade Protection & `pb dep verify`
 
-`pb.lock` records verified provenance facts (`git-signed-tag`, `git-signed-commit`, `git-pinned-key`, `image-signature`, `image-pinned-key`, or `none`) alongside every digest. `pb` refuses any silent transition from verified provenance to `none`, to a different OIDC identity or key fingerprint, or to a re-tagged OCI digest unless explicitly authorized with `pb dep update <target>`.
+`pb.lock` records verified provenance facts (`git-signed-tag`, `git-signed-commit`, `git-pinned-key`, `image-signature`, `image-pinned-key`, or `none`) alongside every digest. Unlocked reconciliation (`pb dep tidy` / `pb dep download`) upgrades a previously unsigned (`none`) pin in place when valid provenance becomes available for the identical digest, while `pb` refuses any silent transition from verified provenance to `none`, to a different OIDC identity or key fingerprint, or to a re-tagged OCI digest unless explicitly authorized with `pb dep update <target>`.
 
 Re-verify every cached module, ruleset, and OCI plugin offline at any time:
 

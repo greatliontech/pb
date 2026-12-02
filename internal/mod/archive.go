@@ -46,6 +46,7 @@ var (
 // EntryKind classifies an archive entry (`100644`/`100755` file, `120000` symlink, `160000` gitlink).
 type EntryKind uint8
 
+// Supported EntryKind values.
 const (
 	KindFile EntryKind = iota
 	KindSymlink
@@ -382,10 +383,19 @@ func WriteZip(w io.Writer, files []ArchiveFile, root string) (string, error) {
 // DigestZip validates a module ZIP archive, extracts `pb.yaml` (if present) to determine `root`,
 // recomputes the canonical manifest from actual decompressed bytes, and returns `(h1Digest, sortedInfos, modfileBytes, hasModfile, err)`.
 func DigestZip(r io.ReaderAt, size int64) (string, []FileInfo, []byte, bool, error) {
+	digest, infos, modBytes, hasMod, _, err := digestAndExtractZip(r, size, false)
+	return digest, infos, modBytes, hasMod, err
+}
+
+func digestAndExtractZip(r io.ReaderAt, size int64, collectRegular bool) (string, []FileInfo, []byte, bool, map[string][]byte, error) {
 	var infos []FileInfo
 	var modBytes []byte
 	var hasMod bool
 	var totalBytes int64
+	var regular map[string][]byte
+	if collectRegular {
+		regular = make(map[string][]byte)
+	}
 
 	err := walkZipMembers(r, size, func(m *zip.File, kind EntryKind, exec bool) error {
 		data, err := readBoundedMember(m, MaxArchiveSize-totalBytes)
@@ -407,6 +417,9 @@ func DigestZip(r io.ReaderAt, size int64) (string, []FileInfo, []byte, bool, err
 			infos = append(infos, FileInfo{Path: m.Name, Kind: KindSubmodule, Size: int64(len(data)), SubmoduleOID: oid})
 			return nil
 		}
+		if collectRegular && kind == KindFile {
+			regular[m.Name] = data
+		}
 		infos = append(infos, FileInfo{
 			Path:   m.Name,
 			Kind:   kind,
@@ -417,23 +430,23 @@ func DigestZip(r io.ReaderAt, size int64) (string, []FileInfo, []byte, bool, err
 		return nil
 	})
 	if err != nil {
-		return "", nil, nil, false, err
+		return "", nil, nil, false, nil, err
 	}
 
 	root := "."
 	if hasMod {
 		ext, err := config.ParseExternalManifest(modBytes)
 		if err != nil {
-			return "", nil, nil, false, err
+			return "", nil, nil, false, nil, err
 		}
 		root = ext.Root
 	}
 	manifest, err := Manifest(infos, root)
 	if err != nil {
-		return "", nil, nil, false, err
+		return "", nil, nil, false, nil, err
 	}
 	slices.SortFunc(infos, func(a, b FileInfo) int { return strings.Compare(a.Path, b.Path) })
-	return Digest(manifest), infos, modBytes, hasMod, nil
+	return Digest(manifest), infos, modBytes, hasMod, regular, nil
 }
 
 // VerifyZip verifies a ZIP archive against an expected `h1:` module digest (`REQ-mod-archive-format`).
@@ -483,12 +496,15 @@ func ZipRegularFiles(r io.ReaderAt, size int64) (map[string][]byte, error) {
 // confined by `os.Root`, writing read-only non-executable files (`0444`) and never
 // materializing symlinks (`120000`), gitlinks (`160000`), or executable bits (`REQ-mod-archive-format`).
 func MaterializeReadOnly(r io.ReaderAt, size int64, expectedDigest, destDir string) error {
-	if _, _, _, err := VerifyZip(r, size, expectedDigest); err != nil {
+	if err := config.ValidateH1Digest(expectedDigest); err != nil {
 		return err
 	}
-	files, err := ZipRegularFiles(r, size)
+	got, _, _, _, files, err := digestAndExtractZip(r, size, true)
 	if err != nil {
 		return err
+	}
+	if got != expectedDigest {
+		return fmt.Errorf("%w: computed %s, expected %s", ErrDigestMismatch, got, expectedDigest)
 	}
 	if err := os.MkdirAll(destDir, 0o755); err != nil {
 		return err
@@ -616,6 +632,7 @@ func readBoundedMember(m *zip.File, remaining int64) ([]byte, error) {
 // ObjectFormat identifies a Git object hash algorithm (`sha1` or `sha256`).
 type ObjectFormat string
 
+// Supported ObjectFormat values.
 const (
 	ObjectSHA1   ObjectFormat = "sha1"
 	ObjectSHA256 ObjectFormat = "sha256"

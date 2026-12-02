@@ -1414,29 +1414,12 @@ func pruneGenerateOverrides(gc *config.GenerateConfig, active map[string]bool) b
 }
 
 func collectExplicitInputModules(m *config.Manifest) []string {
-	if m == nil {
-		return nil
-	}
 	var out []string
-	add := func(specs []config.InputSpec) {
-		for _, in := range specs {
-			if in.Module != "" && !slices.Contains(out, in.Module) {
-				out = append(out, in.Module)
-			}
+	m.ForEachInputSpec(func(in config.InputSpec) {
+		if in.Module != "" && !slices.Contains(out, in.Module) {
+			out = append(out, in.Module)
 		}
-	}
-	if m.Lint != nil {
-		add(m.Lint.Inputs)
-	}
-	if m.Breaking != nil {
-		add(m.Breaking.Inputs)
-	}
-	if m.Generate != nil {
-		add(m.Generate.Inputs)
-		for _, jn := range slices.Sorted(maps.Keys(m.Generate.Jobs)) {
-			add(m.Generate.Jobs[jn].Inputs)
-		}
-	}
+	})
 	return out
 }
 
@@ -1475,11 +1458,10 @@ type unitLocalInputs struct {
 }
 
 func canonicalHostFilePath(absPath string) string {
-	cleanFile := filepath.Clean(absPath)
-	if evalParent, err := config.EvalExistingPath(filepath.Dir(cleanFile)); err == nil {
-		cleanFile = filepath.Join(evalParent, filepath.Base(cleanFile))
+	if c, err := config.CanonicalFilePath(absPath); err == nil {
+		return c
 	}
-	return cleanFile
+	return filepath.Clean(absPath)
 }
 
 func scanUnitLocalInputs(
@@ -1496,18 +1478,9 @@ func scanUnitLocalInputs(
 	}
 
 	var specs []config.InputSpec
-	if m.Lint != nil {
-		specs = append(specs, m.Lint.Inputs...)
-	}
-	if m.Breaking != nil {
-		specs = append(specs, m.Breaking.Inputs...)
-	}
-	if m.Generate != nil {
-		specs = append(specs, m.Generate.Inputs...)
-		for _, jn := range slices.Sorted(maps.Keys(m.Generate.Jobs)) {
-			specs = append(specs, m.Generate.Jobs[jn].Inputs...)
-		}
-	}
+	m.ForEachInputSpec(func(in config.InputSpec) {
+		specs = append(specs, in)
+	})
 	if len(specs) == 0 {
 		return out, nil
 	}

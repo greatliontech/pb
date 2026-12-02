@@ -1,6 +1,8 @@
 package main
 
 import (
+	"strings"
+
 	"github.com/spf13/cobra"
 
 	"github.com/greatliontech/pb/internal/format"
@@ -116,13 +118,29 @@ descriptor registry compiled from the active project or --descriptor-set.`,
   # Convert binary payload to JSON using a pre-compiled FileDescriptorSet
   pb convert --descriptor-set api.binpb --type acme.orders.v1.Order --from bin --to json --input order.bin`,
 		RunE: func(c *cobra.Command, args []string) error {
-			mc, err := env.loadMachineContext()
-			if err != nil {
-				return err
-			}
-			wo, _, _, err := mc.worldOptions(env, includeDirs, configPath, args, locked)
-			if err != nil {
-				return err
+			var wo schema.WorldOptions
+			if descriptorSet != "" && strings.TrimSpace(configPath) == "" {
+				wd, err := env.effectiveWorkDir()
+				if err != nil {
+					return err
+				}
+				wo = schema.WorldOptions{
+					WorkingDir:  wd,
+					IncludeDirs: includeDirs,
+					Targets:     args,
+					Locked:      locked,
+					Getenv:      env.rawGetenv(),
+				}
+			} else {
+				mc, err := env.loadMachineContext()
+				if err != nil {
+					return err
+				}
+				var err2 error
+				wo, _, _, err2 = mc.worldOptions(env, includeDirs, configPath, args, locked)
+				if err2 != nil {
+					return err2
+				}
 			}
 			return schema.Convert(c.Context(), schema.ConvertOptions{
 				World:         wo,
@@ -207,19 +225,19 @@ into one zero-configuration canonical form while preserving all comments.`,
   # Format stdin as pb.yaml to stdout
   pb fmt --stdin-name pb.yaml - < pb.yaml`,
 		RunE: func(c *cobra.Command, args []string) error {
-			mc, err := env.loadMachineContext()
+			wd, err := env.effectiveWorkDir()
 			if err != nil {
 				return err
 			}
 			return format.Run(format.Options{
-				Paths:      args, // defaults to ["."] inside `mc.workDir` (`REQ-cli-default-targets`)
+				Paths:      args, // defaults to ["."] inside `wd` (`REQ-cli-default-targets`)
 				Stdin:      c.InOrStdin(),
 				StdinName:  stdinName,
 				Write:      write,
 				Diff:       diff,
 				Check:      checkFlag || exitCode,
-				WorkingDir: mc.workDir,
-				CacheDir:   mc.cacheDir,
+				WorkingDir: wd,
+				Getenv:     env.rawGetenv(),
 			}, c.OutOrStdout())
 		},
 	}

@@ -133,8 +133,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-trust-no-downgrade"
-  content_hash: "36402dce4cb112979b223be3cea21496e5f0fc0c6d7085a53b99d81e4b3ce213"
-  source_hash: "d1c95be4779b83163543cca023debef11f1ea89d4d65d14cbdc645dbf3a07a0e"
+  content_hash: "8ce304a44cf153123bf1ce58815edd82c7a5f81e93034e7e67c4695da5bcea63"
+  source_hash: "aa0c719c07ac1d1c5ffad52defeaf9c671b6b6cff131a443283bc7045c8115e4"
   backend: "go"
   symbol: "github.com/greatliontech/pb/internal/fetch.VerifyLockedModulePin"
   role: BINDING_ROLE_IMPLEMENTS
@@ -143,8 +143,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-trust-no-downgrade"
-  content_hash: "36402dce4cb112979b223be3cea21496e5f0fc0c6d7085a53b99d81e4b3ce213"
-  source_hash: "d1c95be4779b83163543cca023debef11f1ea89d4d65d14cbdc645dbf3a07a0e"
+  content_hash: "8ce304a44cf153123bf1ce58815edd82c7a5f81e93034e7e67c4695da5bcea63"
+  source_hash: "aa0c719c07ac1d1c5ffad52defeaf9c671b6b6cff131a443283bc7045c8115e4"
   backend: "go"
   symbol: "github.com/greatliontech/pb/internal/fetch.VerifyLockedPluginPin"
   role: BINDING_ROLE_IMPLEMENTS
@@ -153,8 +153,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-trust-no-downgrade"
-  content_hash: "36402dce4cb112979b223be3cea21496e5f0fc0c6d7085a53b99d81e4b3ce213"
-  source_hash: "d1c95be4779b83163543cca023debef11f1ea89d4d65d14cbdc645dbf3a07a0e"
+  content_hash: "8ce304a44cf153123bf1ce58815edd82c7a5f81e93034e7e67c4695da5bcea63"
+  source_hash: "aa0c719c07ac1d1c5ffad52defeaf9c671b6b6cff131a443283bc7045c8115e4"
   backend: "go"
   symbol: "github.com/greatliontech/pb/internal/config.VerifyNoDowngrade"
   role: BINDING_ROLE_IMPLEMENTS
@@ -163,8 +163,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-trust-no-downgrade"
-  content_hash: "36402dce4cb112979b223be3cea21496e5f0fc0c6d7085a53b99d81e4b3ce213"
-  source_hash: "d1c95be4779b83163543cca023debef11f1ea89d4d65d14cbdc645dbf3a07a0e"
+  content_hash: "8ce304a44cf153123bf1ce58815edd82c7a5f81e93034e7e67c4695da5bcea63"
+  source_hash: "aa0c719c07ac1d1c5ffad52defeaf9c671b6b6cff131a443283bc7045c8115e4"
   backend: "go"
   symbol: "github.com/greatliontech/pb/internal/fetch.TestTrustPolicyEvaluationAndNoDowngradeInvariant"
   role: BINDING_ROLE_TESTS

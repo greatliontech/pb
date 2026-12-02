@@ -10,6 +10,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -118,6 +119,9 @@ func startSession(t pbtest.T, opts lsp.Options) *lspSession {
 			t.Cleanup(func() { _ = os.RemoveAll(tmp) })
 			opts.CacheDir = tmp
 		}
+	}
+	if opts.Getenv == nil {
+		opts.Getenv = func(string) string { return "" }
 	}
 	evalCh := make(chan uint64, 128)
 	prevOnEval := opts.OnEvaluated
@@ -5321,4 +5325,113 @@ generate:
 		t.Fatalf("expected .binpb (binext.v1.release_track) retained via lastProto after broken orders/pb.yaml eval, got %+v", wsOptItems)
 	}
 	wsSess.cleanShutdown(t)
+}
+
+func TestLSPMalformedMachineConfigStartupAndBrokenConfigFlagDiagnostic(t *testing.T) {
+	tmp := t.TempDir()
+	xdgConfig := filepath.Join(tmp, "xdg_config")
+	appData := filepath.Join(tmp, "appdata")
+	getenv := func(k string) string {
+		switch k {
+		case "XDG_CONFIG_HOME":
+			return xdgConfig
+		case "AppData":
+			return appData
+		case "HOME", "USERPROFILE":
+			return tmp
+		default:
+			return ""
+		}
+	}
+	machineCfgPath, hasMachineCfg, pErr := config.DefaultMachineConfigPath(runtime.GOOS, getenv)
+	if pErr != nil || !hasMachineCfg {
+		t.Fatalf("DefaultMachineConfigPath: path=%q has=%v err=%v", machineCfgPath, hasMachineCfg, pErr)
+	}
+	if err := os.MkdirAll(filepath.Dir(machineCfgPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(machineCfgPath, []byte("runner: kubernetes\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	pbtest.WriteFilesIn(t, tmp, map[string]string{
+		"proj/pb.yaml":            "module: github.com/acme/demo\n",
+		"proj/demo/v1/item.proto": "syntax = \"proto3\";\npackage demo.v1;\nmessage Item { string id = 1; }\n",
+		"proj/demo.rules.yaml":    "celEnv: 1\nrules:\n  - id: ALWAYS_OK\n    kind: lint\n    target: file\n    severity: error\n    cel: 'true'\n    message: ok\n",
+		"proj/demo.test.yaml":     "rules:\n  - ALWAYS_OK\ncases:\n  - name: ok\n    files:\n      a.proto: |\n        syntax = \"proto3\";\n",
+	})
+
+	sess := startSession(t, lsp.Options{
+		CacheDir: filepath.Join(tmp, "cache"),
+		Getenv:   getenv,
+	})
+	projRoot := filepath.Join(tmp, "proj")
+	if _, err := sess.peer.Initialize(sess.ctx, &protocol.InitializeParams{
+		WorkspaceFoldersInitializeParams: protocol.WorkspaceFoldersInitializeParams{
+			WorkspaceFolders: protocol.NewNullable([]protocol.WorkspaceFolder{{URI: fileURI(projRoot), Name: "proj"}}),
+		},
+	}); err != nil {
+		t.Fatalf("Initialize with malformed pb/config.yaml: %v", err)
+	}
+	_ = sess.peer.Initialized(sess.ctx, &protocol.InitializedParams{})
+	sess.waitEval(t)
+
+	machineURI := fileURI(machineCfgPath)
+	_ = sess.peer.DidOpen(sess.ctx, &protocol.DidOpenTextDocumentParams{
+		TextDocument: protocol.TextDocumentItem{
+			URI:     machineURI,
+			Version: 1,
+			Text:    "runner: kubernetes\n",
+		},
+	})
+	sess.waitEval(t)
+	mDiags := sess.client.diagsFor(machineURI)
+	if len(mDiags) == 0 || !strings.Contains(fmt.Sprint(mDiags[0].Message), "kubernetes") {
+		t.Fatalf("expected schema diagnostic on malformed pb/config.yaml, got %+v", mDiags)
+	}
+	sess.cleanShutdown(t)
+
+	// Unreadable or malformed `trusted_root` in `pb/config.yaml` MUST still fail closed at `lsp.New` (`REQ-trust-offline-root`)!
+	for _, badTrustedRootCfg := range []string{
+		"runner: kubernetes\ntrusted_root: /nonexistent/corp-root.json\n",
+		"trusted_root: \"\"\n",
+		"trusted_root: [bad\n",
+	} {
+		if err := os.WriteFile(machineCfgPath, []byte(badTrustedRootCfg), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := lsp.New(lsp.Options{
+			CacheDir: filepath.Join(tmp, "cache_failclosed"),
+			Getenv:   getenv,
+		}); err == nil {
+			t.Fatalf("expected lsp.New to fail closed on broken trusted_root in pb/config.yaml (%q)", badTrustedRootCfg)
+		}
+	}
+
+	// Non-existent `--config` path must publish a `pb config` diagnostic on the missing path URI
+	// AND fail `pb.test` closed rather than silently falling back to `proj/pb.yaml`.
+	missingCfg := filepath.Join(projRoot, "does-not-exist.pb.yaml")
+	missingSess := startSession(t, lsp.Options{
+		ConfigPath: missingCfg,
+		CacheDir:   filepath.Join(tmp, "cache2"),
+	})
+	if _, err := missingSess.peer.Initialize(missingSess.ctx, &protocol.InitializeParams{
+		WorkspaceFoldersInitializeParams: protocol.WorkspaceFoldersInitializeParams{
+			WorkspaceFolders: protocol.NewNullable([]protocol.WorkspaceFolder{{URI: fileURI(projRoot), Name: "proj"}}),
+		},
+	}); err != nil {
+		t.Fatalf("Initialize with missing --config: %v", err)
+	}
+	_ = missingSess.peer.Initialized(missingSess.ctx, &protocol.InitializedParams{})
+	missingSess.waitEval(t)
+	missingDiags := missingSess.client.diagsFor(fileURI(missingCfg))
+	if len(missingDiags) == 0 || !strings.Contains(fmt.Sprint(missingDiags[0].Message), "does not exist") {
+		t.Fatalf("expected missing --config diagnostic on %s, got %+v", missingCfg, missingDiags)
+	}
+	if _, err := missingSess.peer.ExecuteCommand(missingSess.ctx, &protocol.ExecuteCommandParams{
+		Command:   "pb.test",
+		Arguments: []protocol.LSPAny{mustRawJSON(t, string(fileURI(filepath.Join(projRoot, "demo.test.yaml"))))},
+	}); err == nil || !strings.Contains(err.Error(), "does not exist") {
+		t.Fatalf("expected pb.test with missing --config to fail closed, got %v", err)
+	}
+	missingSess.cleanShutdown(t)
 }

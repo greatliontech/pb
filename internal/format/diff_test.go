@@ -73,6 +73,26 @@ func TestUnified(t *testing.T) {
 // apply replays a unified diff over the old text: each hunk's
 // context and removed lines must stand in old at the hunk's range,
 // the result the kept and inserted lines.
+type line struct {
+	text    string
+	newline bool
+}
+
+func lines(b []byte) []line {
+	if len(b) == 0 {
+		return nil
+	}
+	parts := strings.SplitAfter(string(b), "\n")
+	if parts[len(parts)-1] == "" {
+		parts = parts[:len(parts)-1]
+	}
+	out := make([]line, len(parts))
+	for k, p := range parts {
+		out[k] = line{text: strings.TrimSuffix(p, "\n"), newline: strings.HasSuffix(p, "\n")}
+	}
+	return out
+}
+
 func apply(t *rapid.T, old string, d []byte) string {
 	if len(d) == 0 {
 		return old

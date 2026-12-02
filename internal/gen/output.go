@@ -937,14 +937,7 @@ func canonicalizeHostList(paths []string) []string {
 }
 
 func isHostInsideOrEq(child, parent string) bool {
-	if child == parent {
-		return true
-	}
-	sep := string(filepath.Separator)
-	if strings.HasSuffix(parent, sep) {
-		return strings.HasPrefix(child, parent)
-	}
-	return strings.HasPrefix(child, parent+sep)
+	return config.IsPathInsideOrEqual(child, parent)
 }
 
 func hostPathsOverlap(a, b string) bool {

@@ -91,6 +91,9 @@ func validateDraft202012(root, schema map[string]any, val any, path string) erro
 		if minVal, hasMin := schema["minimum"].(float64); hasMin && num < minVal {
 			return fmt.Errorf("%s: number %v < minimum %v", path, num, minVal)
 		}
+		if maxVal, hasMax := schema["maximum"].(float64); hasMax && num > maxVal {
+			return fmt.Errorf("%s: number %v > maximum %v", path, num, maxVal)
+		}
 	}
 
 	if arr, isArr := val.([]any); isArr {
@@ -520,6 +523,18 @@ lint:
 				name: "unknown_top_key_rejected",
 				yml:  "module: github.com/acme/payments\nextra_key: true\n",
 			},
+			{
+				name: "semver_numeric_prerelease_leading_zero_rejected",
+				yml:  "module: github.com/acme/payments\ndeps:\n  github.com/acme/common: v1.0.0-01\n",
+			},
+			{
+				name: "replace_invalid_bare_word_rejected",
+				yml:  "module: github.com/acme/payments\nreplace:\n  github.com/acme/common: vendor/common\n",
+			},
+			{
+				name: "replace_invalid_semver_prerelease_leading_zero_rejected",
+				yml:  "module: github.com/acme/payments\nreplace:\n  github.com/acme/common: github.com/acme/fork@v1.0.0-01\n",
+			},
 		}
 		for _, tc := range invalidManifests {
 			if _, err := config.ParseManifest([]byte(tc.yml)); err == nil {
@@ -553,6 +568,8 @@ trust:
 			"use:\n  - a\ndeps: {}\n",
 			"use:\n  - a\ntrust:\n  plugins:\n    - prefix: ghcr.io/acme/\n",
 			"use:\n  - a/../b\n",
+			"use:\n  - a\nreplace:\n  github.com/acme/common: vendor/common\n",
+			"use:\n  - a\nreplace:\n  github.com/acme/common: github.com/acme/fork@v1.0.0-01\n",
 		} {
 			if _, err := config.ParseWork([]byte(bad)); err == nil {
 				t.Fatalf("expected ParseWork(%q) to fail", bad)
@@ -600,6 +617,7 @@ rules:
 			"celEnv: 2\nrules: []\n",
 			"celEnv: 1\nrules:\n  - id: X\n    kind: custom\n    target: file\n    severity: error\n    cel: 'true'\n    message: x\n",
 			"celEnv: 1\nimports:\n  - path: ./local\n    version: v1.0.0\n    alias: l\nrules: []\n",
+			"celEnv: 1\nimports:\n  - path: github.com/acme/rules\n    version: v1.0.0-01\n    alias: l\nrules: []\n",
 			"celEnv: 1\nimports:\n  - path: \"bad\\\\path\"\n    alias: l\nrules: []\n",
 		} {
 			if _, err := config.ParseRuleFile([]byte(bad)); err == nil {
@@ -655,6 +673,7 @@ cases:
 			"cases:\n  - name: dir_space_stem_proto\n    files:\n      \"a/ .proto\": hi\n",
 			"cases:\n  - name: dotdot_proto\n    files:\n      \"a/../b.proto\": hi\n",
 			"cases:\n  - name: drive_proto\n    files:\n      \"C:/a.proto\": hi\n",
+			"cases:\n  - name: overflow_line\n    files:\n      a.proto: \"syntax = \\\"proto3\\\";\"\n    want:\n      - rule: R\n        line: 2147483648\n        message: boom\n",
 		} {
 			if _, err := config.ParseTestSuite([]byte(bad)); err == nil {
 				t.Fatalf("expected ParseTestSuite(%q) to fail", bad)

@@ -68,6 +68,7 @@ func NewReferrersHandler() *ReferrersHandler {
 	}
 }
 
+// ServeHTTP serves OCI Distribution requests and OCI 1.1 subject referrers queries.
 func (r *ReferrersHandler) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	if m := referrersPathRe.FindStringSubmatch(req.URL.Path); m != nil && req.Method == http.MethodGet {
 		key := m[1] + "@" + m[2]
@@ -155,6 +156,7 @@ func (t *HostBoundTransport) SetOffline(off bool) {
 	t.mu.Unlock()
 }
 
+// RoundTrip executes req in-memory against the bound registry handler unless offline mode is enabled.
 func (t *HostBoundTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	t.mu.Lock()
 	off := t.offline

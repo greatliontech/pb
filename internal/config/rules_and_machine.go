@@ -459,6 +459,7 @@ func FormatRuleFile(rf *RuleFile) ([]byte, error) {
 // MachineSettingKey names a machine-scoped configuration setting (`REQ-cfg-machine-settings`).
 type MachineSettingKey string
 
+// Supported MachineSettingKey values (`REQ-cfg-machine-settings`).
 const (
 	KeyProxy       MachineSettingKey = "proxy"
 	KeyNoProxy     MachineSettingKey = "noproxy"
@@ -655,6 +656,75 @@ func ResolveCacheDir(goos string, getenv func(string) string) (string, error) {
 	return DefaultCacheDir(goos, getenv)
 }
 
+// EmptyMachineSettingsWithEnv constructs MachineSettings backed solely by
+// environment variables and built-in defaults without a pb/config.yaml file layer.
+func EmptyMachineSettingsWithEnv(getenv func(string) string) *MachineSettings {
+	return &MachineSettings{fileValues: map[MachineSettingKey]string{}, getenv: getenv}
+}
+
+// FallbackMachineSettingsPreservingTrustedRoot recovers an environment/default
+// MachineSettings when `<UserConfigDir>/pb/config.yaml` has a YAML or schema error
+// on non-trust keys, while strictly preserving any configured `trusted_root` path
+// and failing closed if `trusted_root` itself is malformed or ambiguous (`REQ-trust-offline-root`).
+func FallbackMachineSettingsPreservingTrustedRoot(goos string, getenv func(string) string, origErr error) (*MachineSettings, error) {
+	if !errors.Is(origErr, ErrInvalidSchema) && !errors.Is(origErr, ErrForbiddenYAML) {
+		return nil, origErr
+	}
+	defPath, hasPath, pErr := DefaultMachineConfigPath(goos, getenv)
+	if pErr != nil || !hasPath {
+		return nil, origErr
+	}
+	envLookup := getenv
+	if envLookup == nil {
+		envLookup = os.Getenv
+	}
+	if envLookup("PBTRUSTEDROOT") != "" {
+		return EmptyMachineSettingsWithEnv(getenv), nil
+	}
+	raw, rErr := os.ReadFile(defPath)
+	if errors.Is(rErr, fs.ErrNotExist) {
+		return EmptyMachineSettingsWithEnv(getenv), nil
+	}
+	if rErr != nil {
+		return nil, origErr
+	}
+	doc, dErr := Doc(raw)
+	if dErr != nil {
+		if bytes.Contains(bytes.ToLower(raw), []byte("trusted_root")) ||
+			bytes.Contains(raw, []byte(`\x`)) ||
+			bytes.Contains(raw, []byte(`\u`)) ||
+			bytes.Contains(raw, []byte(`\U`)) {
+			return nil, origErr
+		}
+		return EmptyMachineSettingsWithEnv(getenv), nil
+	}
+	ms := &MachineSettings{
+		configPath: defPath,
+		fileValues: map[MachineSettingKey]string{},
+		getenv:     getenv,
+	}
+	if doc == nil {
+		return ms, nil
+	}
+	for _, kv := range doc.Values {
+		if kv.Key.(*ast.StringNode).Value != string(KeyTrustedRoot) {
+			continue
+		}
+		if _, isStr := kv.Value.(*ast.StringNode); !isStr {
+			return nil, origErr
+		}
+		val, sErr := SingleLine(kv.Value, "config file "+defPath+": key \"trusted_root\"")
+		if sErr != nil || strings.TrimSpace(val) == "" {
+			return nil, origErr
+		}
+		if !filepath.IsAbs(val) && !isWindowsAbsPath(val) {
+			val = filepath.Join(filepath.Dir(defPath), filepath.FromSlash(val))
+		}
+		ms.fileValues[KeyTrustedRoot] = val
+	}
+	return ms, nil
+}
+
 // LoadMachineSettingsWithEnv loads machine settings using an explicit GOOS and environment reader.
 func LoadMachineSettingsWithEnv(goos string, getenv func(string) string) (*MachineSettings, error) {
 	path, hasPath, err := DefaultMachineConfigPath(goos, getenv)
@@ -662,7 +732,7 @@ func LoadMachineSettingsWithEnv(goos string, getenv func(string) string) (*Machi
 		return nil, err
 	}
 	if !hasPath {
-		return &MachineSettings{fileValues: map[MachineSettingKey]string{}, getenv: getenv}, nil
+		return EmptyMachineSettingsWithEnv(getenv), nil
 	}
 	return LoadMachineSettingsFile(path, getenv)
 }

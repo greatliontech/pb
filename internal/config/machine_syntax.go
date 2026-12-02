@@ -14,6 +14,7 @@ import (
 // ProxyKind classifies one entry in a comma-separated `proxy` configuration (`REQ-mod-proxy-protocol`).
 type ProxyKind uint8
 
+// Supported ProxyKind values.
 const (
 	ProxyDirect ProxyKind = iota + 1
 	ProxyOff

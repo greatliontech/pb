@@ -271,6 +271,7 @@ func SingleLineList(n ast.Node, where string, allowEmpty bool) ([]string, error)
 // ParamKind classifies a typed rule parameter value in *.rules.yaml or pb.yaml.
 type ParamKind uint8
 
+// Supported ParamKind values.
 const (
 	ParamBool ParamKind = iota + 1
 	ParamInt

@@ -20,6 +20,7 @@ const (
 // ProjectMode distinguishes standalone `pb.yaml` roots from `pb.work` workspaces.
 type ProjectMode uint8
 
+// Supported ProjectMode values.
 const (
 	ModeStandalone ProjectMode = iota + 1
 	ModeWorkspace
@@ -303,4 +304,43 @@ func EvalExistingPath(p string) (string, error) {
 		tail = append(tail, filepath.Base(cur))
 		cur = parent
 	}
+}
+
+// CanonicalFilePath resolves `p` to a clean absolute path with symlinked parent
+// directories evaluated while leaving the final path component unfollowed so leaf
+// symlinks remain observable via `os.Lstat`.
+func CanonicalFilePath(p string) (string, error) {
+	if strings.TrimSpace(p) == "" {
+		return "", errors.New("file path must not be empty")
+	}
+	abs, err := filepath.Abs(p)
+	if err != nil {
+		return "", err
+	}
+	abs = filepath.Clean(abs)
+	parent := filepath.Dir(abs)
+	if parent == abs {
+		return abs, nil
+	}
+	resolvedParent, err := EvalExistingPath(parent)
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(resolvedParent, filepath.Base(abs)), nil
+}
+
+// IsPathInsideOrEqual reports whether cleaned host path `child` equals `parent`
+// or lies strictly beneath `parent` (including when `parent` is a filesystem root).
+func IsPathInsideOrEqual(child, parent string) bool {
+	if child == "" || parent == "" {
+		return false
+	}
+	if child == parent {
+		return true
+	}
+	sep := string(filepath.Separator)
+	if strings.HasSuffix(parent, sep) {
+		return strings.HasPrefix(child, parent)
+	}
+	return strings.HasPrefix(child, parent+sep)
 }

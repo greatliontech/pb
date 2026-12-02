@@ -963,7 +963,7 @@ func filterHistoricalRelativeInputs(workDir string, inputs []config.InputSpec) (
 }
 
 func isDirInsideOrEqual(child, parent string) bool {
-	return child == parent || strings.HasPrefix(child, parent+string(filepath.Separator))
+	return config.IsPathInsideOrEqual(child, parent)
 }
 
 func manifestFreeCheckedHostDirs(world *schema.World, checked []string) []string {

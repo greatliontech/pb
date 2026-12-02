@@ -946,6 +946,18 @@ func isGitHubTwoSegmentRepoPath(modulePath string) bool {
 	return len(segs) >= 2 && segs[0] != "" && segs[1] != ""
 }
 
+func (c *Client) allowsDirectOrigin(modulePath string) bool {
+	for _, s := range c.effectiveSources(modulePath) {
+		switch s.Kind {
+		case ProxyDirect:
+			return true
+		case ProxyOff:
+			return false
+		}
+	}
+	return false
+}
+
 func (c *Client) resolveProxyKnownOrigin(ctx context.Context, req FetchRequest) (*Origin, error) {
 	if hasDotGitSegment(req.ModulePath) {
 		orig := fallbackOriginFromModulePath(req.ModulePath)
@@ -955,8 +967,7 @@ func (c *Client) resolveProxyKnownOrigin(ctx context.Context, req FetchRequest) 
 		orig := fallbackOriginFromModulePath(req.ModulePath)
 		return &orig, nil
 	}
-	hasOff := slices.ContainsFunc(c.sources, func(s ProxySource) bool { return s.Kind == ProxyOff })
-	if !hasOff || c.metaURLMapper != nil {
+	if c.allowsDirectOrigin(req.ModulePath) || c.metaURLMapper != nil {
 		orig, ok, metaErr := discoverViaMetaTag(ctx, req.ModulePath, originDiscoveryOptions{
 			HTTPClient:    c.httpClient,
 			TLSRootCAs:    c.tlsConfig,
@@ -972,7 +983,8 @@ func (c *Client) resolveProxyKnownOrigin(ctx context.Context, req FetchRequest) 
 		}
 		return nil, nil
 	}
-	// Air-gapped proxy mode (`proxy=...,off` with no outbound meta discovery): consult `ExistingPin.Provenance.Repo`
+	// Proxy-only / air-gapped mode (effective proxy sources exclude `direct` and no test meta mapper is set):
+	// never make unauthorized outbound `?pb-get=1` connections to the module host; consult `ExistingPin.Provenance.Repo`
 	// only after validating canonical HTTPS syntax and deterministic/GitLab path consistency.
 	if req.ExistingPin != nil && !req.AllowPinUpdate && req.ExistingPin.Provenance.Repo != "" {
 		orig, err := validateProvenanceOrigin(req.ModulePath, req.Version.String(), req.ExistingPin.Provenance.Repo, req.ExistingPin.Provenance.Subtree)

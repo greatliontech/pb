@@ -147,18 +147,14 @@ func canonicalFilePath(p string) (string, error) {
 	if strings.TrimSpace(p) == "" {
 		return "", errors.New("empty file path")
 	}
+	if canon, err := config.CanonicalFilePath(p); err == nil {
+		return canon, nil
+	}
 	abs, err := filepath.Abs(p)
 	if err != nil {
 		return "", err
 	}
-	abs = filepath.Clean(abs)
-	parent := filepath.Dir(abs)
-	if parent != abs {
-		if evalParent, eErr := config.EvalExistingPath(parent); eErr == nil {
-			return filepath.Join(evalParent, filepath.Base(abs)), nil
-		}
-	}
-	return abs, nil
+	return filepath.Clean(abs), nil
 }
 
 // uriToFilePath converts a canonical `file://` URI into a canonical host file path.

@@ -333,32 +333,28 @@ with passive offline snapshot evaluation.`,
   pb lsp -I proto -I third_party`,
 		Args: cobra.NoArgs,
 		RunE: func(c *cobra.Command, _ []string) error {
-			mc, err := env.loadMachineContext()
+			wd, err := env.effectiveWorkDir()
 			if err != nil {
 				return err
 			}
 			cfgPath := configPath
 			if cfgPath != "" && !filepath.IsAbs(cfgPath) {
-				cfgPath = filepath.Join(mc.workDir, cfgPath)
+				cfgPath = filepath.Join(wd, cfgPath)
 			}
 			var resolvedIncludes []string
 			for _, inc := range includeDirs {
 				if filepath.IsAbs(inc) {
 					resolvedIncludes = append(resolvedIncludes, inc)
 				} else {
-					resolvedIncludes = append(resolvedIncludes, filepath.Join(mc.workDir, inc))
+					resolvedIncludes = append(resolvedIncludes, filepath.Join(wd, inc))
 				}
 			}
 			srv, err := lsp.New(lsp.Options{
-				IncludeDirs:     resolvedIncludes,
-				ConfigPath:      cfgPath,
-				CacheDir:        mc.cacheDir,
-				Cache:           mc.cache,
-				ClientOptions:   mc.clientOpts,
-				MachineSettings: mc.ms,
-				TrustedRoot:     mc.trustedRoot,
-				OCITransport:    env.ociTransport,
-				Getenv:          env.rawGetenv(),
+				IncludeDirs:   resolvedIncludes,
+				ConfigPath:    cfgPath,
+				ClientOptions: env.clientOpts,
+				OCITransport:  env.ociTransport,
+				Getenv:        env.rawGetenv(),
 			})
 			if err != nil {
 				return err

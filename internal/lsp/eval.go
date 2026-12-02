@@ -159,6 +159,32 @@ func substringRangeInBytes(text []byte, needle string, enc protocol.PositionEnco
 	return protocol.Range{}
 }
 
+func resolveSnapshotConfigOverride(rawConfigPath string, overlay *schema.Overlay) (*config.Manifest, string, string, []byte, error) {
+	trimmed := strings.TrimSpace(rawConfigPath)
+	if trimmed == "" {
+		return nil, "", "", nil, nil
+	}
+	absCfg, cErr := canonicalFilePath(trimmed)
+	if cErr != nil {
+		return nil, "", "", nil, fmt.Errorf("--config %s: %w", rawConfigPath, cErr)
+	}
+	cfgDir := filepath.Dir(absCfg)
+	raw, exists, isSym, rErr := overlay.ReadRegularFile(absCfg)
+	switch {
+	case rErr != nil:
+		return nil, absCfg, cfgDir, nil, fmt.Errorf("--config %s: %w", rawConfigPath, rErr)
+	case isSym:
+		return nil, absCfg, cfgDir, nil, fmt.Errorf("--config %s: must be a regular file, not a symbolic link", rawConfigPath)
+	case !exists:
+		return nil, absCfg, cfgDir, nil, fmt.Errorf("--config %s: file does not exist", rawConfigPath)
+	}
+	m, pErr := config.ParseManifest(raw)
+	if pErr != nil {
+		return nil, absCfg, cfgDir, raw, pErr
+	}
+	return m, absCfg, cfgDir, raw, nil
+}
+
 func (s *Server) runEvaluation(ctx context.Context, gen uint64, snap *Snapshot) {
 	overlay, err := snap.BuildOverlay()
 	if err != nil || ctx.Err() != nil {
@@ -167,31 +193,23 @@ func (s *Server) runEvaluation(ctx context.Context, gen uint64, snap *Snapshot) 
 
 	dc := newDiagCollector(snap)
 
-	var cfgOverride *config.Manifest
-	var cfgPath, cfgDir string
-	if strings.TrimSpace(snap.configPath) != "" {
-		absCfg, cErr := canonicalFilePath(snap.configPath)
-		if cErr == nil {
-			cfgPath = absCfg
-			cfgDir = filepath.Dir(absCfg)
-			if raw, exists, _, rErr := overlay.ReadRegularFile(absCfg); rErr == nil && exists {
-				m, pErr := config.ParseManifest(raw)
-				if pErr != nil {
-					l1, c1, msg := cleanYAMLDiagnosticMessage(pErr)
-					dc.add(filePathToURI(absCfg), publishedDiagnostic{
-						diag: protocol.Diagnostic{
-							Range:    rangeFrom1BasedUTF32(raw, l1, c1, 0, 0, snap.enc),
-							Severity: protocol.DiagnosticSeverityError,
-							Source:   protocol.NewOptional("pb config"),
-							Message:  protocol.String(msg),
-						},
-						projectRoot: cfgDir,
-					})
-				} else {
-					cfgOverride = m
-				}
-			}
+	cfgOverride, cfgPath, cfgDir, cfgRaw, cfgErr := resolveSnapshotConfigOverride(snap.configPath, overlay)
+	cfgOverrideFailed := cfgErr != nil
+	if cfgErr != nil && cfgPath != "" {
+		l1, c1, msg := cleanYAMLDiagnosticMessage(cfgErr)
+		var rng protocol.Range
+		if cfgRaw != nil {
+			rng = rangeFrom1BasedUTF32(cfgRaw, l1, c1, 0, 0, snap.enc)
 		}
+		dc.add(filePathToURI(cfgPath), publishedDiagnostic{
+			diag: protocol.Diagnostic{
+				Range:    rng,
+				Severity: protocol.DiagnosticSeverityError,
+				Source:   protocol.NewOptional("pb config"),
+				Message:  protocol.String(msg),
+			},
+			projectRoot: cfgDir,
+		})
 	}
 
 	specs := discoverEvalContexts(snap, overlay, s.cacheDir)
@@ -223,7 +241,7 @@ func (s *Server) runEvaluation(ctx context.Context, gen uint64, snap *Snapshot) 
 		if ctx.Err() != nil {
 			return
 		}
-		cs := s.loadContextWorld(ctx, overlay, spec, prevContexts[spec.key()], cfgOverride, cfgPath, cfgDir, dc)
+		cs := s.loadContextWorld(ctx, overlay, spec, prevContexts[spec.key()], cfgOverride, cfgOverrideFailed, cfgPath, cfgDir, dc)
 		if cs != nil && cs.world != nil {
 			isExplicit := explicitRoots[canonicalDirPath(spec.rootDir)]
 			for _, src := range cs.world.Sources {
@@ -376,6 +394,7 @@ func (s *Server) loadContextWorld(
 	spec evalContextSpec,
 	prev *contextState,
 	cfgOverride *config.Manifest,
+	cfgOverrideFailed bool,
 	cfgPath string,
 	cfgDir string,
 	dc *diagCollector,
@@ -388,6 +407,9 @@ func (s *Server) loadContextWorld(
 		cs.lastCompiling = prev.lastCompiling
 		cs.lastProto = cmp.Or(prev.latest, prev.lastCompiling, prev.current, prev.lastProto)
 		cs.lastWorld = prev.effectiveWorld()
+	}
+	if cfgOverrideFailed {
+		return cs
 	}
 
 	wOpts := schema.WorldOptions{

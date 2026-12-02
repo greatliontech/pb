@@ -23,14 +23,15 @@ var (
 
 // Options configures a `pb fmt` invocation (`REQ-fmt-verb`).
 type Options struct {
-	Paths      []string  // optional target paths; defaults to ["."] when empty, or ["-"] for stdin
-	Stdin      io.Reader // required when Paths is ["-"]
-	StdinName  string    // optional logical filename for stdin (defaults to "<stdin>.proto")
-	Write      bool      // -w / --write: rewrite unformatted files atomically in place preserving mode
-	Diff       bool      // -d / --diff: write 3-line unified diffs to out
-	Check      bool      // --check / --exit-code: return ErrUnformatted if any target is unformatted
-	WorkingDir string    // base directory for relative Paths (defaults to os.Getwd)
-	CacheDir   string    // optional configured external dependency cache root to skip
+	Paths      []string            // optional target paths; defaults to ["."] when empty, or ["-"] for stdin
+	Stdin      io.Reader           // required when Paths is ["-"]
+	StdinName  string              // optional logical filename for stdin (defaults to "<stdin>.proto")
+	Write      bool                // -w / --write: rewrite unformatted files atomically in place preserving mode
+	Diff       bool                // -d / --diff: write 3-line unified diffs to out
+	Check      bool                // --check / --exit-code: return ErrUnformatted if any target is unformatted
+	WorkingDir string              // base directory for relative Paths (defaults to os.Getwd)
+	CacheDir   string              // optional configured external dependency cache root to skip
+	Getenv     func(string) string // optional environment lookup for resolving default cache roots
 }
 
 // Run executes `pb fmt` (`REQ-fmt-verb`): parses and verifies every target file
@@ -98,7 +99,7 @@ func Run(opts Options, out io.Writer) error {
 		return fmt.Errorf("fmt: %w", err)
 	}
 
-	skipCacheRoots := collectCacheRoots(opts.CacheDir)
+	skipCacheRoots := collectCacheRoots(opts.CacheDir, opts.Getenv)
 
 	type targetFile struct {
 		absPath     string
@@ -264,7 +265,10 @@ func displayRelPath(absWorkDir, absTarget, fallback string) string {
 	return filepath.ToSlash(fallback)
 }
 
-func collectCacheRoots(explicitCacheDir string) []string {
+func collectCacheRoots(explicitCacheDir string, getenv func(string) string) []string {
+	if getenv == nil {
+		getenv = os.Getenv
+	}
 	var roots []string
 	seen := make(map[string]bool)
 	add := func(p string) {
@@ -280,13 +284,13 @@ func collectCacheRoots(explicitCacheDir string) []string {
 		}
 	}
 	add(explicitCacheDir)
-	add(os.Getenv("PBCACHE"))
+	add(getenv("PBCACHE"))
 	if explicitCacheDir == "" {
-		if resolved, err := config.ResolveCacheDir(runtime.GOOS, os.Getenv); err == nil {
+		if resolved, err := config.ResolveCacheDir(runtime.GOOS, getenv); err == nil {
 			add(resolved)
 		}
 	}
-	if def, err := config.DefaultCacheDir(runtime.GOOS, os.Getenv); err == nil {
+	if def, err := config.DefaultCacheDir(runtime.GOOS, getenv); err == nil {
 		add(def)
 	}
 	return roots
@@ -311,7 +315,7 @@ func isCacheDirectory(dir string, cacheRoots []string) bool {
 	cleanDir := filepath.Clean(dir)
 	var dirInfo fs.FileInfo
 	for _, root := range cacheRoots {
-		if cleanDir == root || strings.HasPrefix(cleanDir, root+string(filepath.Separator)) {
+		if config.IsPathInsideOrEqual(cleanDir, root) {
 			return true
 		}
 		if dirInfo == nil {

@@ -859,3 +859,65 @@ func TestSortModulePins(t *testing.T) {
 		t.Fatalf("SortModulePins order mismatch: %+v", pins)
 	}
 }
+
+func TestIsPathInsideOrEqualAndFallbackMachineSettingsTrustedRoot(t *testing.T) {
+	t.Parallel()
+	sep := string(filepath.Separator)
+	if config.IsPathInsideOrEqual("", "") || config.IsPathInsideOrEqual(sep+"tmp", "") || config.IsPathInsideOrEqual("", sep+"tmp") {
+		t.Fatal("IsPathInsideOrEqual must return false when child or parent is empty")
+	}
+	if !config.IsPathInsideOrEqual(sep+"tmp", sep) || !config.IsPathInsideOrEqual(sep, sep) {
+		t.Fatal("IsPathInsideOrEqual must recognize filesystem root containment")
+	}
+	if config.IsPathInsideOrEqual(sep+"foobar", sep+"foo") {
+		t.Fatal("IsPathInsideOrEqual must not match sibling prefix without separator")
+	}
+
+	tmp := t.TempDir()
+	env := map[string]string{
+		"HOME":            tmp,
+		"USERPROFILE":     tmp,
+		"XDG_CONFIG_HOME": filepath.Join(tmp, "xdg"),
+		"AppData":         filepath.Join(tmp, "appdata"),
+	}
+	getenv := func(k string) string { return env[k] }
+	cfgPath, ok, err := config.DefaultMachineConfigPath("linux", getenv)
+	if err != nil || !ok {
+		t.Fatalf("DefaultMachineConfigPath: %q %v %v", cfgPath, ok, err)
+	}
+	if err := os.MkdirAll(filepath.Dir(cfgPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// Non-trust schema error alongside valid relative `trusted_root` preserves resolved `KeyTrustedRoot`.
+	if err := os.WriteFile(cfgPath, []byte("runner: bad\ntrusted_root: certs/corp-root.json\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_, loadErr := config.LoadMachineSettingsWithEnv("linux", getenv)
+	if loadErr == nil {
+		t.Fatal("expected LoadMachineSettingsWithEnv to reject invalid runner")
+	}
+	fb, fbErr := config.FallbackMachineSettingsPreservingTrustedRoot("linux", getenv, loadErr)
+	if fbErr != nil {
+		t.Fatalf("FallbackMachineSettingsPreservingTrustedRoot failed: %v", fbErr)
+	}
+	trRes, rErr := fb.Resolve(config.KeyTrustedRoot, "", false)
+	wantTR := filepath.Join(filepath.Dir(cfgPath), "certs", "corp-root.json")
+	if rErr != nil || trRes.Value != wantTR {
+		t.Fatalf("resolved trusted_root = %+v (%v), want %q", trRes, rErr, wantTR)
+	}
+
+	// Escaped or malformed `trusted_root` fails closed.
+	for _, raw := range []string{
+		"\"\\x74rusted_root\": /bad\n\"\\x74rusted_root\": /dup\n",
+		"trusted_root: \"\"\n",
+	} {
+		if err := os.WriteFile(cfgPath, []byte(raw), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		_, lErr := config.LoadMachineSettingsWithEnv("linux", getenv)
+		if _, err := config.FallbackMachineSettingsPreservingTrustedRoot("linux", getenv, lErr); err == nil {
+			t.Fatalf("expected FallbackMachineSettingsPreservingTrustedRoot(%q) to fail closed", raw)
+		}
+	}
+}

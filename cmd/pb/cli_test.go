@@ -36,12 +36,18 @@ type cliResult struct {
 func execCLI(t *testing.T, workDir string, envMap map[string]string, stdin string, clientOpts *fetch.ClientOptions, ociRT http.RoundTripper, args ...string) cliResult {
 	t.Helper()
 	var outBuf, errBuf bytes.Buffer
+	isolatedHome := t.TempDir()
 	getenv := func(k string) string {
 		if v, ok := envMap[k]; ok {
 			return v
 		}
-		if k == "HOME" || k == "XDG_CACHE_HOME" || k == "XDG_CONFIG_HOME" {
-			return os.Getenv(k)
+		switch k {
+		case "HOME", "USERPROFILE":
+			return isolatedHome
+		case "XDG_CACHE_HOME", "LocalAppData":
+			return filepath.Join(isolatedHome, "cache")
+		case "XDG_CONFIG_HOME", "AppData":
+			return filepath.Join(isolatedHome, "config")
 		}
 		return ""
 	}
@@ -1232,5 +1238,115 @@ generate:
 		); genOCIStrict.code == 0 {
 			t.Fatalf("expected module-less pb generate --config with require-provenance to reject unsigned plugin pin in consumerDir/pb.lock")
 		}
+	}
+}
+
+func TestCLIStatelessFmtConvertAndResilientLSPMachineConfig(t *testing.T) {
+	tmp := t.TempDir()
+	xdgCfg := filepath.Join(tmp, "bad_xdg")
+	appDataCfg := filepath.Join(tmp, "bad_appdata")
+	lspEnv := map[string]string{
+		"HOME":            tmp,
+		"USERPROFILE":     tmp,
+		"PBCACHE":         filepath.Join(tmp, "cache"),
+		"XDG_CONFIG_HOME": xdgCfg,
+		"AppData":         appDataCfg,
+	}
+	machineCfgPath, hasMachineCfg, pErr := config.DefaultMachineConfigPath(runtime.GOOS, func(k string) string { return lspEnv[k] })
+	if pErr != nil || !hasMachineCfg {
+		t.Fatalf("DefaultMachineConfigPath: path=%q has=%v err=%v", machineCfgPath, hasMachineCfg, pErr)
+	}
+	if err := os.MkdirAll(filepath.Dir(machineCfgPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(machineCfgPath, []byte("runner: invalid_backend\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	pbtest.WriteFilesIn(t, tmp, map[string]string{
+		"work/pb.yaml": "module: example.com/acme/stateless\n",
+		"work/a.proto": "syntax=\"proto3\";\npackage acme.v1;\nmessage   Box{string id=1;}\n",
+	})
+	workDir := filepath.Join(tmp, "work")
+
+	// First build a valid .binpb descriptor set with a clean environment.
+	binpbPath := filepath.Join(tmp, "api.binpb")
+	cleanHome := filepath.Join(tmp, "clean_home")
+	cleanEnv := map[string]string{
+		"HOME":            cleanHome,
+		"USERPROFILE":     cleanHome,
+		"PBCACHE":         filepath.Join(tmp, "cache"),
+		"XDG_CONFIG_HOME": filepath.Join(tmp, "clean_xdg"),
+		"AppData":         filepath.Join(tmp, "clean_appdata"),
+	}
+	if bld := execCLI(t, workDir, cleanEnv, "", nil, nil, "build", "-o", binpbPath); bld.code != 0 {
+		t.Fatalf("pb build: %+v", bld)
+	}
+
+	// Minimal/broken host environment: HOME="", PBCACHE="", and platform pb/config.yaml is invalid!
+	brokenEnv := map[string]string{
+		"HOME":            "",
+		"USERPROFILE":     "",
+		"PBCACHE":         "",
+		"XDG_CACHE_HOME":  "",
+		"LocalAppData":    "",
+		"XDG_CONFIG_HOME": xdgCfg,
+		"AppData":         appDataCfg,
+	}
+
+	// 1. `pb fmt -` (stdin) succeeds with HOME="" and broken pb/config.yaml.
+	fmtStdin := execCLI(t, workDir, brokenEnv, "syntax=\"proto3\";\nmessage A{int32 x=1;}\n", nil, nil, "fmt", "--stdin-name", "a.proto", "-")
+	if fmtStdin.code != 0 || !strings.Contains(fmtStdin.stdout, "message A {\n  int32 x = 1;\n}\n") {
+		t.Fatalf("pb fmt - under broken host env failed: %+v", fmtStdin)
+	}
+
+	// 2. `pb fmt -w` on disk files also succeeds without loading machine TrustedRoot/netrc/broken config.yaml.
+	if fmtDisk := execCLI(t, workDir, brokenEnv, "", nil, nil, "fmt", "-w", "a.proto"); fmtDisk.code != 0 {
+		t.Fatalf("pb fmt -w under broken host env failed: %+v", fmtDisk)
+	}
+
+	// 3. `pb convert --descriptor-set` succeeds with HOME="" and broken pb/config.yaml.
+	convBin := execCLI(t, workDir, brokenEnv, `{"id":"hello"}`, nil, nil,
+		"convert", "--descriptor-set", binpbPath, "--type", "acme.v1.Box", "--from", "json", "--to", "bin")
+	if convBin.code != 0 || len(convBin.stdout) == 0 {
+		t.Fatalf("pb convert --descriptor-set json->bin failed: %+v", convBin)
+	}
+	convJSON := execCLI(t, workDir, brokenEnv, convBin.stdout, nil, nil,
+		"convert", "--descriptor-set", binpbPath, "--type", "acme.v1.Box", "--from", "bin", "--to", "json")
+	if convJSON.code != 0 || !strings.Contains(convJSON.stdout, `"id": "hello"`) {
+		t.Fatalf("pb convert --descriptor-set bin->json failed: %+v", convJSON)
+	}
+
+	// 4. `pb lsp` CLI subcommand launches resiliently even when platform pb/config.yaml is malformed.
+	clientInR, clientInW := io.Pipe()
+	serverOutR, serverOutW := io.Pipe()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	doneCh := make(chan int, 1)
+	go func() {
+		var errBuf bytes.Buffer
+		doneCh <- runCLI(ctx, &cliEnv{
+			workDir: workDir,
+			getenv:  func(k string) string { return lspEnv[k] },
+			stdin:   clientInR,
+			stdout:  serverOutW,
+			stderr:  &errBuf,
+		}, []string{"lsp"})
+		_ = serverOutW.Close()
+	}()
+
+	clientStream := jsonrpc2.NewStream(pipeRWC{Reader: serverOutR, Writer: clientInW})
+	_, _, srvPeer := protocol.NewClient(ctx, protocol.UnimplementedClient{}, clientStream)
+	if _, err := srvPeer.Initialize(ctx, &protocol.InitializeParams{}); err != nil {
+		t.Fatalf("pb lsp Initialize with broken pb/config.yaml failed: %v", err)
+	}
+	_ = srvPeer.Initialized(ctx, &protocol.InitializedParams{})
+	if err := srvPeer.Shutdown(ctx); err != nil {
+		t.Fatalf("pb lsp Shutdown failed: %v", err)
+	}
+	_ = srvPeer.Exit(ctx)
+	_ = clientInW.Close()
+	if code := <-doneCh; code != 0 {
+		t.Fatalf("pb lsp exited with %d, want 0", code)
 	}
 }

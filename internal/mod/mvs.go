@@ -134,7 +134,11 @@ func resolveReplaceTarget(baseDir, owner string, t config.ReplaceTarget) (Resolv
 		if err != nil {
 			return ResolvedReplace{}, err
 		}
-		return ResolvedReplace{AbsDir: filepath.Clean(abs), RawDir: t.Dir, Owner: owner}, nil
+		cleanAbs := filepath.Clean(abs)
+		if eval, eErr := config.EvalExistingPath(cleanAbs); eErr == nil {
+			cleanAbs = eval
+		}
+		return ResolvedReplace{AbsDir: cleanAbs, RawDir: t.Dir, Owner: owner}, nil
 	}
 	v, err := ParseVersion(t.Version)
 	if err != nil {

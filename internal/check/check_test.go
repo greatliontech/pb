@@ -3109,11 +3109,13 @@ replace:
 	if err := os.WriteFile(filepath.Join(consumerDir, "service.proto"), apiProto, 0o644); err != nil {
 		t.Fatal(err)
 	}
+	emptyEnv := func(string) string { return "" }
 	consWorld, err := schema.LoadWorld(ctx, schema.WorldOptions{
 		WorkingDir:    consumerDir,
 		Cache:         cache,
 		Client:        client,
 		ClientOptions: clientOpts,
+		Getenv:        emptyEnv,
 	})
 	if err != nil {
 		t.Fatalf("LoadWorld(consumerDir): %v", err)
@@ -3125,6 +3127,7 @@ replace:
 		Cache:         cache,
 		Client:        client,
 		ClientOptions: clientOpts,
+		Getenv:        emptyEnv,
 	})
 	if err != nil {
 		t.Fatalf("MaterializeBaseline(module@version with transitive replace): %v", err)
@@ -3161,9 +3164,12 @@ replace:
 	// Form 4 short SHA of non-tip `c1ID`:
 	shortC1 := c1ID.String()[:8]
 	fileRepoURL := "file://" + filepath.ToSlash(gitRepoDir) + "/.git#" + shortC1
+	gitTestCache := cache
 	shortPop, err := MaterializeBaseline(ctx, BaselineOptions{
 		Against: fileRepoURL + ",subdir=proto",
 		BaseDir: gitRepoDir,
+		Cache:   gitTestCache,
+		Getenv:  emptyEnv,
 	})
 	if err != nil {
 		t.Fatalf("MaterializeBaseline(.git#<short-non-tip-sha>): %v", err)
@@ -3202,6 +3208,8 @@ breaking:
 	narrowRep, err := Breaking(ctx, BreakingOptions{
 		WorkingDir: gitRepoDir,
 		Targets:    []string{filepath.Join(gitRepoDir, "proto", "acme", "v1", "keep.proto")},
+		Cache:      gitTestCache,
+		Getenv:     emptyEnv,
 	})
 	if err != nil {
 		t.Fatalf("Breaking(single-file target): %v", err)
@@ -3215,6 +3223,8 @@ breaking:
 	dirRep, err := Breaking(ctx, BreakingOptions{
 		WorkingDir: gitRepoDir,
 		Targets:    []string{filepath.Join(gitRepoDir, "proto", "acme", "v1")},
+		Cache:      gitTestCache,
+		Getenv:     emptyEnv,
 	})
 	if err != nil {
 		t.Fatalf("Breaking(dir target): %v", err)
@@ -3295,7 +3305,7 @@ breaking:
 		t.Fatal(err)
 	}
 
-	wsMoveRep, err := Breaking(ctx, BreakingOptions{WorkingDir: wsGitDir})
+	wsMoveRep, err := Breaking(ctx, BreakingOptions{WorkingDir: wsGitDir, Cache: gitTestCache, Getenv: emptyEnv})
 	if err != nil {
 		t.Fatalf("Breaking(wsGitDir cross-member move): %v", err)
 	}
@@ -3311,6 +3321,8 @@ breaking:
 	wsEmptyDirRep, err := Breaking(ctx, BreakingOptions{
 		WorkingDir: wsGitDir,
 		Targets:    []string{filepath.Join(wsGitDir, "sub", "subpkg", "b")},
+		Cache:      gitTestCache,
+		Getenv:     emptyEnv,
 	})
 	if err != nil {
 		t.Fatalf("Breaking(empty deleted member dir target): %v", err)
@@ -3325,6 +3337,8 @@ breaking:
 	wsMemberDirRep, err := Breaking(ctx, BreakingOptions{
 		WorkingDir: wsGitDir,
 		Targets:    []string{"sub"},
+		Cache:      gitTestCache,
+		Getenv:     emptyEnv,
 	})
 	if err != nil {
 		t.Fatalf("Breaking(member dir target 'sub'): %v", err)

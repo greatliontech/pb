@@ -3,6 +3,8 @@ package config
 import (
 	"bytes"
 	"fmt"
+	"maps"
+	"slices"
 	"strings"
 
 	"github.com/goccy/go-yaml/ast"
@@ -139,6 +141,7 @@ type GenerateConfig struct {
 // TrustPosture names `allow-unsigned` or `require-provenance`.
 type TrustPosture string
 
+// Supported TrustPosture values.
 const (
 	PostureAllowUnsigned     TrustPosture = "allow-unsigned"
 	PostureRequireProvenance TrustPosture = "require-provenance"
@@ -172,6 +175,35 @@ type Manifest struct {
 	Breaking *BreakingConfig
 	Generate *GenerateConfig
 	Trust    *TrustConfig
+}
+
+// ForEachInputSpec visits every declared InputSpec across `lint.inputs`,
+// `breaking.inputs`, `generate.inputs`, and `generate.jobs.<name>.inputs`
+// (with named jobs visited in deterministic lexical order).
+func (m *Manifest) ForEachInputSpec(fn func(InputSpec)) {
+	if m == nil {
+		return
+	}
+	if m.Lint != nil {
+		for _, in := range m.Lint.Inputs {
+			fn(in)
+		}
+	}
+	if m.Breaking != nil {
+		for _, in := range m.Breaking.Inputs {
+			fn(in)
+		}
+	}
+	if m.Generate != nil {
+		for _, in := range m.Generate.Inputs {
+			fn(in)
+		}
+		for _, jobName := range slices.Sorted(maps.Keys(m.Generate.Jobs)) {
+			for _, in := range m.Generate.Jobs[jobName].Inputs {
+				fn(in)
+			}
+		}
+	}
 }
 
 // ExternalManifest holds the distribution-only projection `{module, root, deps}`

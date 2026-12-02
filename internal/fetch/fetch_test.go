@@ -44,6 +44,12 @@ import (
 	"pgregory.net/rapid"
 )
 
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) {
+	return f(r)
+}
+
 func TestMain(m *testing.M) {
 	testmain.InitMain(m)
 }
@@ -1633,6 +1639,55 @@ func TestProxyProtocolCacheAndLockedMode(t *testing.T) {
 		ExistingPin: &freshVanityPin,
 	}); err != nil || gotVPin.Provenance.Repo != "https://github.com/acme/mono" {
 		t.Fatalf("air-gapped proxy fetch with ExistingPin KnownOrigin failed: pin=%+v, err=%v", gotVPin, err)
+	}
+
+	// Proxy-only mode (`proxy: https://proxy.corp.internal` WITHOUT `,direct` and WITHOUT `,off`):
+	// MUST NOT make outbound `?pb-get=1` connections to the module origin, and MUST consult validated `ExistingPin`!
+	proxyOnlyHTTP := &http.Client{
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			if strings.Contains(r.URL.RawQuery, "pb-get=1") {
+				t.Errorf("unauthorized outbound meta discovery in proxy-only mode: %s", r.URL.String())
+				return nil, errors.New("outbound origin blocked by corporate firewall")
+			}
+			return vanityProxy.Client().Transport.RoundTrip(r)
+		}),
+	}
+	proxyOnlyClient, err := NewClient(ClientOptions{
+		Cache:        mustCache(t),
+		ProxySources: vanitySources, // single ProxyHTTPS entry, no `direct`, no `off`, no `MetaURLMapper`
+		HTTPClient:   proxyOnlyHTTP,
+		TrustedRoot:  sig.TrustedRoot(),
+		TrustConfig:  &config.TrustConfig{Posture: config.PostureRequireProvenance},
+		TLSConfig:    &tls.Config{RootCAs: vanityPool},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, gotProxyOnlyPin, err := proxyOnlyClient.Fetch(ctx, FetchRequest{
+		ModulePath:  vanityModPath,
+		Version:     mustVer(t, "v1.0.0"),
+		ExistingPin: &freshVanityPin,
+	}); err != nil || gotProxyOnlyPin.Provenance.Repo != "https://github.com/acme/mono" {
+		t.Fatalf("proxy-only fetch without direct/off failed: pin=%+v, err=%v", gotProxyOnlyPin, err)
+	}
+	offBeforeDirectSources, _ := ParseProxyList(vanityProxy.URL + ",off,direct")
+	offBeforeDirectClient, err := NewClient(ClientOptions{
+		Cache:        mustCache(t),
+		ProxySources: offBeforeDirectSources,
+		HTTPClient:   proxyOnlyHTTP,
+		TrustedRoot:  sig.TrustedRoot(),
+		TrustConfig:  &config.TrustConfig{Posture: config.PostureRequireProvenance},
+		TLSConfig:    &tls.Config{RootCAs: vanityPool},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, gotOffBeforeDirectPin, err := offBeforeDirectClient.Fetch(ctx, FetchRequest{
+		ModulePath:  vanityModPath,
+		Version:     mustVer(t, "v1.0.0"),
+		ExistingPin: &freshVanityPin,
+	}); err != nil || gotOffBeforeDirectPin.Provenance.Repo != "https://github.com/acme/mono" {
+		t.Fatalf("proxy,<off>,direct fetch failed: pin=%+v, err=%v", gotOffBeforeDirectPin, err)
 	}
 
 	// Spoofed `ExistingPin.Provenance.Repo` on a `ProxyHTTPS` fetch (non-air-gapped) MUST NOT override deterministic or `?pb-get=1` origin!

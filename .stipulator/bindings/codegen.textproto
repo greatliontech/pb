@@ -153,8 +153,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-codegen-plugin-publish"
-  content_hash: "9b199d82408a32921e7084f9e5f3d0353682a9c9df1b89cdafffacee58a932e4"
-  source_hash: "e46cc3d966b2f44f3cd3d7176a3b2d453e26409acc4757bb84a051d38c211cce"
+  content_hash: "366dd591f10ee3c110a3c1c5578ddeead1bc2733759664d81eb98fae611fb914"
+  source_hash: "5b45709e10bc16f2f15f2df82dc85cc87e484f9fa667a7a495be2d4bacb67ce0"
   backend: "go"
   symbol: "github.com/greatliontech/pb/internal/gen.TestPrivateOCIRegistryGetenvKeychainAuth"
   role: BINDING_ROLE_TESTS
@@ -333,8 +333,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-codegen-plugin-publish"
-  content_hash: "9b199d82408a32921e7084f9e5f3d0353682a9c9df1b89cdafffacee58a932e4"
-  source_hash: "e46cc3d966b2f44f3cd3d7176a3b2d453e26409acc4757bb84a051d38c211cce"
+  content_hash: "366dd591f10ee3c110a3c1c5578ddeead1bc2733759664d81eb98fae611fb914"
+  source_hash: "5b45709e10bc16f2f15f2df82dc85cc87e484f9fa667a7a495be2d4bacb67ce0"
   backend: "go"
   symbol: "github.com/greatliontech/pb/internal/gen.BuildPlugin"
   role: BINDING_ROLE_IMPLEMENTS
@@ -343,8 +343,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-codegen-plugin-publish"
-  content_hash: "9b199d82408a32921e7084f9e5f3d0353682a9c9df1b89cdafffacee58a932e4"
-  source_hash: "e46cc3d966b2f44f3cd3d7176a3b2d453e26409acc4757bb84a051d38c211cce"
+  content_hash: "366dd591f10ee3c110a3c1c5578ddeead1bc2733759664d81eb98fae611fb914"
+  source_hash: "5b45709e10bc16f2f15f2df82dc85cc87e484f9fa667a7a495be2d4bacb67ce0"
   backend: "go"
   symbol: "github.com/greatliontech/pb/internal/gen.PushPlugin"
   role: BINDING_ROLE_IMPLEMENTS
@@ -353,8 +353,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-codegen-plugin-publish"
-  content_hash: "9b199d82408a32921e7084f9e5f3d0353682a9c9df1b89cdafffacee58a932e4"
-  source_hash: "e46cc3d966b2f44f3cd3d7176a3b2d453e26409acc4757bb84a051d38c211cce"
+  content_hash: "366dd591f10ee3c110a3c1c5578ddeead1bc2733759664d81eb98fae611fb914"
+  source_hash: "5b45709e10bc16f2f15f2df82dc85cc87e484f9fa667a7a495be2d4bacb67ce0"
   backend: "go"
   symbol: "github.com/greatliontech/pb/internal/gen.TestDaemonlessPluginBuildAndPushReproducibility"
   role: BINDING_ROLE_TESTS

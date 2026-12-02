@@ -503,6 +503,7 @@ func materializeExportDirAtomically(destDir string, existingEmpty fs.FileInfo, s
 // PayloadEncoding names a supported `pb convert` encoding (`bin`, `json`, `textproto`).
 type PayloadEncoding string
 
+// Supported PayloadEncoding values.
 const (
 	EncodingBin       PayloadEncoding = "bin"
 	EncodingJSON      PayloadEncoding = "json"

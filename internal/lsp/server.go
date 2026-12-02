@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"net/http"
 	"os"
+	"runtime"
 	"slices"
 	"sync"
 
@@ -167,8 +168,24 @@ func New(opts Options) (*Server, error) {
 	if logger == nil {
 		logger = slog.New(slog.DiscardHandler)
 	}
+	ms := opts.MachineSettings
+	if ms == nil {
+		loadedMS, msErr := config.LoadMachineSettingsWithEnv(runtime.GOOS, getenv)
+		if msErr != nil {
+			// If `<UserConfigDir>/pb/config.yaml` has a YAML or schema error on non-trust keys,
+			// preserve any `trusted_root` override (failing closed if malformed/unreadable per
+			// `REQ-trust-offline-root`) while allowing `pb lsp` to launch and publish the diagnostic.
+			fbMS, fbErr := config.FallbackMachineSettingsPreservingTrustedRoot(runtime.GOOS, getenv, msErr)
+			if fbErr != nil {
+				return nil, fbErr
+			}
+			ms = fbMS
+		} else {
+			ms = loadedMS
+		}
+	}
 	env, err := fetch.BootstrapEnv(fetch.BootstrapOptions{
-		MachineSettings: opts.MachineSettings,
+		MachineSettings: ms,
 		TrustedRoot:     opts.TrustedRoot,
 		Cache:           opts.Cache,
 		CacheDir:        opts.CacheDir,

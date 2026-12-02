@@ -22,6 +22,7 @@ import (
 // WorldMode classifies the active schema entry world (`REQ-schema-worlds`).
 type WorldMode uint8
 
+// Supported WorldMode values.
 const (
 	ModeManifestFree WorldMode = iota + 1
 	ModeStandalone
@@ -567,19 +568,6 @@ func resolveExternalModules(
 	}
 	ensureCache := func() (*fetch.Cache, error) {
 		if cache != nil && tr != nil {
-			return cache, nil
-		}
-		if cache != nil && tr == nil {
-			if opts.Getenv != nil {
-				if b, bErr := ensureBootstrap(); bErr == nil {
-					return b.Cache, nil
-				}
-			}
-			var tErr error
-			tr, tErr = fetch.EmbeddedTrustedRoot()
-			if tErr != nil {
-				return nil, tErr
-			}
 			return cache, nil
 		}
 		b, bErr := ensureBootstrap()

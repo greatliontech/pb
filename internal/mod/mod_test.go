@@ -897,3 +897,96 @@ func TestGraphUnsortedInputsDoNotMutateCallerSlices(t *testing.T) {
 		t.Fatalf("Graph edges = %+v, want %+v", edges, want)
 	}
 }
+
+func TestComposeReplacementsSymlinkCanonicalizationAndMaterializeSinglePass(t *testing.T) {
+	wsRoot := t.TempDir()
+	realVendor := filepath.Join(wsRoot, "vendor", "common")
+	if err := os.MkdirAll(realVendor, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	linkVendor := filepath.Join(wsRoot, "vendor_link")
+	if err := os.Symlink(realVendor, linkVendor); err != nil {
+		t.Skipf("symlink unsupported: %v", err)
+	}
+	otherVendor := filepath.Join(wsRoot, "vendor", "other")
+	if err := os.MkdirAll(otherVendor, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	mA, err := config.ParseManifest([]byte("module: example.com/acme/a\nreplace:\n  example.com/ext/common: ../vendor/common\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	mB, err := config.ParseManifest([]byte("module: example.com/acme/b\nreplace:\n  example.com/ext/common: ../vendor_link\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, sub := range []string{"a", "b"} {
+		if err := os.MkdirAll(filepath.Join(wsRoot, sub), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	resolved, err := mod.ComposeReplacements(wsRoot, &config.WorkFile{Use: []string{"a", "b"}}, []config.MemberManifest{
+		{UseDir: "a", Manifest: mA},
+		{UseDir: "b", Manifest: mB},
+	})
+	if err != nil {
+		t.Fatalf("ComposeReplacements rejected symlink-equivalent member replacements: %v", err)
+	}
+	canonVendor, _ := config.EvalExistingPath(realVendor)
+	if got := resolved["example.com/ext/common"].AbsDir; got != canonVendor {
+		t.Fatalf("resolved AbsDir = %q, want %q", got, canonVendor)
+	}
+
+	// Distinct physical directories must still fail closed with ErrReplaceConflict.
+	mC, err := config.ParseManifest([]byte("module: example.com/acme/c\nreplace:\n  example.com/ext/common: ../vendor/other\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(wsRoot, "c"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mod.ComposeReplacements(wsRoot, &config.WorkFile{Use: []string{"a", "c"}}, []config.MemberManifest{
+		{UseDir: "a", Manifest: mA},
+		{UseDir: "c", Manifest: mC},
+	}); !errors.Is(err, mod.ErrReplaceConflict) {
+		t.Fatalf("expected ErrReplaceConflict on distinct directories, got %v", err)
+	}
+
+	// Single-pass MaterializeReadOnly must reject mismatched digests BEFORE creating destDir,
+	// and materialize regular files read-only while skipping symlinks and gitlinks.
+	var zipBuf bytes.Buffer
+	h1, err := mod.WriteZip(&zipBuf, []mod.ArchiveFile{
+		{Path: "pb.yaml", Kind: mod.KindFile, Data: []byte("module: example.com/ext/common\n")},
+		{Path: "v1/a.proto", Kind: mod.KindFile, Exec: true, Data: []byte("syntax = \"proto3\";\n")},
+		{Path: "v1/link.proto", Kind: mod.KindSymlink, Data: []byte("a.proto")},
+		{Path: "v1/sub", Kind: mod.KindSubmodule, Data: []byte("0123456789abcdef0123456789abcdef01234567")},
+	}, ".")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	badDest := filepath.Join(wsRoot, "should_not_exist")
+	wrongH1 := "h1:" + strings.Repeat("A", 43) + "="
+	if err := mod.MaterializeReadOnly(bytes.NewReader(zipBuf.Bytes()), int64(zipBuf.Len()), wrongH1, badDest); !errors.Is(err, mod.ErrDigestMismatch) {
+		t.Fatalf("expected ErrDigestMismatch, got %v", err)
+	}
+	if _, err := os.Lstat(badDest); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("MaterializeReadOnly created destDir on digest failure: stat err=%v", err)
+	}
+
+	goodDest := filepath.Join(wsRoot, "extracted")
+	if err := mod.MaterializeReadOnly(bytes.NewReader(zipBuf.Bytes()), int64(zipBuf.Len()), h1, goodDest); err != nil {
+		t.Fatalf("MaterializeReadOnly(valid): %v", err)
+	}
+	st, err := os.Lstat(filepath.Join(goodDest, "v1", "a.proto"))
+	if err != nil || st.Mode().Perm()&0o111 != 0 {
+		t.Fatalf("expected non-executable regular file v1/a.proto, stat=%v err=%v", st, err)
+	}
+	for _, skipped := range []string{"v1/link.proto", "v1/sub"} {
+		if _, err := os.Lstat(filepath.Join(goodDest, filepath.FromSlash(skipped))); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("expected %s not materialized, got err=%v", skipped, err)
+		}
+	}
+}

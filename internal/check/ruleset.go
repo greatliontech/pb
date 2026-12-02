@@ -369,19 +369,6 @@ func LoadRulesets(ctx context.Context, opts RulesetLoadOptions, imports []config
 		if cache != nil && tr != nil {
 			return cache, nil
 		}
-		if cache != nil && tr == nil {
-			if opts.Getenv != nil {
-				if b, bErr := ensureBootstrap(); bErr == nil {
-					return b.Cache, nil
-				}
-			}
-			var tErr error
-			tr, tErr = fetch.EmbeddedTrustedRoot()
-			if tErr != nil {
-				return nil, tErr
-			}
-			return cache, nil
-		}
 		b, bErr := ensureBootstrap()
 		if bErr != nil {
 			return nil, bErr

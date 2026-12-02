@@ -6,7 +6,6 @@ import (
 	"crypto/sha256"
 	"fmt"
 	"io/fs"
-	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -61,8 +60,8 @@ func LoadExplicitPathInput(
 			return nil, fmt.Errorf("%q is not a .proto file or directory", rawLabel)
 		}
 		cleanFile := filepath.Clean(absPath)
-		if evalParent, eErr := config.EvalExistingPath(filepath.Dir(cleanFile)); eErr == nil {
-			cleanFile = filepath.Join(evalParent, filepath.Base(cleanFile))
+		if canon, cErr := config.CanonicalFilePath(cleanFile); cErr == nil {
+			cleanFile = canon
 		}
 		if world != nil {
 			for imp, idx := range baseProviders {
@@ -503,7 +502,7 @@ func ResolveInputSpecs(opts InputSpecOptions) (*ResolvedInputSpecs, error) {
 }
 
 func isHostInsideOrEqual(child, parent string) bool {
-	return child == parent || strings.HasPrefix(child, parent+string(filepath.Separator))
+	return config.IsPathInsideOrEqual(child, parent)
 }
 
 // NarrowInputTargets narrows `targets` against explicit CLI arguments (`REQ-schema-worlds`, `REQ-codegen-inputs`).
@@ -1019,21 +1018,9 @@ func collectManifestDSRefs(
 		}
 	}
 	collectManifest := func(baseDir, ownerLabel string, m *config.Manifest) {
-		if m == nil {
-			return
-		}
-		if m.Lint != nil {
-			collectInputs(baseDir, ownerLabel, m.Lint.Inputs)
-		}
-		if m.Breaking != nil {
-			collectInputs(baseDir, ownerLabel, m.Breaking.Inputs)
-		}
-		if m.Generate != nil {
-			collectInputs(baseDir, ownerLabel, m.Generate.Inputs)
-			for _, jobName := range slices.Sorted(maps.Keys(m.Generate.Jobs)) {
-				collectInputs(baseDir, ownerLabel, m.Generate.Jobs[jobName].Inputs)
-			}
-		}
+		m.ForEachInputSpec(func(in config.InputSpec) {
+			collectInputs(baseDir, ownerLabel, []config.InputSpec{in})
+		})
 	}
 	if cfgOverride != nil && cfgDir != "" {
 		collectManifest(cfgDir, cmp.Or(cfgOverride.Module, "."), cfgOverride)

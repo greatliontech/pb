@@ -3,6 +3,7 @@ package config
 import (
 	"bytes"
 	"fmt"
+	"math"
 	"strings"
 
 	"github.com/goccy/go-yaml/ast"
@@ -287,39 +288,39 @@ func parseTestExpectedDiag(n ast.Node, where string) (ExpectedDiag, error) {
 			return nil
 		}},
 		Field{Name: "line", Read: func(v ast.Node) error {
-			u, err := StrictUint(v, where+".line")
+			pos, err := parseBoundedPosUint(v, where+".line")
 			if err != nil {
 				return err
 			}
 			wd.HasLine = true
-			wd.Line = int(u)
+			wd.Line = pos
 			return nil
 		}},
 		Field{Name: "column", Read: func(v ast.Node) error {
-			u, err := StrictUint(v, where+".column")
+			pos, err := parseBoundedPosUint(v, where+".column")
 			if err != nil {
 				return err
 			}
 			wd.HasColumn = true
-			wd.Column = int(u)
+			wd.Column = pos
 			return nil
 		}},
 		Field{Name: "end_line", Read: func(v ast.Node) error {
-			u, err := StrictUint(v, where+".end_line")
+			pos, err := parseBoundedPosUint(v, where+".end_line")
 			if err != nil {
 				return err
 			}
 			wd.HasEndLine = true
-			wd.EndLine = int(u)
+			wd.EndLine = pos
 			return nil
 		}},
 		Field{Name: "end_column", Read: func(v ast.Node) error {
-			u, err := StrictUint(v, where+".end_column")
+			pos, err := parseBoundedPosUint(v, where+".end_column")
 			if err != nil {
 				return err
 			}
 			wd.HasEndColumn = true
-			wd.EndColumn = int(u)
+			wd.EndColumn = pos
 			return nil
 		}},
 		Field{Name: "message", Required: true, Read: func(v ast.Node) error {
@@ -341,6 +342,17 @@ func parseTestExpectedDiag(n ast.Node, where string) (ExpectedDiag, error) {
 		}},
 	)
 	return wd, err
+}
+
+func parseBoundedPosUint(n ast.Node, where string) (int, error) {
+	u, err := StrictUint(n, where)
+	if err != nil {
+		return 0, err
+	}
+	if u > math.MaxInt32 {
+		return 0, fmt.Errorf("%w: %s: %d exceeds maximum position %d", ErrInvalidSchema, where, u, math.MaxInt32)
+	}
+	return int(u), nil
 }
 
 // FormatTestSuite emits a `*.test.yaml` suite canonically and verifies round-trip idempotence.
