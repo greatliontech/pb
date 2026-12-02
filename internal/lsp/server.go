@@ -5,8 +5,10 @@ import (
 	"context"
 	"io"
 	"log/slog"
+	"maps"
 	"net/http"
 	"os"
+	"path/filepath"
 	"runtime"
 	"slices"
 	"sync"
@@ -119,9 +121,12 @@ type Server struct {
 	state              serverState
 	enc                protocol.PositionEncodingKind
 	dynamicWatch       bool
+	clientFolders      []clientFolder
 	workspaceFolders   []string
+	folderAliases      map[string]string
 	fsDelta            *schema.Overlay
-	openDocs           map[uri.URI]*openDoc
+	docSeq             uint64
+	openDocs           map[uri.URI]*openDoc              // canonical client URI -> openDoc
 	published          map[uri.URI][]protocol.Diagnostic // currently published non-empty diagnostics per URI
 	diagFixes          map[uri.URI][]publishedDiagnostic // enriched metadata (fixes, rules, project root) for CodeAction
 	contexts           map[string]*contextState          // evalContextSpec.key() -> latest + lastCompiling state
@@ -209,22 +214,23 @@ func New(opts Options) (*Server, error) {
 	}
 
 	return &Server{
-		opts:        opts,
-		cacheDir:    modCache.Root(),
-		modCache:    modCache,
-		trustedRoot: tr,
-		wkt:         wkt,
-		wktWS:       wktWS,
-		logger:      logger,
-		getenv:      getenv,
-		enc:         protocol.PositionEncodingKindUTF16,
-		fsDelta:     schema.NewOverlay(),
-		openDocs:    make(map[uri.URI]*openDoc),
-		published:   make(map[uri.URI][]protocol.Diagnostic),
-		diagFixes:   make(map[uri.URI][]publishedDiagnostic),
-		contexts:    make(map[string]*contextState),
-		ruleMemo:    make(map[[32]byte]*list.Element),
-		ruleMemoLRU: list.New(),
+		opts:          opts,
+		cacheDir:      modCache.Root(),
+		modCache:      modCache,
+		trustedRoot:   tr,
+		wkt:           wkt,
+		wktWS:         wktWS,
+		logger:        logger,
+		getenv:        getenv,
+		enc:           protocol.PositionEncodingKindUTF16,
+		folderAliases: make(map[string]string),
+		fsDelta:       schema.NewOverlay(),
+		openDocs:      make(map[uri.URI]*openDoc),
+		published:     make(map[uri.URI][]protocol.Diagnostic),
+		diagFixes:     make(map[uri.URI][]publishedDiagnostic),
+		contexts:      make(map[string]*contextState),
+		ruleMemo:      make(map[[32]byte]*list.Element),
+		ruleMemoLRU:   list.New(),
 	}, nil
 }
 
@@ -409,7 +415,8 @@ func (s *Server) Initialize(_ context.Context, params *protocol.InitializeParams
 	s.enc = protocol.NegotiatePositionEncoding(offered)
 
 	if params != nil {
-		s.workspaceFolders = extractInitialFolders(params)
+		s.clientFolders = extractInitialFolders(params)
+		s.rebuildWorkspaceFoldersLocked()
 		if w := params.Capabilities.Workspace; w != nil && w.DidChangeWatchedFiles != nil && w.DidChangeWatchedFiles.DynamicRegistration != nil {
 			s.dynamicWatch = *w.DidChangeWatchedFiles.DynamicRegistration
 		}
@@ -500,25 +507,36 @@ func (s *Server) Initialize(_ context.Context, params *protocol.InitializeParams
 	}, nil
 }
 
-func extractInitialFolders(params *protocol.InitializeParams) []string {
-	var folders []string
-	add := func(dir string) {
-		c := canonicalDirPath(dir)
-		if c != "" && !slices.Contains(folders, c) {
-			folders = append(folders, c)
+func normalizeRawFolderPath(rawDir string) string {
+	if abs, err := filepath.Abs(rawDir); err == nil {
+		return filepath.Clean(abs)
+	}
+	return filepath.Clean(rawDir)
+}
+
+func extractInitialFolders(params *protocol.InitializeParams) []clientFolder {
+	var folders []clientFolder
+	add := func(rawDir string) {
+		rawDir = normalizeRawFolderPath(rawDir)
+		c := canonicalDirPath(rawDir)
+		if c == "" {
+			return
+		}
+		if !slices.ContainsFunc(folders, func(cf clientFolder) bool { return cf.rawDir == rawDir }) {
+			folders = append(folders, clientFolder{rawDir: rawDir, canonDir: c})
 		}
 	}
 	if wfs, ok := params.WorkspaceFolders.Get(); ok && len(wfs) > 0 {
 		for _, wf := range wfs {
-			if p, ok := uriToFilePath(uri.URI(wf.URI)); ok {
-				add(p)
+			if rawP, ok := rawFilePathFromURI(uri.URI(wf.URI)); ok {
+				add(rawP)
 			}
 		}
 		return folders
 	}
 	if params.RootURI != nil && *params.RootURI != "" {
-		if p, ok := uriToFilePath(*params.RootURI); ok {
-			add(p)
+		if rawP, ok := rawFilePathFromURI(*params.RootURI); ok {
+			add(rawP)
 			return folders
 		}
 	}
@@ -526,6 +544,24 @@ func extractInitialFolders(params *protocol.InitializeParams) []string {
 		add(rawPath)
 	}
 	return folders
+}
+
+func (s *Server) rebuildWorkspaceFoldersLocked() {
+	folders := make([]string, 0, len(s.clientFolders))
+	aliases := make(map[string]string, len(s.clientFolders))
+	for _, cf := range s.clientFolders {
+		if cf.canonDir == "" {
+			continue
+		}
+		if !slices.Contains(folders, cf.canonDir) {
+			folders = append(folders, cf.canonDir)
+		}
+		if _, exists := aliases[cf.canonDir]; !exists {
+			aliases[cf.canonDir] = cf.rawDir
+		}
+	}
+	s.workspaceFolders = folders
+	s.folderAliases = aliases
 }
 
 // Initialized registers dynamic file watchers when supported and triggers the initial
@@ -609,10 +645,12 @@ func (s *Server) DidOpen(_ context.Context, params *protocol.DidOpenTextDocument
 		return nil
 	}
 	s.mu.Lock()
+	s.docSeq++
 	s.openDocs[u] = &openDoc{
 		uri:     u,
 		absPath: absPath,
 		version: params.TextDocument.Version,
+		seq:     s.docSeq,
 		text:    []byte(params.TextDocument.Text),
 	}
 	ready := s.initializedStarted
@@ -634,8 +672,10 @@ func (s *Server) DidChange(_ context.Context, params *protocol.DidChangeTextDocu
 	s.mu.Lock()
 	doc, ok := s.openDocs[u]
 	if ok {
+		s.docSeq++
 		doc.text = protocol.ApplyContentChanges(doc.text, params.ContentChanges, s.enc)
 		doc.version = params.TextDocument.Version
+		doc.seq = s.docSeq
 	}
 	ready := s.initializedStarted
 	s.mu.Unlock()
@@ -769,6 +809,11 @@ func (s *Server) DidDeleteFiles(_ context.Context, params *protocol.DeleteFilesP
 		if !ok {
 			continue
 		}
+		for docU, doc := range s.openDocs {
+			if doc.absPath == absPath {
+				delete(s.openDocs, docU)
+			}
+		}
 		if _, stErr := os.Lstat(absPath); stErr == nil {
 			if next, err := s.fsDelta.WithDeleted(absPath); err == nil {
 				s.fsDelta = next
@@ -800,13 +845,30 @@ func (s *Server) DidRenameFiles(_ context.Context, params *protocol.RenameFilesP
 		if !okOld || !okNew {
 			continue
 		}
+		var picked *openDoc
 		if doc, wasOpen := s.openDocs[oldU]; wasOpen {
+			picked = doc
+		} else {
+			for _, doc := range s.openDocs {
+				if doc.absPath == oldAbs && (picked == nil || doc.seq > picked.seq) {
+					picked = doc
+				}
+			}
+		}
+		if picked != nil {
 			delete(s.openDocs, oldU)
+			for docU, doc := range s.openDocs {
+				if doc.absPath == oldAbs {
+					delete(s.openDocs, docU)
+				}
+			}
+			s.docSeq++
 			s.openDocs[newU] = &openDoc{
 				uri:     newU,
 				absPath: newAbs,
-				version: doc.version,
-				text:    slices.Clone(doc.text),
+				version: picked.version,
+				seq:     s.docSeq,
+				text:    slices.Clone(picked.text),
 			}
 		}
 		_, oldOnDisk := os.Lstat(oldAbs)
@@ -838,21 +900,39 @@ func (s *Server) DidChangeWorkspaceFolders(_ context.Context, params *protocol.D
 	}
 	s.mu.Lock()
 	for _, rem := range params.Event.Removed {
-		if p, ok := uriToFilePath(uri.URI(rem.URI)); ok {
-			c := canonicalDirPath(p)
-			s.workspaceFolders = slices.DeleteFunc(s.workspaceFolders, func(existing string) bool {
-				return existing == c
-			})
+		rawRem, okRaw := rawFilePathFromURI(uri.URI(rem.URI))
+		if !okRaw {
+			continue
 		}
-	}
-	for _, add := range params.Event.Added {
-		if p, ok := uriToFilePath(uri.URI(add.URI)); ok {
-			c := canonicalDirPath(p)
-			if c != "" && !slices.Contains(s.workspaceFolders, c) {
-				s.workspaceFolders = append(s.workspaceFolders, c)
+		rawRem = normalizeRawFolderPath(rawRem)
+		before := len(s.clientFolders)
+		s.clientFolders = slices.DeleteFunc(s.clientFolders, func(cf clientFolder) bool {
+			return cf.rawDir == rawRem
+		})
+		if len(s.clientFolders) == before {
+			canonRem := canonicalDirPath(rawRem)
+			if canonRem != "" {
+				s.clientFolders = slices.DeleteFunc(s.clientFolders, func(cf clientFolder) bool {
+					return cf.canonDir == canonRem
+				})
 			}
 		}
 	}
+	for _, add := range params.Event.Added {
+		if rawAdd, okRaw := rawFilePathFromURI(uri.URI(add.URI)); okRaw {
+			rawAdd = normalizeRawFolderPath(rawAdd)
+			c := canonicalDirPath(rawAdd)
+			if c != "" {
+				idx := slices.IndexFunc(s.clientFolders, func(cf clientFolder) bool { return cf.rawDir == rawAdd })
+				if idx >= 0 {
+					s.clientFolders[idx].canonDir = c
+				} else {
+					s.clientFolders = append(s.clientFolders, clientFolder{rawDir: rawAdd, canonDir: c})
+				}
+			}
+		}
+	}
+	s.rebuildWorkspaceFoldersLocked()
 	ready := s.initializedStarted
 	s.mu.Unlock()
 
@@ -904,15 +984,19 @@ func (s *Server) takeSnapshotLocked() *Snapshot {
 			uri:     u,
 			absPath: doc.absPath,
 			version: doc.version,
+			seq:     doc.seq,
 			text:    slices.Clone(doc.text),
 		}
-		openByAbs[doc.absPath] = cp
 		openByURI[u] = cp
+		if prev, exists := openByAbs[doc.absPath]; !exists || cp.seq > prev.seq {
+			openByAbs[doc.absPath] = cp
+		}
 	}
 	return &Snapshot{
 		gen:              s.gen,
 		enc:              s.enc,
 		workspaceFolders: slices.Clone(s.workspaceFolders),
+		folderAliases:    maps.Clone(s.folderAliases),
 		includeDirs:      slices.Clone(s.opts.IncludeDirs),
 		configPath:       s.opts.ConfigPath,
 		fsDelta:          s.fsDelta.Clone(),

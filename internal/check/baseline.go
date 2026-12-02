@@ -751,7 +751,7 @@ func materializeRemoteModuleBaseline(ctx context.Context, raw string, opts Basel
 				continue
 			}
 			if rr.IsDir() {
-				reps[orig] = config.ReplaceTarget{Dir: rr.AbsDir}
+				reps[orig] = config.ReplaceTarget{Dir: filepath.ToSlash(rr.AbsDir)}
 			} else {
 				reps[orig] = config.ReplaceTarget{Module: rr.Module, Version: rr.Version.String()}
 			}

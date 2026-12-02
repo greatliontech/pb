@@ -642,20 +642,25 @@ func TestRunVerbModesAndSafety(t *testing.T) {
 	t.Run("skips explicit file arguments inside external cache and preserves relative sibling display paths", func(t *testing.T) {
 		base := t.TempDir()
 		cfgHome := filepath.Join(base, "xdg-cfg")
-		pbCfgDir := filepath.Join(cfgHome, "pb")
-		if err := os.MkdirAll(pbCfgDir, 0o755); err != nil {
+		t.Setenv("HOME", cfgHome)
+		t.Setenv("USERPROFILE", cfgHome)
+		t.Setenv("XDG_CONFIG_HOME", cfgHome)
+		t.Setenv("AppData", cfgHome)
+		machineCfgPath, hasCfg, cErr := config.DefaultMachineConfigPath(runtime.GOOS, os.Getenv)
+		if cErr != nil || !hasCfg {
+			t.Fatalf("DefaultMachineConfigPath: path=%q has=%v err=%v", machineCfgPath, hasCfg, cErr)
+		}
+		if err := os.MkdirAll(filepath.Dir(machineCfgPath), 0o755); err != nil {
 			t.Fatal(err)
 		}
 		configuredCache := filepath.Join(base, "configured-cache")
 		if err := os.MkdirAll(configuredCache, 0o755); err != nil {
 			t.Fatal(err)
 		}
-		cfgContent := "cache: " + configuredCache + "\n"
-		if err := os.WriteFile(filepath.Join(pbCfgDir, "config.yaml"), []byte(cfgContent), 0o644); err != nil {
+		cfgContent := "cache: " + config.Spell(configuredCache) + "\n"
+		if err := os.WriteFile(machineCfgPath, []byte(cfgContent), 0o644); err != nil {
 			t.Fatal(err)
 		}
-		t.Setenv("XDG_CONFIG_HOME", cfgHome)
-		t.Setenv("APPDATA", cfgHome)
 
 		cachedFile := filepath.Join(configuredCache, "cached.proto")
 		origCached := []byte("syntax=\"proto3\";message   Cached{int32 x=1;}\n")

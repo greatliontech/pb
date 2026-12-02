@@ -243,8 +243,12 @@ func TestReplacementsMVSMinimalDepsAndGet(t *testing.T) {
 		},
 	}
 	composed, err := mod.ComposeReplacements(rootDir, wfOverride, members)
-	if err != nil || composed["github.com/acme/shared"].AbsDir != filepath.Clean("/workspace/vendor/shared") {
-		t.Fatalf("ComposeReplacements with pb.work override: %+v, err=%v", composed, err)
+	wantSharedAbs, _ := filepath.Abs("/workspace/vendor/shared")
+	if evalShared, eErr := config.EvalExistingPath(wantSharedAbs); eErr == nil {
+		wantSharedAbs = evalShared
+	}
+	if err != nil || composed["github.com/acme/shared"].AbsDir != wantSharedAbs {
+		t.Fatalf("ComposeReplacements with pb.work override: %+v (want %q), err=%v", composed, wantSharedAbs, err)
 	}
 
 	// 2. Pure MVS (`REQ-mod-pure-mvs`): major-version crossings succeed without artificial failure gates!

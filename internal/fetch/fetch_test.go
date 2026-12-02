@@ -20,6 +20,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -1741,7 +1742,7 @@ func TestProxyProtocolCacheAndLockedMode(t *testing.T) {
 			return "/var/cache/user"
 		}
 		return ""
-	}); err != nil || p != filepath.Join("/var/cache/user", "pb") {
+	}); err != nil || p != "/var/cache/user/pb" {
 		t.Fatalf("linux XDG_CACHE_HOME DefaultCacheDir = %q, %v", p, err)
 	}
 	for _, badGOOS := range []struct {
@@ -3048,7 +3049,7 @@ func TestOriginPathSHA256BracketedSCPAndDialRemoteRepoFailClosed(t *testing.T) {
 
 	// 2. OriginPath succeeds on both SHA-1 and SHA-256 Git repositories and appends worktree subpaths.
 	for _, fmtAlg := range []object.Format{object.SHA1, object.SHA256} {
-		repoDir := filepath.Join(t.TempDir(), string(fmtAlg))
+		repoDir := filepath.Join(t.TempDir(), fmtAlg.String())
 		gittest.InitRepoWithOrigin(t, repoDir, "https://github.com/acme/mono.git", fmtAlg)
 		subDir := filepath.Join(repoDir, "services", "ledger")
 		if err := os.MkdirAll(subDir, 0o755); err != nil {
@@ -3120,24 +3121,41 @@ func TestOriginPathSHA256BracketedSCPAndDialRemoteRepoFailClosed(t *testing.T) {
 		t.Fatal("DialRemoteRepo must fail closed on unreadable PBNETRC")
 	}
 
-	// Malformed XDG_CONFIG_HOME/pb/config.yaml MUST fail closed!
-	badCfgHome := t.TempDir()
-	if err := os.MkdirAll(filepath.Join(badCfgHome, "pb"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(badCfgHome, "pb", "config.yaml"), []byte("unknown_key: [unclosed\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := DialRemoteRepo(ctx, authSrv.URL+"/home/api.git", baseOpts, func(k string) string {
+	// Malformed <UserConfigDir>/pb/config.yaml MUST fail closed!
+	badCfgRoot := t.TempDir()
+	badCfgGetenv := func(k string) string {
 		switch k {
-		case "HOME":
+		case "HOME", "USERPROFILE":
 			return fakeHome
-		case "XDG_CONFIG_HOME":
-			return badCfgHome
+		case "XDG_CONFIG_HOME", "AppData":
+			return badCfgRoot
 		default:
 			return ""
 		}
-	}); err == nil {
+	}
+	if runtime.GOOS == "darwin" {
+		badCfgGetenv = func(k string) string {
+			if k == "HOME" {
+				return badCfgRoot
+			}
+			return ""
+		}
+		// Copy valid .netrc into badCfgRoot when HOME is overridden on darwin so failure comes strictly from config.yaml.
+		if err := os.WriteFile(filepath.Join(badCfgRoot, ".netrc"), []byte(netrcLine), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	badCfgPath, hasBadCfg, cErr := config.DefaultMachineConfigPath(runtime.GOOS, badCfgGetenv)
+	if cErr != nil || !hasBadCfg {
+		t.Fatalf("DefaultMachineConfigPath: path=%q has=%v err=%v", badCfgPath, hasBadCfg, cErr)
+	}
+	if err := os.MkdirAll(filepath.Dir(badCfgPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(badCfgPath, []byte("unknown_key: [unclosed\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := DialRemoteRepo(ctx, authSrv.URL+"/home/api.git", baseOpts, badCfgGetenv); err == nil {
 		t.Fatal("DialRemoteRepo must fail closed on malformed config.yaml")
 	}
 

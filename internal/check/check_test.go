@@ -3103,7 +3103,7 @@ deps:
   example.com/common/types: v1.0.0
 replace:
   example.com/common/types: %s
-`, localTransDepDir), 0o644); err != nil {
+`, filepath.ToSlash(localTransDepDir)), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(consumerDir, "service.proto"), apiProto, 0o644); err != nil {

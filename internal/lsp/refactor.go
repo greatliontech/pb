@@ -46,7 +46,7 @@ func (s *Server) resolveCompilingFileForRefactor(snap *Snapshot, docURI uri.URI)
 				pctx = cs.lastCompiling
 			}
 			if pctx != nil {
-				if f := pctx.byURI[cu]; f != nil && (!f.editable || f.isWKT) {
+				if f := pctx.fileForURI(cu); f != nil && (!f.editable || f.isWKT) {
 					return nil, nil, jsonrpc2.NewError(jsonrpc2.InvalidParams, "cannot rename symbols in read-only external dependencies, replacements, or well-known types")
 				}
 			}
@@ -55,7 +55,7 @@ func (s *Server) resolveCompilingFileForRefactor(snap *Snapshot, docURI uri.URI)
 
 	for _, cs := range s.snapshotContexts() {
 		if cs.latest != nil {
-			if f := cs.latest.byURI[cu]; f != nil && f.owned && f.editable && !f.isWKT && s.isUnmodifiedInSnapshot(snap, f) {
+			if f := cs.latest.fileForURI(cu); f != nil && f.owned && f.editable && !f.isWKT && s.isUnmodifiedInSnapshot(snap, f) {
 				return cs.latest, f, nil
 			}
 		}
@@ -84,14 +84,14 @@ func (s *Server) isOwnedAcrossWorkspace(u uri.URI) bool {
 			pctx = cs.current
 		}
 		if pctx != nil {
-			if f := pctx.byURI[u]; f != nil {
+			if f := pctx.fileForURI(u); f != nil {
 				return f.editable && !f.isWKT
 			}
 		}
 	}
 	for _, cs := range ctxStates {
 		if cs.lastCompiling != nil {
-			if f := cs.lastCompiling.byURI[u]; f != nil {
+			if f := cs.lastCompiling.fileForURI(u); f != nil {
 				return f.editable && !f.isWKT
 			}
 		}
@@ -158,7 +158,7 @@ func (s *Server) PrepareRename(ctx context.Context, params *protocol.PrepareRena
 				continue
 			}
 			if cctx != pctx {
-				candOrigin := cctx.byURI[f.uri]
+				candOrigin := cctx.sameFile(f)
 				if (candOrigin == nil || candOrigin.sha256 != f.sha256) && !contextsSharePackageDecl(pctx, cctx, target.PackageName) {
 					continue
 				}
@@ -188,7 +188,7 @@ func (s *Server) PrepareRename(ctx context.Context, params *protocol.PrepareRena
 				continue
 			}
 			if cctx != pctx {
-				candDef := cctx.byURI[defF.uri]
+				candDef := cctx.sameFile(defF)
 				if candDef == nil || candDef.sha256 != defF.sha256 {
 					continue
 				}
@@ -294,16 +294,17 @@ func (s *Server) planCrossContextRename(
 			if !s.isUnmodifiedInSnapshot(snap, tf) {
 				return jsonrpc2.NewError(jsonrpc2.InvalidRequest, "cannot rename while workspace files have unsaved concurrent edits")
 			}
+			targetURI := snap.protoURI(tf)
 			for _, ed := range edits {
-				ek := editKey{u: tf.uri, sb: ed.Span.Start, eb: ed.Span.End}
+				ek := editKey{u: targetURI, sb: ed.Span.Start, eb: ed.Span.End}
 				if prevText, exists := seen[ek]; exists {
 					if prevText != ed.NewText {
-						return jsonrpc2.NewError(jsonrpc2.InvalidParams, fmt.Sprintf("conflicting cross-context rename edits in %s", tf.uri))
+						return jsonrpc2.NewError(jsonrpc2.InvalidParams, fmt.Sprintf("conflicting cross-context rename edits in %s", targetURI))
 					}
 					continue
 				}
 				seen[ek] = ed.NewText
-				changes[tf.uri] = append(changes[tf.uri], protocol.TextEdit{
+				changes[targetURI] = append(changes[targetURI], protocol.TextEdit{
 					Range:   tf.mapper.OffsetRange(ed.Span.Start, ed.Span.End),
 					NewText: ed.NewText,
 				})
@@ -331,7 +332,7 @@ func (s *Server) planCrossContextRename(
 		}
 		switch loc.Kind {
 		case workspace.TargetPackage:
-			candOrigin := candCtx.byURI[originFile.uri]
+			candOrigin := candCtx.sameFile(originFile)
 			if (candOrigin != nil && candOrigin.sha256 == originFile.sha256) || contextsSharePackageDecl(primaryCtx, candCtx, loc.PackageName) {
 				candPlan, cErr := candCtx.wsSnap.RenamePackage(loc.PackageName, newName)
 				if cErr != nil {
@@ -346,7 +347,7 @@ func (s *Server) planCrossContextRename(
 			if defFile == nil || loc.Symbol == nil {
 				continue
 			}
-			if candDef := candCtx.byURI[defFile.uri]; candDef != nil && candDef.sha256 == defFile.sha256 {
+			if candDef := candCtx.sameFile(defFile); candDef != nil && candDef.sha256 == defFile.sha256 {
 				candPlan, cErr := candCtx.wsSnap.RenameSymbol(loc.Symbol.FullName, newName)
 				if cErr != nil {
 					return nil, mapWorkspaceRenameError(cErr)
@@ -429,6 +430,21 @@ func (s *Server) CodeAction(ctx context.Context, params *protocol.CodeActionPara
 
 	s.mu.Lock()
 	storedFixes := slices.Clone(s.diagFixes[cu])
+	if len(storedFixes) == 0 {
+		if absPath, okPath := uriToFilePath(cu); okPath {
+			storedFixes = slices.Clone(s.diagFixes[snap.fileURI(absPath)])
+			if len(storedFixes) == 0 {
+				for _, k := range slices.SortedFunc(maps.Keys(s.diagFixes), func(a, b uri.URI) int {
+					return strings.Compare(string(a), string(b))
+				}) {
+					if kAbs, okK := uriToFilePath(k); okK && kAbs == absPath {
+						storedFixes = slices.Clone(s.diagFixes[k])
+						break
+					}
+				}
+			}
+		}
+	}
 	s.mu.Unlock()
 
 	var actions []protocol.CommandOrCodeAction

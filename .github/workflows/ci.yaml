@@ -68,14 +68,43 @@ jobs:
           RAPID_CHECKS: "500"
       - name: Live generation and runner arms under a delegated scope, against the daemon
         run: systemd-run --user --scope -q -p Delegate=yes env PB_TEST_REQUIRE_SANDBOX=1 PB_TEST_REQUIRE_CGROUPS=1 PB_TEST_REQUIRE_DOCKER=1 RAPID_SEED=${{ github.run_id }} go test -race ./internal/gen/ -count=1 -timeout=30m
-      - name: Install the spec verifier
-        run: GOTOOLCHAIN=auto go install github.com/greatliontech/stipulator/cmd/stipulator@v0.78.0
-      - name: Spec verification
-        run: systemd-run --user --scope -q -p Delegate=yes env PB_TEST_REQUIRE_SANDBOX=1 PB_TEST_REQUIRE_CGROUPS=1 PB_TEST_REQUIRE_DOCKER=1 "$(go env GOPATH)/bin/stipulator" check
       - name: Refuse unprivileged user namespaces
         run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=1
       - name: The OS row's arm under a delegated scope
         run: systemd-run --user --scope -q -p Delegate=yes env PB_TEST_REQUIRE_OS_ROW=1 go test ./internal/gen/ -run '^TestRunOnOSRow$' -count=1 -timeout=10m
+
+  spec:
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    env:
+      GOTOOLCHAIN: local
+      GOPRIVATE: github.com/greatliontech/*
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/create-github-app-token@v2
+        id: app-token
+        with:
+          app-id: ${{ vars.GLT_RELEASER_APP_ID }}
+          private-key: ${{ secrets.GLT_RELEASER_APP_KEY }}
+          owner: greatliontech
+      - name: Configure private GitHub module access
+        run: git config --global url."https://x-access-token:${{ steps.app-token.outputs.token }}@github.com/".insteadOf "https://github.com/"
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Allow unprivileged user namespaces
+        run: |
+          if [ -e /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          else
+            echo "no AppArmor user-namespace restriction on this host"
+          fi
+      - name: Install the spec verifier
+        run: GOTOOLCHAIN=auto go install github.com/greatliontech/stipulator/cmd/stipulator@v0.78.0
+      - name: Spec verification
+        run: systemd-run --user --scope -q -p Delegate=yes env PB_TEST_REQUIRE_SANDBOX=1 PB_TEST_REQUIRE_CGROUPS=1 PB_TEST_REQUIRE_DOCKER=1 "$(go env GOPATH)/bin/stipulator" check
 
   # The portable half of the suite on macOS and Windows
   # (docs/specs/cli.md REQ-cli-platform-pure-go).

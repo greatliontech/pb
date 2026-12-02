@@ -259,6 +259,11 @@ func TestCommandSurfaceAndLifecycle(t *testing.T) {
 		"--entrypoint", "/bin/protoc-gen-demo",
 		"--executable", "bin/protoc-gen-demo",
 		"--platform", "linux/amd64="+rootfs,
+		"--platform", "linux/arm64="+rootfs,
+		"--platform", "darwin/amd64="+rootfs,
+		"--platform", "darwin/arm64="+rootfs,
+		"--platform", "windows/amd64="+rootfs,
+		"--platform", "windows/arm64="+rootfs,
 	)
 	if pBuild.code != 0 || !strings.HasPrefix(strings.TrimSpace(pBuild.stdout), "sha256:") {
 		t.Fatalf("pb plugin build: %+v", pBuild)

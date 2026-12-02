@@ -35,7 +35,13 @@ type openDoc struct {
 	uri     uri.URI
 	absPath string
 	version int32
+	seq     uint64
 	text    []byte
+}
+
+type clientFolder struct {
+	rawDir   string
+	canonDir string
 }
 
 // Snapshot captures an immutable point-in-time view of all workspace folders,
@@ -45,6 +51,7 @@ type Snapshot struct {
 	gen              uint64
 	enc              protocol.PositionEncodingKind
 	workspaceFolders []string
+	folderAliases    map[string]string // canonical folder dir -> client-spelled absolute folder dir
 	includeDirs      []string
 	configPath       string
 	fsDelta          *schema.Overlay
@@ -97,12 +104,75 @@ func (s *Snapshot) ReadBytes(absPath string) ([]byte, bool, error) {
 
 // OpenDocForURI returns a copy of the open document state for `u`, if open.
 func (s *Snapshot) OpenDocForURI(u uri.URI) (openDoc, bool) {
-	doc, ok := s.openByURI[uri.Canonicalize(string(u))]
-	if !ok {
-		return openDoc{}, false
+	cu := uri.Canonicalize(string(u))
+	if doc, ok := s.openByURI[cu]; ok {
+		doc.text = slices.Clone(doc.text)
+		return doc, true
 	}
-	doc.text = slices.Clone(doc.text)
-	return doc, true
+	if abs, ok := uriToFilePath(cu); ok {
+		if doc, ok := s.openDocs[abs]; ok {
+			doc.text = slices.Clone(doc.text)
+			return doc, true
+		}
+	}
+	return openDoc{}, false
+}
+
+// fileURI projects a host file path back onto the client's open-document URI,
+// `--config` override path, or longest matching workspace-folder client root so
+// symlinks (such as macOS `/var/folders -> /private/var/folders`) and Windows
+// 8.3 short paths (`RUNNER~1 -> runneradmin`) never split client buffer URIs.
+func (s *Snapshot) fileURI(absPath string) uri.URI {
+	clean, err := canonicalFilePath(absPath)
+	if err != nil {
+		clean = filepath.Clean(absPath)
+	}
+	if s != nil {
+		if doc, ok := s.openDocs[clean]; ok && doc.uri != "" {
+			return doc.uri
+		}
+		if trimmed := strings.TrimSpace(s.configPath); trimmed != "" {
+			if rawCfg, aErr := filepath.Abs(trimmed); aErr == nil {
+				rawCfg = filepath.Clean(rawCfg)
+				if canonCfg, cErr := canonicalFilePath(rawCfg); cErr == nil && canonCfg == clean {
+					return uri.Canonicalize(string(uri.File(rawCfg)))
+				}
+			}
+		}
+		bestLen := -1
+		var bestRaw string
+		var bestCanon string
+		for canonDir, rawDir := range s.folderAliases {
+			if canonDir == "" || rawDir == "" || !config.IsPathInsideOrEqual(clean, canonDir) {
+				continue
+			}
+			if len(canonDir) > bestLen {
+				bestLen = len(canonDir)
+				bestCanon = canonDir
+				bestRaw = rawDir
+			}
+		}
+		if bestLen >= 0 {
+			if rel, rErr := filepath.Rel(bestCanon, clean); rErr == nil {
+				projected := bestRaw
+				if rel != "." {
+					projected = filepath.Join(bestRaw, rel)
+				}
+				return uri.Canonicalize(string(uri.File(projected)))
+			}
+		}
+	}
+	return filePathToURI(clean)
+}
+
+func (s *Snapshot) protoURI(f *protoFile) uri.URI {
+	if f == nil {
+		return ""
+	}
+	if f.isWKT || f.absPath == "" {
+		return f.uri
+	}
+	return s.fileURI(f.absPath)
 }
 
 // evalContextKind classifies one independent schema context served by `pb lsp` (`REQ-editor-multi-context`).
@@ -157,8 +227,7 @@ func canonicalFilePath(p string) (string, error) {
 	return filepath.Clean(abs), nil
 }
 
-// uriToFilePath converts a canonical `file://` URI into a canonical host file path.
-func uriToFilePath(u uri.URI) (string, bool) {
+func rawFilePathFromURI(u uri.URI) (string, bool) {
 	cu := uri.Canonicalize(string(u))
 	if cu.Scheme() != "file" {
 		return "", false
@@ -171,7 +240,19 @@ func uriToFilePath(u uri.URI) (string, bool) {
 		// Match `filepath.Abs` uppercase drive-letter convention on Windows while keeping path comparison clean.
 		fsPath = strings.ToUpper(fsPath[:1]) + fsPath[1:]
 	}
-	clean, err := canonicalFilePath(fsPath)
+	if abs, err := filepath.Abs(fsPath); err == nil {
+		return filepath.Clean(abs), true
+	}
+	return filepath.Clean(fsPath), true
+}
+
+// uriToFilePath converts a canonical `file://` URI into a canonical host file path.
+func uriToFilePath(u uri.URI) (string, bool) {
+	rawPath, ok := rawFilePathFromURI(u)
+	if !ok {
+		return "", false
+	}
+	clean, err := canonicalFilePath(rawPath)
 	if err != nil {
 		return "", false
 	}

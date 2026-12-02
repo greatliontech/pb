@@ -40,6 +40,7 @@ type testClient struct {
 
 	mu            sync.Mutex
 	diagnostics   map[uri.URI][]protocol.Diagnostic
+	lastVersion   map[uri.URI]protocol.Optional[int32]
 	publishCount  map[uri.URI]int
 	registrations []protocol.Registration
 	regCh         chan struct{}
@@ -49,6 +50,7 @@ type testClient struct {
 func newTestClient() *testClient {
 	return &testClient{
 		diagnostics:  make(map[uri.URI][]protocol.Diagnostic),
+		lastVersion:  make(map[uri.URI]protocol.Optional[int32]),
 		publishCount: make(map[uri.URI]int),
 		regCh:        make(chan struct{}, 8),
 		notifyCh:     make(chan struct{}, 64),
@@ -59,6 +61,7 @@ func (c *testClient) PublishDiagnostics(_ context.Context, params *protocol.Publ
 	c.mu.Lock()
 	cu := uri.Canonicalize(string(params.URI))
 	c.diagnostics[cu] = slices.Clone(params.Diagnostics)
+	c.lastVersion[cu] = params.Version
 	c.publishCount[cu]++
 	c.mu.Unlock()
 	select {
@@ -1056,8 +1059,12 @@ rules:
 		t.Fatalf("Definition(Label): %v", err)
 	}
 	labelLoc := labelDef.(*protocol.Location)
-	if labelLoc.URI != fileURI(filepath.Join(localRepDir, "rep/v1/tag.proto")) {
-		t.Fatalf("Definition(Label) URI = %q, want replace file", labelLoc.URI)
+	wantRepTagPath := filepath.Join(localRepDir, "rep/v1/tag.proto")
+	if canonRepTag, cErr := config.CanonicalFilePath(wantRepTagPath); cErr == nil {
+		wantRepTagPath = canonRepTag
+	}
+	if labelLoc.URI != fileURI(wantRepTagPath) {
+		t.Fatalf("Definition(Label) URI = %q, want %q", labelLoc.URI, fileURI(wantRepTagPath))
 	}
 
 	// 3. Go-to-Definition into embedded WKT (`google.protobuf.Timestamp`)!
@@ -3638,7 +3645,18 @@ func TestLSPTestYAMLAndMachineConfigDiagnosticsCompletionAndFormatting(t *testin
 	t.Parallel()
 	wsDir := t.TempDir()
 	xdgCfg := t.TempDir()
-	machineCfgPath := filepath.Join(xdgCfg, "pb", "config.yaml")
+	getenv := func(k string) string {
+		switch k {
+		case "HOME", "USERPROFILE", "XDG_CONFIG_HOME", "AppData":
+			return xdgCfg
+		default:
+			return ""
+		}
+	}
+	machineCfgPath, hasMachineCfg, cErr := config.DefaultMachineConfigPath(runtime.GOOS, getenv)
+	if cErr != nil || !hasMachineCfg {
+		t.Fatalf("DefaultMachineConfigPath: path=%q has=%v err=%v", machineCfgPath, hasMachineCfg, cErr)
+	}
 	suitePath := filepath.Join(wsDir, "rules", "suite.test.yaml")
 	if err := os.MkdirAll(filepath.Dir(machineCfgPath), 0o755); err != nil {
 		t.Fatal(err)
@@ -3649,12 +3667,7 @@ func TestLSPTestYAMLAndMachineConfigDiagnosticsCompletionAndFormatting(t *testin
 
 	sess := startSession(t, lsp.Options{
 		CacheDir: t.TempDir(),
-		Getenv: func(k string) string {
-			if k == "XDG_CONFIG_HOME" || k == "AppData" {
-				return xdgCfg
-			}
-			return ""
-		},
+		Getenv:   getenv,
 	})
 	defer sess.cleanShutdown(t)
 
@@ -5434,4 +5447,215 @@ func TestLSPMalformedMachineConfigStartupAndBrokenConfigFlagDiagnostic(t *testin
 		t.Fatalf("expected pb.test with missing --config to fail closed, got %v", err)
 	}
 	missingSess.cleanShutdown(t)
+}
+
+func TestLSPSymlinkedWorkspaceAndConfigClientURIPreservation(t *testing.T) {
+	base := t.TempDir()
+	realRoot := filepath.Join(base, "real_root")
+	symRoot := filepath.Join(base, "sym_root")
+	if err := os.MkdirAll(filepath.Join(realRoot, "ws"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(realRoot, symRoot); err != nil {
+		t.Skipf("os.Symlink unavailable: %v", err)
+	}
+
+	pbtest.WriteFilesIn(t, filepath.Join(realRoot, "ws"), map[string]string{
+		"pb.yaml": "module: github.com/acme/symws\nlint:\n  rulesets:\n    - alias: local\n      path: ./rules\n",
+		"rules/check.rules.yaml": `celEnv: 1
+rules:
+  - id: NO_BAD_FIELD
+    kind: lint
+    target: field
+    severity: warning
+    cel: field.name != "badName"
+    message: rename badName
+`,
+		"acme/v1/types.proto": "syntax = \"proto3\";\npackage acme.v1;\n\nmessage SharedTag {\n  string label = 1;\n}\n",
+		"acme/v1/order.proto": "syntax = \"proto3\";\npackage acme.v1;\n\nimport \"acme/v1/types.proto\";\n\nmessage Order {\n  SharedTag badName = 1;\n}\n",
+	})
+	pbtest.WriteFilesIn(t, realRoot, map[string]string{
+		"override.pb.yaml": "deps:\n  github.com/acme/missing: v0.1.0\n",
+	})
+
+	symWS := filepath.Join(symRoot, "ws")
+	orderURI := fileURI(filepath.Join(symWS, "acme/v1/order.proto"))
+	typesURI := fileURI(filepath.Join(symWS, "acme/v1/types.proto"))
+	orderRaw, _ := os.ReadFile(filepath.Join(symWS, "acme/v1/order.proto"))
+	typesRaw, _ := os.ReadFile(filepath.Join(symWS, "acme/v1/types.proto"))
+
+	sess := startSession(t, lsp.Options{CacheDir: filepath.Join(base, "cache")})
+	if _, err := sess.peer.Initialize(sess.ctx, &protocol.InitializeParams{
+		WorkspaceFoldersInitializeParams: protocol.WorkspaceFoldersInitializeParams{
+			WorkspaceFolders: protocol.NewNullable([]protocol.WorkspaceFolder{{URI: fileURI(symWS), Name: "symws"}}),
+		},
+	}); err != nil {
+		t.Fatalf("Initialize(symWS): %v", err)
+	}
+	_ = sess.peer.Initialized(sess.ctx, &protocol.InitializedParams{})
+	sess.waitEval(t)
+
+	// 1. Diagnostics on unopened file inside symlinked workspace folder MUST use client's symlinked URI!
+	if diags := sess.client.diagsFor(orderURI); len(diags) == 0 {
+		t.Fatalf("expected lint diagnostic on symlinked workspace URI %q, got none (all=%+v)", orderURI, sess.client.diagnostics)
+	}
+
+	// 2. Definition & Rename across symlinked workspace files (and cross-alias queries via `realRoot`)
+	// MUST succeed and emit client symlinked URIs!
+	idxTag := bytes.Index(orderRaw, []byte("SharedTag badName"))
+	posTag := protocol.ByteOffsetToPosition(orderRaw, idxTag+1, protocol.PositionEncodingKindUTF16)
+	defRes, err := sess.peer.Definition(sess.ctx, &protocol.DefinitionParams{
+		TextDocumentPositionParams: protocol.TextDocumentPositionParams{
+			TextDocument: protocol.TextDocumentIdentifier{URI: orderURI},
+			Position:     posTag,
+		},
+	})
+	if err != nil || defRes == nil || defRes.(*protocol.Location).URI != typesURI {
+		t.Fatalf("Definition via symlinked URI = %#v (err=%v), want URI %q", defRes, err, typesURI)
+	}
+
+	realOrderURI := fileURI(filepath.Join(realRoot, "ws/acme/v1/order.proto"))
+	realTypesURI := fileURI(filepath.Join(realRoot, "ws/acme/v1/types.proto"))
+	crossDefRes, err := sess.peer.Definition(sess.ctx, &protocol.DefinitionParams{
+		TextDocumentPositionParams: protocol.TextDocumentPositionParams{
+			TextDocument: protocol.TextDocumentIdentifier{URI: realOrderURI},
+			Position:     posTag,
+		},
+	})
+	if err != nil || crossDefRes == nil || crossDefRes.(*protocol.Location).URI != typesURI {
+		t.Fatalf("Definition via realOrderURI against symWS = %#v (err=%v), want URI %q", crossDefRes, err, typesURI)
+	}
+
+	idxDecl := bytes.Index(typesRaw, []byte("SharedTag {"))
+	posDecl := protocol.ByteOffsetToPosition(typesRaw, idxDecl+1, protocol.PositionEncodingKindUTF16)
+	renEdit, err := sess.peer.Rename(sess.ctx, &protocol.RenameParams{
+		TextDocumentPositionParams: protocol.TextDocumentPositionParams{
+			TextDocument: protocol.TextDocumentIdentifier{URI: realTypesURI},
+			Position:     posDecl,
+		},
+		NewName: "OrderTag",
+	})
+	if err != nil || renEdit == nil || len(renEdit.Changes[typesURI]) == 0 || len(renEdit.Changes[orderURI]) == 0 {
+		t.Fatalf("Rename via realTypesURI across symlinked workspace failed: edit=%#v err=%v", renEdit, err)
+	}
+
+	// 2b. Opening `realOrderURI` at Version 7 withdraws unopened `orderURI` WITHOUT attaching Version 7 to `orderURI`,
+	// preserves CodeAction QuickFixes across alias switch, and supports coexisting alias tabs!
+	_ = sess.peer.DidOpen(sess.ctx, &protocol.DidOpenTextDocumentParams{
+		TextDocument: protocol.TextDocumentItem{
+			URI:     realOrderURI,
+			Version: 7,
+			Text:    string(orderRaw),
+		},
+	})
+	// Before waitEval, CodeAction on `realOrderURI` still finds stored `diagFixes` via canonical path fallback!
+	preEvalActions, caErr := sess.peer.CodeAction(sess.ctx, &protocol.CodeActionParams{
+		TextDocument: protocol.TextDocumentIdentifier{URI: realOrderURI},
+		Range:        protocol.Range{Start: posTag, End: posTag},
+	})
+	if caErr != nil || len(preEvalActions) == 0 {
+		t.Fatalf("expected CodeAction on realOrderURI immediately after DidOpen, got %+v (err=%v)", preEvalActions, caErr)
+	}
+	sess.waitEval(t)
+	if len(sess.client.diagsFor(orderURI)) != 0 || len(sess.client.diagsFor(realOrderURI)) == 0 {
+		t.Fatalf("expected diagnostics to move from orderURI to realOrderURI, got sym=%+v real=%+v", sess.client.diagsFor(orderURI), sess.client.diagsFor(realOrderURI))
+	}
+	sess.client.mu.Lock()
+	withdrawnVer := sess.client.lastVersion[uri.Canonicalize(string(orderURI))]
+	openVer := sess.client.lastVersion[uri.Canonicalize(string(realOrderURI))]
+	sess.client.mu.Unlock()
+	if _, hasVer := withdrawnVer.Get(); hasVer {
+		t.Fatalf("withdrawn closed URI %q must not carry open tab's Version: %+v", orderURI, withdrawnVer)
+	}
+	if v, hasVer := openVer.Get(); !hasVer || v != 7 {
+		t.Fatalf("expected Version 7 on open realOrderURI, got %+v", openVer)
+	}
+
+	// Coexisting alias tabs: keep `realOrderURI` open with clean proto text (`Version: 8`) while opening
+	// `orderURI` (`Version: 9`, higher `seq`) with prepended comment + `badName` lint violation ->
+	// diagnostics MUST land on `orderURI` (winning tab), NOT `realOrderURI`, and `Rename` MUST refuse
+	// while a coexisting alias tab has diverging unsaved edits!
+	cleanOrderText := strings.ReplaceAll(string(orderRaw), "badName", "good_name")
+	_ = sess.peer.DidChange(sess.ctx, &protocol.DidChangeTextDocumentParams{
+		TextDocument: protocol.VersionedTextDocumentIdentifier{
+			TextDocumentIdentifier: protocol.TextDocumentIdentifier{URI: realOrderURI},
+			Version:                8,
+		},
+		ContentChanges: []protocol.TextDocumentContentChangeEvent{
+			&protocol.TextDocumentContentChangeWholeDocument{Text: cleanOrderText},
+		},
+	})
+	sess.waitEval(t)
+	_ = sess.peer.DidOpen(sess.ctx, &protocol.DidOpenTextDocumentParams{
+		TextDocument: protocol.TextDocumentItem{
+			URI:     orderURI,
+			Version: 9,
+			Text:    "// unsaved header\n" + string(orderRaw),
+		},
+	})
+	// Before waitEval, Rename on `SharedTag` must refuse diverging coexisting alias buffers rather than corrupting offsets!
+	if _, rErr := sess.peer.Rename(sess.ctx, &protocol.RenameParams{
+		TextDocumentPositionParams: protocol.TextDocumentPositionParams{
+			TextDocument: protocol.TextDocumentIdentifier{URI: typesURI},
+			Position:     posDecl,
+		},
+		NewName: "DivergedTag",
+	}); rErr == nil {
+		t.Fatalf("expected Rename to refuse while coexisting alias tabs hold diverging unsaved edits")
+	}
+	sess.waitEval(t)
+	if len(sess.client.diagsFor(orderURI)) == 0 || len(sess.client.diagsFor(realOrderURI)) != 0 {
+		t.Fatalf("expected coexisting-tab diagnostics on winning orderURI only, got sym=%+v real=%+v", sess.client.diagsFor(orderURI), sess.client.diagsFor(realOrderURI))
+	}
+	_ = sess.peer.DidClose(sess.ctx, &protocol.DidCloseTextDocumentParams{
+		TextDocument: protocol.TextDocumentIdentifier{URI: orderURI},
+	})
+	_ = sess.peer.DidClose(sess.ctx, &protocol.DidCloseTextDocumentParams{
+		TextDocument: protocol.TextDocumentIdentifier{URI: realOrderURI},
+	})
+	sess.waitEval(t)
+
+	// 2c. Adding a second symlink workspace folder, unlinking it, and removing it preserves `symWS`!
+	symRoot2 := filepath.Join(base, "sym_root2")
+	if err := os.Symlink(realRoot, symRoot2); err == nil {
+		symWS2 := filepath.Join(symRoot2, "ws")
+		_ = sess.peer.DidChangeWorkspaceFolders(sess.ctx, &protocol.DidChangeWorkspaceFoldersParams{
+			Event: protocol.WorkspaceFoldersChangeEvent{
+				Added: []protocol.WorkspaceFolder{{URI: fileURI(symWS2), Name: "symws2"}},
+			},
+		})
+		sess.waitEval(t)
+		_ = os.Remove(symRoot2)
+		_ = sess.peer.DidChangeWorkspaceFolders(sess.ctx, &protocol.DidChangeWorkspaceFoldersParams{
+			Event: protocol.WorkspaceFoldersChangeEvent{
+				Removed: []protocol.WorkspaceFolder{{URI: fileURI(symWS2), Name: "symws2"}},
+			},
+		})
+		sess.waitEval(t)
+		if len(sess.client.diagsFor(orderURI)) == 0 {
+			t.Fatalf("removing unlinked symWS2 must preserve surviving symWS diagnostics on %q", orderURI)
+		}
+	}
+	sess.cleanShutdown(t)
+
+	// 3. `--config` passed via symlinked path outside workspaceFolders MUST route `unpinned` diagnostic to symlinked config URI!
+	symCfg := filepath.Join(symRoot, "override.pb.yaml")
+	symCfgURI := fileURI(symCfg)
+	cfgSess := startSession(t, lsp.Options{
+		ConfigPath: symCfg,
+		CacheDir:   filepath.Join(base, "cache_cfg"),
+	})
+	if _, err := cfgSess.peer.Initialize(cfgSess.ctx, &protocol.InitializeParams{
+		WorkspaceFoldersInitializeParams: protocol.WorkspaceFoldersInitializeParams{
+			WorkspaceFolders: protocol.NewNullable([]protocol.WorkspaceFolder{{URI: fileURI(symWS), Name: "symws"}}),
+		},
+	}); err != nil {
+		t.Fatalf("Initialize(symCfg): %v", err)
+	}
+	_ = cfgSess.peer.Initialized(cfgSess.ctx, &protocol.InitializedParams{})
+	cfgSess.waitEval(t)
+	if diags := cfgSess.client.diagsFor(symCfgURI); len(diags) == 0 {
+		t.Fatalf("expected unpinned diagnostic routed to symlinked --config URI %q, got none (all=%+v)", symCfgURI, cfgSess.client.diagnostics)
+	}
+	cfgSess.cleanShutdown(t)
 }

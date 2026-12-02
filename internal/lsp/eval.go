@@ -47,18 +47,45 @@ type diagCollector struct {
 }
 
 func newDiagCollector(snap *Snapshot) *diagCollector {
+	var enc protocol.PositionEncodingKind
+	if snap != nil {
+		enc = snap.enc
+	}
 	return &diagCollector{
 		snap:  snap,
-		enc:   snap.enc,
+		enc:   enc,
 		diags: make(map[uri.URI][]publishedDiagnostic),
 	}
+}
+
+func (dc *diagCollector) normalizeURI(u uri.URI) uri.URI {
+	cu := uri.Canonicalize(string(u))
+	if dc != nil && dc.snap != nil {
+		if doc, ok := dc.snap.openByURI[cu]; ok && doc.absPath != "" {
+			return dc.snap.fileURI(doc.absPath)
+		}
+		if abs, ok := uriToFilePath(cu); ok {
+			return dc.snap.fileURI(abs)
+		}
+	}
+	return cu
+}
+
+func (dc *diagCollector) hasPath(absPath string) bool {
+	if dc == nil {
+		return false
+	}
+	if dc.snap != nil {
+		return len(dc.diags[dc.snap.fileURI(absPath)]) > 0
+	}
+	return len(dc.diags[filePathToURI(absPath)]) > 0
 }
 
 func (dc *diagCollector) add(u uri.URI, pd publishedDiagnostic) {
 	if u == "" {
 		return
 	}
-	cu := uri.Canonicalize(string(u))
+	cu := dc.normalizeURI(u)
 	// Deduplicate identical diagnostics on the same URI.
 	for _, existing := range dc.diags[cu] {
 		if existing.diag.Range == pd.diag.Range &&
@@ -543,7 +570,7 @@ func (s *Server) evaluateLoadedContext(
 		cs.ws = ws
 		cs.wsSnap = wsSnap
 		cs.readOnlySig = roSig
-		cs.current = buildProtoContext(world, wsSnap, editableHostPaths, s.wkt, snap.enc)
+		cs.current = buildProtoContext(snap, world, wsSnap, editableHostPaths, s.wkt, snap.enc)
 		cs.lastProto = cs.current
 	}
 
@@ -819,7 +846,7 @@ func (s *Server) recordWorldLoadError(rootDir, cfgPath, cfgDir string, overlay *
 	errStr := err.Error()
 	for _, cand := range candidates {
 		if strings.Contains(errStr, cand) {
-			if len(dc.diags[filePathToURI(cand)]) > 0 {
+			if dc.hasPath(cand) {
 				return
 			}
 			raw, _, _, _ := overlay.ReadRegularFile(cand)
@@ -837,7 +864,7 @@ func (s *Server) recordWorldLoadError(rootDir, cfgPath, cfgDir string, overlay *
 		}
 	}
 	if cfgPath != "" {
-		if len(dc.diags[filePathToURI(cfgPath)]) > 0 {
+		if dc.hasPath(cfgPath) {
 			return
 		}
 		if raw, exists, _, rErr := overlay.ReadRegularFile(cfgPath); rErr == nil && exists {
@@ -856,7 +883,7 @@ func (s *Server) recordWorldLoadError(rootDir, cfgPath, cfgDir string, overlay *
 	}
 	for _, cand := range candidates {
 		if raw, exists, _, rErr := overlay.ReadRegularFile(cand); rErr == nil && exists {
-			if len(dc.diags[filePathToURI(cand)]) > 0 {
+			if dc.hasPath(cand) {
 				return
 			}
 			l1, c1, msg := cleanYAMLDiagnosticMessage(err)
@@ -1210,7 +1237,10 @@ func (s *Server) validateRuleFileSet(
 
 	hasExternalImport := false
 	parentDC := dc
-	subDC := newDiagCollector(dc.snap)
+	subDC := &diagCollector{
+		enc:   enc,
+		diags: make(map[uri.URI][]publishedDiagnostic),
+	}
 	defer func() {
 		for u, pds := range subDC.diags {
 			for _, pd := range pds {

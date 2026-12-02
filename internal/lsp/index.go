@@ -43,10 +43,40 @@ type protoContext struct {
 	enc      protocol.PositionEncodingKind
 	wsSnap   *workspace.Snapshot
 	byURI    map[uri.URI]*protoFile
+	byPath   map[string]*protoFile
 	byImport map[string]*protoFile
 }
 
+func (p *protoContext) fileForURI(u uri.URI) *protoFile {
+	if p == nil {
+		return nil
+	}
+	cu := uri.Canonicalize(string(u))
+	if f := p.byURI[cu]; f != nil {
+		return f
+	}
+	if abs, ok := uriToFilePath(cu); ok {
+		if f := p.byPath[abs]; f != nil {
+			return f
+		}
+	}
+	return nil
+}
+
+func (p *protoContext) sameFile(f *protoFile) *protoFile {
+	if p == nil || f == nil {
+		return nil
+	}
+	if f.absPath != "" && !f.isWKT {
+		if cf := p.byPath[f.absPath]; cf != nil {
+			return cf
+		}
+	}
+	return p.byURI[f.uri]
+}
+
 func buildProtoContext(
+	snap *Snapshot,
 	world *schema.World,
 	wsSnap *workspace.Snapshot,
 	editableHostPaths map[string]bool,
@@ -57,6 +87,7 @@ func buildProtoContext(
 		enc:      enc,
 		wsSnap:   wsSnap,
 		byURI:    make(map[uri.URI]*protoFile),
+		byPath:   make(map[string]*protoFile),
 		byImport: make(map[string]*protoFile),
 	}
 
@@ -75,7 +106,7 @@ func buildProtoContext(
 				if cErr != nil {
 					continue
 				}
-				fileURI := filePathToURI(absPath)
+				fileURI := snap.fileURI(absPath)
 				rawText := src.ProtoFiles[impPath]
 				pf := &protoFile{
 					importPath: impPath,
@@ -88,6 +119,7 @@ func buildProtoContext(
 					mapper:     protocol.NewMapper(rawText, enc),
 				}
 				pctx.byURI[fileURI] = pf
+				pctx.byPath[absPath] = pf
 				pctx.byImport[impPath] = pf
 			}
 		}
@@ -111,6 +143,9 @@ func buildProtoContext(
 				mapper:     protocol.NewMapper(rawText, enc),
 			}
 			pctx.byURI[fileURI] = pf
+			if absPath != "" {
+				pctx.byPath[absPath] = pf
+			}
 			pctx.byImport[impPath] = pf
 		}
 	}
@@ -122,7 +157,7 @@ func (s *Server) wktProtoContext(enc protocol.PositionEncodingKind) *protoContex
 	if s.wkt == nil || s.wktWS == nil {
 		return nil
 	}
-	return buildProtoContext(nil, s.wktWS.Snapshot(), nil, s.wkt, enc)
+	return buildProtoContext(nil, nil, s.wktWS.Snapshot(), nil, s.wkt, enc)
 }
 
 func (s *Server) ephemeralSnapshot(raw []byte) (*workspace.Snapshot, string) {
@@ -165,14 +200,14 @@ func (s *Server) resolveFileContext(snap *Snapshot, docURI uri.URI) (*protoConte
 
 	for _, cs := range ctxStates {
 		if cs.latest != nil {
-			if f := cs.latest.byURI[cu]; matchesCur(f) && f.owned {
+			if f := cs.latest.fileForURI(cu); matchesCur(f) && f.owned {
 				return cs.latest, f
 			}
 		}
 	}
 	for _, cs := range ctxStates {
 		if cs.latest != nil {
-			if f := cs.latest.byURI[cu]; matchesCur(f) {
+			if f := cs.latest.fileForURI(cu); matchesCur(f) {
 				return cs.latest, f
 			}
 		}
@@ -180,7 +215,7 @@ func (s *Server) resolveFileContext(snap *Snapshot, docURI uri.URI) (*protoConte
 	if hasBytes {
 		for _, cs := range ctxStates {
 			if cs.lastCompiling != nil {
-				if f := cs.lastCompiling.byURI[cu]; f != nil && f.sha256 == curHash {
+				if f := cs.lastCompiling.fileForURI(cu); f != nil && f.sha256 == curHash {
 					return cs.lastCompiling, f
 				}
 			}
@@ -188,14 +223,14 @@ func (s *Server) resolveFileContext(snap *Snapshot, docURI uri.URI) (*protoConte
 	}
 	for _, cs := range ctxStates {
 		if cs.current != nil {
-			if f := cs.current.byURI[cu]; matchesCur(f) && f.owned {
+			if f := cs.current.fileForURI(cu); matchesCur(f) && f.owned {
 				return cs.current, f
 			}
 		}
 	}
 	for _, cs := range ctxStates {
 		if cs.current != nil {
-			if f := cs.current.byURI[cu]; matchesCur(f) {
+			if f := cs.current.fileForURI(cu); matchesCur(f) {
 				return cs.current, f
 			}
 		}
@@ -204,7 +239,7 @@ func (s *Server) resolveFileContext(snap *Snapshot, docURI uri.URI) (*protoConte
 	if s.wkt != nil {
 		if _, isWKT := s.wkt.imByURI[cu]; isWKT {
 			if wktCtx := s.wktProtoContext(snap.enc); wktCtx != nil {
-				if f := wktCtx.byURI[cu]; f != nil {
+				if f := wktCtx.fileForURI(cu); f != nil {
 					return wktCtx, f
 				}
 			}
@@ -223,7 +258,7 @@ func (s *Server) resolveFileContext(snap *Snapshot, docURI uri.URI) (*protoConte
 					if cand == nil || cand.wsSnap == nil {
 						continue
 					}
-					f := cand.byURI[cu]
+					f := cand.fileForURI(cu)
 					if f == nil || f.isWKT || (requireOwned && !f.owned) || cand.wsSnap.IsReadOnly(f.importPath) {
 						continue
 					}
@@ -271,11 +306,12 @@ func (s *Server) resolveFileContext(snap *Snapshot, docURI uri.URI) (*protoConte
 		if baseCtx != nil && baseF != nil {
 			if liveSnap, err := overlayWorkspaceProto(baseCtx.wsSnap, baseF.importPath, curBytes); err == nil {
 				byURI := maps.Clone(baseCtx.byURI)
+				byPath := maps.Clone(baseCtx.byPath)
 				byImport := maps.Clone(baseCtx.byImport)
 				liveF := &protoFile{
 					importPath: baseF.importPath,
 					absPath:    baseF.absPath,
-					uri:        baseF.uri,
+					uri:        cu,
 					text:       curBytes,
 					sha256:     curHash,
 					owned:      baseF.owned,
@@ -283,18 +319,23 @@ func (s *Server) resolveFileContext(snap *Snapshot, docURI uri.URI) (*protoConte
 					mapper:     protocol.NewMapper(curBytes, snap.enc),
 				}
 				byURI[cu] = liveF
+				if liveF.absPath != "" {
+					byPath[liveF.absPath] = liveF
+				}
 				byImport[baseF.importPath] = liveF
 				overlaid := map[string]bool{baseF.importPath: true}
 
-				for _, openU := range slices.SortedFunc(maps.Keys(snap.openByURI), func(a, b uri.URI) int {
-					return strings.Compare(string(a), string(b))
-				}) {
+				for _, absKey := range slices.Sorted(maps.Keys(snap.openDocs)) {
+					if absKey == baseF.absPath {
+						continue
+					}
+					doc := snap.openDocs[absKey]
+					openU := doc.uri
 					if openU == cu || s.isReadOnlyURI(openU) {
 						continue
 					}
-					doc := snap.openByURI[openU]
 					oh := sha256.Sum256(doc.text)
-					of := baseCtx.byURI[openU]
+					of := baseCtx.fileForURI(openU)
 					if of == nil && baseCS != nil && config.IsProtoFileName(filepath.Base(doc.absPath)) {
 						if w := baseCS.effectiveWorld(); w != nil {
 							if impPath, _, okImp := deriveOwnedImportPath(w, doc.absPath); okImp && !baseCtx.wsSnap.IsReadOnly(impPath) {
@@ -321,7 +362,7 @@ func (s *Server) resolveFileContext(snap *Snapshot, docURI uri.URI) (*protoConte
 						olf := &protoFile{
 							importPath: of.importPath,
 							absPath:    of.absPath,
-							uri:        of.uri,
+							uri:        openU,
 							text:       doc.text,
 							sha256:     oh,
 							owned:      of.owned,
@@ -329,6 +370,9 @@ func (s *Server) resolveFileContext(snap *Snapshot, docURI uri.URI) (*protoConte
 							mapper:     protocol.NewMapper(doc.text, snap.enc),
 						}
 						byURI[openU] = olf
+						if olf.absPath != "" {
+							byPath[olf.absPath] = olf
+						}
 						byImport[of.importPath] = olf
 					}
 				}
@@ -337,6 +381,7 @@ func (s *Server) resolveFileContext(snap *Snapshot, docURI uri.URI) (*protoConte
 					enc:      snap.enc,
 					wsSnap:   liveSnap,
 					byURI:    byURI,
+					byPath:   byPath,
 					byImport: byImport,
 				}, liveF
 			}
@@ -461,11 +506,19 @@ func (s *Server) isUnmodifiedInSnapshot(snap *Snapshot, f *protoFile) bool {
 	if f == nil {
 		return false
 	}
-	cur, ok := s.currentBytesForURI(snap, f.uri)
-	if !ok {
+	targetURI := snap.protoURI(f)
+	cur, ok := s.currentBytesForURI(snap, targetURI)
+	if !ok || sha256.Sum256(cur) != f.sha256 {
 		return false
 	}
-	return sha256.Sum256(cur) == f.sha256
+	if snap != nil && f.absPath != "" && !f.isWKT {
+		for _, doc := range snap.openByURI {
+			if doc.absPath == f.absPath && sha256.Sum256(doc.text) != f.sha256 {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 // Definition resolves `textDocument/definition` across owned modules, `replace` directories,
@@ -493,16 +546,17 @@ func (s *Server) Definition(ctx context.Context, params *protocol.DefinitionPara
 		if tf == nil {
 			continue
 		}
+		targetURI := snap.protoURI(tf)
 		var rng protocol.Range
 		if curLoc != nil && curLoc.Kind == workspace.TargetImport {
-			if _, ok := s.currentBytesForURI(snap, tf.uri); !ok {
+			if _, ok := s.currentBytesForURI(snap, targetURI); !ok {
 				continue
 			}
 			rng = protocol.Range{}
 		} else if s.isUnmodifiedInSnapshot(snap, tf) {
 			rng = tf.mapper.OffsetRange(d.NameSpan.Start, d.NameSpan.End)
 		} else {
-			curBytes, ok := s.currentBytesForURI(snap, tf.uri)
+			curBytes, ok := s.currentBytesForURI(snap, targetURI)
 			if !ok {
 				continue
 			}
@@ -512,10 +566,10 @@ func (s *Server) Definition(ctx context.Context, params *protocol.DefinitionPara
 			}
 			rng = liveRng
 		}
-		key := fmt.Sprintf("%s:%d:%d:%d:%d", tf.uri, rng.Start.Line, rng.Start.Character, rng.End.Line, rng.End.Character)
+		key := fmt.Sprintf("%s:%d:%d:%d:%d", targetURI, rng.Start.Line, rng.Start.Character, rng.End.Line, rng.End.Character)
 		if !seen[key] {
 			seen[key] = true
-			locs = append(locs, protocol.Location{URI: tf.uri, Range: rng})
+			locs = append(locs, protocol.Location{URI: targetURI, Range: rng})
 		}
 	}
 	if len(locs) == 0 {
@@ -603,11 +657,12 @@ func (s *Server) References(ctx context.Context, params *protocol.ReferenceParam
 			if tf == nil || !s.isUnmodifiedInSnapshot(snap, tf) {
 				continue
 			}
+			targetURI := snap.protoURI(tf)
 			rng := tf.mapper.OffsetRange(r.NameSpan.Start, r.NameSpan.End)
-			lk := locKey{tf.uri, rng.Start.Line, rng.Start.Character, rng.End.Line, rng.End.Character}
+			lk := locKey{targetURI, rng.Start.Line, rng.Start.Character, rng.End.Line, rng.End.Character}
 			if !seen[lk] {
 				seen[lk] = true
-				out = append(out, protocol.Location{URI: tf.uri, Range: rng})
+				out = append(out, protocol.Location{URI: targetURI, Range: rng})
 			}
 		}
 	}
@@ -622,7 +677,7 @@ func (s *Server) References(ctx context.Context, params *protocol.ReferenceParam
 		switch curLoc.Kind {
 		case workspace.TargetImport:
 			if impF := pctx.byImport[curLoc.ImportPath]; impF != nil {
-				if candImpF := candCtx.byURI[impF.uri]; candImpF != nil && candImpF.sha256 == impF.sha256 {
+				if candImpF := candCtx.sameFile(impF); candImpF != nil && candImpF.sha256 == impF.sha256 {
 					if refs, rErr := candCtx.wsSnap.ReferencesToFile(candImpF.importPath, includeDecl); rErr == nil {
 						addLocations(candCtx, refs)
 					}
@@ -631,7 +686,7 @@ func (s *Server) References(ctx context.Context, params *protocol.ReferenceParam
 		case workspace.TargetSymbolDecl, workspace.TargetSymbolRef:
 			if curLoc.Symbol != nil {
 				if defF := pctx.byImport[curLoc.Symbol.File]; defF != nil {
-					if candDefF := candCtx.byURI[defF.uri]; candDefF != nil && candDefF.sha256 == defF.sha256 {
+					if candDefF := candCtx.sameFile(defF); candDefF != nil && candDefF.sha256 == defF.sha256 {
 						if refs, rErr := candCtx.wsSnap.ReferencesToSymbol(curLoc.Symbol.FullName, includeDecl); rErr == nil {
 							addLocations(candCtx, refs)
 						}
@@ -639,7 +694,7 @@ func (s *Server) References(ctx context.Context, params *protocol.ReferenceParam
 				}
 			}
 		case workspace.TargetPackage:
-			candOrigin := candCtx.byURI[f.uri]
+			candOrigin := candCtx.sameFile(f)
 			if (candOrigin != nil && candOrigin.sha256 == f.sha256) || contextsSharePackageDecl(pctx, candCtx, curLoc.PackageName) {
 				if refs, rErr := candCtx.wsSnap.ReferencesToPackage(curLoc.PackageName, includeDecl); rErr == nil {
 					addLocations(candCtx, refs)
@@ -659,7 +714,7 @@ func (s *Server) References(ctx context.Context, params *protocol.ReferenceParam
 }
 
 // contextsSharePackageDecl reports whether `primaryCtx` and `candCtx` share at least one
-// physical `.proto` file (matching `uri` and `sha256`) declaring `package <pkgName>;`.
+// physical `.proto` file (matching canonical path/URI and `sha256`) declaring `package <pkgName>;`.
 func contextsSharePackageDecl(primaryCtx, candCtx *protoContext, pkgName protoreflect.FullName) bool {
 	if primaryCtx == nil || primaryCtx.wsSnap == nil || candCtx == nil || candCtx.wsSnap == nil || pkgName == "" {
 		return false
@@ -669,7 +724,7 @@ func contextsSharePackageDecl(primaryCtx, candCtx *protoContext, pkgName protore
 		if pf == nil {
 			continue
 		}
-		cf := candCtx.byURI[pf.uri]
+		cf := candCtx.sameFile(pf)
 		if cf == nil || cf.sha256 != pf.sha256 {
 			continue
 		}
@@ -801,8 +856,9 @@ func (s *Server) Symbols(ctx context.Context, params *protocol.WorkspaceSymbolPa
 			if tf == nil || !s.isUnmodifiedInSnapshot(snap, tf) {
 				continue
 			}
+			targetURI := snap.protoURI(tf)
 			selRng := tf.mapper.OffsetRange(ws.SelectionSpan.Start, ws.SelectionSpan.End)
-			wk := wsKey{tf.uri, selRng.Start.Line, selRng.Start.Character, selRng.End.Line, selRng.End.Character}
+			wk := wsKey{targetURI, selRng.Start.Line, selRng.Start.Character, selRng.End.Line, selRng.End.Character}
 
 			var containerPtr *string
 			if ws.ContainerName != "" {
@@ -821,7 +877,7 @@ func (s *Server) Symbols(ctx context.Context, params *protocol.WorkspaceSymbolPa
 					ContainerName: containerPtr,
 				},
 				Location: &protocol.Location{
-					URI:   tf.uri,
+					URI:   targetURI,
 					Range: selRng,
 				},
 			}
