@@ -280,7 +280,7 @@ func Get(ctx context.Context, opts Options, args []string) error {
 		getReqs = append(getReqs, mod.GetRequest{Path: modPath, Version: vi.Version})
 	}
 
-	loader := newModuleLoader(ctx, client, replacements, existingModPins, existingRulePins, nil, false)
+	loader := newModuleLoader(ctx, client, replacements, existingModPins, existingRulePins, nil, true, false)
 	mvsLoad := loader.mvsLoad
 
 	currentReqs, err := mod.DepsToRequirements(targetManifest.Deps)
@@ -704,17 +704,76 @@ func computeDirectUsedModules(
 		}
 	}
 
-	// Consumer manifests without `module` own zero `.proto` files (`REQ-cfg-manifest-schema`).
-	if m.Module == "" {
+	ownProtos := make(map[string][]string)
+	ownedProtoByImport := make(map[string]string)
+	ownedImportByHost := make(map[string]string)
+	if m.Module != "" {
+		scannedOwn, hostPaths, _, err := scanModuleDir(moduleDir, m.Root, true, true, false, true)
+		if err != nil {
+			return nil, fmt.Errorf("%s: %w", m.Module, err)
+		}
+		ownProtos = scannedOwn
+		for imp := range ownProtos {
+			ownedProtoByImport[imp] = m.Module
+			if hp := hostPaths[imp]; hp != "" {
+				ownedImportByHost[canonicalHostFilePath(hp)] = imp
+			}
+		}
+	}
+
+	sibProtosByMod := make(map[string]map[string][]string)
+	for _, mm := range members {
+		if mm.Manifest == nil || mm.Manifest.Module == "" || mm.Manifest.Module == m.Module {
+			continue
+		}
+		sibDir := filepath.Join(rootDir, filepath.FromSlash(mm.UseDir))
+		sibProtos, sibHosts, _, sErr := scanModuleDir(sibDir, mm.Manifest.Root, true, false, false, true)
+		if sErr != nil {
+			return nil, fmt.Errorf("%s: %w", mm.Manifest.Module, sErr)
+		}
+		sibProtosByMod[mm.Manifest.Module] = sibProtos
+		for imp := range sibProtos {
+			ownedProtoByImport[imp] = mm.Manifest.Module
+			if hp := sibHosts[imp]; hp != "" {
+				ownedImportByHost[canonicalHostFilePath(hp)] = imp
+			}
+		}
+	}
+
+	unitAux, err := scanUnitLocalInputs(moduleDir, m, ownedImportByHost)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", ownerName, err)
+	}
+	if len(ownProtos) == 0 && len(unitAux.entries) == 0 {
 		return directUsed, nil
 	}
 
-	ownProtos, _, err := scanModuleDir(moduleDir, m.Root, true, true, false, true)
-	if err != nil {
-		return nil, fmt.Errorf("%s: %w", m.Module, err)
+	unitPathFiles := make(map[string]auxFileDeps, len(unitAux.pathFiles))
+	for p, afd := range unitAux.pathFiles {
+		if ownedProtoByImport[p] == "" {
+			unitPathFiles[p] = afd
+		}
 	}
-	if len(ownProtos) == 0 {
-		return directUsed, nil
+	workspaceDSFiles := make(map[string]auxFileDeps, len(unitAux.dsFiles))
+	for p, afd := range unitAux.dsFiles {
+		if ownedProtoByImport[p] == "" {
+			workspaceDSFiles[p] = afd
+		}
+	}
+	for _, mm := range members {
+		if mm.Manifest == nil {
+			continue
+		}
+		sibDir := filepath.Join(rootDir, filepath.FromSlash(mm.UseDir))
+		sibAux, sErr := scanUnitLocalInputs(sibDir, mm.Manifest, ownedImportByHost)
+		if sErr != nil || sibAux == nil {
+			continue
+		}
+		for p, afd := range sibAux.dsFiles {
+			if ownedProtoByImport[p] == "" {
+				workspaceDSFiles[p] = mergeAuxFileDeps(workspaceDSFiles[p], afd)
+			}
+		}
 	}
 
 	noneSet := make(map[string]bool)
@@ -754,20 +813,10 @@ func computeDirectUsedModules(
 		}
 	}
 
-	sibProtosByMod := make(map[string]map[string][]string)
-	for _, mm := range members {
-		if mm.Manifest == nil || mm.Manifest.Module == "" || mm.Manifest.Module == m.Module {
-			continue
-		}
-		sibDir := filepath.Join(rootDir, filepath.FromSlash(mm.UseDir))
-		sibProtos, _, sErr := scanModuleDir(sibDir, mm.Manifest.Root, true, false, false, true)
-		if sErr != nil {
-			return nil, fmt.Errorf("%s: %w", mm.Manifest.Module, sErr)
-		}
-		sibProtosByMod[mm.Manifest.Module] = sibProtos
-		if !noneSet[mm.Manifest.Module] {
+	for sibMod, sibProtos := range sibProtosByMod {
+		if !noneSet[sibMod] {
 			for imp := range sibProtos {
-				addActive(imp, mm.Manifest.Module)
+				addActive(imp, sibMod)
 			}
 		}
 	}
@@ -801,6 +850,22 @@ func computeDirectUsedModules(
 			}
 		}
 		preCandList, _, bErr := mod.BuildList([]mod.RootModule{{Name: ownerName, Requirements: currentReqs}}, ownedModules, loader.mvsLoad)
+		if bErr != nil && isPrunableDeadDepErr(bErr) {
+			var kept []mod.Requirement
+			prunedAny := false
+			for _, r := range currentReqs {
+				if !ownedModules[r.Path] {
+					if _, lErr := loader.mvsLoad(r.Path, r.Version); lErr != nil && isPrunableDeadDepErr(lErr) {
+						prunedAny = true
+						continue
+					}
+				}
+				kept = append(kept, r)
+			}
+			if prunedAny {
+				preCandList, _, bErr = mod.BuildList([]mod.RootModule{{Name: ownerName, Requirements: kept}}, ownedModules, loader.mvsLoad)
+			}
+		}
 		if bErr != nil {
 			return nil, bErr
 		}
@@ -816,33 +881,103 @@ func computeDirectUsedModules(
 		return fallbackProviders, nil
 	}
 
+	type auxItem struct {
+		path          string
+		allowUnitPath bool
+	}
+	var auxQueue []auxItem
+	visitedAux := make(map[auxItem]bool)
+	enqueueAux := func(p string, allowUP bool) {
+		if p == "" {
+			return
+		}
+		it := auxItem{path: p, allowUnitPath: allowUP}
+		if !visitedAux[it] {
+			visitedAux[it] = true
+			auxQueue = append(auxQueue, it)
+		}
+	}
+
+	resolveDirectImport := func(imp string, allowUnitPath bool) error {
+		if _, isOwn := ownProtos[imp]; isOwn || schema.IsWellKnownImport(imp) {
+			return nil
+		}
+		provs := activeProviders[imp]
+		if len(provs) > 1 {
+			slices.Sort(provs)
+			return fmt.Errorf("ambiguous import %q provided by %s", imp, strings.Join(provs, ", "))
+		}
+		if len(provs) == 1 {
+			directUsed[provs[0]] = true
+			return nil
+		}
+		if len(noneSet) > 0 {
+			fb, fErr := ensureFallbackProviders()
+			if fErr != nil {
+				return fErr
+			}
+			fbProvs := fb[imp]
+			if len(fbProvs) > 1 {
+				slices.Sort(fbProvs)
+				return fmt.Errorf("ambiguous import %q provided by %s", imp, strings.Join(fbProvs, ", "))
+			}
+			if len(fbProvs) == 1 {
+				directUsed[fbProvs[0]] = true
+				return nil
+			}
+		}
+		if allowUnitPath {
+			if _, inPath := unitPathFiles[imp]; inPath {
+				enqueueAux(imp, true)
+				return nil
+			}
+		}
+		if _, inDS := workspaceDSFiles[imp]; inDS {
+			_, inOwnDS := unitAux.dsFiles[imp]
+			enqueueAux(imp, allowUnitPath && inOwnDS)
+		}
+		return nil
+	}
+
 	for _, imps := range ownProtos {
 		for _, imp := range imps {
-			if _, isOwn := ownProtos[imp]; isOwn || schema.IsWellKnownImport(imp) {
-				continue
+			if err := resolveDirectImport(imp, true); err != nil {
+				return nil, err
 			}
-			provs := activeProviders[imp]
-			if len(provs) > 1 {
-				slices.Sort(provs)
-				return nil, fmt.Errorf("ambiguous import %q provided by %s", imp, strings.Join(provs, ", "))
+		}
+	}
+	for _, ae := range unitAux.entries {
+		if _, isOwn := ownProtos[ae]; isOwn || schema.IsWellKnownImport(ae) {
+			continue
+		}
+		if sibOwner := ownedProtoByImport[ae]; sibOwner != "" {
+			if sibOwner != m.Module {
+				directUsed[sibOwner] = true
 			}
-			if len(provs) == 1 {
-				directUsed[provs[0]] = true
-				continue
+			continue
+		}
+		enqueueAux(ae, true)
+	}
+	for head := 0; head < len(auxQueue); head++ {
+		curAux := auxQueue[head]
+		var afd auxFileDeps
+		if curAux.allowUnitPath {
+			if pf, inPath := unitPathFiles[curAux.path]; inPath {
+				afd = pf
+			} else {
+				afd = workspaceDSFiles[curAux.path]
 			}
-			if len(noneSet) > 0 {
-				fb, fErr := ensureFallbackProviders()
-				if fErr != nil {
-					return nil, fErr
-				}
-				fbProvs := fb[imp]
-				if len(fbProvs) > 1 {
-					slices.Sort(fbProvs)
-					return nil, fmt.Errorf("ambiguous import %q provided by %s", imp, strings.Join(fbProvs, ", "))
-				}
-				if len(fbProvs) == 1 {
-					directUsed[fbProvs[0]] = true
-				}
+		} else {
+			afd = workspaceDSFiles[curAux.path]
+		}
+		for _, imp := range afd.reqDeps {
+			if err := resolveDirectImport(imp, curAux.allowUnitPath); err != nil {
+				return nil, err
+			}
+		}
+		for _, optImp := range afd.optDeps {
+			if err := resolveDirectImport(optImp, curAux.allowUnitPath); err != nil {
+				return nil, err
 			}
 		}
 	}

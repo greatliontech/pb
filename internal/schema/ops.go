@@ -808,7 +808,7 @@ func compileConvertClosure(ctx context.Context, w *World, targets []string, fqn 
 }
 
 func closureParseClean(w *World, entry string, providers map[string]int) bool {
-	_, err := w.checkReachableClosureImports(context.Background(), []string{entry}, providers)
+	_, _, err := w.checkReachableClosureImports(context.Background(), []string{entry}, providers, true)
 	return err == nil
 }
 

@@ -91,15 +91,16 @@ func (c *testClient) hasPublished(u uri.URI) bool {
 }
 
 type lspSession struct {
-	ctx      context.Context
-	cancel   context.CancelFunc
-	server   *lsp.Server
-	peer     protocol.Server
-	client   *testClient
-	evalCh   chan uint64
-	exitCode chan int
-	cacheDir string
-	cache    *fetch.Cache
+	ctx         context.Context
+	cancel      context.CancelFunc
+	server      *lsp.Server
+	peer        protocol.Server
+	client      *testClient
+	evalCh      chan uint64
+	lastEvalGen uint64
+	exitCode    chan int
+	cacheDir    string
+	cache       *fetch.Cache
 }
 
 func startSession(t pbtest.T, opts lsp.Options) *lspSession {
@@ -184,24 +185,34 @@ func (s *lspSession) waitEval(t pbtest.T) uint64 {
 	if h, ok := t.(interface{ Helper() }); ok {
 		h.Helper()
 	}
-	var gen uint64
-	select {
-	case gen = <-s.evalCh:
-	case <-time.After(15 * time.Second):
-		t.Fatalf("timed out waiting for pb lsp evaluation turn")
-		return 0
+	// Flush the JSON-RPC stream first so any preceding asynchronous notification
+	// (`Initialized`, `DidOpen`, `DidChange`, `DidClose`, `DidChangeWatchedFiles`)
+	// has been processed by `ServeStream` and reflected in `CurrentGeneration()`.
+	_, _ = s.peer.Symbols(s.ctx, &protocol.WorkspaceSymbolParams{Query: "__sync_barrier__"})
+	wantGen := s.server.CurrentGeneration()
+
+	for s.lastEvalGen < wantGen {
+		select {
+		case g := <-s.evalCh:
+			if g > s.lastEvalGen {
+				s.lastEvalGen = g
+			}
+		case <-time.After(15 * time.Second):
+			t.Fatalf("timed out waiting for pb lsp evaluation generation %d (last=%d)", wantGen, s.lastEvalGen)
+			return 0
+		}
 	}
-	// Drain any queued earlier eval notifications and perform a quick synchronous barrier call
-	// so all `PublishDiagnostics` frames already written on the pipe have been delivered to `s.client`.
+	// Drain any newer completed eval notifications and perform a final synchronous barrier
+	// so all `PublishDiagnostics` frames already written on the pipe have arrived at `s.client`.
 	for {
 		select {
 		case g := <-s.evalCh:
-			if g > gen {
-				gen = g
+			if g > s.lastEvalGen {
+				s.lastEvalGen = g
 			}
 		default:
 			_, _ = s.peer.Symbols(s.ctx, &protocol.WorkspaceSymbolParams{Query: "__sync_barrier__"})
-			return gen
+			return s.lastEvalGen
 		}
 	}
 }

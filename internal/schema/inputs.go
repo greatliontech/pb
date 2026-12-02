@@ -1,6 +1,7 @@
 package schema
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"fmt"
@@ -589,6 +590,7 @@ func UnmarshalIsolatedDescriptorSet(raw []byte) (*descriptorpb.FileDescriptorSet
 type CombinedLinkResult struct {
 	Order     []string
 	RawByPath map[string]*descriptorpb.FileDescriptorProto
+	Set       *descriptor.Set
 	FilesReg  *protoregistry.Files
 	TypesReg  TypeResolver
 }
@@ -623,8 +625,11 @@ func LinkCombinedInputs(
 				continue
 			}
 			if prev, exists := descByPath[p]; exists {
-				if !proto.Equal(prev, fp) {
+				if !equalDescriptorSchema(prev, fp) {
 					return nil, wrapCombinedConfigErr(configErr, "conflicting descriptor definitions for %q across inputs", p)
+				}
+				if prev.SourceCodeInfo == nil && fp.SourceCodeInfo != nil {
+					descByPath[p] = proto.Clone(fp).(*descriptorpb.FileDescriptorProto)
 				}
 				continue
 			}
@@ -658,6 +663,7 @@ func LinkCombinedInputs(
 		return &CombinedLinkResult{
 			Order:     order,
 			RawByPath: rawByPath,
+			Set:       set,
 			FilesReg:  set.ProtoRegistry(),
 			TypesReg:  set.Types(),
 		}, nil
@@ -689,6 +695,11 @@ func LinkCombinedInputs(
 	}
 
 	for i := 0; i < len(reachableOrder); {
+		if ctx != nil {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+		}
 		p := reachableOrder[i]
 		if IsWellKnownImport(p) {
 			df, ok := wkt.Lookup(p)
@@ -792,6 +803,7 @@ func LinkCombinedInputs(
 	return &CombinedLinkResult{
 		Order:     reachableOrder,
 		RawByPath: rawByPath,
+		Set:       finalSet,
 		FilesReg:  finalSet.ProtoRegistry(),
 		TypesReg:  finalSet.Types(),
 	}, nil
@@ -960,28 +972,24 @@ func stripNonSchemaMetadata(src *descriptorpb.FileDescriptorProto) *descriptorpb
 	return c
 }
 
-// LoadManifestDescriptorSet collects all `descriptor_set` `.binpb` inputs declared
-// across `world`'s owned manifests (and optional `cfgOverride` at `cfgDir`), computes
-// a deterministic SHA-256 content signature (including any transitive `.proto`
-// dependencies resolved from `providers`), and links them into a unified `*descriptor.Set`.
-func LoadManifestDescriptorSet(
+type manifestDSRef struct {
+	absPath     string
+	sourceLabel string
+	raw         []byte
+}
+
+func collectManifestDSRefs(
 	world *World,
 	overlay *Overlay,
-	providers map[string]int,
 	cfgOverride *config.Manifest,
 	cfgDir string,
-) (*descriptor.Set, [32]byte) {
-	var zero [32]byte
+) []manifestDSRef {
 	if world == nil {
-		return nil, zero
+		return nil
 	}
-	type dsRef struct {
-		absPath string
-		raw     []byte
-	}
-	var refs []dsRef
+	var refs []manifestDSRef
 	seenAbs := make(map[string]bool)
-	collectInputs := func(baseDir string, inputs []config.InputSpec) {
+	collectInputs := func(baseDir, ownerLabel string, inputs []config.InputSpec) {
 		for _, in := range inputs {
 			if in.DescriptorSet == "" {
 				continue
@@ -999,38 +1007,116 @@ func LoadManifestDescriptorSet(
 				continue
 			}
 			seenAbs[clean] = true
-			refs = append(refs, dsRef{absPath: clean, raw: raw})
+			label := filepath.ToSlash(in.DescriptorSet)
+			if ownerLabel != "" && ownerLabel != "." {
+				label = ownerLabel + " (" + label + ")"
+			}
+			refs = append(refs, manifestDSRef{
+				absPath:     clean,
+				sourceLabel: label,
+				raw:         raw,
+			})
 		}
 	}
-	collectManifest := func(baseDir string, m *config.Manifest) {
+	collectManifest := func(baseDir, ownerLabel string, m *config.Manifest) {
 		if m == nil {
 			return
 		}
 		if m.Lint != nil {
-			collectInputs(baseDir, m.Lint.Inputs)
+			collectInputs(baseDir, ownerLabel, m.Lint.Inputs)
 		}
 		if m.Breaking != nil {
-			collectInputs(baseDir, m.Breaking.Inputs)
+			collectInputs(baseDir, ownerLabel, m.Breaking.Inputs)
 		}
 		if m.Generate != nil {
-			collectInputs(baseDir, m.Generate.Inputs)
+			collectInputs(baseDir, ownerLabel, m.Generate.Inputs)
 			for _, jobName := range slices.Sorted(maps.Keys(m.Generate.Jobs)) {
-				collectInputs(baseDir, m.Generate.Jobs[jobName].Inputs)
+				collectInputs(baseDir, ownerLabel, m.Generate.Jobs[jobName].Inputs)
 			}
 		}
 	}
 	if cfgOverride != nil && cfgDir != "" {
-		collectManifest(cfgDir, cfgOverride)
+		collectManifest(cfgDir, cmp.Or(cfgOverride.Module, "."), cfgOverride)
 	}
 	for _, src := range world.Sources {
 		if src.IsOwned() && src.Manifest != nil {
-			collectManifest(src.ModuleDir, src.Manifest)
+			collectManifest(src.ModuleDir, src.Label, src.Manifest)
 		}
 	}
+	slices.SortFunc(refs, func(a, b manifestDSRef) int { return strings.Compare(a.absPath, b.absPath) })
+	return refs
+}
+
+type manifestDescEntry struct {
+	sourceLabel string
+	dsAbsPaths  []string
+	fdp         *descriptorpb.FileDescriptorProto
+	conflictErr error
+}
+
+type manifestDescIndex struct {
+	byPath   map[string]*manifestDescEntry
+	byDSFile map[string][]*descriptorpb.FileDescriptorProto
+}
+
+func indexManifestDescriptors(world *World) *manifestDescIndex {
+	idx := &manifestDescIndex{
+		byPath:   make(map[string]*manifestDescEntry),
+		byDSFile: make(map[string][]*descriptorpb.FileDescriptorProto),
+	}
+	if world == nil {
+		return idx
+	}
+	refs := collectManifestDSRefs(world, world.overlay, world.cfgOverride, world.cfgDir)
+	for _, ref := range refs {
+		fds, err := UnmarshalIsolatedDescriptorSet(ref.raw)
+		if err != nil {
+			continue
+		}
+		for _, fp := range fds.GetFile() {
+			p := fp.GetName()
+			if p == "" || IsWellKnownImport(p) {
+				continue
+			}
+			cloned := proto.Clone(fp).(*descriptorpb.FileDescriptorProto)
+			idx.byDSFile[ref.absPath] = append(idx.byDSFile[ref.absPath], cloned)
+			if prev, dup := idx.byPath[p]; dup {
+				if !slices.Contains(prev.dsAbsPaths, ref.absPath) {
+					prev.dsAbsPaths = append(prev.dsAbsPaths, ref.absPath)
+				}
+				if prev.conflictErr == nil && !equalDescriptorSchema(prev.fdp, cloned) {
+					prev.conflictErr = fmt.Errorf("conflicting descriptor definitions for %q between %s and %s", p, prev.sourceLabel, ref.sourceLabel)
+				} else if prev.conflictErr == nil && prev.fdp.SourceCodeInfo == nil && cloned.SourceCodeInfo != nil {
+					prev.fdp = cloned
+				}
+				continue
+			}
+			idx.byPath[p] = &manifestDescEntry{
+				sourceLabel: ref.sourceLabel,
+				dsAbsPaths:  []string{ref.absPath},
+				fdp:         cloned,
+			}
+		}
+	}
+	return idx
+}
+
+// LoadManifestDescriptorSet collects all `descriptor_set` `.binpb` inputs declared
+// across `world`'s owned manifests (and optional `cfgOverride` at `cfgDir`), computes
+// a deterministic SHA-256 content signature (including any transitive `.proto`
+// dependencies resolved from `providers`), and links them into a unified `*descriptor.Set`.
+func LoadManifestDescriptorSet(
+	world *World,
+	overlay *Overlay,
+	providers map[string]int,
+	cfgOverride *config.Manifest,
+	cfgDir string,
+) (*descriptor.Set, [32]byte) {
+	var zero [32]byte
+	refs := collectManifestDSRefs(world, overlay, cfgOverride, cfgDir)
 	if len(refs) == 0 {
 		return nil, zero
 	}
-	slices.SortFunc(refs, func(a, b dsRef) int { return strings.Compare(a.absPath, b.absPath) })
 
 	h := sha256.New()
 	for _, ref := range refs {
@@ -1052,8 +1138,17 @@ func LoadManifestDescriptorSet(
 				continue
 			}
 			if prev, dup := byPath[p]; dup {
-				if !proto.Equal(prev, fp) {
+				if !equalDescriptorSchema(prev, fp) {
 					hasConflict = true
+				} else if prev.SourceCodeInfo == nil && fp.SourceCodeInfo != nil {
+					cloned := proto.Clone(fp).(*descriptorpb.FileDescriptorProto)
+					byPath[p] = cloned
+					for idx, existing := range nonWKT {
+						if existing.GetName() == p {
+							nonWKT[idx] = cloned
+							break
+						}
+					}
 				}
 				continue
 			}
@@ -1147,7 +1242,7 @@ func (f *worldDescriptorFallback) FindFileByPath(path string) (protoreflect.File
 	}
 	f.once.Do(func() {
 		if len(f.extSourceDeps) > 0 {
-			f.res, _ = f.world.CompileEntries(context.Background(), f.extSourceDeps)
+			f.res, _ = f.world.compileEntries(context.Background(), f.extSourceDeps, false)
 		}
 	})
 	if f.res != nil && f.res.Set != nil {
@@ -1155,7 +1250,7 @@ func (f *worldDescriptorFallback) FindFileByPath(path string) (protoreflect.File
 			return fd, nil
 		}
 	}
-	if single, err := f.world.CompileEntries(context.Background(), []string{path}); err == nil && single != nil && single.Set != nil {
+	if single, err := f.world.compileEntries(context.Background(), []string{path}, false); err == nil && single != nil && single.Set != nil {
 		return single.Set.FindFileByPath(path)
 	}
 	return nil, fmt.Errorf("not found: %s", path)

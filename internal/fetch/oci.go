@@ -281,26 +281,28 @@ func toProvenanceCarriers(items []ocifs.Carrier) []provenance.ImageCarrier {
 // AcquirerOptions configures an OCI plugin `Acquirer`.
 type AcquirerOptions struct {
 	// CacheDir is the root pb cache directory (`<CacheDir>/plugins/{oci,evidence}`).
-	CacheDir    string
-	PullPolicy  ocifs.PullPolicy
-	TrustConfig *config.TrustConfig
-	TrustedRoot *provenance.TrustedRoot
-	Transport   http.RoundTripper
-	Auth        map[string]authn.AuthConfig
-	HostOS      string
-	HostArch    string
-	Getenv      func(string) string
+	CacheDir               string
+	PullPolicy             ocifs.PullPolicy
+	TrustConfig            *config.TrustConfig
+	TrustedRoot            *provenance.TrustedRoot
+	AllowProvenanceUpgrade bool
+	Transport              http.RoundTripper
+	Auth                   map[string]authn.AuthConfig
+	HostOS                 string
+	HostArch               string
+	Getenv                 func(string) string
 }
 
 type activeVerifyState struct {
-	declaredRef    string
-	pullPolicy     ocifs.PullPolicy
-	trustCfg       *config.TrustConfig
-	trustedRoot    *provenance.TrustedRoot
-	existingPin    *config.PluginPin
-	allowPinUpdate bool
-	wantDigest     string
-	skipTrust      bool
+	declaredRef            string
+	pullPolicy             ocifs.PullPolicy
+	trustCfg               *config.TrustConfig
+	trustedRoot            *provenance.TrustedRoot
+	existingPin            *config.PluginPin
+	allowPinUpdate         bool
+	allowProvenanceUpgrade bool
+	wantDigest             string
+	skipTrust              bool
 
 	resolvedDigest string
 	isIndex        bool
@@ -311,16 +313,17 @@ type activeVerifyState struct {
 // Acquirer resolves, verifies, pins, holds, and exports OCI plugin images
 // (`REQ-codegen-oci-verify`, `REQ-trust-oci-evidence`).
 type Acquirer struct {
-	pluginDir   string
-	ociDir      string
-	evidence    *EvidenceStore
-	ofs         *ocifs.OCIFS
-	pullPolicy  ocifs.PullPolicy
-	trustCfg    *config.TrustConfig
-	trustedRoot *provenance.TrustedRoot
-	transport   http.RoundTripper
-	hostOS      string
-	hostArch    string
+	pluginDir              string
+	ociDir                 string
+	evidence               *EvidenceStore
+	ofs                    *ocifs.OCIFS
+	pullPolicy             ocifs.PullPolicy
+	trustCfg               *config.TrustConfig
+	trustedRoot            *provenance.TrustedRoot
+	allowProvenanceUpgrade bool
+	transport              http.RoundTripper
+	hostOS                 string
+	hostArch               string
 
 	mu     sync.Mutex
 	active *activeVerifyState
@@ -370,15 +373,16 @@ func NewAcquirer(opts AcquirerOptions) (*Acquirer, error) {
 	evDir := filepath.Join(pluginDir, "evidence")
 
 	a := &Acquirer{
-		pluginDir:   pluginDir,
-		ociDir:      ociDir,
-		evidence:    NewEvidenceStore(evDir),
-		pullPolicy:  opts.PullPolicy,
-		trustCfg:    tc,
-		trustedRoot: tr,
-		transport:   opts.Transport,
-		hostOS:      hostOS,
-		hostArch:    hostArch,
+		pluginDir:              pluginDir,
+		ociDir:                 ociDir,
+		evidence:               NewEvidenceStore(evDir),
+		pullPolicy:             opts.PullPolicy,
+		trustCfg:               tc,
+		trustedRoot:            tr,
+		allowProvenanceUpgrade: opts.AllowProvenanceUpgrade,
+		transport:              opts.Transport,
+		hostOS:                 hostOS,
+		hostArch:               hostArch,
 	}
 
 	ocifsOpts := []ocifs.Option{
@@ -455,8 +459,12 @@ func (a *Acquirer) verifyIdentity(ctx context.Context, id ocifs.ResolvedIdentity
 		return err
 	}
 	if av.existingPin != nil && !av.allowPinUpdate {
-		if err := VerifyLockedPluginPin(av.trustCfg, *av.existingPin); err != nil {
-			return err
+		canUpgradeUnsigned := av.allowProvenanceUpgrade &&
+			(av.existingPin.Provenance.Type == "" || av.existingPin.Provenance.Type == config.ProvNone)
+		if !canUpgradeUnsigned {
+			if err := VerifyLockedPluginPin(av.trustCfg, *av.existingPin); err != nil {
+				return err
+			}
 		}
 		if av.existingPin.Digest != "" && id.Digest.String() != av.existingPin.Digest {
 			return fmt.Errorf("%w: plugin %s resolved to %s, does not match pinned digest %s in pb.lock (run `pb dep update %s` to re-pin explicitly)",
@@ -657,12 +665,13 @@ func (a *Acquirer) ResolvePlugin(
 	defer a.mu.Unlock()
 
 	state := &activeVerifyState{
-		declaredRef:    ref,
-		pullPolicy:     a.pullPolicy,
-		trustCfg:       a.trustCfg,
-		trustedRoot:    a.trustedRoot,
-		existingPin:    existingPin,
-		allowPinUpdate: allowPinUpdate,
+		declaredRef:            ref,
+		pullPolicy:             a.pullPolicy,
+		trustCfg:               a.trustCfg,
+		trustedRoot:            a.trustedRoot,
+		existingPin:            existingPin,
+		allowPinUpdate:         allowPinUpdate,
+		allowProvenanceUpgrade: a.allowProvenanceUpgrade,
 	}
 	a.active = state
 	defer func() { a.active = nil }()

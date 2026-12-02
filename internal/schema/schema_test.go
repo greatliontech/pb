@@ -1705,3 +1705,304 @@ func TestLocalReplaceRejectsMiscasedManifest(t *testing.T) {
 		t.Fatalf("expected LoadWorld to reject PB.YAML in local replace dir with mod.ErrArchiveEntry, got %v", err)
 	}
 }
+
+func TestWorldCompileWorkspaceManifestDescriptorSetFallback(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. Build a slim `--exclude-imports` descriptor_set (`audit/v1/ext.proto`) that itself imports
+	//    a workspace `.proto` file (`shared/v1/meta.proto`) so transitive descriptor -> source chaining is exercised!
+	dsSrcDir := t.TempDir()
+	pbtest.WriteFilesIn(t, dsSrcDir, map[string]string{
+		"pb.yaml": "module: example.com/acme/audit\n",
+		"shared/v1/meta.proto": `edition = "2024";
+package shared.v1;
+
+export message AuditMeta {
+  string region = 1;
+}
+`,
+		"audit/v1/ext.proto": `edition = "2024";
+package audit.v1;
+
+import "google/protobuf/descriptor.proto";
+import "shared/v1/meta.proto";
+
+extend google.protobuf.MessageOptions {
+  shared.v1.AuditMeta meta = 53210;
+}
+`,
+	})
+	dsWorld, err := LoadWorld(ctx, WorldOptions{WorkingDir: dsSrcDir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	dsRes, err := dsWorld.CompileEntries(ctx, []string{"audit/v1/ext.proto"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	slimBinpb, err := proto.Marshal(dsRes.DescriptorSet(DescriptorSetOptions{
+		ExcludeImports: true,
+		RetainOptions:  true,
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. Create a 3-member workspace where `apis/ledger` declares `descriptor_set: descriptors/audit_v1.binpb`,
+	//    `apis/shared` provides `shared/v1/meta.proto` as `.proto` source, and `apis/catalog` (with NO `inputs`!)
+	//    imports `acme/ledger/v1/ledger.proto`.
+	wsDir := t.TempDir()
+	pbtest.WriteFilesIn(t, wsDir, map[string]string{
+		"pb.work":             "use:\n  - apis/shared\n  - apis/ledger\n  - apis/catalog\n",
+		"apis/shared/pb.yaml": "module: example.com/acme/shared\n",
+		"apis/shared/shared/v1/meta.proto": `edition = "2024";
+package shared.v1;
+
+export message AuditMeta {
+  string region = 1;
+}
+`,
+		"apis/ledger/pb.yaml": `module: example.com/acme/ledger
+lint:
+  inputs:
+    - path: .
+    - descriptor_set: descriptors/audit_v1.binpb
+`,
+		"apis/ledger/acme/ledger/v1/ledger.proto": `edition = "2024";
+package acme.ledger.v1;
+
+import option "audit/v1/ext.proto";
+
+export message LedgerEntry {
+  option (audit.v1.meta) = { region: "eu-central" };
+  string entry_id = 1;
+}
+`,
+		"apis/catalog/pb.yaml": "module: example.com/acme/catalog\n",
+		"apis/catalog/acme/catalog/v1/catalog.proto": `edition = "2024";
+package acme.catalog.v1;
+
+import "acme/ledger/v1/ledger.proto";
+
+export message CatalogItem {
+  acme.ledger.v1.LedgerEntry entry = 1;
+}
+`,
+	})
+	dsDest := filepath.Join(wsDir, "apis", "ledger", "descriptors", "audit_v1.binpb")
+	if err := os.MkdirAll(filepath.Dir(dsDest), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(dsDest, slimBinpb, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	wsWorld, err := LoadWorld(ctx, WorldOptions{WorkingDir: wsDir})
+	if err != nil {
+		t.Fatalf("LoadWorld(ws): %v", err)
+	}
+
+	// `Compile` across the whole workspace AND compiling `apis/catalog` alone MUST both succeed!
+	catRes, err := wsWorld.CompileEntries(ctx, []string{"acme/catalog/v1/catalog.proto"})
+	if err != nil {
+		t.Fatalf("CompileEntries(catalog -> ledger -> slim descriptor_set -> shared): %v", err)
+	}
+	if fd, fErr := catRes.Set.FindFileByPath("audit/v1/ext.proto"); fErr != nil || fd == nil {
+		t.Fatalf("expected audit/v1/ext.proto in compiled Set, err=%v", fErr)
+	}
+
+	var buildOut bytes.Buffer
+	if _, err := Build(ctx, BuildOptions{
+		World:  WorldOptions{WorkingDir: wsDir},
+		Output: "-",
+		Stdout: &buildOut,
+	}); err != nil {
+		t.Fatalf("Build(workspace with member descriptor_set): %v", err)
+	}
+	if buildOut.Len() == 0 {
+		t.Fatal("expected non-empty FileDescriptorSet from Build")
+	}
+
+	// Unsatisfied import NOT in any descriptor_set MUST still fail closed with `ErrUnsatisfiedImport`!
+	pbtest.WriteFilesIn(t, wsDir, map[string]string{
+		"apis/catalog/acme/catalog/v1/catalog.proto": `edition = "2024";
+package acme.catalog.v1;
+
+import "missing/v1/nope.proto";
+
+export message CatalogItem {}
+`,
+	})
+	wsWorldBad, err := LoadWorld(ctx, WorldOptions{WorkingDir: wsDir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := wsWorldBad.CompileEntries(ctx, []string{"acme/catalog/v1/catalog.proto"}); !errors.Is(err, ErrUnsatisfiedImport) {
+		t.Fatalf("expected ErrUnsatisfiedImport when import is absent from sources and descriptor_sets, got %v", err)
+	}
+}
+
+func TestCompileEntriesManifestDescriptorSetIsolationAndChaining(t *testing.T) {
+	ctx := context.Background()
+
+	// Build two `.binpb` files forming a 3-hop chain:
+	//   `app/v1/app.proto` (.proto) -> `hopa/v1/a.proto` (a.binpb) -> `mid/v1/s.proto` (.proto) -> `hopb/v1/b.proto` (b.binpb)
+	// plus a broken `.binpb` (`broken/v1/leaf.proto` -> missing `absent/v1/missing.proto`).
+	chainBuild := t.TempDir()
+	pbtest.WriteFilesIn(t, chainBuild, map[string]string{
+		"pb.yaml":              "module: example.com/acme/chainbuild\n",
+		"hopb/v1/b.proto":      "syntax = \"proto3\";\npackage hopb.v1;\nmessage HopB { string code = 1; }\n",
+		"mid/v1/s.proto":       "syntax = \"proto3\";\npackage mid.v1;\nimport \"hopb/v1/b.proto\";\nmessage MidS { hopb.v1.HopB b = 1; }\n",
+		"hopa/v1/a.proto":      "syntax = \"proto3\";\npackage hopa.v1;\nimport \"mid/v1/s.proto\";\nmessage HopA { mid.v1.MidS s = 1; }\n",
+		"absent/v1/m.proto":    "syntax = \"proto3\";\npackage absent.v1;\nmessage M {}\n",
+		"broken/v1/leaf.proto": "syntax = \"proto3\";\npackage broken.v1;\nimport \"absent/v1/m.proto\";\nmessage Leaf { absent.v1.M m = 1; }\n",
+	})
+	cbW, err := LoadWorld(ctx, WorldOptions{WorkingDir: chainBuild})
+	if err != nil {
+		t.Fatal(err)
+	}
+	resB, err := cbW.CompileEntries(ctx, []string{"hopb/v1/b.proto"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	binB, err := proto.Marshal(resB.DescriptorSet(DescriptorSetOptions{ExcludeImports: true}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resBNoSrc, err := proto.Marshal(resB.DescriptorSet(DescriptorSetOptions{ExcludeImports: true, ExcludeSourceInfo: true}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resA, err := cbW.CompileEntries(ctx, []string{"hopa/v1/a.proto"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	binA, err := proto.Marshal(resA.DescriptorSet(DescriptorSetOptions{ExcludeImports: true}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resBroken, err := cbW.CompileEntries(ctx, []string{"broken/v1/leaf.proto"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	binBroken, err := proto.Marshal(resBroken.DescriptorSet(DescriptorSetOptions{ExcludeImports: true}))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Workspace with:
+	// - `apis/app`: imports `hopa/v1/a.proto` (from `a.binpb`), owns `mid/v1/s.proto` (which imports `hopb/v1/b.proto` from `b.binpb`).
+	// - `apis/unrel`: declares `broken.binpb` (missing `absent/v1/m.proto`) AND `b_nosrc.binpb` (same schema as `b.binpb` without SourceCodeInfo).
+	wsDir := t.TempDir()
+	pbtest.WriteFilesIn(t, wsDir, map[string]string{
+		"pb.work": "use:\n  - apis/app\n  - apis/unrel\n",
+		"apis/app/pb.yaml": `module: example.com/acme/app
+lint:
+  inputs:
+    - descriptor_set: a.binpb
+    - descriptor_set: b.binpb
+`,
+		"apis/app/mid/v1/s.proto":   "syntax = \"proto3\";\npackage mid.v1;\nimport \"hopb/v1/b.proto\";\nmessage MidS { hopb.v1.HopB b = 1; }\n",
+		"apis/app/app/v1/app.proto": "syntax = \"proto3\";\npackage app.v1;\nimport \"hopa/v1/a.proto\";\nmessage App { hopa.v1.HopA a = 1; }\n",
+		"apis/unrel/pb.yaml": `module: example.com/acme/unrel
+lint:
+  inputs:
+    - descriptor_set: broken.binpb
+    - descriptor_set: b_nosrc.binpb
+`,
+	})
+	if err := os.WriteFile(filepath.Join(wsDir, "apis", "app", "a.binpb"), binA, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(wsDir, "apis", "app", "b.binpb"), binB, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(wsDir, "apis", "unrel", "broken.binpb"), binBroken, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(wsDir, "apis", "unrel", "b_nosrc.binpb"), resBNoSrc, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	wsW, err := LoadWorld(ctx, WorldOptions{WorkingDir: wsDir})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Compiling `app/v1/app.proto` MUST succeed across the 3-hop `.proto -> .binpb -> .proto -> .binpb` chain,
+	//    ignoring `apis/unrel/broken.binpb` and tolerating `SourceCodeInfo`-only differences on `hopb/v1/b.proto`!
+	appRes, err := wsW.CompileEntries(ctx, []string{"app/v1/app.proto"})
+	if err != nil {
+		t.Fatalf("CompileEntries(3-hop .proto/.binpb chain with unrelated broken .binpb): %v", err)
+	}
+	gotOrder := appRes.Closure()
+	wantClosure := []string{"app/v1/app.proto", "hopa/v1/a.proto", "hopb/v1/b.proto", "mid/v1/s.proto"}
+	if !slices.Equal(gotOrder, wantClosure) {
+		t.Fatalf("Closure() = %v, want %v", gotOrder, wantClosure)
+	}
+
+	// 2. Directly importing `broken/v1/leaf.proto` MUST report `ErrUnsatisfiedImport` naming `absent/v1/m.proto`!
+	pbtest.WriteFilesIn(t, wsDir, map[string]string{
+		"apis/unrel/unrel/v1/u.proto": "syntax = \"proto3\";\npackage unrel.v1;\nimport \"broken/v1/leaf.proto\";\nmessage U { broken.v1.Leaf l = 1; }\n",
+	})
+	wsW2, err := LoadWorld(ctx, WorldOptions{WorkingDir: wsDir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, brkErr := wsW2.CompileEntries(ctx, []string{"unrel/v1/u.proto"})
+	var unsatErr *UnsatisfiedImportError
+	if !errors.As(brkErr, &unsatErr) || len(unsatErr.Imports) != 1 ||
+		unsatErr.Imports[0].File != "broken/v1/leaf.proto" || unsatErr.Imports[0].Import != "absent/v1/m.proto" {
+		t.Fatalf("expected UnsatisfiedImportError for broken/v1/leaf.proto -> absent/v1/m.proto, got %v", brkErr)
+	}
+
+	// 3. Stale conflicting schema in a used `.binpb` overlapping `.proto` source in `providers` MUST fail closed,
+	//    even when an alphabetically earlier slim `.binpb` (`apis/a_slim/a.binpb`) also defines `hopa/v1/a.proto`!
+	if err := os.MkdirAll(filepath.Join(wsDir, "apis", "a_slim"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(wsDir, "apis", "a_slim", "a.binpb"), binA, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(wsDir, "apis", "a_slim", "b.binpb"), binB, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	pbtest.WriteFilesIn(t, wsDir, map[string]string{
+		"pb.work": "use:\n  - apis/a_slim\n  - apis/app\n  - apis/unrel\n",
+		"apis/a_slim/pb.yaml": `module: example.com/acme/aslim
+lint:
+  inputs:
+    - descriptor_set: a.binpb
+    - descriptor_set: b.binpb
+`,
+	})
+	staleDir := t.TempDir()
+	pbtest.WriteFilesIn(t, staleDir, map[string]string{
+		"pb.yaml":         "module: example.com/acme/stale\n",
+		"hopb/v1/b.proto": "syntax = \"proto3\";\npackage hopb.v1;\nmessage HopB { string code = 1; }\n",
+		"mid/v1/s.proto":  "syntax = \"proto3\";\npackage mid.v1;\nimport \"hopb/v1/b.proto\";\nmessage MidS { int32 incompatible_change = 9; }\n",
+		"hopa/v1/a.proto": "syntax = \"proto3\";\npackage hopa.v1;\nimport \"mid/v1/s.proto\";\nmessage HopA { mid.v1.MidS s = 1; }\n",
+	})
+	stW, err := LoadWorld(ctx, WorldOptions{WorkingDir: staleDir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	stR, err := stW.CompileEntries(ctx, []string{"hopa/v1/a.proto"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	staleFullBinA, err := proto.Marshal(stR.DescriptorSet(DescriptorSetOptions{ExcludeImports: false}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(wsDir, "apis", "app", "a.binpb"), staleFullBinA, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	wsW3, err := LoadWorld(ctx, WorldOptions{WorkingDir: wsDir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := wsW3.CompileEntries(ctx, []string{"app/v1/app.proto"}); err == nil || !strings.Contains(err.Error(), "conflicting schema definitions") {
+		t.Fatalf("expected conflicting schema error between .proto source and stale a.binpb, got %v", err)
+	}
+}

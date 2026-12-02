@@ -3,18 +3,26 @@ package dep
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
 
+	"github.com/greatliontech/git-go/object"
 	"github.com/greatliontech/pb/internal/check"
 	"github.com/greatliontech/pb/internal/config"
 	"github.com/greatliontech/pb/internal/fetch"
+	"github.com/greatliontech/pb/internal/gen"
 	"github.com/greatliontech/pb/internal/mod"
 	"github.com/greatliontech/pb/internal/pbtest"
+	"github.com/greatliontech/pb/internal/pbtest/gittest"
+	"github.com/greatliontech/pb/internal/pbtest/ocitest"
 	"github.com/greatliontech/pb/internal/schema"
+	"github.com/greatliontech/provenance/provtest"
+	"google.golang.org/protobuf/proto"
 )
 
 func TestMain(m *testing.M) {
@@ -1069,5 +1077,448 @@ rules:
 		Getenv:        sb.Getenv,
 	}); err != nil {
 		t.Fatalf("check.Lint(Locked: true) failed on nested local ruleset under root: .: %v", err)
+	}
+}
+
+func TestTidyUpgradesUnsignedPinsSatisfiesDescriptorSetAndPrunesDeadDeps(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. Provenance upgrade (`none -> verified`) across Git `modules`, `rulesets`, and OCI `plugins`
+	//    on `TidyProject` when `trust` posture is tightened to `require-provenance`.
+	sshKey := provtest.NewSSHKey(t)
+	pkixKey := provtest.NewPKIXKey(t)
+
+	gitOrig := pbtest.NewGitOrigin(t, object.SHA1)
+	gitOrig.SetRepoPath("acme/signedmod")
+	modTree := gitOrig.Repo().BuildTree(t, []pbtest.RepoFile{
+		{Path: "pb.yaml", Mode: object.ModeRegular, Data: []byte("module: example.com/acme/signedmod\n")},
+		{Path: "ext/v1/meta.proto", Mode: object.ModeRegular, Data: []byte("syntax = \"proto3\";\npackage ext.v1;\nmessage Meta { string tag = 1; }\n")},
+		{Path: "rules.rules.yaml", Mode: object.ModeRegular, Data: []byte("celEnv: 1\nrules: []\n")},
+	})
+	modCommit := gitOrig.PersistRawCommit(t, gittest.MustUnsignedCommitBytes(modTree.ID(), nil, pbtest.DefaultCommitTime, "release v1.0.0\n"))
+	signedTagRaw := sshKey.SignedTag(t, gittest.MustUnsignedTagBytes(modCommit.ID(), "v1.0.0", pbtest.DefaultCommitTime, "v1.0.0\n"), provtest.SSHOptions{})
+	modTag := gitOrig.PersistRawTag(t, signedTagRaw)
+	peeled := modCommit.ID()
+	gitOrig.SetBranch("main", modCommit.ID())
+	gitOrig.Repo().SetRef("refs/tags/v1.0.0", modTag.ID(), &peeled)
+
+	ociHandler := ocitest.NewReferrersHandler()
+	ociRT := ocitest.NewHostBoundTransport("oci.pb.invalid", ociHandler)
+	pluginRef := "oci.pb.invalid/acme/gen:v1.0.0"
+	pluginTree := t.TempDir()
+	pbtest.WriteFilesIn(t, pluginTree, map[string]string{"bin/gen": "#!/bin/sh\n"})
+	pubPlug, err := gen.PushPlugin(ctx, gen.PushPluginOptions{
+		Reference:  pluginRef,
+		Entrypoint: []string{"/bin/gen"},
+		Platforms:  map[string]string{runtime.GOOS + "/" + runtime.GOARCH: pluginTree},
+		Transport:  ociRT,
+		Getenv:     func(string) string { return "" },
+	})
+	if err != nil {
+		t.Fatalf("PushPlugin: %v", err)
+	}
+	ocitest.AttachSimpleSigningTag(t, ociRT, "oci.pb.invalid/acme/gen", pubPlug.Digest, pkixKey.Envelope(t, pubPlug.Digest.String(), provtest.PKIXCarrierOptions{}))
+
+	// Build a `.binpb` descriptor_set (`audit/v1/ext.proto`) that imports `ext/v1/meta.proto` from `example.com/acme/signedmod`!
+	dsBuildDir := t.TempDir()
+	pbtest.WriteFilesIn(t, dsBuildDir, map[string]string{
+		"pb.yaml":           "module: example.com/acme/dsbuild\n",
+		"ext/v1/meta.proto": "syntax = \"proto3\";\npackage ext.v1;\nmessage Meta { string tag = 1; }\n",
+		"audit/v1/ext.proto": `edition = "2024";
+package audit.v1;
+import "google/protobuf/descriptor.proto";
+import "ext/v1/meta.proto";
+extend google.protobuf.MessageOptions {
+  ext.v1.Meta meta = 53220;
+}
+`,
+	})
+	dsW, err := schema.LoadWorld(ctx, schema.WorldOptions{WorkingDir: dsBuildDir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	dsR, err := dsW.CompileEntries(ctx, []string{"audit/v1/ext.proto"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	slimAuditBinpb, err := proto.Marshal(dsR.DescriptorSet(schema.DescriptorSetOptions{ExcludeImports: true, RetainOptions: true}))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Workspace:
+	// - `apis/ledger` imports `audit/v1/ext.proto` (from `descriptors/audit_v1.binpb`, which in turn imports `ext/v1/meta.proto` from `example.com/acme/signedmod`).
+	// - `apis/catalog` imports `acme/ledger/v1/ledger.proto` AND carries an unimported retired `example.com/retired/tax: v0.1.0` (404 on `gitOrig`!).
+	wsSB := pbtest.NewSandbox(t)
+	wsDir := wsSB.WorkDir
+	pbtest.WriteFilesIn(t, wsDir, map[string]string{
+		"pb.work": `use:
+  - apis/ledger
+  - apis/catalog
+trust:
+  posture: allow-unsigned
+`,
+		"apis/ledger/pb.yaml": fmt.Sprintf(`module: example.com/acme/ledger
+deps:
+  example.com/acme/signedmod: v1.0.0
+lint:
+  inputs:
+    - path: .
+    - descriptor_set: descriptors/audit_v1.binpb
+  rulesets:
+    - alias: r
+      path: example.com/acme/signedmod
+      version: v1.0.0
+generate:
+  plugins:
+    - ref: %s
+      out: gen
+`, pluginRef),
+		"apis/ledger/acme/ledger/v1/ledger.proto": `edition = "2024";
+package acme.ledger.v1;
+import option "audit/v1/ext.proto";
+export message LedgerEntry {
+  option (audit.v1.meta) = { tag: "fin" };
+  string id = 1;
+}
+`,
+		"apis/catalog/pb.yaml": `module: example.com/acme/catalog
+deps:
+  example.com/acme/ledger: v0.1.0
+  example.com/retired/tax: v0.1.0
+`,
+		"apis/catalog/acme/catalog/v1/catalog.proto": `edition = "2024";
+package acme.catalog.v1;
+import "acme/ledger/v1/ledger.proto";
+export message CatalogItem {
+  acme.ledger.v1.LedgerEntry entry = 1;
+}
+`,
+	})
+	dsTarget := filepath.Join(wsDir, "apis", "ledger", "descriptors", "audit_v1.binpb")
+	if err := os.MkdirAll(filepath.Dir(dsTarget), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(dsTarget, slimAuditBinpb, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	directOpts := gitOrig.DirectClientOptions(t)
+
+	// Initial `TidyProject` under `allow-unsigned` MUST:
+	// - satisfy `audit/v1/ext.proto` via `descriptors/audit_v1.binpb`,
+	// - retain `example.com/acme/signedmod` (needed by `audit_v1.binpb`),
+	// - prune dead unimported `example.com/retired/tax` without failing on 404,
+	// - pin `modules`, `rulesets`, and `plugins` with `provenance: none`!
+	lfUnsigned, err := TidyProject(ctx, TidyOptions{
+		WorkingDir:    wsDir,
+		CacheDir:      wsSB.CacheDir,
+		Cache:         wsSB.Cache,
+		ClientOptions: directOpts,
+		OCITransport:  ociRT,
+		Getenv:        wsSB.Getenv,
+	})
+	if err != nil {
+		t.Fatalf("initial TidyProject(allow-unsigned): %v", err)
+	}
+	if len(lfUnsigned.Modules) != 1 || lfUnsigned.Modules[0].Provenance.Type != config.ProvNone ||
+		len(lfUnsigned.Rulesets) != 1 || lfUnsigned.Rulesets[0].Provenance.Type != config.ProvNone ||
+		len(lfUnsigned.Plugins) != 1 || lfUnsigned.Plugins[0].Provenance.Type != config.ProvNone {
+		t.Fatalf("expected all 3 pins to start with provenance: none, got %+v", lfUnsigned)
+	}
+	catYAML, _ := os.ReadFile(filepath.Join(wsDir, "apis", "catalog", "pb.yaml"))
+	if strings.Contains(string(catYAML), "example.com/retired/tax") {
+		t.Fatalf("expected dead unimported example.com/retired/tax to be pruned, got:\n%s", catYAML)
+	}
+
+	// Tighten `pb.work` `trust` to `require-provenance` with `sshKey` and `pkixKey`!
+	strictWork := fmt.Sprintf(`use:
+  - apis/ledger
+  - apis/catalog
+trust:
+  posture: require-provenance
+  modules:
+    - prefix: example.com/acme
+      posture: require-provenance
+      keys:
+        - %q
+  plugins:
+    - prefix: oci.pb.invalid/acme
+      posture: require-provenance
+      keys:
+        - %q
+`, sshKey.Public(), pkixKey.Public())
+	if err := os.WriteFile(filepath.Join(wsDir, "pb.work"), []byte(strictWork), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// `Locked: true` and `Verify` MUST both reject the unupgraded `provenance: none` lockfile!
+	if _, err := TidyProject(ctx, TidyOptions{
+		WorkingDir:    wsDir,
+		CacheDir:      wsSB.CacheDir,
+		Cache:         wsSB.Cache,
+		ClientOptions: directOpts,
+		OCITransport:  ociRT,
+		Locked:        true,
+		Getenv:        wsSB.Getenv,
+	}); !errors.Is(err, fetch.ErrTrustPolicy) {
+		t.Fatalf("expected TidyProject(Locked: true) to fail with ErrTrustPolicy on ProvNone lockfile, got %v", err)
+	}
+	if err := Verify(ctx, Options{
+		WorkingDir:    wsDir,
+		CacheDir:      wsSB.CacheDir,
+		Cache:         wsSB.Cache,
+		ClientOptions: directOpts,
+		OCITransport:  ociRT,
+		Getenv:        wsSB.Getenv,
+	}); !errors.Is(err, fetch.ErrTrustPolicy) {
+		t.Fatalf("expected Verify to fail with ErrTrustPolicy before tidy upgrade, got %v", err)
+	}
+
+	// Unlocked `TidyProject` MUST upgrade all 3 pins (`modules`, `rulesets`, `plugins`) on the exact same digests!
+	lfUpgraded, err := TidyProject(ctx, TidyOptions{
+		WorkingDir:    wsDir,
+		CacheDir:      wsSB.CacheDir,
+		Cache:         wsSB.Cache,
+		ClientOptions: directOpts,
+		OCITransport:  ociRT,
+		Getenv:        wsSB.Getenv,
+	})
+	if err != nil {
+		t.Fatalf("TidyProject(upgrade ProvNone -> verified): %v", err)
+	}
+	if lfUpgraded.Modules[0].Digest != lfUnsigned.Modules[0].Digest || lfUpgraded.Modules[0].Provenance.Type != config.ProvGitPinnedKey ||
+		lfUpgraded.Rulesets[0].Digest != lfUnsigned.Rulesets[0].Digest || lfUpgraded.Rulesets[0].Provenance.Type != config.ProvGitPinnedKey ||
+		lfUpgraded.Plugins[0].Digest != lfUnsigned.Plugins[0].Digest || lfUpgraded.Plugins[0].Provenance.Type != config.ProvImagePinnedKey {
+		t.Fatalf("unexpected upgraded lockfile: %+v", lfUpgraded)
+	}
+
+	// Verify `Get` in `apis/ledger` and `apis/catalog` preserves workspace sibling deps and
+	// `descriptor_set` external dependencies rather than shadowing them via local `path` inputs!
+	var downgradeErr *mod.DowngradeBlockedError
+	if err := Get(ctx, Options{
+		WorkingDir:    filepath.Join(wsDir, "apis", "ledger"),
+		CacheDir:      wsSB.CacheDir,
+		Cache:         wsSB.Cache,
+		ClientOptions: directOpts,
+		OCITransport:  ociRT,
+		Getenv:        wsSB.Getenv,
+	}, []string{"example.com/acme/signedmod@none"}); !errors.As(err, &downgradeErr) {
+		t.Fatalf("expected Get(signedmod@none) in apis/ledger to fail with DowngradeBlockedError (used by audit_v1.binpb), got %v", err)
+	}
+	downgradeErr = nil
+	if err := Get(ctx, Options{
+		WorkingDir:    filepath.Join(wsDir, "apis", "catalog"),
+		CacheDir:      wsSB.CacheDir,
+		Cache:         wsSB.Cache,
+		ClientOptions: directOpts,
+		OCITransport:  ociRT,
+		Getenv:        wsSB.Getenv,
+	}, []string{"example.com/acme/ledger@none"}); !errors.As(err, &downgradeErr) {
+		t.Fatalf("expected Get(ledger@none) in apis/catalog to fail with DowngradeBlockedError, got %v", err)
+	}
+	if err := Get(ctx, Options{
+		WorkingDir:    filepath.Join(wsDir, "apis", "catalog"),
+		CacheDir:      wsSB.CacheDir,
+		Cache:         wsSB.Cache,
+		ClientOptions: directOpts,
+		OCITransport:  ociRT,
+		Getenv:        wsSB.Getenv,
+	}, []string{"example.com/acme/signedmod@v1.0.0"}); err != nil {
+		t.Fatalf("Get(signedmod@v1.0.0) in apis/catalog failed: %v", err)
+	}
+	catAfterGet, _ := os.ReadFile(filepath.Join(wsDir, "apis", "catalog", "pb.yaml"))
+	if !strings.Contains(string(catAfterGet), "example.com/acme/ledger: v0.1.0") {
+		t.Fatalf("Get in apis/catalog dropped sibling dep example.com/acme/ledger:\n%s", catAfterGet)
+	}
+
+	// Offline `Verify` and `TidyProject(Locked: true)` now pass!
+	ociRT.SetOffline(true)
+	if err := Verify(ctx, Options{
+		WorkingDir:    wsDir,
+		CacheDir:      wsSB.CacheDir,
+		Cache:         wsSB.Cache,
+		ClientOptions: directOpts,
+		OCITransport:  ociRT,
+		Getenv:        wsSB.Getenv,
+	}); err != nil {
+		t.Fatalf("Verify after provenance upgrade failed: %v", err)
+	}
+
+	// 2. Standalone project with zero external imports and `PBPROXY=off` prunes unused `deps` completely offline!
+	offlineSB := pbtest.NewSandbox(t)
+	offlineSB.WriteFiles(t, map[string]string{
+		"pb.yaml":          "module: example.com/acme/offline\ndeps:\n  example.com/retired/unused: v1.0.0\n",
+		"acme/v1/ok.proto": "syntax = \"proto3\";\npackage acme.v1;\nmessage Ok { string id = 1; }\n",
+	})
+	offSrcs, _ := fetch.ParseProxyList("off")
+	if _, err := TidyProject(ctx, TidyOptions{
+		WorkingDir:    offlineSB.WorkDir,
+		CacheDir:      offlineSB.CacheDir,
+		Cache:         offlineSB.Cache,
+		ClientOptions: &fetch.ClientOptions{ProxySources: offSrcs},
+		Getenv:        offlineSB.Getenv,
+	}); err != nil {
+		t.Fatalf("TidyProject with zero external imports and proxy=off failed: %v", err)
+	}
+	offYAML, _ := os.ReadFile(filepath.Join(offlineSB.WorkDir, "pb.yaml"))
+	if strings.Contains(string(offYAML), "example.com/retired/unused") {
+		t.Fatalf("expected unused dep pruned offline, got:\n%s", offYAML)
+	}
+}
+
+func TestLocalInputScopingGlobsAndBundledDescriptorSet(t *testing.T) {
+	ctx := context.Background()
+	_, directOpts := startMockModuleProxy(t, mockProxyModule{
+		modPath: "example.com/acme/ext",
+		version: "v1.0.0",
+		files: map[string]string{
+			"pb.yaml":           "module: example.com/acme/ext\n",
+			"ext/v1/meta.proto": "syntax = \"proto3\";\npackage ext.v1;\nmessage Meta { string tag = 1; }\n",
+		},
+	})
+
+	// Build a full `.binpb` (WITHOUT `--exclude-imports`) bundling `ext/v1/meta.proto` alongside `legacy/v1/audit.proto`.
+	fullBuildDir := t.TempDir()
+	pbtest.WriteFilesIn(t, fullBuildDir, map[string]string{
+		"pb.yaml":             "module: example.com/acme/fullbuild\n",
+		"ext/v1/meta.proto":   "syntax = \"proto3\";\npackage ext.v1;\nmessage Meta { string tag = 1; }\n",
+		"legacy/v1/aud.proto": "syntax = \"proto3\";\npackage legacy.v1;\nimport \"ext/v1/meta.proto\";\nmessage Aud { ext.v1.Meta m = 1; }\n",
+	})
+	fbW, err := schema.LoadWorld(ctx, schema.WorldOptions{WorkingDir: fullBuildDir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	fbR, err := fbW.CompileEntries(ctx, []string{"legacy/v1/aud.proto"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	fullBinpb, err := proto.Marshal(fbR.DescriptorSet(schema.DescriptorSetOptions{ExcludeImports: false}))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Module declaring `deps: { example.com/acme/ext: v1.0.0 }` + owned `.proto` importing `ext/v1/meta.proto`
+	//    + `breaking.inputs` referencing `full.binpb` MUST retain `example.com/acme/ext` in `pb.yaml` & `pb.lock`,
+	//    AND ignore unselected broken files excluded by `inputs[].files` globs!
+	sb1 := pbtest.NewSandbox(t)
+	sb1.WriteFiles(t, map[string]string{
+		"pb.yaml": `module: example.com/acme/invoicing
+root: proto
+deps:
+  example.com/acme/ext: v1.0.0
+lint:
+  inputs:
+    - path: proto/acme/v1/invoice.proto
+    - path: third_party
+      files:
+        - good/**
+breaking:
+  inputs:
+    - descriptor_set: descriptors/full.binpb
+`,
+		"proto/acme/v1/invoice.proto":      "syntax = \"proto3\";\npackage acme.v1;\nimport \"ext/v1/meta.proto\";\nmessage Invoice { ext.v1.Meta m = 1; }\n",
+		"third_party/good/v1/helper.proto": "syntax = \"proto3\";\npackage good.v1;\nmessage Helper { string id = 1; }\n",
+		"third_party/scratch/broken.proto": "syntax = \"proto3\";\npackage scratch;\nimport \"nonexistent/v1/missing.proto\";\nmessage Bad {}\n",
+	})
+	if err := os.MkdirAll(filepath.Join(sb1.WorkDir, "descriptors"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(sb1.WorkDir, "descriptors", "full.binpb"), fullBinpb, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	lf1, err := TidyProject(ctx, TidyOptions{
+		WorkingDir:    sb1.WorkDir,
+		CacheDir:      sb1.CacheDir,
+		Cache:         sb1.Cache,
+		ClientOptions: directOpts,
+		Getenv:        sb1.Getenv,
+	})
+	if err != nil {
+		t.Fatalf("TidyProject(bundled .binpb + files glob + root:proto single-file path): %v", err)
+	}
+	invYAML, _ := os.ReadFile(filepath.Join(sb1.WorkDir, "pb.yaml"))
+	if !strings.Contains(string(invYAML), "example.com/acme/ext: v1.0.0") || len(lf1.Modules) != 1 {
+		t.Fatalf("expected example.com/acme/ext retained despite full.binpb bundling ext/v1/meta.proto, got pb.yaml:\n%s\nlock: %+v", invYAML, lf1.Modules)
+	}
+
+	// Single-file `path: proto/acme/v1/invoice.proto` under `root: proto` MUST NOT satisfy bogus `import "proto/acme/v1/invoice.proto";`!
+	sb1.WriteFiles(t, map[string]string{
+		"proto/acme/v1/bad_imp.proto": "syntax = \"proto3\";\npackage acme.v1;\nimport \"proto/acme/v1/invoice.proto\";\nmessage BadImp {}\n",
+	})
+	if _, err := TidyProject(ctx, TidyOptions{
+		WorkingDir:    sb1.WorkDir,
+		CacheDir:      sb1.CacheDir,
+		Cache:         sb1.Cache,
+		ClientOptions: directOpts,
+		Getenv:        sb1.Getenv,
+	}); err == nil || !strings.Contains(err.Error(), `unsatisfied import "proto/acme/v1/invoice.proto"`) {
+		t.Fatalf("expected bogus non-root import path to fail TidyProject, got %v", err)
+	}
+
+	// 2. Workspace `path:` input isolation across sibling members (`services/a` `path:` MUST NOT shadow `services/b` `deps`)!
+	wsSB := pbtest.NewSandbox(t)
+	wsSB.WriteFiles(t, map[string]string{
+		"pb.work": "use:\n  - services/a\n  - services/b\n",
+		"services/a/pb.yaml": `lint:
+  inputs:
+    - path: local_protos
+`,
+		"services/a/local_protos/ext/v1/meta.proto": "syntax = \"proto3\";\npackage ext.v1;\nmessage Meta { string tag = 1; }\n",
+		"services/b/pb.yaml": `module: example.com/acme/serviceb
+deps:
+  example.com/acme/ext: v1.0.0
+`,
+		"services/b/acme/b/v1/b.proto": "syntax = \"proto3\";\npackage acme.b.v1;\nimport \"ext/v1/meta.proto\";\nmessage B { ext.v1.Meta m = 1; }\n",
+	})
+	if _, err := TidyProject(ctx, TidyOptions{
+		WorkingDir:    wsSB.WorkDir,
+		CacheDir:      wsSB.CacheDir,
+		Cache:         wsSB.Cache,
+		ClientOptions: directOpts,
+		Getenv:        wsSB.Getenv,
+	}); err != nil {
+		t.Fatalf("TidyProject(workspace path isolation): %v", err)
+	}
+	svcBYAML, _ := os.ReadFile(filepath.Join(wsSB.WorkDir, "services", "b", "pb.yaml"))
+	if !strings.Contains(string(svcBYAML), "example.com/acme/ext: v1.0.0") {
+		t.Fatalf("sibling path: input leaked across workspace and pruned example.com/acme/ext:\n%s", svcBYAML)
+	}
+
+	// Verify `services/a`'s private `path:` input (`priv/v1/only_a.proto`) NEVER satisfies an
+	// unprovided import in `services/b` OR in a sibling `.binpb` expanded during closure traversal!
+	wsSB.WriteFiles(t, map[string]string{
+		"services/a/local_protos/priv/v1/only_a.proto": "syntax = \"proto3\";\npackage priv.v1;\nmessage OnlyA {}\n",
+		"services/b/acme/b/v1/b.proto":                 "syntax = \"proto3\";\npackage acme.b.v1;\nimport \"priv/v1/only_a.proto\";\nmessage B {}\n",
+	})
+	if _, err := TidyProject(ctx, TidyOptions{
+		WorkingDir:    wsSB.WorkDir,
+		CacheDir:      wsSB.CacheDir,
+		Cache:         wsSB.Cache,
+		ClientOptions: directOpts,
+		Getenv:        wsSB.Getenv,
+	}); err == nil || !strings.Contains(err.Error(), `unsatisfied import "priv/v1/only_a.proto"`) {
+		t.Fatalf("expected services/b import of services/a private path file to fail closed, got %v", err)
+	}
+
+	// 3. Multiple missing dead `deps` alongside an unsatisfied import MUST attribute ALL dead `deps` in error output!
+	multiDeadSB := pbtest.NewSandbox(t)
+	multiDeadSB.WriteFiles(t, map[string]string{
+		"pb.yaml": `module: example.com/acme/multidead
+deps:
+  a.example.com/retired: v0.1.0
+  z.example.com/needed: v9.9.9
+`,
+		"acme/v1/use.proto": "syntax = \"proto3\";\npackage acme.v1;\nimport \"needed/v1/foo.proto\";\nmessage Use {}\n",
+	})
+	_, multiErr := TidyProject(ctx, TidyOptions{
+		WorkingDir:    multiDeadSB.WorkDir,
+		CacheDir:      multiDeadSB.CacheDir,
+		Cache:         multiDeadSB.Cache,
+		ClientOptions: directOpts,
+		Getenv:        multiDeadSB.Getenv,
+	})
+	if multiErr == nil || !strings.Contains(multiErr.Error(), "a.example.com/retired") || !strings.Contains(multiErr.Error(), "z.example.com/needed") {
+		t.Fatalf("expected error to attribute both missing deps, got %v", multiErr)
 	}
 }

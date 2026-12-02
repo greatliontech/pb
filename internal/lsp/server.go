@@ -211,6 +211,13 @@ func New(opts Options) (*Server, error) {
 	}, nil
 }
 
+// CurrentGeneration returns the latest scheduled evaluation generation number.
+func (s *Server) CurrentGeneration() uint64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.gen
+}
+
 const maxRuleMemoEntries = 256
 
 type ruleMemoEntry struct {

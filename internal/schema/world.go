@@ -85,6 +85,8 @@ type World struct {
 	Unpinned               []mod.Requirement // populated in OfflineOnly mode when deps lack pb.lock/cache entries
 	ProtectedDirs          []string          // owned workspace/module/include directories protected against export overwrite
 	overlay                *Overlay          // immutable snapshot overlay layered over disk for this world
+	cfgOverride            *config.Manifest  // optional --config manifest override carried from WorldOptions
+	cfgDir                 string            // base directory of cfgOverride
 	hasExplicitIncludes    bool              // true when `-I` include roots were passed explicitly
 	defaultManifestEntries []string          // explicit file targets when manifest-free mode omitted -I
 }
@@ -297,6 +299,8 @@ func loadManifestFreeWorld(ctx context.Context, absWorkDir string, opts WorldOpt
 		if cErr != nil {
 			return nil, cErr
 		}
+		w.cfgOverride = opts.ConfigOverride
+		w.cfgDir = cfgDir
 		effTrust := opts.ConfigOverride.Trust
 		if effTrust == nil {
 			effTrust = &config.TrustConfig{Posture: config.PostureAllowUnsigned}
@@ -447,6 +451,10 @@ func loadProjectWorld(ctx context.Context, absWorkDir string, layout *config.Pro
 		Replacements:   replacements,
 		ProtectedDirs:  []string{layout.RootDir},
 		overlay:        opts.Overlay,
+	}
+	if opts.ConfigOverride != nil {
+		w.cfgOverride = opts.ConfigOverride
+		w.cfgDir = layout.RootDir
 	}
 	addProtected := func(dir string) {
 		clean := filepath.Clean(dir)

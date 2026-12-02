@@ -78,6 +78,28 @@ func ParsePlatformFlag(raw string) (platform, value string, err error) {
 	return plat, val, nil
 }
 
+func normalizeExecutablePath(raw string) (string, error) {
+	if raw == "" {
+		return "", fmt.Errorf("%w: executable path must not be empty", ErrPublish)
+	}
+	if strings.HasSuffix(raw, "/") {
+		return "", fmt.Errorf("%w: executable %q must name a file, not a directory", ErrPublish, raw)
+	}
+	if strings.ContainsAny(raw, `\`+"\x00") {
+		return "", fmt.Errorf("%w: executable %q contains invalid path character", ErrPublish, raw)
+	}
+	trimmed := strings.TrimPrefix(raw, "/")
+	if trimmed == "" {
+		return "", fmt.Errorf("%w: executable %q must name a file inside the root", ErrPublish, raw)
+	}
+	for seg := range strings.SplitSeq(trimmed, "/") {
+		if seg == "" || seg == "." || seg == ".." {
+			return "", fmt.Errorf("%w: executable %q must be clean without empty, '.', or '..' segments", ErrPublish, raw)
+		}
+	}
+	return "/" + trimmed, nil
+}
+
 func assembleBuildRequest(
 	entrypoint []string,
 	executables []string,
@@ -91,6 +113,14 @@ func assembleBuildRequest(
 	}
 	if len(platforms) == 0 {
 		return ocifs.BuildRequest{}, fmt.Errorf("%w: at least one --platform <os>/<arch>=<dir> is required", ErrPublish)
+	}
+	normExecs := make([]string, len(executables))
+	for i, rawExec := range executables {
+		norm, err := normalizeExecutablePath(rawExec)
+		if err != nil {
+			return ocifs.BuildRequest{}, err
+		}
+		normExecs[i] = norm
 	}
 	for basePlat := range bases {
 		if _, exists := platforms[basePlat]; !exists {
@@ -106,7 +136,7 @@ func assembleBuildRequest(
 	}
 	return ocifs.BuildRequest{
 		Entrypoint:  entrypoint,
-		Executables: executables,
+		Executables: normExecs,
 		Platforms:   trees,
 		Transport:   rt,
 		Keychain:    kc,

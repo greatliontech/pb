@@ -4645,3 +4645,237 @@ rules:
 		t.Fatalf("Fix pass 2 with stale wsSet returned findings=%+v fixed=%+v, want 0 findings and 2 fixed files", fixRep2.Findings, fixRep2.FixedFiles)
 	}
 }
+
+func TestExternalPolicyConfigLocalGitBaselineAndMapDelimitedFeature(t *testing.T) {
+	ctx := context.Background()
+	sb := pbtest.NewSandbox(t)
+
+	// 1. Initialize a Git repository with a baseline commit in a subdirectory (`apis/orders`),
+	//    then invoke `Breaking` with an out-of-tree `module`-less policy `--config`!
+	repoDir := filepath.Join(sb.BaseDir, "git_repo")
+	pbtest.InitGitRepoWithOrigin(t, repoDir, "https://github.com/acme/mono.git")
+
+	v1Proto := `edition = "2023";
+package acme.orders.v1;
+option features.message_encoding = DELIMITED;
+
+message Sub {
+  string id = 1;
+}
+
+message Order {
+  string order_id = 1;
+  map<string, Sub> items = 2;
+}
+`
+	pbtest.WriteFilesIn(t, repoDir, map[string]string{
+		"apis/orders/acme/orders/v1/order.proto": v1Proto,
+	})
+	commitTreeHelper(t, ctx, repoDir, nil, "main", "v1.0.0", 1_700_000_000, map[string]string{
+		"apis/orders/acme/orders/v1/order.proto": v1Proto,
+	})
+
+	// Delete field `order_id = 1` in working tree so breaking rule fires.
+	v2Proto := `edition = "2023";
+package acme.orders.v1;
+option features.message_encoding = DELIMITED;
+
+message Sub {
+  string id = 1;
+}
+
+message Order {
+  map<string, Sub> items = 2;
+}
+`
+	pbtest.WriteFilesIn(t, repoDir, map[string]string{
+		"apis/orders/acme/orders/v1/order.proto": v2Proto,
+	})
+
+	// Write policy `--config` + local ruleset in a completely separate non-Git directory!
+	extPolicyDir := t.TempDir()
+	pbtest.WriteFilesIn(t, extPolicyDir, map[string]string{
+		"rules/p.rules.yaml": `celEnv: 1
+rules:
+  - id: NO_FIELD_DELETE
+    kind: breaking
+    target: field
+    severity: error
+    cel: new != null
+    message: field deleted
+  - id: MAP_ALWAYS_LENGTH_PREFIXED
+    kind: lint
+    target: field
+    severity: error
+    cel: "field.name != 'items' || (features(field).message_encoding == google.protobuf.FeatureSet.MessageEncoding.LENGTH_PREFIXED && parent(field).nested_type.all(n, !(has(n.options) && n.options.map_entry) || n.field.all(ef, features(ef).message_encoding == google.protobuf.FeatureSet.MessageEncoding.LENGTH_PREFIXED)))"
+    message: map or map_entry field inherited DELIMITED message_encoding
+`,
+	})
+	policyManifest, err := config.ParseManifest([]byte(`lint:
+  rulesets:
+    - alias: p
+      path: ./rules
+breaking:
+  rulesets:
+    - alias: p
+      path: ./rules
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ordersWD := filepath.Join(repoDir, "apis", "orders")
+	chkRep, err := Check(ctx, CheckOptions{
+		WorkingDir:     ordersWD,
+		ConfigOverride: policyManifest,
+		ConfigDir:      extPolicyDir,
+		Against:        "HEAD",
+		Getenv:         sb.Getenv,
+	})
+	if err != nil {
+		t.Fatalf("Check with external policy --config + local Git --against failed: %v", err)
+	}
+	// Expect exactly 1 finding (`p:NO_FIELD_DELETE` on deleted `order_id`), and ZERO `MAP_ALWAYS_LENGTH_PREFIXED` findings!
+	if len(chkRep.Findings) != 1 || chkRep.Findings[0].Rule != "p:NO_FIELD_DELETE" {
+		t.Fatalf("unexpected Check findings: %+v (want [p:NO_FIELD_DELETE])", chkRep.Findings)
+	}
+
+	// 2. When the external `--config` lives inside its OWN Git repository (`policyGitRepo`),
+	//    running `Check --against HEAD` in a non-Git directory (or under `GIT_CEILING_DIRECTORIES`)
+	//    MUST fail closed with `ErrBaseline` rather than silently comparing against `policyGitRepo/.git`!
+	policyGitRepo := filepath.Join(sb.BaseDir, "policy_git_repo")
+	pbtest.InitGitRepoWithOrigin(t, policyGitRepo, "https://github.com/acme/dotfiles.git")
+	policyRuleYAML := `celEnv: 1
+rules:
+  - id: NO_FIELD_DELETE
+    kind: breaking
+    target: field
+    severity: error
+    cel: new != null
+    message: field deleted
+`
+	pbtest.WriteFilesIn(t, policyGitRepo, map[string]string{
+		"rules/p.rules.yaml": policyRuleYAML,
+	})
+	commitTreeHelper(t, ctx, policyGitRepo, nil, "main", "commit policy", 1_700_000_010, map[string]string{
+		"rules/p.rules.yaml": policyRuleYAML,
+	})
+	nonGitDir := t.TempDir()
+	pbtest.WriteFilesIn(t, nonGitDir, map[string]string{
+		"acme/orders/v1/order.proto": v2Proto,
+	})
+	if _, err := Check(ctx, CheckOptions{
+		WorkingDir:     nonGitDir,
+		ConfigOverride: policyManifest,
+		ConfigDir:      policyGitRepo,
+		Against:        "HEAD",
+		Getenv:         sb.Getenv,
+	}); !errors.Is(err, ErrBaseline) {
+		t.Fatalf("expected ErrBaseline in non-Git WorkingDir even when ConfigDir is a Git repo, got %v", err)
+	}
+	if _, err := Check(ctx, CheckOptions{
+		WorkingDir:     ordersWD,
+		ConfigOverride: policyManifest,
+		ConfigDir:      policyGitRepo,
+		Against:        "HEAD",
+		Getenv: func(k string) string {
+			if k == "GIT_CEILING_DIRECTORIES" {
+				return repoDir
+			}
+			return sb.Getenv(k)
+		},
+	}); !errors.Is(err, ErrBaseline) {
+		t.Fatalf("expected ErrBaseline when GIT_CEILING_DIRECTORIES blocks repoDir even when ConfigDir is a Git repo, got %v", err)
+	}
+
+	// 3. Explicit CLI target (`Targets: [ordersWD]`) from `nonGitDir` with external `--config`
+	//    MUST discover `repoDir/.git` via the target directory and report `p:NO_FIELD_DELETE`!
+	targetRep, err := Check(ctx, CheckOptions{
+		WorkingDir:     nonGitDir,
+		Targets:        []string{ordersWD},
+		ConfigOverride: policyManifest,
+		ConfigDir:      policyGitRepo,
+		Against:        "HEAD",
+		Getenv:         sb.Getenv,
+	})
+	if err != nil {
+		t.Fatalf("Check(Targets=[ordersWD] from nonGitDir): %v", err)
+	}
+	if len(targetRep.Findings) != 1 || targetRep.Findings[0].Rule != "p:NO_FIELD_DELETE" {
+		t.Fatalf("unexpected targetRep findings: %+v", targetRep.Findings)
+	}
+
+	// 4. External `--config` declaring explicit `breaking.inputs: [{ path: apis/orders }]`
+	//    anchored at `ConfigDir: repoDir` MUST discover `repoDir/.git` even when invoked from
+	//    an unrelated Git repository (`unrelatedGitRepo`)!
+	unrelatedGitRepo := filepath.Join(sb.BaseDir, "unrelated_git_repo")
+	pbtest.InitGitRepoWithOrigin(t, unrelatedGitRepo, "https://github.com/acme/unrelated.git")
+	pbtest.WriteFilesIn(t, unrelatedGitRepo, map[string]string{
+		"README.md": "unrelated\n",
+	})
+	commitTreeHelper(t, ctx, unrelatedGitRepo, nil, "main", "unrelated init", 1_700_000_020, map[string]string{
+		"README.md": "unrelated\n",
+	})
+	explicitInputsManifest, err := config.ParseManifest(fmt.Appendf(nil, `breaking:
+  inputs:
+    - path: apis/orders
+  rulesets:
+    - alias: p
+      path: %s
+`, filepath.ToSlash(filepath.Join(extPolicyDir, "rules"))))
+	if err != nil {
+		t.Fatal(err)
+	}
+	expRep, err := Breaking(ctx, BreakingOptions{
+		WorkingDir:     unrelatedGitRepo,
+		ConfigOverride: explicitInputsManifest,
+		ConfigDir:      repoDir,
+		Against:        "HEAD",
+		Getenv:         sb.Getenv,
+	})
+	if err != nil {
+		t.Fatalf("Breaking(explicit breaking.inputs from unrelatedGitRepo): %v", err)
+	}
+	if len(expRep.Findings) != 1 || expRep.Findings[0].Rule != "p:NO_FIELD_DELETE" {
+		t.Fatalf("unexpected expRep findings: %+v", expRep.Findings)
+	}
+
+	// 5. `-I <external-git-repo> -I apis/orders` + explicit CLI `[target]` in `ModeManifestFree`
+	//    MUST discover `repoDir/.git` (NEVER `unrelatedGitRepo/.git`, which would mount the live
+	//    working-tree `apis/orders` into `oldWorld` and silently produce 0 breaking findings!),
+	//    AND multi-target `ModeManifestFree` (`apis/brand_new` + `apis/orders`) MUST still catch
+	//    breaking changes in `apis/orders`!
+	incTargetRep, err := Check(ctx, CheckOptions{
+		WorkingDir:     repoDir,
+		IncludeDirs:    []string{unrelatedGitRepo, "apis/orders"},
+		Targets:        []string{"acme/orders/v1/order.proto"},
+		ConfigOverride: policyManifest,
+		ConfigDir:      policyGitRepo,
+		Against:        "HEAD",
+		Getenv:         sb.Getenv,
+	})
+	if err != nil {
+		t.Fatalf("Check(-I extRepo -I apis/orders + target): %v", err)
+	}
+	if len(incTargetRep.Findings) != 1 || incTargetRep.Findings[0].Rule != "p:NO_FIELD_DELETE" {
+		t.Fatalf("unexpected incTargetRep findings (want [p:NO_FIELD_DELETE]): %+v", incTargetRep.Findings)
+	}
+
+	pbtest.WriteFilesIn(t, repoDir, map[string]string{
+		"apis/brand_new/acme/newsvc/v1/new.proto": "syntax = \"proto3\";\npackage acme.newsvc.v1;\nmessage NewMsg { string id = 1; }\n",
+	})
+	multiTargetRep, err := Check(ctx, CheckOptions{
+		WorkingDir:     repoDir,
+		Targets:        []string{"apis/brand_new", "apis/orders"},
+		ConfigOverride: policyManifest,
+		ConfigDir:      policyGitRepo,
+		Against:        "HEAD",
+		Getenv:         sb.Getenv,
+	})
+	if err != nil {
+		t.Fatalf("Check(multi-target apis/brand_new + apis/orders): %v", err)
+	}
+	if len(multiTargetRep.Findings) != 1 || multiTargetRep.Findings[0].Rule != "p:NO_FIELD_DELETE" {
+		t.Fatalf("unexpected multiTargetRep findings (want [p:NO_FIELD_DELETE]): %+v", multiTargetRep.Findings)
+	}
+}

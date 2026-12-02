@@ -251,7 +251,7 @@ func TestCommandSurfaceAndLifecycle(t *testing.T) {
 		"plugin", "build",
 		"--out", layoutOut,
 		"--entrypoint", "/bin/protoc-gen-demo",
-		"--executable", "/bin/protoc-gen-demo",
+		"--executable", "bin/protoc-gen-demo",
 		"--platform", "linux/amd64="+rootfs,
 	)
 	if pBuild.code != 0 || !strings.HasPrefix(strings.TrimSpace(pBuild.stdout), "sha256:") {

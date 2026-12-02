@@ -797,11 +797,16 @@ func (c *Client) ListVersions(ctx context.Context, modulePath string) ([]mod.Ver
 	if err := config.ValidateModulePath(modulePath); err != nil {
 		return nil, err
 	}
+	triedRemote := false
 	for _, src := range c.effectiveSources(modulePath) {
 		switch src.Kind {
 		case ProxyOff:
+			if triedRemote {
+				return nil, fmt.Errorf("%w: %s not found across configured proxy sources", ErrVersionNotFound, modulePath)
+			}
 			return nil, fmt.Errorf("%w: cannot list %s", ErrProxyOff, modulePath)
 		case ProxyHTTPS:
+			triedRemote = true
 			pc := newHTTPProxyClient(src.BaseURL, httpProxyOptions{
 				HTTPClient: c.httpClient,
 				TLSConfig:  c.tlsConfig,
@@ -828,11 +833,16 @@ func (c *Client) Latest(ctx context.Context, modulePath string) (VersionInfo, er
 	if err := config.ValidateModulePath(modulePath); err != nil {
 		return VersionInfo{}, err
 	}
+	triedRemote := false
 	for _, src := range c.effectiveSources(modulePath) {
 		switch src.Kind {
 		case ProxyOff:
+			if triedRemote {
+				return VersionInfo{}, fmt.Errorf("%w: @latest for %s not found across configured proxy sources", ErrVersionNotFound, modulePath)
+			}
 			return VersionInfo{}, fmt.Errorf("%w: cannot resolve @latest for %s", ErrProxyOff, modulePath)
 		case ProxyHTTPS:
+			triedRemote = true
 			pc := newHTTPProxyClient(src.BaseURL, httpProxyOptions{
 				HTTPClient: c.httpClient,
 				TLSConfig:  c.tlsConfig,
@@ -867,11 +877,16 @@ func (c *Client) ResolveQuery(ctx context.Context, modulePath, query string) (Ve
 	if v, err := mod.ParseVersion(q); err == nil {
 		return VersionInfo{Version: v, RawVer: v.String()}, nil
 	}
+	triedRemote := false
 	for _, src := range c.effectiveSources(modulePath) {
 		switch src.Kind {
 		case ProxyOff:
+			if triedRemote {
+				return VersionInfo{}, fmt.Errorf("%w: revision %q for %s not found across configured proxy sources", ErrVersionNotFound, q, modulePath)
+			}
 			return VersionInfo{}, fmt.Errorf("%w: cannot resolve %s@%s", ErrProxyOff, modulePath, q)
 		case ProxyHTTPS:
+			triedRemote = true
 			pc := newHTTPProxyClient(src.BaseURL, httpProxyOptions{
 				HTTPClient: c.httpClient,
 				TLSConfig:  c.tlsConfig,
@@ -904,11 +919,12 @@ func (c *Client) ResolveQuery(ctx context.Context, modulePath, query string) (Ve
 
 // FetchRequest specifies a module or external ruleset acquisition request.
 type FetchRequest struct {
-	ModulePath         string
-	OriginalModulePath string // set when fetched via `replace <Original> => <ModulePath>@<Version>`
-	Version            mod.Version
-	ExistingPin        *config.ModulePin // existing `pb.lock` pin if already locked
-	AllowPinUpdate     bool              // true ONLY on explicit `pb dep update <target>` (`REQ-trust-no-downgrade`)
+	ModulePath             string
+	OriginalModulePath     string // set when fetched via `replace <Original> => <ModulePath>@<Version>`
+	Version                mod.Version
+	ExistingPin            *config.ModulePin // existing `pb.lock` pin if already locked
+	AllowPinUpdate         bool              // true ONLY on explicit `pb dep update <target>` (`REQ-trust-no-downgrade`)
+	AllowProvenanceUpgrade bool              // true during unlocked lockfile reconciliation (`pb dep tidy`/`download`) to upgrade `none` -> verified on same digest
 }
 
 func hasDotGitSegment(modulePath string) bool {
@@ -989,16 +1005,26 @@ func (c *Client) Fetch(ctx context.Context, req FetchRequest) (*FetchedArtifact,
 		if art, dir, err := c.cache.LoadVerified(ctx, req.OriginalModulePath, *req.ExistingPin, c.trustConfig, c.trustedRoot, c.originalPathsForPin(*req.ExistingPin)...); err == nil {
 			return art, dir, *req.ExistingPin, nil
 		} else if !errors.Is(err, os.ErrNotExist) {
-			return nil, "", config.ModulePin{}, err
+			canUpgradeUnsigned := req.AllowProvenanceUpgrade &&
+				(req.ExistingPin.Provenance.Type == "" || req.ExistingPin.Provenance.Type == config.ProvNone) &&
+				errors.Is(err, ErrTrustPolicy)
+			if !canUpgradeUnsigned {
+				return nil, "", config.ModulePin{}, err
+			}
 		}
 	}
 
 	var fetched *FetchedArtifact
+	triedRemote := false
 	for _, src := range c.effectiveSources(req.ModulePath) {
 		switch src.Kind {
 		case ProxyOff:
+			if triedRemote {
+				return nil, "", config.ModulePin{}, fmt.Errorf("%w: %s@%s not found across configured proxy sources", ErrVersionNotFound, req.ModulePath, req.Version)
+			}
 			return nil, "", config.ModulePin{}, fmt.Errorf("%w: %s@%s is not in local cache and proxy=off", ErrProxyOff, req.ModulePath, req.Version)
 		case ProxyHTTPS:
+			triedRemote = true
 			pc := newHTTPProxyClient(src.BaseURL, httpProxyOptions{
 				HTTPClient: c.httpClient,
 				TLSConfig:  c.tlsConfig,

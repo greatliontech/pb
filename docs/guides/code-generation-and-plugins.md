@@ -156,13 +156,12 @@ Package cross-compiled plugin binaries into a bit-for-bit reproducible multi-pla
 GOOS=linux   GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o dist/linux_amd64/protoc-gen-acme   ./cmd/protoc-gen-acme
 GOOS=linux   GOARCH=arm64 CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o dist/linux_arm64/protoc-gen-acme   ./cmd/protoc-gen-acme
 GOOS=darwin  GOARCH=arm64 CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o dist/darwin_arm64/protoc-gen-acme  ./cmd/protoc-gen-acme
-GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o dist/windows_amd64/protoc-gen-acme.exe ./cmd/protoc-gen-acme
+GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o dist/windows_amd64/protoc-gen-acme ./cmd/protoc-gen-acme
 
 # Build local OCI Image Layout first (prints deterministic sha256:<hex> index digest)
 pb plugin build --out dist/oci \
   --entrypoint /protoc-gen-acme \
   --executable protoc-gen-acme \
-  --executable protoc-gen-acme.exe \
   --platform linux/amd64=dist/linux_amd64 \
   --platform linux/arm64=dist/linux_arm64 \
   --platform darwin/arm64=dist/darwin_arm64 \

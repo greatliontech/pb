@@ -447,8 +447,8 @@ Assemble per-platform rootfs directories (and optional digest-pinned `--base` im
 | Flag | Type | Default | Description |
 | :--- | :--- | :--- | :--- |
 | `--out <dir>` | `string` | *(required)* | Destination directory for the OCI Image Layout. |
-| `--entrypoint <arg>` | `string[]` | `[]` | Plugin container entrypoint argument (repeatable). |
-| `--executable <rel-path>` | `string[]` | `[]` | Rootfs-relative file path marked `0755` executable (repeatable). |
+| `--entrypoint <arg>` | `string[]` | `[]` | Plugin container entrypoint argument (repeatable; `entrypoint[0]` is marked `0755` automatically). |
+| `--executable <path>` | `string[]` | `[]` | Rootfs file path marked `0755` executable, accepting `/bin/helper` or `bin/helper` (repeatable). |
 | `--platform <os>/<arch>=<dir>` | `string[]` | `[]` | Per-platform rootfs directory mapping (repeatable). |
 | `--base <os>/<arch>=<repo>@sha256:<hex>` | `string[]` | `[]` | Optional digest-pinned base image per platform (repeatable). |
 
@@ -463,8 +463,8 @@ Build and push a multi-platform OCI plugin image index (or push an existing OCI 
 | Flag | Type | Default | Description |
 | :--- | :--- | :--- | :--- |
 | `--from <dir>` | `string` | `""` | Push an existing OCI Image Layout directory built by `pb plugin build` (mutually exclusive with build flags). |
-| `--entrypoint <arg>` | `string[]` | `[]` | Plugin container entrypoint argument (repeatable). |
-| `--executable <rel-path>` | `string[]` | `[]` | Rootfs-relative file path marked `0755` executable (repeatable). |
+| `--entrypoint <arg>` | `string[]` | `[]` | Plugin container entrypoint argument (repeatable; `entrypoint[0]` is marked `0755` automatically). |
+| `--executable <path>` | `string[]` | `[]` | Rootfs file path marked `0755` executable, accepting `/bin/helper` or `bin/helper` (repeatable). |
 | `--platform <os>/<arch>=<dir>` | `string[]` | `[]` | Per-platform rootfs directory mapping (repeatable). |
 | `--base <os>/<arch>=<repo>@sha256:<hex>` | `string[]` | `[]` | Optional digest-pinned base image per platform (repeatable). |
 | `--force` | `bool` | `false` | Overwrite an existing remote tag even when pointing to a different digest. |

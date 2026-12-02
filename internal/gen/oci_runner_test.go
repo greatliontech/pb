@@ -1532,3 +1532,151 @@ generate:
 		t.Fatal("expected authenticated registry requests during Generate")
 	}
 }
+
+func TestOCIPluginProvenanceUpgradeFromNoneAndExecutableNormalization(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	pluginBin := buildStaticTestPluginBinary(t)
+	sig := provtest.New(t)
+
+	reg := newReferrersTestRegistry()
+	rt := newHostBoundTransport("upgrade.pb.invalid", reg)
+	hostPlat := runtime.GOOS + "/" + runtime.GOARCH
+
+	refSigned := "upgrade.pb.invalid/greatliontech/plugins/go:v1.0.0"
+	pubSigned := pushTestPluginImage(t, rt, refSigned, pluginBin, hostPlat)
+	bundle := sig.Bundle(t, pubSigned.Digest.String(),
+		"https://github.com/greatliontech/pb-plugins/.github/workflows/release.yml@refs/tags/v1.0.0",
+		"https://token.actions.githubusercontent.com",
+		provtest.BundleOptions{},
+	)
+	attachBundleReferrer(t, rt, "upgrade.pb.invalid/greatliontech/plugins/go", pubSigned.Digest, 512, bundle.JSON)
+
+	cacheDir := t.TempDir()
+	// 1. Resolve initially under `allow-unsigned` with no identity rule (`provenance: none`, zero cached carriers).
+	acqUnsigned, err := fetch.NewAcquirer(fetch.AcquirerOptions{
+		CacheDir:    cacheDir,
+		PullPolicy:  ocifs.PullIfNotPresent,
+		TrustConfig: &config.TrustConfig{Posture: config.PostureAllowUnsigned},
+		TrustedRoot: sig.TrustedRoot(),
+		Transport:   rt,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	resInitial, err := acqUnsigned.ResolvePlugin(ctx, refSigned, nil, false)
+	if err != nil {
+		t.Fatalf("initial allow-unsigned ResolvePlugin: %v", err)
+	}
+	_ = acqUnsigned.Close()
+	if resInitial.Pin.Provenance.Type != config.ProvNone {
+		t.Fatalf("expected initial ProvenanceRecord Type=none, got %+v", resInitial.Pin.Provenance)
+	}
+
+	strictTrust := &config.TrustConfig{
+		Posture: config.PostureRequireProvenance,
+		Plugins: []config.TrustRule{{
+			Prefix:  "upgrade.pb.invalid/greatliontech",
+			Posture: config.PostureRequireProvenance,
+			Issuer:  "https://token.actions.githubusercontent.com",
+			SAN:     "https://github.com/greatliontech/pb-plugins/.github/workflows/*@refs/**",
+		}},
+	}
+
+	// 2. Without `AllowProvenanceUpgrade`, resolving against an existing `provenance: none` pin MUST fail with `ErrTrustPolicy`.
+	acqStrictNoUpgrade, err := fetch.NewAcquirer(fetch.AcquirerOptions{
+		CacheDir:    cacheDir,
+		PullPolicy:  ocifs.PullIfNotPresent,
+		TrustConfig: strictTrust,
+		TrustedRoot: sig.TrustedRoot(),
+		Transport:   rt,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := acqStrictNoUpgrade.ResolvePlugin(ctx, refSigned, &resInitial.Pin, false); !errors.Is(err, fetch.ErrTrustPolicy) {
+		t.Fatalf("expected ErrTrustPolicy when AllowProvenanceUpgrade=false on ProvNone pin, got %v", err)
+	}
+	_ = acqStrictNoUpgrade.Close()
+
+	// 3. With `AllowProvenanceUpgrade: true`, `ResolvePlugin` discovers carriers on the exact pinned digest,
+	//    upgrades `none -> image-signature`, and persists carriers for offline `PullNever` verification!
+	acqStrictUpgrade, err := fetch.NewAcquirer(fetch.AcquirerOptions{
+		CacheDir:               cacheDir,
+		PullPolicy:             ocifs.PullIfNotPresent,
+		TrustConfig:            strictTrust,
+		TrustedRoot:            sig.TrustedRoot(),
+		AllowProvenanceUpgrade: true,
+		Transport:              rt,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	resUpgraded, err := acqStrictUpgrade.ResolvePlugin(ctx, refSigned, &resInitial.Pin, false)
+	if err != nil {
+		t.Fatalf("expected AllowProvenanceUpgrade=true to upgrade ProvNone -> image-signature, got %v", err)
+	}
+	_ = acqStrictUpgrade.Close()
+	if resUpgraded.Pin.Digest != resInitial.Pin.Digest || resUpgraded.Pin.Provenance.Type != config.ProvImageSignature {
+		t.Fatalf("unexpected upgraded pin: %+v (want digest %s + image-signature)", resUpgraded.Pin, resInitial.Pin.Digest)
+	}
+
+	// Verify offline `PullNever` now succeeds without `AllowProvenanceUpgrade`!
+	rt.SetOffline(true)
+	acqOffline, err := fetch.NewAcquirer(fetch.AcquirerOptions{
+		CacheDir:    cacheDir,
+		PullPolicy:  ocifs.PullNever,
+		TrustConfig: strictTrust,
+		TrustedRoot: sig.TrustedRoot(),
+		Transport:   rt,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer acqOffline.Close()
+	if _, err := acqOffline.ResolvePlugin(ctx, refSigned, &resUpgraded.Pin, false); err != nil {
+		t.Fatalf("offline verification after provenance upgrade failed: %v", err)
+	}
+
+	// 4. Verify `BuildPlugin` normalizes clean rootfs-relative `--executable` paths identically to `/...`
+	//    and rejects dirty/empty/backslash/traversal executable paths with `ErrPublish`.
+	treeDir := t.TempDir()
+	pbtest.WriteFilesIn(t, treeDir, map[string]string{
+		"protoc-gen-demo": "entry",
+		"bin/helper":      "helper",
+	})
+	outRel := filepath.Join(t.TempDir(), "out-rel")
+	outAbs := filepath.Join(t.TempDir(), "out-abs")
+	builtRel, err := BuildPlugin(ctx, BuildPluginOptions{
+		OutDir:      outRel,
+		Entrypoint:  []string{"/protoc-gen-demo"},
+		Executables: []string{"protoc-gen-demo", "bin/helper"},
+		Platforms:   map[string]string{"linux/amd64": treeDir},
+	})
+	if err != nil {
+		t.Fatalf("BuildPlugin with relative Executables failed: %v", err)
+	}
+	builtAbs, err := BuildPlugin(ctx, BuildPluginOptions{
+		OutDir:      outAbs,
+		Entrypoint:  []string{"/protoc-gen-demo"},
+		Executables: []string{"/protoc-gen-demo", "/bin/helper"},
+		Platforms:   map[string]string{"linux/amd64": treeDir},
+	})
+	if err != nil {
+		t.Fatalf("BuildPlugin with absolute Executables failed: %v", err)
+	}
+	if builtRel.Digest != builtAbs.Digest {
+		t.Fatalf("relative vs absolute --executable digests differ: %s != %s", builtRel.Digest, builtAbs.Digest)
+	}
+
+	for _, badExec := range []string{"", "/", "./bin/helper", "../helper", "/bin/../helper", "bin/", "bin//helper", `bin\helper`} {
+		if _, err := BuildPlugin(ctx, BuildPluginOptions{
+			OutDir:      filepath.Join(t.TempDir(), "bad"),
+			Entrypoint:  []string{"/protoc-gen-demo"},
+			Executables: []string{badExec},
+			Platforms:   map[string]string{"linux/amd64": treeDir},
+		}); !errors.Is(err, ErrPublish) {
+			t.Fatalf("BuildPlugin(%q) = %v, want ErrPublish", badExec, err)
+		}
+	}
+}

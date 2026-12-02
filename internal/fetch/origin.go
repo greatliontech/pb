@@ -5,6 +5,8 @@ import (
 	"cmp"
 	"context"
 	"crypto/tls"
+	"encoding/base64"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -25,6 +27,7 @@ import (
 	"github.com/greatliontech/git-go/transport"
 	tssh "github.com/greatliontech/git-go/transport/ssh"
 	"github.com/greatliontech/pb/internal/config"
+	gossh "golang.org/x/crypto/ssh"
 	"golang.org/x/crypto/ssh/knownhosts"
 	"golang.org/x/net/html"
 )
@@ -235,11 +238,150 @@ func buildKnownHostsVerifier(sshKnownHostsEnv, homeDir, programData string) (tss
 			return fmt.Errorf("SSH host key verification failed for %s: no known_hosts file found", req.Host)
 		}), nil
 	}
-	cb, err := knownhosts.New(files...)
+	cb, err := loadKnownHostsCallback(files)
 	if err != nil {
 		return nil, fmt.Errorf("parsing known_hosts: %w", err)
 	}
 	return tssh.HostKeyCallbackVerifier(cb), nil
+}
+
+// dummyEd25519KnownHostsKey is used solely to validate marker and host-pattern syntax via
+// `knownhosts.New` before commenting out valid lines that carry post-quantum or otherwise
+// unrecognized SSH public-key algorithms (`ssh-mldsa44-ed25519`, `ssh-slhdsa-*`, etc.).
+// It is never inserted into the returned live `HostKeyCallback` database.
+const dummyEd25519KnownHostsKey = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+
+func loadKnownHostsCallback(files []string) (gossh.HostKeyCallback, error) {
+	cb, err := knownhosts.New(files...)
+	if err == nil || !strings.Contains(err.Error(), "ssh: unknown key algorithm:") {
+		return cb, err
+	}
+
+	tmpDir, mkErr := os.MkdirTemp("", "pb-knownhosts-*")
+	if mkErr != nil {
+		return nil, err
+	}
+	defer func() { _ = os.RemoveAll(tmpDir) }()
+
+	sanitizedFiles := make([]string, len(files))
+	tempToOrig := make(map[string]string)
+
+	for i, fn := range files {
+		raw, rErr := os.ReadFile(fn)
+		if rErr != nil {
+			return nil, rErr
+		}
+		sanitized, syntaxProbe, changed := sanitizeUnknownAlgoKnownHosts(raw)
+		if !changed {
+			sanitizedFiles[i] = fn
+			continue
+		}
+		// Validate every skipped line's marker and host pattern through `knownhosts.New`
+		// using a dummy Ed25519 key so malformed markers, host patterns, or hashed salts
+		// still fail closed with the exact filename and 1-based line number.
+		probePath := filepath.Join(tmpDir, fmt.Sprintf("probe_%d", i))
+		if wErr := os.WriteFile(probePath, syntaxProbe, 0o600); wErr != nil {
+			return nil, wErr
+		}
+		if _, pErr := knownhosts.New(probePath); pErr != nil {
+			return nil, errors.New(strings.ReplaceAll(pErr.Error(), probePath, fn))
+		}
+
+		cleanPath := filepath.Join(tmpDir, fmt.Sprintf("clean_%d", i))
+		if wErr := os.WriteFile(cleanPath, sanitized, 0o600); wErr != nil {
+			return nil, wErr
+		}
+		sanitizedFiles[i] = cleanPath
+		tempToOrig[cleanPath] = fn
+	}
+
+	cb, err = knownhosts.New(sanitizedFiles...)
+	if err != nil {
+		msg := err.Error()
+		for tmpPath, origPath := range tempToOrig {
+			msg = strings.ReplaceAll(msg, tmpPath, origPath)
+		}
+		return nil, errors.New(msg)
+	}
+	return cb, nil
+}
+
+func sanitizeUnknownAlgoKnownHosts(raw []byte) (sanitized []byte, syntaxProbe []byte, changed bool) {
+	lines := bytes.Split(raw, []byte{'\n'})
+	var cleanBuf, probeBuf bytes.Buffer
+	for idx, rawLine := range lines {
+		line := bytes.TrimSuffix(rawLine, []byte{'\r'})
+		trimmed := bytes.Trim(line, " \t")
+		if len(trimmed) > 0 && trimmed[0] != '#' {
+			if prefix, ok := parseUnknownAlgoKnownHostsPrefix(trimmed); ok {
+				changed = true
+				cleanBuf.WriteByte('#')
+				probeBuf.WriteString(prefix)
+				probeBuf.WriteByte(' ')
+				probeBuf.WriteString(dummyEd25519KnownHostsKey)
+				if idx+1 < len(lines) {
+					cleanBuf.WriteByte('\n')
+					probeBuf.WriteByte('\n')
+				}
+				continue
+			}
+		}
+		cleanBuf.Write(line)
+		probeBuf.WriteByte('#')
+		if idx+1 < len(lines) {
+			cleanBuf.WriteByte('\n')
+			probeBuf.WriteByte('\n')
+		}
+	}
+	return cleanBuf.Bytes(), probeBuf.Bytes(), changed
+}
+
+func nextKnownHostsWord(line []byte) (string, []byte) {
+	i := bytes.IndexAny(line, " \t")
+	if i == -1 {
+		return string(line), nil
+	}
+	return string(line[:i]), bytes.Trim(line[i:], " \t")
+}
+
+func parseUnknownAlgoKnownHostsPrefix(trimmed []byte) (markerAndHost string, ok bool) {
+	rest := trimmed
+	var marker string
+	if w, next := nextKnownHostsWord(rest); w == "@cert-authority" || w == "@revoked" {
+		marker = w
+		rest = next
+	}
+	host, rest := nextKnownHostsWord(rest)
+	if host == "" || host[0] == '@' || len(rest) == 0 {
+		return "", false
+	}
+	wantType, rest := nextKnownHostsWord(rest)
+	if wantType == "" || len(rest) == 0 {
+		return "", false
+	}
+	keyBlob, _ := nextKnownHostsWord(rest)
+	if keyBlob == "" {
+		return "", false
+	}
+	keyBytes, err := base64.StdEncoding.DecodeString(keyBlob)
+	if err != nil || len(keyBytes) <= 4 {
+		return "", false
+	}
+	algoLen := binary.BigEndian.Uint32(keyBytes[:4])
+	if algoLen == 0 || uint64(len(keyBytes)-4) <= uint64(algoLen) {
+		return "", false
+	}
+	if string(keyBytes[4:4+algoLen]) != wantType {
+		return "", false
+	}
+	_, pErr := gossh.ParsePublicKey(keyBytes)
+	if pErr == nil || pErr.Error() != "ssh: unknown key algorithm: "+wantType {
+		return "", false
+	}
+	if marker != "" {
+		return marker + " " + host, true
+	}
+	return host, true
 }
 
 func defaultKnownHostsCandidates(goos, homeDir, programData string) []string {

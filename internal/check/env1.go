@@ -1521,6 +1521,8 @@ func applyFieldModifierFeatures(fld protoreflect.FieldDescriptor, fs *descriptor
 	}
 	if fld.Kind() == protoreflect.GroupKind {
 		fs.MessageEncoding = descriptorpb.FeatureSet_DELIMITED.Enum()
+	} else if fld.IsMap() || (fld.ContainingMessage() != nil && fld.ContainingMessage().IsMapEntry()) {
+		fs.MessageEncoding = descriptorpb.FeatureSet_LENGTH_PREFIXED.Enum()
 	}
 	if fld.IsList() && !fld.IsMap() {
 		switch fld.Kind() {

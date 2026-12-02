@@ -455,7 +455,7 @@ images) into a bit-for-bit reproducible multi-platform OCI Image Layout at
 	}
 	cmd.Flags().StringVar(&outDir, "out", "", "destination directory for OCI Image Layout (required)")
 	cmd.Flags().StringArrayVar(&entrypoint, "entrypoint", nil, "plugin container entrypoint argument (repeatable)")
-	cmd.Flags().StringArrayVar(&executables, "executable", nil, "rootfs-relative path marked 0755 executable (repeatable)")
+	cmd.Flags().StringArrayVar(&executables, "executable", nil, "rootfs path marked 0755 executable, e.g. /bin/helper or bin/helper (repeatable)")
 	cmd.Flags().StringArrayVar(&rawPlatforms, "platform", nil, "<os>/<arch>=<rootfs-dir> platform entry (repeatable)")
 	cmd.Flags().StringArrayVar(&rawBases, "base", nil, "<os>/<arch>=<repo>@sha256:<hex> optional base image (repeatable)")
 	_ = cmd.MarkFlagRequired("out")
@@ -519,7 +519,7 @@ an existing tag pointing to a different digest unless --force is given.`,
 	}
 	cmd.Flags().StringVar(&fromDir, "from", "", "existing OCI Image Layout directory built by `pb plugin build`")
 	cmd.Flags().StringArrayVar(&entrypoint, "entrypoint", nil, "plugin container entrypoint argument (repeatable)")
-	cmd.Flags().StringArrayVar(&executables, "executable", nil, "rootfs-relative path marked 0755 executable (repeatable)")
+	cmd.Flags().StringArrayVar(&executables, "executable", nil, "rootfs path marked 0755 executable, e.g. /bin/helper or bin/helper (repeatable)")
 	cmd.Flags().StringArrayVar(&rawPlatforms, "platform", nil, "<os>/<arch>=<rootfs-dir> platform entry (repeatable)")
 	cmd.Flags().StringArrayVar(&rawBases, "base", nil, "<os>/<arch>=<repo>@sha256:<hex> optional base image (repeatable)")
 	cmd.Flags().BoolVar(&force, "force", false, "overwrite existing remote tag even when pointing to a different digest")

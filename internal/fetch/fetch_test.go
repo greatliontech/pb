@@ -3732,3 +3732,107 @@ func TestPrivateGitHTTPSCredentialHelperAndGitCredentialsFallback(t *testing.T) 
 		}
 	}
 }
+
+func TestKnownHostsPostQuantumUnknownAlgorithmsAndSyntaxValidation(t *testing.T) {
+	t.Parallel()
+
+	makeUnknownAlgoBlob := func(algo string, payload []byte) string {
+		wire := make([]byte, 4+len(algo)+len(payload))
+		wire[0] = byte(len(algo) >> 24)
+		wire[1] = byte(len(algo) >> 16)
+		wire[2] = byte(len(algo) >> 8)
+		wire[3] = byte(len(algo))
+		copy(wire[4:], algo)
+		copy(wire[4+len(algo):], payload)
+		return base64.StdEncoding.EncodeToString(wire)
+	}
+
+	_, hostPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hostSigner, err := gossh.NewSignerFromKey(hostPriv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, wrongPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wrongSigner, err := gossh.NewSignerFromKey(wrongPriv)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	pqBlob := makeUnknownAlgoBlob("ssh-mldsa44-ed25519", bytes.Repeat([]byte{0x42}, 64))
+	slhBlob := makeUnknownAlgoBlob("ssh-slhdsa-sha2-128s", bytes.Repeat([]byte{0x24}, 48))
+	hashedHost := knownhosts.HashHostname("pq-hashed.example.internal")
+
+	khFile := filepath.Join(t.TempDir(), "known_hosts")
+	validLine := knownhosts.Line([]string{"github.com"}, hostSigner.PublicKey())
+	khContent := strings.Join([]string{
+		"# OpenSSH 10+ mixed post-quantum known_hosts",
+		"pq-only.example.internal ssh-mldsa44-ed25519 " + pqBlob,
+		"@cert-authority *.corp.internal ssh-slhdsa-sha2-128s " + slhBlob,
+		"@revoked revoked.example.internal ssh-mldsa44-ed25519 " + pqBlob,
+		hashedHost + " ssh-mldsa44-ed25519 " + pqBlob,
+		validLine,
+		"",
+	}, "\n")
+	if err := os.WriteFile(khFile, []byte(khContent), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	cb, err := loadKnownHostsCallback([]string{khFile})
+	if err != nil {
+		t.Fatalf("loadKnownHostsCallback failed on OpenSSH post-quantum lines: %v", err)
+	}
+	if _, vErr := buildKnownHostsVerifier(khFile, "", ""); vErr != nil {
+		t.Fatalf("buildKnownHostsVerifier failed on OpenSSH post-quantum lines: %v", vErr)
+	}
+
+	// 1. Valid `ssh-ed25519` host key on `github.com:22` succeeds.
+	if err := cb("github.com:22", &net.TCPAddr{IP: net.IPv4(140, 82, 121, 4), Port: 22}, hostSigner.PublicKey()); err != nil {
+		t.Fatalf("expected valid github.com ssh-ed25519 key to pass verification: %v", err)
+	}
+
+	// 2. Mismatched key on `github.com:22` fails closed.
+	if err := cb("github.com:22", &net.TCPAddr{IP: net.IPv4(140, 82, 121, 4), Port: 22}, wrongSigner.PublicKey()); err == nil {
+		t.Fatal("expected mismatched host key on github.com:22 to fail closed")
+	}
+
+	// 3. Host that ONLY had an `ssh-mldsa44-ed25519` line MUST fail closed as unknown
+	//    (proving the dummy syntax-probe key never enters the live HostKeyCallback!).
+	if err := cb("pq-only.example.internal:22", &net.TCPAddr{IP: net.IPv4(10, 0, 0, 5), Port: 22}, hostSigner.PublicKey()); err == nil {
+		t.Fatal("expected host with only unsupported PQ key to fail closed as unknown")
+	}
+
+	// 4. Malformed syntax, bad markers, bad hashed host patterns, or key-type mismatches
+	//    MUST still fail closed naming the original file path and exact 1-based line number!
+	badCases := []struct {
+		name string
+		line string
+	}{
+		{"unknown_marker", "@unknown-marker github.com ssh-mldsa44-ed25519 " + pqBlob},
+		{"bare_negation", "! ssh-mldsa44-ed25519 " + pqBlob},
+		{"unclosed_bracket_host", "[github.com:2222 ssh-mldsa44-ed25519 " + pqBlob},
+		{"bad_hash_type", "|2|AAAA|BBBB ssh-mldsa44-ed25519 " + pqBlob},
+		{"key_type_mismatch", "github.com ssh-ed25519 " + pqBlob},
+		{"empty_algo_body", "github.com ssh-mldsa44-ed25519 " + makeUnknownAlgoBlob("ssh-mldsa44-ed25519", nil)},
+		{"corrupt_base64", "github.com ssh-mldsa44-ed25519 !!!not-base64!!!"},
+	}
+	for _, tc := range badCases {
+		badPath := filepath.Join(t.TempDir(), "bad_"+tc.name)
+		content := "# line 1\n" + validLine + "\n" + tc.line + "\n"
+		if err := os.WriteFile(badPath, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		_, bErr := buildKnownHostsVerifier(badPath, "", "")
+		if bErr == nil {
+			t.Fatalf("case %s: expected buildKnownHostsVerifier to fail closed on %q", tc.name, tc.line)
+		}
+		if !strings.Contains(bErr.Error(), badPath+":3:") {
+			t.Fatalf("case %s: expected error to preserve %s:3:, got %v", tc.name, badPath, bErr)
+		}
+	}
+}

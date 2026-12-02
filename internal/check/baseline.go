@@ -3,6 +3,7 @@ package check
 import (
 	"cmp"
 	"context"
+	"errors"
 	"fmt"
 	"io/fs"
 	"maps"
@@ -893,8 +894,137 @@ func resolveHistoricalWorldPopulation(ctx context.Context, oldWorld *schema.Worl
 	var oldInputs []config.InputSpec
 	if oldM := singleActiveManifest(oldWorld); oldM != nil && oldM.Breaking != nil {
 		oldInputs = oldM.Breaking.Inputs
+	} else if oldWorld.Mode == schema.ModeManifestFree && len(opts.IncludeDirs) == 0 &&
+		opts.Manifest != nil && opts.Manifest.Breaking != nil && len(opts.Manifest.Breaking.Inputs) > 0 {
+		if relInputs, ok := filterHistoricalRelativeInputs(workDir, opts.Manifest.Breaking.Inputs); ok {
+			if len(relInputs) == 0 {
+				return &Population{Set: NewSet(nil)}, nil
+			}
+			oldInputs = relInputs
+		}
 	}
 	return ResolveInputPopulation(ctx, oldWorld, workDir, nil, oldInputs, nil)
+}
+
+func filterHistoricalRelativeInputs(workDir string, inputs []config.InputSpec) ([]config.InputSpec, bool) {
+	var out []config.InputSpec
+	cleanWork := filepath.Clean(workDir)
+	for _, in := range inputs {
+		if in.Module != "" {
+			return nil, false
+		}
+		rawRel := cmp.Or(in.Path, in.DescriptorSet)
+		if rawRel == "" || filepath.IsAbs(rawRel) {
+			return nil, false
+		}
+		joined := filepath.Clean(filepath.Join(cleanWork, filepath.FromSlash(rawRel)))
+		rel, err := filepath.Rel(cleanWork, joined)
+		if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			return nil, false
+		}
+		if _, err := os.Lstat(joined); err != nil {
+			continue
+		}
+		if len(in.Files) == 0 {
+			out = append(out, in)
+			continue
+		}
+		var cands []string
+		if in.Path != "" {
+			if loaded, lErr := schema.LoadExplicitPathInput(joined, in.Path, nil, nil, nil); lErr == nil && loaded != nil {
+				cands = loaded.Candidates
+			}
+		} else if raw, rErr := os.ReadFile(joined); rErr == nil {
+			if fds, uErr := schema.UnmarshalIsolatedDescriptorSet(raw); uErr == nil {
+				for _, fp := range fds.GetFile() {
+					if p := fp.GetName(); p != "" && !schema.IsWellKnownImport(p) {
+						cands = append(cands, p)
+					}
+				}
+			}
+		}
+		if len(cands) == 0 {
+			continue
+		}
+		var livePatterns []string
+		for _, pat := range in.Files {
+			if matched, fErr := schema.FilterGlobFilesAllowEmpty(cands, []string{pat}, "", nil); fErr == nil && len(matched) > 0 {
+				livePatterns = append(livePatterns, pat)
+			}
+		}
+		if len(livePatterns) == 0 {
+			continue
+		}
+		cp := in
+		cp.Files = livePatterns
+		out = append(out, cp)
+	}
+	return out, true
+}
+
+func isDirInsideOrEqual(child, parent string) bool {
+	return child == parent || strings.HasPrefix(child, parent+string(filepath.Separator))
+}
+
+func manifestFreeCheckedHostDirs(world *schema.World, checked []string) []string {
+	if world == nil || len(checked) == 0 {
+		return nil
+	}
+	checkedSet := make(map[string]bool, len(checked))
+	for _, p := range checked {
+		checkedSet[p] = true
+	}
+	var dirs []string
+	seen := make(map[string]bool)
+	for _, src := range world.Sources {
+		if !src.IsOwned() {
+			continue
+		}
+		for _, imp := range src.SortedProtos() {
+			if !checkedSet[imp] {
+				continue
+			}
+			hp := src.ProtoHostPath[imp]
+			if hp == "" {
+				continue
+			}
+			dir := filepath.Dir(filepath.Clean(hp))
+			if eval, err := config.EvalExistingPath(dir); err == nil {
+				dir = eval
+			}
+			if !seen[dir] {
+				seen[dir] = true
+				dirs = append(dirs, dir)
+			}
+		}
+	}
+	return dirs
+}
+
+func resolveFirstTargetExistingDir(targets []string, baseDir string) string {
+	for _, rawT := range targets {
+		slashT := filepath.ToSlash(rawT)
+		if schema.IsWellKnownImport(slashT) {
+			continue
+		}
+		tAbs := rawT
+		if !filepath.IsAbs(tAbs) && baseDir != "" {
+			tAbs = filepath.Join(baseDir, rawT)
+		}
+		if eval, err := config.EvalExistingPath(tAbs); err == nil {
+			if st, sErr := os.Stat(eval); sErr == nil {
+				if st.IsDir() {
+					return eval
+				}
+				return filepath.Dir(eval)
+			}
+		}
+		parent := filepath.Dir(filepath.Clean(tAbs))
+		if evalParent, err := config.EvalExistingPath(parent); err == nil {
+			return evalParent
+		}
+	}
+	return ""
 }
 
 func materializeLocalGitBaseline(ctx context.Context, rev, baseDir string, opts BaselineOptions) (*Population, error) {
@@ -906,13 +1036,47 @@ func materializeLocalGitBaseline(ctx context.Context, rev, baseDir string, opts 
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrBaseline, err)
 	}
-	discoverStart := absDir
+	var wd string
 	if opts.World != nil && opts.World.WorkingDir != "" {
-		if wd, wErr := config.EvalExistingPath(opts.World.WorkingDir); wErr == nil {
-			if wd == absDir || strings.HasPrefix(wd, absDir+string(filepath.Separator)) {
+		if evalWD, wErr := config.EvalExistingPath(opts.World.WorkingDir); wErr == nil {
+			wd = evalWD
+		}
+	}
+
+	hasExplicitBreakingInputs := opts.Manifest != nil && opts.Manifest.Breaking != nil && len(opts.Manifest.Breaking.Inputs) > 0
+	isManifestFreeDefault := !hasExplicitBreakingInputs && opts.World != nil && opts.World.Mode == schema.ModeManifestFree
+
+	anchorDir := absDir
+	discoverStart := absDir
+	var checkedDirs []string
+	if !isManifestFreeDefault {
+		if wd != "" && isDirInsideOrEqual(wd, anchorDir) {
+			discoverStart = wd
+		}
+	} else {
+		checkedDirs = manifestFreeCheckedHostDirs(opts.World, opts.NewChecked)
+		switch {
+		case len(checkedDirs) > 0:
+			discoverStart = checkedDirs[0]
+			if wd != "" && isDirInsideOrEqual(wd, discoverStart) {
 				discoverStart = wd
 			}
+		case len(opts.Targets) > 0:
+			if td := resolveFirstTargetExistingDir(opts.Targets, cmp.Or(wd, absDir)); td != "" {
+				discoverStart = td
+			} else if wd != "" {
+				discoverStart = wd
+			}
+		default:
+			if wd != "" {
+				discoverStart = wd
+			} else if len(opts.World.Sources) > 0 && opts.World.Sources[0].ModuleDir != "" {
+				if srcDir, sErr := config.EvalExistingPath(opts.World.Sources[0].ModuleDir); sErr == nil {
+					discoverStart = srcDir
+				}
+			}
 		}
+		anchorDir = discoverStart
 	}
 
 	discOpts, err := fetch.ResolveGitDiscoveryOptions(ctx, getenv)
@@ -938,7 +1102,49 @@ func materializeLocalGitBaseline(ctx context.Context, rev, baseDir string, opts 
 			wClean = filepath.Clean(layout.WorktreeRoot)
 		}
 		wtRoot = wClean
-		if r, rErr := filepath.Rel(wtRoot, absDir); rErr == nil && !strings.HasPrefix(r, "..") {
+		if isManifestFreeDefault {
+			for _, cd := range checkedDirs {
+				if !isDirInsideOrEqual(cd, wtRoot) {
+					return nil, fmt.Errorf("%w: checked file directory %s lies outside Git worktree %s", ErrBaseline, cd, wtRoot)
+				}
+			}
+			if len(opts.IncludeDirs) == 0 && len(opts.Targets) > 0 {
+				for _, src := range opts.World.Sources {
+					if !src.IsOwned() || src.ModuleDir == "" {
+						continue
+					}
+					srcDir := filepath.Clean(src.ModuleDir)
+					if eval, sErr := config.EvalExistingPath(srcDir); sErr == nil {
+						srcDir = eval
+					}
+					if !isDirInsideOrEqual(srcDir, wtRoot) {
+						return nil, fmt.Errorf("%w: target directory %s lies outside Git worktree %s", ErrBaseline, srcDir, wtRoot)
+					}
+				}
+			}
+			switch {
+			case len(opts.IncludeDirs) > 0:
+				if len(opts.Targets) == 0 && wd != "" && isDirInsideOrEqual(wd, wtRoot) {
+					anchorDir = wd
+				} else {
+					anchorDir = wtRoot
+				}
+			case len(opts.World.Sources) == 1 && opts.World.Sources[0].ModuleDir != "":
+				anchorDir = wtRoot
+				if srcDir, sErr := config.EvalExistingPath(opts.World.Sources[0].ModuleDir); sErr == nil && isDirInsideOrEqual(srcDir, wtRoot) {
+					anchorDir = srcDir
+				}
+			case len(opts.World.Sources) > 1:
+				anchorDir = wtRoot
+			default:
+				if wd != "" && isDirInsideOrEqual(wd, wtRoot) {
+					anchorDir = wd
+				} else {
+					anchorDir = wtRoot
+				}
+			}
+		}
+		if r, rErr := filepath.Rel(wtRoot, anchorDir); rErr == nil && r != ".." && !strings.HasPrefix(r, ".."+string(filepath.Separator)) {
 			relSubdir = filepath.ToSlash(r)
 		}
 	}
@@ -1179,8 +1385,14 @@ func isHistoricalSchemaFilename(name string) bool {
 }
 
 func materializeTreeFSBaseline(ctx context.Context, treeFS *object.TreeFS, relSubdir, wtRoot, label string, opts BaselineOptions) (*Population, error) {
+	isManifestFreeDefault := !(opts.Manifest != nil && opts.Manifest.Breaking != nil && len(opts.Manifest.Breaking.Inputs) > 0) &&
+		opts.World != nil && opts.World.Mode == schema.ModeManifestFree
+
 	st, err := treeFS.Stat(relSubdir)
 	if err != nil {
+		if isManifestFreeDefault && errors.Is(err, fs.ErrNotExist) {
+			return &Population{Set: NewSet(nil)}, nil
+		}
 		return nil, fmt.Errorf("%w: directory %q absent in baseline %q: %v", ErrBaseline, relSubdir, label, err)
 	}
 	if !st.IsDir() {
@@ -1236,9 +1448,14 @@ func materializeTreeFSBaseline(ctx context.Context, treeFS *object.TreeFS, relSu
 
 	var histIncludeDirs []string
 	workRef := wtRoot
-	if workRef == "" && opts.World != nil {
+	if workRef == "" && opts.World != nil && opts.World.WorkingDir != "" {
 		workRef = opts.World.WorkingDir
+		if eval, eErr := config.EvalExistingPath(workRef); eErr == nil {
+			workRef = eval
+		}
 	}
+	sawInRepoInc := false
+	mappedInRepoInc := false
 	for _, inc := range opts.IncludeDirs {
 		incAbs := inc
 		if !filepath.IsAbs(incAbs) && opts.World != nil && opts.World.WorkingDir != "" {
@@ -1246,25 +1463,57 @@ func materializeTreeFSBaseline(ctx context.Context, treeFS *object.TreeFS, relSu
 		}
 		if eval, eErr := config.EvalExistingPath(incAbs); eErr == nil {
 			incAbs = eval
+		} else {
+			incAbs = filepath.Clean(incAbs)
 		}
 		if wtRoot != "" {
 			if rel, rErr := filepath.Rel(wtRoot, incAbs); rErr == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+				sawInRepoInc = true
 				mapped := filepath.Join(tmpDir, rel)
 				if stInc, sErr := os.Stat(mapped); sErr == nil && stInc.IsDir() {
 					histIncludeDirs = append(histIncludeDirs, mapped)
-					continue
+					mappedInRepoInc = true
 				}
+				continue
 			}
 		} else if workRef != "" {
 			if rel, rErr := filepath.Rel(workRef, incAbs); rErr == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+				sawInRepoInc = true
 				mapped := filepath.Join(histWorkDir, rel)
 				if stInc, sErr := os.Stat(mapped); sErr == nil && stInc.IsDir() {
 					histIncludeDirs = append(histIncludeDirs, mapped)
-					continue
+					mappedInRepoInc = true
 				}
+				continue
 			}
 		}
 		histIncludeDirs = append(histIncludeDirs, incAbs)
+	}
+	if sawInRepoInc && !mappedInRepoInc {
+		return &Population{Set: NewSet(nil)}, nil
+	}
+
+	// In multi-target `ModeManifestFree` without `-I` (`pb breaking --against HEAD dir1 dir2`),
+	// map each owned target root inside `wtRoot` that existed at `rev` into `histIncludeDirs`.
+	if len(opts.IncludeDirs) == 0 && isManifestFreeDefault && wtRoot != "" && len(opts.World.Sources) > 1 && !hasControlManifestUpTo(histWorkDir, tmpDir) {
+		for _, src := range opts.World.Sources {
+			if !src.IsOwned() || src.ModuleDir == "" {
+				continue
+			}
+			srcDir := filepath.Clean(src.ModuleDir)
+			if eval, eErr := config.EvalExistingPath(srcDir); eErr == nil {
+				srcDir = eval
+			}
+			if rel, rErr := filepath.Rel(wtRoot, srcDir); rErr == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+				mapped := filepath.Join(tmpDir, rel)
+				if stSrc, sErr := os.Stat(mapped); sErr == nil && stSrc.IsDir() && !slices.Contains(histIncludeDirs, mapped) {
+					histIncludeDirs = append(histIncludeDirs, mapped)
+				}
+			}
+		}
+		if len(histIncludeDirs) == 0 {
+			return &Population{Set: NewSet(nil)}, nil
+		}
 	}
 
 	// If `histWorkDir` and its ancestors up to `tmpDir` predate `pb.yaml` / `pb.work` and the active

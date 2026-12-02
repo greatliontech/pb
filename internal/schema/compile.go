@@ -14,6 +14,7 @@ import (
 	"github.com/greatliontech/protoc-go/span"
 	"github.com/greatliontech/protoc-go/syntax"
 	"github.com/greatliontech/protoc-go/wkt"
+	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/reflect/protoreflect"
 	"google.golang.org/protobuf/reflect/protoregistry"
 	"google.golang.org/protobuf/types/descriptorpb"
@@ -96,6 +97,7 @@ type Result struct {
 	EntryFiles []string
 	Compiled   *compile.Result
 	Set        *descriptor.Set
+	rawByPath  map[string]*descriptorpb.FileDescriptorProto
 	providers  map[string]int
 }
 
@@ -144,6 +146,10 @@ func (w *World) Compile(ctx context.Context, targets ...string) (*Result, error)
 // CompileEntries compiles the explicit `.proto` import-path entries and their transitive closure
 // via `protoc-go` with full `SourceCodeInfo` and source-retention options preserved (`REQ-schema-closure-compile`).
 func (w *World) CompileEntries(ctx context.Context, entries []string) (*Result, error) {
+	return w.compileEntries(ctx, entries, true)
+}
+
+func (w *World) compileEntries(ctx context.Context, entries []string, allowManifestDescFallback bool) (*Result, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -174,7 +180,7 @@ func (w *World) CompileEntries(ctx context.Context, entries []string) (*Result, 
 		dedupEntries = append(dedupEntries, e)
 	}
 
-	parsedTrees, err := w.checkReachableClosureImports(ctx, dedupEntries, providers)
+	parsedTrees, closureDescs, err := w.checkReachableClosureImports(ctx, dedupEntries, providers, allowManifestDescFallback)
 	if err != nil {
 		return nil, err
 	}
@@ -185,6 +191,28 @@ func (w *World) CompileEntries(ctx context.Context, entries []string) (*Result, 
 			sourceBytes[p] = w.Sources[idx].ProtoFiles[p]
 		}
 	}
+
+	if len(closureDescs) > 0 {
+		linked, lErr := LinkCombinedInputs(
+			ctx,
+			sourceBytes,
+			dedupEntries,
+			[]*descriptorpb.FileDescriptorSet{{File: closureDescs}},
+			dedupEntries,
+			nil,
+		)
+		if lErr != nil {
+			return nil, lErr
+		}
+		return &Result{
+			World:      w,
+			EntryFiles: dedupEntries,
+			Set:        linked.Set,
+			rawByPath:  linked.RawByPath,
+			providers:  providers,
+		}, nil
+	}
+
 	srcResolver, err := source.NewMap(sourceBytes)
 	if err != nil {
 		return nil, err
@@ -216,49 +244,121 @@ type parseFailure struct {
 }
 
 // checkReachableClosureImports parses ONLY the reachable `.proto` import closure starting from `entries`
-// (never opening unimported `.proto` files outside that closure) and deterministically reports every
-// unsatisfied import (`REQ-schema-closure-compile`).
-func (w *World) checkReachableClosureImports(ctx context.Context, entries []string, providers map[string]int) (map[string]*syntax.Tree, error) {
+// (never opening unimported `.proto` or `.binpb` files outside that closure) and deterministically reports
+// every unsatisfied import (`REQ-schema-closure-compile`).
+func (w *World) checkReachableClosureImports(
+	ctx context.Context,
+	entries []string,
+	providers map[string]int,
+	allowManifestDescFallback bool,
+) (map[string]*syntax.Tree, []*descriptorpb.FileDescriptorProto, error) {
 	queue := slices.Clone(entries)
 	visited := make(map[string]bool, len(entries))
 	trees := make(map[string]*syntax.Tree, len(entries))
 	var missing []UnsatisfiedImport
 	var parseErrs []parseFailure
 
+	var mdIndex *manifestDescIndex
+	lookupMD := func(imp string) *manifestDescEntry {
+		if !allowManifestDescFallback {
+			return nil
+		}
+		if mdIndex == nil {
+			mdIndex = indexManifestDescriptors(w)
+		}
+		return mdIndex.byPath[imp]
+	}
+
+	usedDSFiles := make(map[string]bool)
+	usedDescByPath := make(map[string]*descriptorpb.FileDescriptorProto)
+
 	for head := 0; head < len(queue); head++ {
 		if err := ctx.Err(); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		p := queue[head]
 		if visited[p] || IsWellKnownImport(p) {
 			continue
 		}
 		visited[p] = true
-		srcIdx, ok := providers[p]
-		if !ok {
+		if srcIdx, ok := providers[p]; ok {
+			modSrc := w.Sources[srcIdx]
+			tree, imports, pErr := parseTreeAndImports(p, modSrc.ProtoFiles[p])
+			if pErr != nil {
+				parseErrs = append(parseErrs, parseFailure{label: modSrc.Label, file: p, err: pErr})
+			} else {
+				trees[p] = tree
+			}
+			for _, imp := range imports {
+				if IsWellKnownImport(imp) {
+					continue
+				}
+				if _, exists := providers[imp]; !exists {
+					if md := lookupMD(imp); md != nil {
+						if !visited[imp] {
+							queue = append(queue, imp)
+						}
+						continue
+					}
+					missing = append(missing, UnsatisfiedImport{
+						Module: modSrc.Label,
+						File:   p,
+						Import: imp,
+					})
+					continue
+				}
+				if !visited[imp] {
+					queue = append(queue, imp)
+				}
+			}
 			continue
 		}
-		modSrc := w.Sources[srcIdx]
-		tree, imports, pErr := parseTreeAndImports(p, modSrc.ProtoFiles[p])
-		if pErr != nil {
-			parseErrs = append(parseErrs, parseFailure{label: modSrc.Label, file: p, err: pErr})
-		} else {
-			trees[p] = tree
+
+		md := lookupMD(p)
+		if md == nil {
+			continue
 		}
-		for _, imp := range imports {
-			if IsWellKnownImport(imp) {
+		if md.conflictErr != nil {
+			return nil, nil, md.conflictErr
+		}
+		for _, dsAbs := range md.dsAbsPaths {
+			usedDSFiles[dsAbs] = true
+		}
+		usedDescByPath[p] = md.fdp
+		for _, dep := range md.fdp.GetDependency() {
+			if dep == "" || IsWellKnownImport(dep) {
 				continue
 			}
-			if _, exists := providers[imp]; !exists {
-				missing = append(missing, UnsatisfiedImport{
-					Module: modSrc.Label,
-					File:   p,
-					Import: imp,
-				})
+			if _, inSrc := providers[dep]; inSrc {
+				if !visited[dep] {
+					queue = append(queue, dep)
+				}
 				continue
 			}
-			if !visited[imp] {
-				queue = append(queue, imp)
+			if subMD := lookupMD(dep); subMD != nil {
+				if !visited[dep] {
+					queue = append(queue, dep)
+				}
+				continue
+			}
+			missing = append(missing, UnsatisfiedImport{
+				Module: md.sourceLabel,
+				File:   p,
+				Import: dep,
+			})
+		}
+		for _, optDep := range md.fdp.GetOptionDependency() {
+			if optDep == "" || IsWellKnownImport(optDep) {
+				continue
+			}
+			if _, inSrc := providers[optDep]; inSrc {
+				if !visited[optDep] {
+					queue = append(queue, optDep)
+				}
+			} else if subMD := lookupMD(optDep); subMD != nil {
+				if !visited[optDep] {
+					queue = append(queue, optDep)
+				}
 			}
 		}
 	}
@@ -273,13 +373,29 @@ func (w *World) checkReachableClosureImports(ctx context.Context, entries []stri
 			}
 			return strings.Compare(a.Import, b.Import)
 		})
-		return nil, &UnsatisfiedImportError{Imports: slices.Compact(missing)}
+		return nil, nil, &UnsatisfiedImportError{Imports: slices.Compact(missing)}
 	}
 	if len(parseErrs) > 0 {
 		pf := parseErrs[0]
-		return nil, fmt.Errorf("%s: %w", pf.label, pf.err)
+		return nil, nil, fmt.Errorf("%s: %w", pf.label, pf.err)
 	}
-	return trees, nil
+	if len(usedDescByPath) == 0 {
+		return trees, nil, nil
+	}
+
+	var closureDescs []*descriptorpb.FileDescriptorProto
+	for _, p := range slices.Sorted(maps.Keys(usedDescByPath)) {
+		closureDescs = append(closureDescs, usedDescByPath[p])
+	}
+	for _, dsAbs := range slices.Sorted(maps.Keys(usedDSFiles)) {
+		for _, fp := range mdIndex.byDSFile[dsAbs] {
+			sp := fp.GetName()
+			if _, inSrc := providers[sp]; inSrc && visited[sp] {
+				closureDescs = append(closureDescs, fp)
+			}
+		}
+	}
+	return trees, closureDescs, nil
 }
 
 // ExtractDeclaredImports returns all syntactically valid `import` (including
@@ -354,6 +470,9 @@ func (r *Result) SourceProto(importPath string) *descriptorpb.FileDescriptorProt
 			return cf.SourceProto()
 		}
 	}
+	if raw, ok := r.rawByPath[importPath]; ok && raw != nil {
+		return proto.Clone(raw).(*descriptorpb.FileDescriptorProto)
+	}
 	if r.Set != nil {
 		if fd, err := r.Set.FindFileByPath(importPath); err == nil && fd != nil {
 			return descriptor.ToFileDescriptorProto(fd)
@@ -389,7 +508,11 @@ func (r *Result) DescriptorSet(opts DescriptorSetOptions) *descriptorpb.FileDesc
 			}
 		}
 		if fdp == nil {
-			fdp = descriptor.ToFileDescriptorProto(fd)
+			if raw, ok := r.rawByPath[fd.Path()]; ok && raw != nil {
+				fdp = proto.Clone(raw).(*descriptorpb.FileDescriptorProto)
+			} else {
+				fdp = descriptor.ToFileDescriptorProto(fd)
+			}
 			if !opts.RetainOptions {
 				var extRes protoregistry.ExtensionTypeResolver
 				if r.Set != nil {
