@@ -3,9 +3,10 @@
 //
 // A single server process dynamically serves multi-folder workspaces, monorepos
 // containing multiple independent `pb.yaml` or `pb.work` roots, and manifest-free
-// `.proto` directories, operating strictly over immutable in-memory snapshots
-// (`schema.Overlay`) without ever mutating project files or `pb.lock` on disk
-// or fetching unpinned external modules over the network.
+// `.proto` directories. Passive evaluation operates strictly offline over immutable
+// in-memory snapshots (`schema.Overlay`) without mutating project files or `pb.lock`
+// on disk; dependency reconciliation runs only on explicit user-invoked
+// `pb.dep.tidy` / `pb.dep.download` commands.
 package lsp
 
 import (

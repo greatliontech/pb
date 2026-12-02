@@ -6,6 +6,7 @@ import (
 	"context"
 	"fmt"
 	"maps"
+	"os"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -14,10 +15,13 @@ import (
 	"github.com/greatliontech/lsp/protocol"
 	"github.com/greatliontech/lsp/uri"
 	"github.com/greatliontech/protoc-go/compile"
+	"github.com/greatliontech/protoc-go/syntax"
+	"github.com/greatliontech/protoc-go/token"
 	"github.com/greatliontech/protoc-go/workspace"
 	"google.golang.org/protobuf/reflect/protoreflect"
 	"google.golang.org/protobuf/types/descriptorpb"
 
+	"github.com/greatliontech/pb/internal/check"
 	"github.com/greatliontech/pb/internal/config"
 	"github.com/greatliontech/pb/internal/format"
 	"github.com/greatliontech/pb/internal/schema"
@@ -185,13 +189,13 @@ func (s *Server) Completion(ctx context.Context, params *protocol.CompletionPara
 
 	switch {
 	case base == config.ManifestFileName:
-		return protocol.CompletionItemSlice(completeManifestYAML(raw, offset, linePrefix)), nil
+		return protocol.CompletionItemSlice(s.completeManifestYAML(ctx, snap, absPath, raw, mapper, offset, linePrefix)), nil
 	case base == config.WorkFileName:
 		return protocol.CompletionItemSlice(completeWorkYAML(linePrefix)), nil
 	case config.IsRuleFileName(base):
 		return protocol.CompletionItemSlice(completeRulesYAML(raw, offset, linePrefix)), nil
 	case config.IsTestFileName(base):
-		return protocol.CompletionItemSlice(completeTestYAML(raw, offset, linePrefix)), nil
+		return protocol.CompletionItemSlice(s.completeTestYAML(snap, absPath, raw, mapper, offset, linePrefix)), nil
 	case s.isMachineConfigFile(absPath):
 		return protocol.CompletionItemSlice(completeMachineConfigYAML(linePrefix)), nil
 	case strings.HasSuffix(base, ".proto") || strings.HasSuffix(string(cu), ".proto"):
@@ -280,10 +284,42 @@ func completeMachineConfigYAML(linePrefix string) []protocol.CompletionItem {
 	})
 }
 
-func completeTestYAML(raw []byte, offset int, linePrefix string) []protocol.CompletionItem {
+func (s *Server) completeTestYAML(snap *Snapshot, absPath string, raw []byte, mapper *protocol.Mapper, offset int, linePrefix string) []protocol.CompletionItem {
 	indent := len(linePrefix) - len(strings.TrimLeft(linePrefix, " \t"))
+	_, _, curRest := yamlLineKeyColumnAndText(linePrefix)
+	curKey, _, hasColon := strings.Cut(curRest, ":")
+	curKey = strings.TrimSpace(curKey)
+	trimmedLeft := strings.TrimLeft(linePrefix, " \t")
+	rawDashItem := strings.HasPrefix(trimmedLeft, "-") && (len(trimmedLeft) == 1 || trimmedLeft[1] == ' ' || trimmedLeft[1] == '\t')
+	isSeqItem := rawDashItem && !hasColon
+	ancPath := enclosingYAMLSectionPath(raw, offset, indent)
+	lastAnc := ""
+	if len(ancPath) > 0 {
+		lastAnc = ancPath[len(ancPath)-1]
+	}
+
+	if (hasColon && curKey == "rules") || (isSeqItem && lastAnc == "rules") {
+		prefix, repRng := yamlValuePrefixAndRange(raw, mapper, offset, linePrefix, hasColon)
+		return s.siblingRuleCompletionItems(snap, absPath, prefix, repRng, true, false)
+	}
+	if hasColon && curKey == "rule" && isInsideTestWantSection(raw, offset, indent) {
+		prefix, repRng := yamlValuePrefixAndRange(raw, mapper, offset, linePrefix, true)
+		return s.siblingRuleCompletionItems(snap, absPath, prefix, repRng, false, false)
+	}
+	if hasColon && (curKey == "severity" || lastAnc == "severity") {
+		prefix, repRng := yamlValuePrefixAndRange(raw, mapper, offset, linePrefix, true)
+		return filterStaticYAMLValueItems([]yamlKeyDoc{
+			{"error", "Fail with a non-zero exit code"},
+			{"warning", "Report finding without failing by default"},
+		}, prefix, repRng)
+	}
+	if !hasColon && !isSeqItem && lastAnc == "severity" {
+		prefix, repRng := yamlValuePrefixAndRange(raw, mapper, offset, linePrefix, false)
+		return s.siblingRuleCompletionItems(snap, absPath, prefix, repRng, true, true)
+	}
+
 	if indent == 0 {
-		if strings.Contains(strings.TrimSpace(linePrefix), ":") {
+		if hasColon {
 			return nil
 		}
 		return makeYAMLKeyItems([]yamlKeyDoc{
@@ -292,6 +328,16 @@ func completeTestYAML(raw []byte, offset int, linePrefix string) []protocol.Comp
 		})
 	}
 	if isInsideTestWantSection(raw, offset, indent) {
+		if hasColon {
+			if curKey == "base" {
+				prefix, repRng := yamlValuePrefixAndRange(raw, mapper, offset, linePrefix, true)
+				return filterStaticYAMLValueItems([]yamlKeyDoc{
+					{"true", "Anchor expected finding on baseline schema"},
+					{"false", "Anchor expected finding on candidate schema"},
+				}, prefix, repRng)
+			}
+			return nil
+		}
 		return makeYAMLKeyItems([]yamlKeyDoc{
 			{"rule", "Expected rule ID (`<ID>`)"},
 			{"severity", "Expected diagnostic severity (`error` | `warning`)"},
@@ -303,6 +349,9 @@ func completeTestYAML(raw []byte, offset int, linePrefix string) []protocol.Comp
 			{"message", "Expected single-line diagnostic message"},
 			{"base", "Expect diagnostic anchored on baseline schema (`true` for deleted entities)"},
 		})
+	}
+	if hasColon {
+		return nil
 	}
 	return makeYAMLKeyItems([]yamlKeyDoc{
 		{"name", "Unique test case name within the suite"},
@@ -372,9 +421,557 @@ func enclosingYAMLTopKey(text []byte, offset int) string {
 	return ""
 }
 
-func completeManifestYAML(raw []byte, offset int, linePrefix string) []protocol.CompletionItem {
+func enclosingYAMLSectionPath(text []byte, offset int, curIndent int) []string {
+	prefix := string(text[:min(len(text), max(0, offset))])
+	lines := strings.Split(strings.ReplaceAll(prefix, "\r\n", "\n"), "\n")
+	bound := curIndent
+	var rev []string
+	for i := len(lines) - 2; i >= 0; i-- {
+		l := lines[i]
+		trimmed := strings.TrimSpace(l)
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+			continue
+		}
+		_, keyCol, rest := yamlLineKeyColumnAndText(l)
+		if keyCol >= bound {
+			continue
+		}
+		if key, _, ok := strings.Cut(rest, ":"); ok {
+			k := strings.TrimSpace(key)
+			if k != "" {
+				rev = append(rev, k)
+				bound = keyCol
+				if bound == 0 {
+					break
+				}
+			}
+		}
+	}
+	slices.Reverse(rev)
+	return rev
+}
+
+func yamlMappingSeparatorIndex(rest string) int {
+	for i := 0; i < len(rest); i++ {
+		if rest[i] == ':' && (i+1 == len(rest) || rest[i+1] == ' ' || rest[i+1] == '\t') {
+			return i
+		}
+	}
+	return strings.IndexByte(rest, ':')
+}
+
+func yamlValuePrefixAndRange(raw []byte, mapper *protocol.Mapper, offset int, linePrefix string, hasColon bool) (string, *protocol.Range) {
+	lineStartB := offset - len(linePrefix)
+	minRel := 0
+	if hasColon {
+		_, keyCol, rest := yamlLineKeyColumnAndText(linePrefix)
+		if colonIdx := yamlMappingSeparatorIndex(rest); colonIdx >= 0 {
+			minRel = keyCol + colonIdx + 1
+		}
+	} else {
+		trimmed := strings.TrimLeft(linePrefix, " \t")
+		lead := len(linePrefix) - len(trimmed)
+		if strings.HasPrefix(trimmed, "-") {
+			minRel = lead + 1
+		} else {
+			minRel = lead
+		}
+	}
+	rel := len(linePrefix)
+	startRel := rel
+	for startRel > minRel {
+		b := linePrefix[startRel-1]
+		if b == ' ' || b == '\t' || b == '[' || b == ']' || b == ',' || b == '"' || b == '\'' {
+			break
+		}
+		startRel--
+	}
+	prefix := linePrefix[startRel:rel]
+	if mapper == nil {
+		return prefix, nil
+	}
+	endB := offset
+	for endB < len(raw) {
+		b := raw[endB]
+		if b == '\n' || b == '\r' || b == ' ' || b == '\t' || b == '[' || b == ']' || b == ',' || b == '"' || b == '\'' || (!hasColon && b == ':') {
+			break
+		}
+		endB++
+	}
+	rng := mapper.OffsetRange(lineStartB+startRel, endB)
+	return prefix, &rng
+}
+
+func filterStaticYAMLValueItems(vals []yamlKeyDoc, prefix string, repRng *protocol.Range) []protocol.CompletionItem {
+	var out []protocol.CompletionItem
+	for _, v := range vals {
+		if !strings.HasPrefix(v.key, prefix) {
+			continue
+		}
+		it := protocol.CompletionItem{
+			Label:  v.key,
+			Kind:   protocol.CompletionItemKindEnumMember,
+			Detail: protocol.NewOptional(v.doc),
+		}
+		if repRng != nil {
+			it.TextEdit = &protocol.TextEdit{Range: *repRng, NewText: v.key}
+		}
+		out = append(out, it)
+	}
+	return out
+}
+
+func parseManifestRulesetsResilient(raw []byte, offset int, wantKind check.Kind) *config.Manifest {
+	if m, err := config.ParseManifest(raw); err == nil && m != nil {
+		return m
+	}
+	ls, le := lineBoundsAtOffset(raw, offset)
+	if le > ls {
+		cloned := slices.Clone(raw)
+		for i := ls; i < le; i++ {
+			cloned[i] = ' '
+		}
+		if m, err := config.ParseManifest(cloned); err == nil && m != nil {
+			return m
+		}
+	}
+
+	targetTop := "lint"
+	if wantKind == check.KindBreaking {
+		targetTop = "breaking"
+	}
+	lines := strings.Split(strings.ReplaceAll(string(raw), "\r\n", "\n"), "\n")
+	curTop := ""
+	inRulesets := false
+	rulesetsIndent := 0
+	var rulesetsLines []string
+	var trustLines []string
+
+	for _, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+			continue
+		}
+		indent := len(line) - len(strings.TrimLeft(line, " \t"))
+		if indent == 0 {
+			inRulesets = false
+			key, _, hasC := strings.Cut(trimmed, ":")
+			if hasC {
+				curTop = strings.TrimSpace(key)
+				if curTop == "trust" {
+					trustLines = append(trustLines, line)
+				}
+			} else {
+				curTop = ""
+			}
+			continue
+		}
+		if curTop == "trust" {
+			trustLines = append(trustLines, line)
+			continue
+		}
+		if curTop != targetTop {
+			continue
+		}
+		if !inRulesets {
+			if trimmed == "rulesets:" || strings.HasPrefix(trimmed, "rulesets: ") || strings.HasPrefix(trimmed, "rulesets:\t") || strings.HasPrefix(trimmed, "rulesets:[") {
+				inRulesets = true
+				rulesetsIndent = indent
+				rulesetsLines = append(rulesetsLines, line)
+			}
+			continue
+		}
+		if indent > rulesetsIndent || (indent == rulesetsIndent && strings.HasPrefix(trimmed, "-")) {
+			rulesetsLines = append(rulesetsLines, line)
+		} else {
+			inRulesets = false
+		}
+	}
+	if len(rulesetsLines) == 0 {
+		return nil
+	}
+
+	buildSnippet := func(withTrust bool) []byte {
+		var b strings.Builder
+		b.WriteString("module: example.com/resilient\n")
+		if withTrust && len(trustLines) > 0 {
+			for _, tl := range trustLines {
+				b.WriteString(tl)
+				b.WriteByte('\n')
+			}
+		}
+		b.WriteString(targetTop)
+		b.WriteString(":\n")
+		for _, rl := range rulesetsLines {
+			b.WriteString(rl)
+			b.WriteByte('\n')
+		}
+		return []byte(b.String())
+	}
+
+	if len(trustLines) > 0 {
+		if m, err := config.ParseManifest(buildSnippet(true)); err == nil && m != nil {
+			return m
+		}
+	}
+	if m, err := config.ParseManifest(buildSnippet(false)); err == nil && m != nil {
+		return m
+	}
+	return nil
+}
+
+func (s *Server) contextForManifestPath(absPath string) *contextState {
+	if absPath == "" {
+		return nil
+	}
+	cleanAbs, _ := canonicalFilePath(absPath)
+	cleanCfg := ""
+	if strings.TrimSpace(s.opts.ConfigPath) != "" {
+		cleanCfg, _ = canonicalFilePath(s.opts.ConfigPath)
+	}
+	baseDir := canonicalDirPath(filepath.Dir(absPath))
+	for _, cs := range s.snapshotContexts() {
+		if cleanAbs != "" && cleanCfg != "" && cleanAbs == cleanCfg {
+			return cs
+		}
+		if baseDir == "" {
+			continue
+		}
+		if canonicalDirPath(cs.spec.rootDir) == baseDir {
+			return cs
+		}
+		w := cs.effectiveWorld()
+		if w == nil {
+			continue
+		}
+		if canonicalDirPath(w.RootDir) == baseDir {
+			return cs
+		}
+		for _, src := range w.Sources {
+			if src.Kind == schema.SourceOwned && canonicalDirPath(src.ModuleDir) == baseDir {
+				return cs
+			}
+		}
+	}
+	return nil
+}
+
+func (s *Server) manifestRuleCompletionItems(
+	ctx context.Context,
+	snap *Snapshot,
+	absPath string,
+	raw []byte,
+	offset int,
+	wantKind check.Kind,
+	prefix string,
+	repRng *protocol.Range,
+	includeTags bool,
+	onlyParameterized bool,
+	appendColon bool,
+) []protocol.CompletionItem {
+	m := parseManifestRulesetsResilient(raw, offset, wantKind)
+	if m == nil {
+		return nil
+	}
+	var imports []config.RulesetImport
+	switch wantKind {
+	case check.KindLint:
+		if m.Lint != nil {
+			imports = m.Lint.Rulesets
+		}
+	case check.KindBreaking:
+		if m.Breaking != nil {
+			imports = m.Breaking.Rulesets
+		}
+	}
+	if len(imports) == 0 {
+		return nil
+	}
+	overlay, err := snap.BuildOverlay()
+	if err != nil {
+		return nil
+	}
+	baseDir := ""
+	if absPath != "" {
+		baseDir = filepath.Dir(absPath)
+	}
+	var matchWorld *schema.World
+	if cs := s.contextForManifestPath(absPath); cs != nil {
+		matchWorld = cs.effectiveWorld()
+	}
+
+	var out []protocol.CompletionItem
+	seen := make(map[string]bool)
+	addCandidate := func(label, detail string, kind protocol.CompletionItemKind) {
+		if seen[label] || !strings.HasPrefix(label, prefix) {
+			return
+		}
+		seen[label] = true
+		newText := label
+		if appendColon {
+			newText = label + ": "
+		}
+		it := protocol.CompletionItem{
+			Label:  label,
+			Kind:   kind,
+			Detail: protocol.NewOptional(detail),
+		}
+		if newText != label {
+			it.InsertText = protocol.NewOptional(newText)
+		}
+		if repRng != nil {
+			it.TextEdit = &protocol.TextEdit{Range: *repRng, NewText: newText}
+		}
+		out = append(out, it)
+	}
+
+	for _, imp := range imports {
+		loaded, _, lErr := check.LoadRulesets(ctx, check.RulesetLoadOptions{
+			World:         matchWorld,
+			BaseDir:       baseDir,
+			TrustOverride: m.Trust,
+			Overlay:       overlay,
+			Cache:         s.modCache,
+			TrustedRoot:   s.trustedRoot,
+			OfflineOnly:   true,
+			Getenv:        s.getenv,
+		}, []config.RulesetImport{imp})
+		if lErr != nil {
+			continue
+		}
+		for _, ir := range loaded {
+			if ir == nil || ir.Ruleset == nil {
+				continue
+			}
+			for _, r := range ir.Ruleset.Rules {
+				if r.Kind != wantKind {
+					continue
+				}
+				if !onlyParameterized || len(r.ParamDefs) > 0 {
+					qID := ir.Alias + ":" + r.ID
+					addCandidate(qID, fmt.Sprintf("%s rule (%s, target: %s)", r.Kind, r.Severity, r.Target), protocol.CompletionItemKindConstant)
+				}
+				if includeTags {
+					for _, tg := range r.Tags {
+						qTag := ir.Alias + ":" + tg
+						addCandidate(qTag, fmt.Sprintf("%s tag in %s", r.Kind, ir.Alias), protocol.CompletionItemKindModule)
+					}
+				}
+			}
+		}
+	}
+	slices.SortFunc(out, func(a, b protocol.CompletionItem) int { return strings.Compare(a.Label, b.Label) })
+	return out
+}
+
+func (s *Server) siblingRuleCompletionItems(
+	snap *Snapshot,
+	absPath string,
+	prefix string,
+	repRng *protocol.Range,
+	includeTags bool,
+	appendColon bool,
+) []protocol.CompletionItem {
+	if absPath == "" {
+		return nil
+	}
+	dir := canonicalDirPath(filepath.Dir(absPath))
+	if dir == "" {
+		return nil
+	}
+	ruleFiles := make(map[string][]byte)
+	if entries, err := os.ReadDir(dir); err == nil {
+		for _, ent := range entries {
+			if !ent.IsDir() && config.IsRuleFileName(ent.Name()) {
+				fp := filepath.Join(dir, ent.Name())
+				if b, exists, rErr := snap.ReadBytes(fp); rErr == nil && exists {
+					ruleFiles[fp] = b
+				}
+			}
+		}
+	}
+	for docPath, doc := range snap.openDocs {
+		if canonicalDirPath(filepath.Dir(docPath)) == dir && config.IsRuleFileName(filepath.Base(docPath)) {
+			ruleFiles[docPath] = doc.text
+		}
+	}
+
+	var out []protocol.CompletionItem
+	seen := make(map[string]bool)
+	addCand := func(label, detail string, kind protocol.CompletionItemKind) {
+		if seen[label] || !strings.HasPrefix(label, prefix) {
+			return
+		}
+		seen[label] = true
+		newText := label
+		if appendColon {
+			newText = label + ": "
+		}
+		it := protocol.CompletionItem{
+			Label:  label,
+			Kind:   kind,
+			Detail: protocol.NewOptional(detail),
+		}
+		if newText != label {
+			it.InsertText = protocol.NewOptional(newText)
+		}
+		if repRng != nil {
+			it.TextEdit = &protocol.TextEdit{Range: *repRng, NewText: newText}
+		}
+		out = append(out, it)
+	}
+
+	for _, fp := range slices.Sorted(maps.Keys(ruleFiles)) {
+		rf, err := config.ParseRuleFile(ruleFiles[fp])
+		if err != nil || rf == nil {
+			continue
+		}
+		for _, r := range rf.Rules {
+			if r.ID != "" {
+				addCand(r.ID, fmt.Sprintf("%s rule (%s, target: %s)", r.Kind, r.Severity, r.Target), protocol.CompletionItemKindConstant)
+			}
+			if includeTags {
+				for _, tg := range r.Tags {
+					if tg != "" {
+						addCand(tg, fmt.Sprintf("tag in %s", filepath.Base(fp)), protocol.CompletionItemKindModule)
+					}
+				}
+			}
+		}
+	}
+	slices.SortFunc(out, func(a, b protocol.CompletionItem) int { return strings.Compare(a.Label, b.Label) })
+	return out
+}
+
+func (s *Server) fileOptionsOverrideCompletionItems(absPath string, prefix string, repRng *protocol.Range) []protocol.CompletionItem {
+	var out []protocol.CompletionItem
+	seen := make(map[string]bool)
+	addOpt := func(name, detail string) {
+		if seen[name] || !strings.HasPrefix(name, prefix) {
+			return
+		}
+		seen[name] = true
+		it := protocol.CompletionItem{
+			Label:  name,
+			Kind:   protocol.CompletionItemKindProperty,
+			Detail: protocol.NewOptional(detail),
+		}
+		if repRng != nil {
+			it.TextEdit = &protocol.TextEdit{Range: *repRng, NewText: name}
+		}
+		out = append(out, it)
+	}
+
+	var emitOptionTargets func(optPath, ownerLabel string, fd protoreflect.FieldDescriptor, visited map[protoreflect.FullName]bool)
+	emitOptionTargets = func(optPath, ownerLabel string, fd protoreflect.FieldDescriptor, visited map[protoreflect.FullName]bool) {
+		if fd == nil || fd.IsList() || fd.IsMap() || fd.Kind() == protoreflect.GroupKind {
+			return
+		}
+		if fd.Kind() != protoreflect.MessageKind {
+			addOpt(optPath, fmt.Sprintf("%s (%s)", ownerLabel, fd.Kind()))
+			return
+		}
+		md := fd.Message()
+		if md == nil || visited[md.FullName()] {
+			return
+		}
+		nextVisited := make(map[protoreflect.FullName]bool, len(visited)+1)
+		maps.Copy(nextVisited, visited)
+		nextVisited[md.FullName()] = true
+		subFields := md.Fields()
+		for i := range subFields.Len() {
+			sub := subFields.Get(i)
+			emitOptionTargets(optPath+"."+string(sub.Name()), string(md.FullName()), sub, nextVisited)
+		}
+	}
+
+	foptsDesc := (*descriptorpb.FileOptions)(nil).ProtoReflect().Descriptor()
+	fields := foptsDesc.Fields()
+	for i := range fields.Len() {
+		fd := fields.Get(i)
+		emitOptionTargets(string(fd.Name()), "google.protobuf.FileOptions", fd, nil)
+	}
+
+	// Include custom scalar/enum (and singular message subfield) `google.protobuf.FileOptions`
+	// extensions from the active project or `pb.work` workspace context.
+	var walkFileExts func(fd protoreflect.FileDescriptor)
+	var walkMsgExts func(md protoreflect.MessageDescriptor)
+	checkExt := func(xd protoreflect.FieldDescriptor) {
+		if xd == nil || xd.ContainingMessage() == nil || xd.ContainingMessage().FullName() != "google.protobuf.FileOptions" {
+			return
+		}
+		emitOptionTargets("("+string(xd.FullName())+")", "custom FileOptions", xd, nil)
+	}
+	walkMsgExts = func(md protoreflect.MessageDescriptor) {
+		exts := md.Extensions()
+		for i := range exts.Len() {
+			checkExt(exts.Get(i))
+		}
+		nested := md.Messages()
+		for i := range nested.Len() {
+			walkMsgExts(nested.Get(i))
+		}
+	}
+	walkFileExts = func(fd protoreflect.FileDescriptor) {
+		if fd == nil {
+			return
+		}
+		exts := fd.Extensions()
+		for i := range exts.Len() {
+			checkExt(exts.Get(i))
+		}
+		msgs := fd.Messages()
+		for i := range msgs.Len() {
+			walkMsgExts(msgs.Get(i))
+		}
+	}
+
+	if cs := s.contextForManifestPath(absPath); cs != nil {
+		pctx := cmp.Or(cs.latest, cs.lastCompiling, cs.current, cs.lastProto)
+		if pctx != nil && pctx.wsSnap != nil {
+			var visible []string
+			for _, vp := range pctx.wsSnap.VisibleFiles() {
+				if !schema.IsWellKnownImport(vp) {
+					visible = append(visible, vp)
+				}
+			}
+			if len(visible) > 0 {
+				if compRes, cErr := pctx.wsSnap.Compile(visible, workspace.CompileOptions{
+					IncludeImports: true,
+					Partial:        true,
+				}); cErr == nil && compRes != nil && compRes.Set() != nil {
+					for _, fd := range compRes.Set().Files() {
+						walkFileExts(fd)
+					}
+				}
+			}
+		}
+	}
+
+	slices.SortFunc(out, func(a, b protocol.CompletionItem) int { return strings.Compare(a.Label, b.Label) })
+	return out
+}
+
+func (s *Server) completeManifestYAML(
+	ctx context.Context,
+	snap *Snapshot,
+	absPath string,
+	raw []byte,
+	mapper *protocol.Mapper,
+	offset int,
+	linePrefix string,
+) []protocol.CompletionItem {
 	indent := len(linePrefix) - len(strings.TrimLeft(linePrefix, " \t"))
+	_, _, curRest := yamlLineKeyColumnAndText(linePrefix)
+	curKey, _, hasColon := strings.Cut(curRest, ":")
+	curKey = strings.TrimSpace(curKey)
+	trimmedLeft := strings.TrimLeft(linePrefix, " \t")
+	rawDashItem := strings.HasPrefix(trimmedLeft, "-") && (len(trimmedLeft) == 1 || trimmedLeft[1] == ' ' || trimmedLeft[1] == '\t')
+
 	if indent == 0 {
+		if hasColon {
+			return nil
+		}
 		return makeYAMLKeyItems([]yamlKeyDoc{
 			{"module", "Canonical module path (`<host>/<owner>/<repo>[/<subpath>][/vN]`)"},
 			{"root", "Relative `.proto` root directory (defaults to `.`)"},
@@ -386,19 +983,68 @@ func completeManifestYAML(raw []byte, offset int, linePrefix string) []protocol.
 			{"trust", "Provenance trust policy (`posture`, `allow_local`, `min_tier`, `modules`, `plugins`)"},
 		})
 	}
-	switch enclosingYAMLTopKey(raw, offset) {
-	case "lint":
-		return makeYAMLKeyItems([]yamlKeyDoc{
-			{"rulesets", "Imported external or local rulesets"},
-			{"enable", "Enabled rule IDs or tags"},
-			{"exclude", "Excluded rule IDs or tags"},
-			{"severity", "Per-rule or per-tag severity overrides (`error` | `warning`)"},
-			{"params", "Typed parameter overrides for rules"},
-			{"ignore", "Path/rule suppression entries"},
-			{"disallow_comment_ignores", "Reject inline `// pb:ignore` comments when `true`"},
-			{"inputs", "Explicit checked input population (`module`, `path`, `descriptor_set`)"},
-		})
-	case "breaking":
+
+	ancPath := enclosingYAMLSectionPath(raw, offset, indent)
+	topKey := enclosingYAMLTopKey(raw, offset)
+	if len(ancPath) > 0 {
+		topKey = ancPath[0]
+	}
+	lastAnc := ""
+	if len(ancPath) > 0 {
+		lastAnc = ancPath[len(ancPath)-1]
+	}
+
+	switch topKey {
+	case "lint", "breaking":
+		wantKind := check.KindLint
+		if topKey == "breaking" {
+			wantKind = check.KindBreaking
+		}
+		if rawDashItem && (lastAnc == "enable" || lastAnc == "exclude" || (lastAnc == "rules" && slices.Contains(ancPath, "ignore"))) {
+			prefix, repRng := yamlValuePrefixAndRange(raw, mapper, offset, linePrefix, false)
+			return s.manifestRuleCompletionItems(ctx, snap, absPath, raw, offset, wantKind, prefix, repRng, true, false, false)
+		}
+		isRuleKeyMapSep := strings.Contains(curRest, ": ") || strings.Contains(curRest, ":\t") || (strings.Count(curRest, ":") >= 2 && strings.HasSuffix(curRest, ":"))
+		if !rawDashItem && len(ancPath) == 2 && (ancPath[1] == "severity" || ancPath[1] == "params") && !isRuleKeyMapSep {
+			prefix, repRng := yamlValuePrefixAndRange(raw, mapper, offset, linePrefix, false)
+			if ancPath[1] == "severity" {
+				return s.manifestRuleCompletionItems(ctx, snap, absPath, raw, offset, wantKind, prefix, repRng, true, false, true)
+			}
+			return s.manifestRuleCompletionItems(ctx, snap, absPath, raw, offset, wantKind, prefix, repRng, false, true, true)
+		}
+		if hasColon {
+			switch {
+			case curKey == "disallow_comment_ignores":
+				prefix, repRng := yamlValuePrefixAndRange(raw, mapper, offset, linePrefix, true)
+				return filterStaticYAMLValueItems([]yamlKeyDoc{
+					{"true", "Reject inline `// pb:ignore` comments"},
+					{"false", "Allow inline `// pb:ignore` comments (`default`)"},
+				}, prefix, repRng)
+			case len(ancPath) >= 2 && ancPath[1] == "severity":
+				prefix, repRng := yamlValuePrefixAndRange(raw, mapper, offset, linePrefix, true)
+				return filterStaticYAMLValueItems([]yamlKeyDoc{
+					{"error", "Fail with a non-zero exit code"},
+					{"warning", "Report finding without failing by default"},
+				}, prefix, repRng)
+			case curKey == "enable" || curKey == "exclude" || (curKey == "rules" && slices.Contains(ancPath, "ignore")):
+				prefix, repRng := yamlValuePrefixAndRange(raw, mapper, offset, linePrefix, true)
+				return s.manifestRuleCompletionItems(ctx, snap, absPath, raw, offset, wantKind, prefix, repRng, true, false, false)
+			default:
+				return nil
+			}
+		}
+		if topKey == "lint" {
+			return makeYAMLKeyItems([]yamlKeyDoc{
+				{"rulesets", "Imported external or local rulesets"},
+				{"enable", "Enabled rule IDs or tags"},
+				{"exclude", "Excluded rule IDs or tags"},
+				{"severity", "Per-rule or per-tag severity overrides (`error` | `warning`)"},
+				{"params", "Typed parameter overrides for rules"},
+				{"ignore", "Path/rule suppression entries"},
+				{"disallow_comment_ignores", "Reject inline `// pb:ignore` comments when `true`"},
+				{"inputs", "Explicit checked input population (`module`, `path`, `descriptor_set`)"},
+			})
+		}
 		return makeYAMLKeyItems([]yamlKeyDoc{
 			{"against", "Default baseline (`pinned`, `<rev>`, `<dir>`, `*.binpb`, `<repo>.git#<ref>`)"},
 			{"rulesets", "Imported external or local rulesets"},
@@ -409,6 +1055,7 @@ func completeManifestYAML(raw []byte, offset int, linePrefix string) []protocol.
 			{"ignore", "Path/rule suppression entries"},
 			{"inputs", "Explicit checked input population"},
 		})
+
 	case "generate":
 		if isInsideCELBlock(raw, offset, linePrefix) {
 			items := []protocol.CompletionItem{
@@ -432,6 +1079,20 @@ func completeManifestYAML(raw []byte, offset int, linePrefix string) []protocol.
 			}
 			return items
 		}
+		if hasColon {
+			if curKey == "option" && slices.Contains(ancPath, "overrides") {
+				prefix, repRng := yamlValuePrefixAndRange(raw, mapper, offset, linePrefix, true)
+				return s.fileOptionsOverrideCompletionItems(absPath, prefix, repRng)
+			}
+			if curKey == "clean" || curKey == "preserve" || curKey == "include_imports" || curKey == "include_wkt" {
+				prefix, repRng := yamlValuePrefixAndRange(raw, mapper, offset, linePrefix, true)
+				return filterStaticYAMLValueItems([]yamlKeyDoc{
+					{"true", "Boolean true"},
+					{"false", "Boolean false"},
+				}, prefix, repRng)
+			}
+			return nil
+		}
 		return makeYAMLKeyItems([]yamlKeyDoc{
 			{"inputs", "Explicit generation inputs (`module`, `path`, `descriptor_set`, `files`)"},
 			{"clean", "Remove managed output directories before writing generated files"},
@@ -446,7 +1107,31 @@ func completeManifestYAML(raw []byte, offset int, linePrefix string) []protocol.
 			{"value", "Exact literal option value"},
 			{"cel", "Bounded-cost `celEnv: 1` expression over `file` (`optional.none()` skips)"},
 		})
+
 	case "trust":
+		if hasColon {
+			switch curKey {
+			case "posture":
+				prefix, repRng := yamlValuePrefixAndRange(raw, mapper, offset, linePrefix, true)
+				return filterStaticYAMLValueItems([]yamlKeyDoc{
+					{"allow-unsigned", "Permit unsigned modules or plugins"},
+					{"require-provenance", "Require verified cryptographic provenance"},
+				}, prefix, repRng)
+			case "min_tier":
+				prefix, repRng := yamlValuePrefixAndRange(raw, mapper, offset, linePrefix, true)
+				return filterStaticYAMLValueItems([]yamlKeyDoc{
+					{"Strong", "Require strong namespace/container isolation"},
+					{"OS", "Permit host OS sandbox (`default`)"},
+				}, prefix, repRng)
+			case "allow_local":
+				prefix, repRng := yamlValuePrefixAndRange(raw, mapper, offset, linePrefix, true)
+				return filterStaticYAMLValueItems([]yamlKeyDoc{
+					{"true", "Permit sandboxed local host plugin commands"},
+					{"false", "Forbid local host plugin commands (`default`)"},
+				}, prefix, repRng)
+			}
+			return nil
+		}
 		return makeYAMLKeyItems([]yamlKeyDoc{
 			{"posture", "Default trust posture (`allow-unsigned` | `require-provenance`)"},
 			{"allow_local", "Allow sandboxed `local` host plugin commands in `generate.plugins`"},
@@ -641,15 +1326,23 @@ func (s *Server) completeProto(snap *Snapshot, cu uri.URI, raw []byte, mapper *p
 	}
 
 	lineStart, lineEnd := lineBoundsAtOffset(raw, offset)
+	editableProto := !s.isReadOnlyURI(cu)
 
+	type protoDedupKey struct {
+		label      string
+		importPath string
+	}
 	var out []protocol.CompletionItem
-	seen := make(map[string]bool)
+	seen := make(map[protoDedupKey]bool)
 	if wsItems, err := wsSnap.Completions(impPath, offset); err == nil {
 		for _, wi := range wsItems {
-			if seen[wi.Label] {
+			dk := protoDedupKey{label: wi.Label, importPath: wi.ImportPath}
+			if seen[dk] {
 				continue
 			}
-			seen[wi.Label] = true
+			if wi.ImportPath != "" && !editableProto {
+				continue
+			}
 			newText := wi.Label
 			if wi.InsertText != "" {
 				newText = wi.InsertText
@@ -661,20 +1354,43 @@ func (s *Server) completeProto(snap *Snapshot, cu uri.URI, raw []byte, mapper *p
 			if wi.Detail != "" {
 				item.Detail = protocol.NewOptional(wi.Detail)
 			}
+			if doc := strings.TrimSpace(wi.Documentation); doc != "" {
+				item.Documentation = &protocol.MarkupContent{
+					Kind:  protocol.MarkupKindMarkdown,
+					Value: doc,
+				}
+			}
+			if wi.Deprecated {
+				item.Tags = []protocol.CompletionItemTag{protocol.CompletionItemTagDeprecated}
+			}
 			if newText != wi.Label {
 				item.InsertText = protocol.NewOptional(newText)
 			}
+			var mainRngPtr *protocol.Range
 			if mapper != nil {
 				repStart := max(lineStart, min(wi.ReplaceSpan.Start, offset))
 				repEnd := min(lineEnd, max(offset, wi.ReplaceSpan.End))
 				if repEnd < repStart {
 					repEnd = repStart
 				}
+				mainRng := mapper.OffsetRange(repStart, repEnd)
+				mainRngPtr = &mainRng
 				item.TextEdit = &protocol.TextEdit{
-					Range:   mapper.OffsetRange(repStart, repEnd),
+					Range:   mainRng,
 					NewText: newText,
 				}
 			}
+			tier := "0"
+			if wi.ImportPath != "" {
+				tier = "1"
+				addEdits, okEdit := buildAutoImportTextEdit(raw, mapper, wi.ImportPath, mainRngPtr)
+				if !okEdit {
+					continue
+				}
+				item.AdditionalTextEdits = addEdits
+			}
+			item.SortText = protocol.NewOptional(fmt.Sprintf("%s_%s_%s", tier, wi.Label, wi.ImportPath))
+			seen[dk] = true
 			out = append(out, item)
 		}
 	}
@@ -682,17 +1398,263 @@ func (s *Server) completeProto(snap *Snapshot, cu uri.URI, raw []byte, mapper *p
 	trimmed := strings.TrimSpace(linePrefix)
 	if !hasWorkspaceCtx && strings.HasPrefix(trimmed, "import ") && strings.Contains(trimmed, `"`) {
 		for _, extra := range s.completeImportPaths(cu, raw, mapper, offset, lineStart, lineEnd) {
-			if !seen[extra.Label] {
-				seen[extra.Label] = true
+			dk := protoDedupKey{label: extra.Label}
+			if !seen[dk] {
+				seen[dk] = true
+				extra.SortText = protocol.NewOptional("0_" + extra.Label + "_")
 				out = append(out, extra)
 			}
 		}
 	}
 
 	slices.SortFunc(out, func(a, b protocol.CompletionItem) int {
-		return strings.Compare(a.Label, b.Label)
+		sa, _ := a.SortText.Get()
+		sb, _ := b.SortText.Get()
+		return cmp.Or(
+			strings.Compare(sa, sb),
+			strings.Compare(a.Label, b.Label),
+		)
 	})
 	return out
+}
+
+func posStrictlyBefore(a, b protocol.Position) bool {
+	if a.Line != b.Line {
+		return a.Line < b.Line
+	}
+	return a.Character < b.Character
+}
+
+func rangesTouchOrOverlap(a, b protocol.Range) bool {
+	if posStrictlyBefore(a.End, b.Start) || posStrictlyBefore(b.End, a.Start) {
+		return false
+	}
+	return true
+}
+
+func lineContentEndAndNewline(raw []byte, pos int) (contentEnd int, afterNewline int, hadNewline bool) {
+	p := min(max(0, pos), len(raw))
+	for p < len(raw) && raw[p] != '\n' && raw[p] != '\r' {
+		p++
+	}
+	contentEnd = p
+	if p < len(raw) && raw[p] == '\r' {
+		p++
+		hadNewline = true
+	}
+	if p < len(raw) && raw[p] == '\n' {
+		p++
+		hadNewline = true
+	}
+	return contentEnd, p, hadNewline
+}
+
+func canAdvanceAfterStatementOnLine(tree *syntax.Tree, raw []byte, endByte, ce int) bool {
+	if endByte < 0 || ce < endByte || ce > len(raw) {
+		return false
+	}
+	for tok := range tree.Root().Tokens() {
+		if tok.Kind() == token.KindEOF {
+			break
+		}
+		sp := tok.Span()
+		if sp.Start >= ce {
+			break
+		}
+		if sp.Start >= endByte {
+			return false
+		}
+	}
+	for i := endByte; i < ce; {
+		if raw[i] == ' ' || raw[i] == '\t' {
+			i++
+			continue
+		}
+		if i+1 < ce && raw[i] == '/' && raw[i+1] == '/' {
+			return true
+		}
+		if i+1 < ce && raw[i] == '/' && raw[i+1] == '*' {
+			closeRel := bytes.Index(raw[i+2:ce], []byte("*/"))
+			if closeRel < 0 {
+				return false
+			}
+			i += 2 + closeRel + 2
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+func canInsertAtLineStartBeforeToken(tree *syntax.Tree, raw []byte, ls, tokStart int) bool {
+	if ls < 0 || tokStart < ls || tokStart > len(raw) {
+		return false
+	}
+	for i := ls; i < tokStart; i++ {
+		if raw[i] != ' ' && raw[i] != '\t' {
+			return false
+		}
+	}
+	prevTokEnd := 0
+	for tok := range tree.Root().Tokens() {
+		if tok.Kind() == token.KindEOF {
+			break
+		}
+		sp := tok.Span()
+		if sp.Start >= tokStart {
+			break
+		}
+		if sp.End > ls {
+			return false
+		}
+		prevTokEnd = sp.End
+	}
+	inBlock := false
+	for i := prevTokEnd; i < ls; {
+		if !inBlock && i+1 < ls && raw[i] == '/' && raw[i+1] == '/' {
+			for i < ls && raw[i] != '\n' {
+				i++
+			}
+			continue
+		}
+		if !inBlock && i+1 < ls && raw[i] == '/' && raw[i+1] == '*' {
+			inBlock = true
+			i += 2
+			continue
+		}
+		if inBlock && i+1 < ls && raw[i] == '*' && raw[i+1] == '/' {
+			inBlock = false
+			i += 2
+			continue
+		}
+		i++
+	}
+	return !inBlock
+}
+
+// buildAutoImportTextEdit constructs a non-overlapping `import "<importPath>";`
+// insertion edit for `raw`, placing regular imports after the last non-option
+// import, or before the first `import option` declaration (preserving Edition 2024
+// grammar order), or after `package` / `edition` / `syntax`.
+func buildAutoImportTextEdit(
+	raw []byte,
+	mapper *protocol.Mapper,
+	importPath string,
+	mainEditRange *protocol.Range,
+) ([]protocol.TextEdit, bool) {
+	if importPath == "" || mapper == nil {
+		return nil, true
+	}
+	tree := parseProtoLenient("buffer.proto", raw)
+	if tree == nil {
+		return nil, false
+	}
+
+	nl := "\n"
+	if bytes.Contains(raw, []byte("\r\n")) {
+		nl = "\r\n"
+	}
+
+	lastRegImportBeforeOptEnd := -1
+	lastRegImportEnd := -1
+	firstOptImportStart := -1
+	for imp := range tree.View().Imports() {
+		unq, ok := imp.UnquotedPath()
+		if imp.Modifier() == syntax.ImportOption {
+			if firstOptImportStart < 0 {
+				firstOptImportStart = imp.Node().Span().Start
+			}
+			continue
+		}
+		if ok && unq == importPath {
+			return nil, true
+		}
+		lastRegImportEnd = imp.Node().Span().End
+		if firstOptImportStart < 0 {
+			lastRegImportBeforeOptEnd = imp.Node().Span().End
+		}
+	}
+
+	var insByte int
+	var newText string
+
+	insertAfterImportEnd := func(endByte int) {
+		ce, _, hadNL := lineContentEndAndNewline(raw, endByte)
+		if canAdvanceAfterStatementOnLine(tree, raw, endByte, ce) {
+			insByte = ce
+			if hadNL {
+				newText = fmt.Sprintf("%simport %q;", nl, importPath)
+			} else {
+				newText = fmt.Sprintf("%simport %q;%s", nl, importPath, nl)
+			}
+			return
+		}
+		insByte = endByte
+		newText = fmt.Sprintf("%simport %q;%s", nl, importPath, nl)
+	}
+
+	switch {
+	case firstOptImportStart >= 0 && lastRegImportBeforeOptEnd >= 0:
+		insertAfterImportEnd(lastRegImportBeforeOptEnd)
+
+	case firstOptImportStart >= 0:
+		ls, _ := lineBoundsAtOffset(raw, firstOptImportStart)
+		if canInsertAtLineStartBeforeToken(tree, raw, ls, firstOptImportStart) {
+			insByte = ls
+			newText = fmt.Sprintf("import %q;%s", importPath, nl)
+		} else {
+			insByte = firstOptImportStart
+			newText = fmt.Sprintf("%simport %q;%s", nl, importPath, nl)
+		}
+
+	case lastRegImportEnd >= 0:
+		insertAfterImportEnd(lastRegImportEnd)
+
+	default:
+		headerEnd := -1
+		for pkg := range tree.View().Packages() {
+			headerEnd = pkg.Node().Span().End
+		}
+		if headerEnd < 0 {
+			if ed, ok := tree.View().Edition(); ok {
+				headerEnd = ed.Node().Span().End
+			} else if syn, sOK := tree.View().Syntax(); sOK {
+				headerEnd = syn.Node().Span().End
+			}
+		}
+		if headerEnd >= 0 {
+			ce, afterNL, hadNL := lineContentEndAndNewline(raw, headerEnd)
+			if canAdvanceAfterStatementOnLine(tree, raw, headerEnd, ce) {
+				insByte = ce
+				hasBlankLineAfter := hadNL && afterNL < len(raw) && (raw[afterNL] == '\n' || raw[afterNL] == '\r')
+				if hasBlankLineAfter {
+					newText = fmt.Sprintf("%s%simport %q;", nl, nl, importPath)
+				} else if hadNL && afterNL < len(raw) {
+					newText = fmt.Sprintf("%s%simport %q;%s", nl, nl, importPath, nl)
+				} else if hadNL {
+					newText = fmt.Sprintf("%s%simport %q;", nl, nl, importPath)
+				} else {
+					newText = fmt.Sprintf("%s%simport %q;%s", nl, nl, importPath, nl)
+				}
+			} else {
+				insByte = headerEnd
+				newText = fmt.Sprintf("%simport %q;%s", nl, importPath, nl)
+			}
+		} else {
+			insByte = 0
+			newText = fmt.Sprintf("import %q;%s%s", importPath, nl, nl)
+		}
+	}
+
+	insPos := mapper.OffsetPosition(insByte)
+	editRng := protocol.Range{Start: insPos, End: insPos}
+	if mainEditRange != nil && rangesTouchOrOverlap(editRng, *mainEditRange) {
+		return nil, false
+	}
+	return []protocol.TextEdit{{
+		Range:   editRng,
+		NewText: newText,
+	}}, true
 }
 
 func lineBoundsAtOffset(raw []byte, offset int) (int, int) {

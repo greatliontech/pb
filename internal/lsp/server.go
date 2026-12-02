@@ -5,6 +5,7 @@ import (
 	"context"
 	"io"
 	"log/slog"
+	"net/http"
 	"os"
 	"slices"
 	"sync"
@@ -26,6 +27,8 @@ type Options struct {
 	ConfigPath      string
 	CacheDir        string
 	Cache           *fetch.Cache
+	ClientOptions   *fetch.ClientOptions
+	OCITransport    http.RoundTripper
 	MachineSettings *config.MachineSettings
 	TrustedRoot     *provenance.TrustedRoot
 	Logger          *slog.Logger
@@ -133,13 +136,25 @@ type Server struct {
 type contextState struct {
 	spec          evalContextSpec
 	world         *schema.World
+	lastWorld     *schema.World // retained across broken manifest/workspace edits
 	ws            *workspace.Workspace
 	wsSnap        *workspace.Snapshot
 	readOnlySig   [32]byte
 	current       *protoContext // active turn's URI/mapper view over wsSnap (even when broken)
 	latest        *protoContext // non-nil only if the latest turn compiled cleanly
 	lastCompiling *protoContext // retained across broken compiles (`REQ-editor-navigation`)
+	lastProto     *protoContext // last built protoContext (even if broken), retained across broken manifest edits
 	disallowCmt   map[string]bool
+}
+
+func (cs *contextState) effectiveWorld() *schema.World {
+	if cs == nil {
+		return nil
+	}
+	if cs.world != nil {
+		return cs.world
+	}
+	return cs.lastWorld
 }
 
 // New constructs a `Server` from `opts`.
@@ -417,16 +432,18 @@ func (s *Server) Initialize(_ context.Context, params *protocol.InitializeParams
 		},
 		DefinitionProvider:         protocol.Boolean(true),
 		ReferencesProvider:         protocol.Boolean(true),
+		DocumentHighlightProvider:  protocol.Boolean(true),
 		DocumentSymbolProvider:     protocol.Boolean(true),
 		WorkspaceSymbolProvider:    protocol.Boolean(true),
 		HoverProvider:              protocol.Boolean(true),
 		DocumentFormattingProvider: protocol.Boolean(true),
 		FoldingRangeProvider:       protocol.Boolean(true),
+		SelectionRangeProvider:     protocol.Boolean(true),
 		RenameProvider:             renameProv,
 		CodeActionProvider:         codeActionProv,
 		CodeLensProvider:           &protocol.CodeLensOptions{},
 		CompletionProvider: &protocol.CompletionOptions{
-			TriggerCharacters: []string{`"`, ".", "(", ":", " ", "/"},
+			TriggerCharacters: []string{`"`, ".", "(", ":", " ", "/", "[", "{"},
 		},
 		SemanticTokensProvider: &protocol.SemanticTokensOptions{
 			Legend: protocol.SemanticTokensLegend{
@@ -436,7 +453,7 @@ func (s *Server) Initialize(_ context.Context, params *protocol.InitializeParams
 			Full: protocol.Boolean(true),
 		},
 		ExecuteCommandProvider: protocol.ExecuteCommandOptions{
-			Commands: []string{"pb.test", "pb.test.rule"},
+			Commands: []string{"pb.test", "pb.test.rule", "pb.dep.tidy", "pb.dep.download"},
 		},
 		Workspace: &protocol.WorkspaceOptions{
 			WorkspaceFolders: &protocol.WorkspaceFoldersServerCapabilities{

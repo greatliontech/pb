@@ -3844,3 +3844,1470 @@ func TestLSPTestYAMLAndMachineConfigDiagnosticsCompletionAndFormatting(t *testin
 		t.Fatal("expected watched closed-file diagnostic on invalid pb/config.yaml")
 	}
 }
+
+func findCompletionItemByLabel(items []protocol.CompletionItem, label string) (protocol.CompletionItem, bool) {
+	for _, it := range items {
+		if it.Label == label {
+			return it, true
+		}
+	}
+	return protocol.CompletionItem{}, false
+}
+
+// TestAutoImportCustomOptionAggregateAndDescriptorSetCompletions verifies `REQ-editor-intelligence`
+// and `REQ-editor-navigation`:
+//   - Descriptor-driven custom option & `{ ... }` / `[...]` / `[ext]` / `[type.googleapis.com/...]`
+//     textformat aggregate completion across `protodb` options, Google AIP (`google.api.http` oneof
+//     sibling suppression + `google.api.field_behavior` repeated enum arrays), and pre-built `.binpb`
+//     `descriptor_set` inputs (with zero `.proto` source on disk)
+//   - `gopls`-style `AdditionalTextEdits` auto-imports across unimported messages, enums, WKTs,
+//     `Any` payloads, and custom options (including Edition 2024 `import option` ordering)
+//   - Markdown `Documentation`, `CompletionItemTagDeprecated`, `SortText` tiering, and brand-new
+//     unsaved `DidOpen` `.proto` buffer overlays before async `runEvaluation` commits
+func TestAutoImportCustomOptionAggregateAndDescriptorSetCompletions(t *testing.T) {
+	// 1. Build a pre-compiled `.binpb` `descriptor_set` with custom options & messages (source NOT copied into consumer).
+	binpbSrcDir := t.TempDir()
+	pbtest.WriteFilesIn(t, binpbSrcDir, map[string]string{
+		"pb.yaml": "module: github.com/acme/legacybin\n",
+		"legacy/v1/opts.proto": `edition = "2024";
+package legacy.v1;
+
+import "google/protobuf/descriptor.proto";
+
+// RetentionPolicy configures archival retention from a pre-compiled descriptor_set.
+export message RetentionPolicy {
+  int32 days = 1;
+  bool cold_storage = 2;
+}
+
+extend google.protobuf.MessageOptions {
+  // retention configures table archival retention.
+  RetentionPolicy retention = 53100;
+}
+`,
+	})
+	legacyWorld, err := schema.LoadWorld(t.Context(), schema.WorldOptions{WorkingDir: binpbSrcDir})
+	if err != nil {
+		t.Fatalf("LoadWorld(legacybin): %v", err)
+	}
+	legacyComp, err := legacyWorld.CompileEntries(t.Context(), []string{"legacy/v1/opts.proto"})
+	if err != nil {
+		t.Fatalf("CompileEntries(legacybin): %v", err)
+	}
+	legacyBinpb, err := proto.Marshal(legacyComp.DescriptorSet(schema.DescriptorSetOptions{
+		RetainOptions: true,
+	}))
+	if err != nil {
+		t.Fatalf("proto.Marshal(legacyBinpb): %v", err)
+	}
+
+	// 2. Populate `PBCACHE` with `protodb` and `googleapis` modules (on-the-fly `.proto` dependencies!).
+	cacheDir := filepath.Join(t.TempDir(), "pbcache")
+	modCache, err := fetch.NewCache(cacheDir)
+	if err != nil {
+		t.Fatalf("NewCache: %v", err)
+	}
+	protodbPin := storeCachedModule(t, modCache, "github.com/greatliontech/protodb", "v0.3.0", map[string]string{
+		"pb.yaml": "module: github.com/greatliontech/protodb\n",
+		"protodb/v1/options.proto": `edition = "2024";
+package protodb.v1;
+
+import "google/protobuf/any.proto";
+import "google/protobuf/descriptor.proto";
+
+export enum IndexKind {
+  INDEX_KIND_UNSPECIFIED = 0;
+  INDEX_KIND_ORDERED = 1;
+  INDEX_KIND_VECTOR = 2;
+  INDEX_KIND_LEGACY = 3 [deprecated = true];
+}
+
+export message IndexSpec {
+  string name = 1;
+  IndexKind kind = 2;
+  repeated string fields = 3;
+  google.protobuf.Any plugin_config = 4;
+  repeated IndexKind fallback_kinds = 5;
+  extensions 100 to 199;
+}
+
+// ResourceOptions declares a protodb table resource and secondary indexes.
+export message ResourceOptions {
+  string pattern = 1;
+  repeated IndexSpec indexes = 2;
+}
+
+extend IndexSpec {
+  string tenant_key = 100;
+}
+
+extend google.protobuf.MessageOptions {
+  // resource configures protodb storage for a message.
+  ResourceOptions resource = 52801;
+}
+`,
+	})
+	aipPin := storeCachedModule(t, modCache, "github.com/googleapis/googleapis", "v1.0.0", map[string]string{
+		"pb.yaml": "module: github.com/googleapis/googleapis\n",
+		"google/api/annotations.proto": `syntax = "proto3";
+package google.api;
+
+import "google/protobuf/descriptor.proto";
+
+message HttpRule {
+  oneof pattern {
+    string get = 2;
+    string put = 3;
+    string post = 4;
+    string delete = 5;
+  }
+  string body = 7;
+}
+
+enum FieldBehavior {
+  FIELD_BEHAVIOR_UNSPECIFIED = 0;
+  OPTIONAL = 1;
+  REQUIRED = 2;
+  OUTPUT_ONLY = 3;
+}
+
+extend google.protobuf.MethodOptions {
+  // http maps an RPC method to REST HTTP bindings.
+  HttpRule http = 72295728;
+}
+
+extend google.protobuf.FieldOptions {
+  repeated FieldBehavior field_behavior = 1052;
+}
+`,
+		"google/type/money.proto": `syntax = "proto3";
+package google.type;
+
+// Money represents an amount of money with its currency type.
+message Money {
+  string currency_code = 1;
+  int64 units = 2;
+}
+
+// LegacyAmount is a deprecated monetary representation.
+message LegacyAmount {
+  option deprecated = true;
+  int64 cents = 1;
+}
+`,
+	})
+
+	projDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(projDir, "legacy.binpb"), legacyBinpb, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	lockData, err := config.FormatLock(&config.LockFile{
+		Version: 1,
+		Modules: []config.ModulePin{aipPin, protodbPin},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pbtest.WriteFilesIn(t, projDir, map[string]string{
+		"pb.yaml": `module: github.com/acme/billing
+deps:
+  github.com/googleapis/googleapis: v1.0.0
+  github.com/greatliontech/protodb: v0.3.0
+lint:
+  inputs:
+    - path: .
+    - descriptor_set: legacy.binpb
+`,
+		"pb.lock": string(lockData),
+		"acme/billing/v1/opt_only.proto": `edition = "2024";
+package acme.billing.v1;
+import "google/protobuf/descriptor.proto";
+extend google.protobuf.FileOptions {
+  string team_owner = 54001;
+}
+`,
+		"acme/billing/v1/local_types.proto": `edition = "2024";
+package acme.billing.v1;
+export message LocalAccount {
+  string id = 1;
+}
+`,
+		"acme/billing/v1/invoice.proto": `edition = "2024";
+package acme.billing.v1;
+
+import option "acme/billing/v1/opt_only.proto";
+import "acme/billing/v1/local_types.proto";
+
+option (team_owner) = "payments";
+
+export message Invoice {
+  LocalAccount account = 1;
+}
+`,
+	})
+
+	// Gate evaluation when testing brand-new DidOpen buffer overlay!
+	var holdNewOpen sync.Mutex
+	sess := startSession(t, lsp.Options{
+		Cache: modCache,
+		HoldBeforePublish: func(_ uint64) {
+			holdNewOpen.Lock()
+			holdNewOpen.Unlock()
+		},
+	})
+	initRes, err := sess.peer.Initialize(sess.ctx, &protocol.InitializeParams{
+		WorkspaceFoldersInitializeParams: protocol.WorkspaceFoldersInitializeParams{
+			WorkspaceFolders: protocol.NewNullable([]protocol.WorkspaceFolder{
+				{URI: fileURI(projDir), Name: "billing"},
+			}),
+		},
+		Capabilities: protocol.ClientCapabilities{
+			General: &protocol.GeneralClientCapabilities{
+				PositionEncodings: []protocol.PositionEncodingKind{protocol.PositionEncodingKindUTF8},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("Initialize: %v", err)
+	}
+	if initRes.Capabilities.CompletionProvider == nil ||
+		!slices.Contains(initRes.Capabilities.CompletionProvider.TriggerCharacters, "[") ||
+		!slices.Contains(initRes.Capabilities.CompletionProvider.TriggerCharacters, "{") {
+		t.Fatalf("expected '[' and '{' in CompletionProvider.TriggerCharacters, got %+v", initRes.Capabilities.CompletionProvider)
+	}
+	if initRes.Capabilities.DocumentHighlightProvider == nil || initRes.Capabilities.SelectionRangeProvider == nil {
+		t.Fatalf("expected DocumentHighlightProvider and SelectionRangeProvider advertised, got %+v", initRes.Capabilities)
+	}
+	if !slices.Contains(initRes.Capabilities.ExecuteCommandProvider.Commands, "pb.dep.tidy") ||
+		!slices.Contains(initRes.Capabilities.ExecuteCommandProvider.Commands, "pb.dep.download") {
+		t.Fatalf("expected pb.dep.tidy and pb.dep.download in ExecuteCommandProvider, got %+v", initRes.Capabilities.ExecuteCommandProvider)
+	}
+	if err := sess.peer.Initialized(sess.ctx, &protocol.InitializedParams{}); err != nil {
+		t.Fatalf("Initialized: %v", err)
+	}
+	sess.waitEval(t)
+
+	// 3. Auto-import unimported `Money` (preserving Edition 2024 grammar order BEFORE `import option`!),
+	//    verify `Documentation`, `CompletionItemTagDeprecated` on `LegacyAmount`, and `SortText` tiering!
+	invoicePath := filepath.Join(projDir, "acme/billing/v1/invoice.proto")
+	invoiceURI := fileURI(invoicePath)
+	draft1 := `edition = "2024";
+package acme.billing.v1;
+
+import "acme/billing/v1/local_types.proto";
+import option "acme/billing/v1/opt_only.proto";
+
+option (team_owner) = "payments";
+
+export message Invoice {
+  LocalAccount account = 1;
+  Mon
+}
+`
+	if err := sess.peer.DidOpen(sess.ctx, &protocol.DidOpenTextDocumentParams{
+		TextDocument: protocol.TextDocumentItem{URI: invoiceURI, Version: 1, Text: draft1},
+	}); err != nil {
+		t.Fatalf("DidOpen(invoice): %v", err)
+	}
+	sess.waitEval(t)
+
+	monOff := strings.Index(draft1, "  Mon\n") + len("  Mon")
+	monPos := protocol.ByteOffsetToPosition([]byte(draft1), monOff, protocol.PositionEncodingKindUTF8)
+	typeComp, err := sess.peer.Completion(sess.ctx, &protocol.CompletionParams{
+		TextDocumentPositionParams: protocol.TextDocumentPositionParams{
+			TextDocument: protocol.TextDocumentIdentifier{URI: invoiceURI},
+			Position:     monPos,
+		},
+	})
+	if err != nil {
+		t.Fatalf("Completion(Mon): %v", err)
+	}
+	typeItems := typeComp.(protocol.CompletionItemSlice)
+	moneyItem, ok := findCompletionItemByLabel(typeItems, "google.type.Money")
+	if !ok || len(moneyItem.AdditionalTextEdits) != 1 {
+		t.Fatalf("expected google.type.Money with AdditionalTextEdits, got %+v (ok=%v)", moneyItem, ok)
+	}
+	docContent, hasDoc := moneyItem.Documentation.(*protocol.MarkupContent)
+	if !hasDoc || !strings.Contains(docContent.Value, "amount of money") {
+		t.Fatalf("expected Markdown documentation on google.type.Money, got %#v", moneyItem.Documentation)
+	}
+
+	// Check `LegacyAmount` carries `CompletionItemTagDeprecated` and `LocalAccount` sorts before unimported types!
+	blankFieldDraft := strings.Replace(draft1, "  Mon\n", "  \n", 1)
+	_ = sess.peer.DidChange(sess.ctx, &protocol.DidChangeTextDocumentParams{
+		TextDocument:   protocol.VersionedTextDocumentIdentifier{TextDocumentIdentifier: protocol.TextDocumentIdentifier{URI: invoiceURI}, Version: 2},
+		ContentChanges: []protocol.TextDocumentContentChangeEvent{&protocol.TextDocumentContentChangeWholeDocument{Text: blankFieldDraft}},
+	})
+	blankPos := protocol.ByteOffsetToPosition([]byte(blankFieldDraft), strings.Index(blankFieldDraft, "  \n")+2, protocol.PositionEncodingKindUTF8)
+	allFieldComp, err := sess.peer.Completion(sess.ctx, &protocol.CompletionParams{
+		TextDocumentPositionParams: protocol.TextDocumentPositionParams{
+			TextDocument: protocol.TextDocumentIdentifier{URI: invoiceURI},
+			Position:     blankPos,
+		},
+	})
+	if err != nil {
+		t.Fatalf("Completion(blank field): %v", err)
+	}
+	allFieldItems := allFieldComp.(protocol.CompletionItemSlice)
+	legAmt, ok := findCompletionItemByLabel(allFieldItems, "google.type.LegacyAmount")
+	if !ok || !slices.Contains(legAmt.Tags, protocol.CompletionItemTagDeprecated) {
+		t.Fatalf("expected CompletionItemTagDeprecated on google.type.LegacyAmount, got %+v (ok=%v)", legAmt, ok)
+	}
+	localAccItem, okLocal := findCompletionItemByLabel(allFieldItems, "LocalAccount")
+	if !okLocal {
+		t.Fatalf("expected imported LocalAccount in completions")
+	}
+	localSort, _ := localAccItem.SortText.Get()
+	legSort, _ := legAmt.SortText.Get()
+	if !strings.HasPrefix(localSort, "0_") || !strings.HasPrefix(legSort, "1_") {
+		t.Fatalf("expected imported SortText 0_* < auto-import 1_*, got %q vs %q", localSort, legSort)
+	}
+
+	// Apply `google.type.Money` TextEdit + AdditionalTextEdits onto `draft1` and add `total = 2;` -> MUST compile with 0 errors!
+	mainTE := moneyItem.TextEdit.(*protocol.TextEdit)
+	allEdits := append([]protocol.TextEdit{*mainTE}, moneyItem.AdditionalTextEdits...)
+	appliedMoney, err := protocol.ApplyTextEdits([]byte(draft1), allEdits, protocol.PositionEncodingKindUTF8)
+	if err != nil {
+		t.Fatalf("ApplyTextEdits(Money auto-import): %v", err)
+	}
+	validAfterMoney := strings.Replace(string(appliedMoney), "google.type.Money\n", "google.type.Money total = 2;\n", 1)
+	_ = sess.peer.DidChange(sess.ctx, &protocol.DidChangeTextDocumentParams{
+		TextDocument:   protocol.VersionedTextDocumentIdentifier{TextDocumentIdentifier: protocol.TextDocumentIdentifier{URI: invoiceURI}, Version: 3},
+		ContentChanges: []protocol.TextDocumentContentChangeEvent{&protocol.TextDocumentContentChangeWholeDocument{Text: validAfterMoney}},
+	})
+	sess.waitEval(t)
+	if diags := sess.client.diagsFor(invoiceURI); len(diags) != 0 {
+		t.Fatalf("expected 0 diagnostics after applying google.type.Money auto-import, got %+v\nsource:\n%s", diags, validAfterMoney)
+	}
+
+	// 4. Unimported custom options + `{ ... }` aggregate completions across `protodb`, `googleapis`, and `.binpb` `descriptor_set`!
+	optDraft := `edition = "2024";
+package acme.billing.v1;
+
+import "acme/billing/v1/local_types.proto";
+
+export message Invoice {
+  option (
+  LocalAccount account = 1;
+}
+`
+	_ = sess.peer.DidChange(sess.ctx, &protocol.DidChangeTextDocumentParams{
+		TextDocument:   protocol.VersionedTextDocumentIdentifier{TextDocumentIdentifier: protocol.TextDocumentIdentifier{URI: invoiceURI}, Version: 4},
+		ContentChanges: []protocol.TextDocumentContentChangeEvent{&protocol.TextDocumentContentChangeWholeDocument{Text: optDraft}},
+	})
+	optParenPos := protocol.ByteOffsetToPosition([]byte(optDraft), strings.Index(optDraft, "option (")+len("option ("), protocol.PositionEncodingKindUTF8)
+	msgOptComp, err := sess.peer.Completion(sess.ctx, &protocol.CompletionParams{
+		TextDocumentPositionParams: protocol.TextDocumentPositionParams{
+			TextDocument: protocol.TextDocumentIdentifier{URI: invoiceURI},
+			Position:     optParenPos,
+		},
+	})
+	if err != nil {
+		t.Fatalf("Completion(MessageOptions auto-import): %v", err)
+	}
+	msgOptItems := msgOptComp.(protocol.CompletionItemSlice)
+	resOptItem, okRes := findCompletionItemByLabel(msgOptItems, "(protodb.v1.resource)")
+	binpbOptItem, okBin := findCompletionItemByLabel(msgOptItems, "(legacy.v1.retention)")
+	if !okRes || len(resOptItem.AdditionalTextEdits) != 1 {
+		t.Fatalf("expected unimported (protodb.v1.resource) with auto-import edit, got %+v (ok=%v)", resOptItem, okRes)
+	}
+	if !okBin || len(binpbOptItem.AdditionalTextEdits) != 1 {
+		t.Fatalf("expected unimported .binpb (legacy.v1.retention) with auto-import edit, got %+v (ok=%v)", binpbOptItem, okBin)
+	}
+
+	// Complete inside `protodb` nested aggregate `indexes: [{ kind: |, [|, plugin_config: { [| } }]` AND `google.api.http` oneof suppression!
+	aggDraft := `edition = "2024";
+package acme.billing.v1;
+
+import "protodb/v1/options.proto";
+import "google/api/annotations.proto";
+import "legacy/v1/opts.proto";
+
+export message Invoice {
+  option (legacy.v1.retention) = {  };
+  option (protodb.v1.resource) = {
+    pattern: "invoices/{id}",
+    indexes: [{
+      kind: ,
+      fallback_kinds: [INDEX_KIND_ORDERED, ],
+      []: "x",
+      plugin_config: { []: {} }
+    }]
+  };
+  string id = 1 [(google.api.field_behavior) = REQUIRED, (google.api.field_behavior) = ];
+}
+
+service InvoiceService {
+  rpc GetInvoice(Invoice) returns (Invoice) {
+    option (google.api.http) = {
+      get: "/v1/invoices/{id}",
+      
+    };
+  }
+}
+`
+	_ = sess.peer.DidChange(sess.ctx, &protocol.DidChangeTextDocumentParams{
+		TextDocument:   protocol.VersionedTextDocumentIdentifier{TextDocumentIdentifier: protocol.TextDocumentIdentifier{URI: invoiceURI}, Version: 5},
+		ContentChanges: []protocol.TextDocumentContentChangeEvent{&protocol.TextDocumentContentChangeWholeDocument{Text: aggDraft}},
+	})
+
+	// 4a. `.binpb` `legacy.v1.RetentionPolicy` aggregate keys (`days`, `cold_storage`)!
+	binpbAggPos := protocol.ByteOffsetToPosition([]byte(aggDraft), strings.Index(aggDraft, "(legacy.v1.retention) = { ")+len("(legacy.v1.retention) = { "), protocol.PositionEncodingKindUTF8)
+	binpbAggComp, err := sess.peer.Completion(sess.ctx, &protocol.CompletionParams{
+		TextDocumentPositionParams: protocol.TextDocumentPositionParams{TextDocument: protocol.TextDocumentIdentifier{URI: invoiceURI}, Position: binpbAggPos},
+	})
+	if err != nil {
+		t.Fatalf("Completion(.binpb aggregate): %v", err)
+	}
+	if _, ok := findCompletionItemByLabel(binpbAggComp.(protocol.CompletionItemSlice), "cold_storage"); !ok {
+		t.Fatalf("expected 'cold_storage' from .binpb RetentionPolicy aggregate, got %+v", binpbAggComp)
+	}
+
+	// 4b. `protodb` `kind: |` enum values (`INDEX_KIND_VECTOR` + deprecated `INDEX_KIND_LEGACY`)!
+	kindValPos := protocol.ByteOffsetToPosition([]byte(aggDraft), strings.Index(aggDraft, "kind: ,")+len("kind: "), protocol.PositionEncodingKindUTF8)
+	kindValComp, err := sess.peer.Completion(sess.ctx, &protocol.CompletionParams{
+		TextDocumentPositionParams: protocol.TextDocumentPositionParams{TextDocument: protocol.TextDocumentIdentifier{URI: invoiceURI}, Position: kindValPos},
+	})
+	if err != nil {
+		t.Fatalf("Completion(protodb IndexKind): %v", err)
+	}
+	kindItems := kindValComp.(protocol.CompletionItemSlice)
+	if _, ok := findCompletionItemByLabel(kindItems, "INDEX_KIND_VECTOR"); !ok {
+		t.Fatalf("expected INDEX_KIND_VECTOR in protodb indexes[].kind, got %+v", kindItems)
+	}
+	if legKind, ok := findCompletionItemByLabel(kindItems, "INDEX_KIND_LEGACY"); !ok || !slices.Contains(legKind.Tags, protocol.CompletionItemTagDeprecated) {
+		t.Fatalf("expected CompletionItemTagDeprecated on INDEX_KIND_LEGACY, got %+v (ok=%v)", legKind, ok)
+	}
+
+	// 4c. `protodb` `[` extension (`[protodb.v1.tenant_key]`) and `Any` `[type.googleapis.com/google.type.Money]` auto-import!
+	extBrackPos := protocol.ByteOffsetToPosition([]byte(aggDraft), strings.Index(aggDraft, "      []: \"x\"")+len("      ["), protocol.PositionEncodingKindUTF8)
+	extBrackComp, err := sess.peer.Completion(sess.ctx, &protocol.CompletionParams{
+		TextDocumentPositionParams: protocol.TextDocumentPositionParams{TextDocument: protocol.TextDocumentIdentifier{URI: invoiceURI}, Position: extBrackPos},
+	})
+	if err != nil {
+		t.Fatalf("Completion(protodb [ext]): %v", err)
+	}
+	if _, ok := findCompletionItemByLabel(extBrackComp.(protocol.CompletionItemSlice), "[protodb.v1.tenant_key]"); !ok {
+		t.Fatalf("expected [protodb.v1.tenant_key] inside IndexSpec aggregate, got %+v", extBrackComp)
+	}
+
+	anyBrackPos := protocol.ByteOffsetToPosition([]byte(aggDraft), strings.Index(aggDraft, "plugin_config: { [")+len("plugin_config: { ["), protocol.PositionEncodingKindUTF8)
+	anyBrackComp, err := sess.peer.Completion(sess.ctx, &protocol.CompletionParams{
+		TextDocumentPositionParams: protocol.TextDocumentPositionParams{TextDocument: protocol.TextDocumentIdentifier{URI: invoiceURI}, Position: anyBrackPos},
+	})
+	if err != nil {
+		t.Fatalf("Completion(Any [type.googleapis.com/...]): %v", err)
+	}
+	anyMoney, okAny := findCompletionItemByLabel(anyBrackComp.(protocol.CompletionItemSlice), "[type.googleapis.com/google.type.Money]")
+	if !okAny || len(anyMoney.AdditionalTextEdits) != 1 {
+		t.Fatalf("expected unimported [type.googleapis.com/google.type.Money] with auto-import edit, got %+v (ok=%v)", anyMoney, okAny)
+	}
+
+	// 4d. `protodb` repeated enum array `fallback_kinds: [INDEX_KIND_ORDERED, |]` inside `{...}`,
+	//     `google.api.field_behavior` compact option `[(google.api.field_behavior) = REQUIRED, (google.api.field_behavior) = |]`,
+	//     and `google.api.http` `oneof pattern` suppression (`body` offered, `post`/`put` suppressed)!
+	arrPos := protocol.ByteOffsetToPosition([]byte(aggDraft), strings.Index(aggDraft, "[INDEX_KIND_ORDERED, ]")+len("[INDEX_KIND_ORDERED, "), protocol.PositionEncodingKindUTF8)
+	arrComp, err := sess.peer.Completion(sess.ctx, &protocol.CompletionParams{
+		TextDocumentPositionParams: protocol.TextDocumentPositionParams{TextDocument: protocol.TextDocumentIdentifier{URI: invoiceURI}, Position: arrPos},
+	})
+	if err != nil {
+		t.Fatalf("Completion(fallback_kinds array): %v", err)
+	}
+	if _, ok := findCompletionItemByLabel(arrComp.(protocol.CompletionItemSlice), "INDEX_KIND_VECTOR"); !ok {
+		t.Fatalf("expected INDEX_KIND_VECTOR in fallback_kinds list, got %+v", arrComp)
+	}
+
+	fbPos := protocol.ByteOffsetToPosition([]byte(aggDraft), strings.Index(aggDraft, "(google.api.field_behavior) = ]")+len("(google.api.field_behavior) = "), protocol.PositionEncodingKindUTF8)
+	fbComp, err := sess.peer.Completion(sess.ctx, &protocol.CompletionParams{
+		TextDocumentPositionParams: protocol.TextDocumentPositionParams{TextDocument: protocol.TextDocumentIdentifier{URI: invoiceURI}, Position: fbPos},
+	})
+	if err != nil {
+		t.Fatalf("Completion(field_behavior compact option): %v", err)
+	}
+	if _, ok := findCompletionItemByLabel(fbComp.(protocol.CompletionItemSlice), "OUTPUT_ONLY"); !ok {
+		t.Fatalf("expected OUTPUT_ONLY in field_behavior compact option, got %+v", fbComp)
+	}
+
+	httpSibPos := protocol.ByteOffsetToPosition([]byte(aggDraft), strings.Index(aggDraft, "get: \"/v1/invoices/{id}\",\n      ")+len("get: \"/v1/invoices/{id}\",\n      "), protocol.PositionEncodingKindUTF8)
+	httpSibComp, err := sess.peer.Completion(sess.ctx, &protocol.CompletionParams{
+		TextDocumentPositionParams: protocol.TextDocumentPositionParams{TextDocument: protocol.TextDocumentIdentifier{URI: invoiceURI}, Position: httpSibPos},
+	})
+	if err != nil {
+		t.Fatalf("Completion(HttpRule sibling): %v", err)
+	}
+	httpSibItems := httpSibComp.(protocol.CompletionItemSlice)
+	if _, ok := findCompletionItemByLabel(httpSibItems, "body"); !ok {
+		t.Fatalf("expected 'body' in HttpRule aggregate, got %+v", httpSibItems)
+	}
+	if _, badOneof := findCompletionItemByLabel(httpSibItems, "post"); badOneof {
+		t.Fatalf("HttpRule oneof sibling 'post' should be suppressed when 'get' is already set: %+v", httpSibItems)
+	}
+	sess.waitEval(t)
+
+	// 5. Brand-new unsaved `DidOpen` `.proto` buffer (never written to disk!) while evaluation is held
+	//    MUST immediately resolve workspace/dependency types & options via `deriveOwnedImportPath` + `Create`!
+	newUnsavedURI := fileURI(filepath.Join(projDir, "acme/billing/v1/brand_new_unsaved.proto"))
+	newUnsavedText := `edition = "2024";
+package acme.billing.v1;
+
+export message DraftReceipt {
+  LocalAcc
+}
+`
+	holdNewOpen.Lock()
+	if err := sess.peer.DidOpen(sess.ctx, &protocol.DidOpenTextDocumentParams{
+		TextDocument: protocol.TextDocumentItem{URI: newUnsavedURI, Version: 1, Text: newUnsavedText},
+	}); err != nil {
+		holdNewOpen.Unlock()
+		t.Fatalf("DidOpen(brand_new_unsaved): %v", err)
+	}
+	newOff := strings.Index(newUnsavedText, "LocalAcc") + len("LocalAcc")
+	newComp, err := sess.peer.Completion(sess.ctx, &protocol.CompletionParams{
+		TextDocumentPositionParams: protocol.TextDocumentPositionParams{
+			TextDocument: protocol.TextDocumentIdentifier{URI: newUnsavedURI},
+			Position:     protocol.ByteOffsetToPosition([]byte(newUnsavedText), newOff, protocol.PositionEncodingKindUTF8),
+		},
+	})
+	holdNewOpen.Unlock()
+	if err != nil {
+		t.Fatalf("Completion(brand_new_unsaved before eval commit): %v", err)
+	}
+	laNew, okNew := findCompletionItemByLabel(newComp.(protocol.CompletionItemSlice), "LocalAccount")
+	if !okNew || len(laNew.AdditionalTextEdits) != 1 {
+		t.Fatalf("expected LocalAccount auto-import in brand-new unsaved DidOpen buffer before eval committed, got %+v (ok=%v)", laNew, okNew)
+	}
+	_ = sess.peer.DidClose(sess.ctx, &protocol.DidCloseTextDocumentParams{
+		TextDocument: protocol.TextDocumentIdentifier{URI: newUnsavedURI},
+	})
+	sess.waitEval(t)
+
+	// 6. Auto-import header placement edge cases: single-line `syntax` + `message`, multi-line `/* ... */`
+	//    block comment after `package`, and single-line `edition` + `import option` on line 0 MUST all compile cleanly!
+	compactCases := []struct {
+		name string
+		src  string
+	}{
+		{
+			name: "single-line-syntax-and-message",
+			src:  "syntax = \"proto3\"; message Compact {\n  Mon\n}\n",
+		},
+		{
+			name: "multiline-block-comment-after-package",
+			src:  "edition = \"2024\";\npackage acme.billing.v1; /* multi-line\nheader comment */\nexport message Compact {\n  Mon\n}\n",
+		},
+		{
+			name: "single-line-edition-and-import-option",
+			src:  "edition = \"2024\"; import option \"acme/billing/v1/opt_only.proto\";\npackage acme.billing.v1;\noption (team_owner) = \"x\";\nexport message Compact {\n  Mon\n}\n",
+		},
+	}
+	for idx, tc := range compactCases {
+		ver := int32(20 + idx*2)
+		_ = sess.peer.DidChange(sess.ctx, &protocol.DidChangeTextDocumentParams{
+			TextDocument:   protocol.VersionedTextDocumentIdentifier{TextDocumentIdentifier: protocol.TextDocumentIdentifier{URI: invoiceURI}, Version: ver},
+			ContentChanges: []protocol.TextDocumentContentChangeEvent{&protocol.TextDocumentContentChangeWholeDocument{Text: tc.src}},
+		})
+		off := strings.Index(tc.src, "  Mon\n") + len("  Mon")
+		cRes, cErr := sess.peer.Completion(sess.ctx, &protocol.CompletionParams{
+			TextDocumentPositionParams: protocol.TextDocumentPositionParams{
+				TextDocument: protocol.TextDocumentIdentifier{URI: invoiceURI},
+				Position:     protocol.ByteOffsetToPosition([]byte(tc.src), off, protocol.PositionEncodingKindUTF8),
+			},
+		})
+		if cErr != nil {
+			t.Fatalf("Completion(%s): %v", tc.name, cErr)
+		}
+		mItem, mOK := findCompletionItemByLabel(cRes.(protocol.CompletionItemSlice), "google.type.Money")
+		if !mOK || len(mItem.AdditionalTextEdits) != 1 {
+			t.Fatalf("%s: expected google.type.Money auto-import, got %+v (ok=%v)", tc.name, mItem, mOK)
+		}
+		te := mItem.TextEdit.(*protocol.TextEdit)
+		edits := append([]protocol.TextEdit{*te}, mItem.AdditionalTextEdits...)
+		patched, pErr := protocol.ApplyTextEdits([]byte(tc.src), edits, protocol.PositionEncodingKindUTF8)
+		if pErr != nil {
+			t.Fatalf("%s: ApplyTextEdits: %v", tc.name, pErr)
+		}
+		finalSrc := strings.Replace(string(patched), "google.type.Money\n", "google.type.Money amt = 1;\n", 1)
+		_ = sess.peer.DidChange(sess.ctx, &protocol.DidChangeTextDocumentParams{
+			TextDocument:   protocol.VersionedTextDocumentIdentifier{TextDocumentIdentifier: protocol.TextDocumentIdentifier{URI: invoiceURI}, Version: ver + 1},
+			ContentChanges: []protocol.TextDocumentContentChangeEvent{&protocol.TextDocumentContentChangeWholeDocument{Text: finalSrc}},
+		})
+		sess.waitEval(t)
+		if d := sess.client.diagsFor(invoiceURI); len(d) != 0 {
+			t.Fatalf("%s: expected 0 diagnostics after auto-import, got %+v\nsource:\n%s", tc.name, d, finalSrc)
+		}
+	}
+	sess.cleanShutdown(t)
+
+	// 7. Colliding `importPath` across two open buffers (`-I dirA -I dirB` both opening `v1/x.proto`)
+	//    MUST NOT overwrite the queried buffer's own AST/DocumentSymbol, and consumer `pb.yaml` (`module == ""`)
+	//    with local `replace: ./vendor/dep` MUST NOT misclassify `./vendor/dep/...` as `"vendor/dep/..."`!
+	incRoot := t.TempDir()
+	dirA := filepath.Join(incRoot, "dirA")
+	dirB := filepath.Join(incRoot, "dirB")
+	pbtest.WriteFilesIn(t, dirA, map[string]string{"v1/seed_a.proto": "syntax = \"proto3\";\npackage v1;\nmessage SeedA {}\n"})
+	pbtest.WriteFilesIn(t, dirB, map[string]string{"v1/seed_b.proto": "syntax = \"proto3\";\npackage v1;\nmessage SeedB {}\n"})
+	var holdInc sync.Mutex
+	incSess := startSession(t, lsp.Options{
+		IncludeDirs: []string{dirA, dirB},
+		HoldBeforePublish: func(_ uint64) {
+			holdInc.Lock()
+			holdInc.Unlock()
+		},
+	})
+	if _, err := incSess.peer.Initialize(incSess.ctx, &protocol.InitializeParams{
+		WorkspaceFoldersInitializeParams: protocol.WorkspaceFoldersInitializeParams{
+			WorkspaceFolders: protocol.NewNullable([]protocol.WorkspaceFolder{{URI: fileURI(incRoot), Name: "inc"}}),
+		},
+	}); err != nil {
+		t.Fatalf("incSess Initialize: %v", err)
+	}
+	_ = incSess.peer.Initialized(incSess.ctx, &protocol.InitializedParams{})
+	incSess.waitEval(t)
+
+	uriAX := fileURI(filepath.Join(dirA, "v1/x.proto"))
+	uriBX := fileURI(filepath.Join(dirB, "v1/x.proto"))
+	holdInc.Lock()
+	_ = incSess.peer.DidOpen(incSess.ctx, &protocol.DidOpenTextDocumentParams{
+		TextDocument: protocol.TextDocumentItem{URI: uriAX, Version: 1, Text: "syntax = \"proto3\";\npackage v1;\nmessage FromDirA {}\n"},
+	})
+	_ = incSess.peer.DidOpen(incSess.ctx, &protocol.DidOpenTextDocumentParams{
+		TextDocument: protocol.TextDocumentItem{URI: uriBX, Version: 1, Text: "syntax = \"proto3\";\npackage v1;\nmessage FromDirB {}\n"},
+	})
+	symsAX, err := incSess.peer.DocumentSymbol(incSess.ctx, &protocol.DocumentSymbolParams{
+		TextDocument: protocol.TextDocumentIdentifier{URI: uriAX},
+	})
+	holdInc.Unlock()
+	if err != nil {
+		t.Fatalf("DocumentSymbol(dirA/v1/x.proto): %v", err)
+	}
+	dsAX := symsAX.(protocol.DocumentSymbolSlice)
+	hasFromDirA := slices.ContainsFunc(dsAX, func(d protocol.DocumentSymbol) bool { return d.Name == "FromDirA" })
+	hasFromDirB := slices.ContainsFunc(dsAX, func(d protocol.DocumentSymbol) bool { return d.Name == "FromDirB" })
+	if !hasFromDirA || hasFromDirB {
+		t.Fatalf("expected DocumentSymbol FromDirA (not clobbered by dirB/v1/x.proto), got %+v", dsAX)
+	}
+	incSess.cleanShutdown(t)
+
+	consDir := t.TempDir()
+	pbtest.WriteFilesIn(t, consDir, map[string]string{
+		"pb.yaml":                      "deps:\n  github.com/acme/dep: v0.1.0\nreplace:\n  github.com/acme/dep: ./vendor/dep\n",
+		"vendor/dep/pb.yaml":           "module: github.com/acme/dep\n",
+		"vendor/dep/dep/v1/base.proto": "syntax = \"proto3\";\npackage dep.v1;\nmessage BaseItem {}\n",
+	})
+	consSess := startSession(t, lsp.Options{})
+	if _, err := consSess.peer.Initialize(consSess.ctx, &protocol.InitializeParams{
+		WorkspaceFoldersInitializeParams: protocol.WorkspaceFoldersInitializeParams{
+			WorkspaceFolders: protocol.NewNullable([]protocol.WorkspaceFolder{{URI: fileURI(consDir), Name: "cons"}}),
+		},
+	}); err != nil {
+		t.Fatalf("consSess Initialize: %v", err)
+	}
+	_ = consSess.peer.Initialized(consSess.ctx, &protocol.InitializedParams{})
+	consSess.waitEval(t)
+	unsavedVendorURI := fileURI(filepath.Join(consDir, "vendor/dep/dep/v1/draft.proto"))
+	_ = consSess.peer.DidOpen(consSess.ctx, &protocol.DidOpenTextDocumentParams{
+		TextDocument: protocol.TextDocumentItem{URI: unsavedVendorURI, Version: 1, Text: "syntax = \"proto3\";\npackage dep.v1;\nmessage DraftVendor {}\n"},
+	})
+	// PrepareRename on an unowned local-replace draft under a consumer root MUST be refused!
+	if _, rErr := consSess.peer.PrepareRename(consSess.ctx, &protocol.PrepareRenameParams{
+		TextDocumentPositionParams: protocol.TextDocumentPositionParams{
+			TextDocument: protocol.TextDocumentIdentifier{URI: unsavedVendorURI},
+			Position:     protocol.Position{Line: 2, Character: 10},
+		},
+	}); rErr == nil {
+		t.Fatal("expected PrepareRename refusal on unowned vendor/dep file under consumer manifest")
+	}
+	consSess.cleanShutdown(t)
+}
+
+// TestDocumentHighlightSelectionRangeAndDeprecatedSymbols verifies `REQ-editor-navigation`
+// and `REQ-editor-intelligence`:
+//   - `textDocument/documentHighlight` distinguishing `Write` (declarations & option/aggregate field assignments)
+//     from `Read` (type, enum-value, and package prefix references)
+//   - `textDocument/selectionRange` building strictly expanding inner-to-outer `Parent` chains across
+//     strings, nested comments, blank lines, and declaration blocks
+//   - `SymbolTagDeprecated` on `textDocument/documentSymbol` and `workspace/symbol`
+func TestDocumentHighlightSelectionRangeAndDeprecatedSymbols(t *testing.T) {
+	projDir := t.TempDir()
+	protoText := `edition = "2024";
+package acme.orders.v1;
+
+import "google/protobuf/descriptor.proto";
+
+export message OrderMeta {
+  string owner = 1;
+}
+
+extend google.protobuf.MessageOptions {
+  OrderMeta meta = 51001;
+}
+
+export enum OrderState {
+  option deprecated = true;
+  ORDER_STATE_UNSPECIFIED = 0;
+  ORDER_STATE_LEGACY = 1 [deprecated = true];
+}
+
+export message Order {
+  option deprecated = true;
+  option (meta) = { owner: "billing-team" };
+  // inner field comment
+  
+  Order parent_order = 1 [deprecated = true];
+  acme.orders.v1.Order linked_order = 2;
+}
+`
+	pbtest.WriteFilesIn(t, projDir, map[string]string{
+		"pb.yaml":                    "module: github.com/acme/orders\n",
+		"acme/orders/v1/order.proto": protoText,
+	})
+
+	sess := startSession(t, lsp.Options{})
+	if _, err := sess.peer.Initialize(sess.ctx, &protocol.InitializeParams{
+		WorkspaceFoldersInitializeParams: protocol.WorkspaceFoldersInitializeParams{
+			WorkspaceFolders: protocol.NewNullable([]protocol.WorkspaceFolder{{URI: fileURI(projDir), Name: "orders"}}),
+		},
+		Capabilities: protocol.ClientCapabilities{
+			General: &protocol.GeneralClientCapabilities{
+				PositionEncodings: []protocol.PositionEncodingKind{protocol.PositionEncodingKindUTF8},
+			},
+		},
+	}); err != nil {
+		t.Fatalf("Initialize: %v", err)
+	}
+	_ = sess.peer.Initialized(sess.ctx, &protocol.InitializedParams{})
+	sess.waitEval(t)
+
+	orderURI := fileURI(filepath.Join(projDir, "acme/orders/v1/order.proto"))
+	posOf := func(sub string, delta int) protocol.Position {
+		idx := strings.Index(protoText, sub)
+		if idx < 0 {
+			t.Fatalf("substring %q not found", sub)
+		}
+		return protocol.ByteOffsetToPosition([]byte(protoText), idx+delta, protocol.PositionEncodingKindUTF8)
+	}
+
+	// 1. DocumentHighlight on `Order`: 1 Write (declaration) + 2 Read (`Order parent_order` and `acme.orders.v1.Order`)!
+	orderHLs, err := sess.peer.DocumentHighlight(sess.ctx, &protocol.DocumentHighlightParams{
+		TextDocumentPositionParams: protocol.TextDocumentPositionParams{
+			TextDocument: protocol.TextDocumentIdentifier{URI: orderURI},
+			Position:     posOf("export message Order {", len("export message ")+2),
+		},
+	})
+	if err != nil || len(orderHLs) != 3 {
+		t.Fatalf("DocumentHighlight(Order) = %+v (err=%v), want 3 occurrences", orderHLs, err)
+	}
+	if orderHLs[0].Kind != protocol.DocumentHighlightKindWrite ||
+		orderHLs[1].Kind != protocol.DocumentHighlightKindRead ||
+		orderHLs[2].Kind != protocol.DocumentHighlightKindRead {
+		t.Fatalf("unexpected DocumentHighlight kinds for Order: %+v", orderHLs)
+	}
+
+	// DocumentHighlight on `owner` inside `OrderMeta`: 2 Write (declaration + `{ owner: "billing-team" }` assignment)!
+	ownerHLs, err := sess.peer.DocumentHighlight(sess.ctx, &protocol.DocumentHighlightParams{
+		TextDocumentPositionParams: protocol.TextDocumentPositionParams{
+			TextDocument: protocol.TextDocumentIdentifier{URI: orderURI},
+			Position:     posOf("string owner", len("string ")+2),
+		},
+	})
+	if err != nil || len(ownerHLs) != 2 || ownerHLs[0].Kind != protocol.DocumentHighlightKindWrite || ownerHLs[1].Kind != protocol.DocumentHighlightKindWrite {
+		t.Fatalf("DocumentHighlight(owner) = %+v (err=%v), want 2 Write occurrences", ownerHLs, err)
+	}
+
+	// 2. SelectionRange across `"billing-team"`, `// inner field comment`, and blank line inside `Order`!
+	selRanges, err := sess.peer.SelectionRange(sess.ctx, &protocol.SelectionRangeParams{
+		TextDocument: protocol.TextDocumentIdentifier{URI: orderURI},
+		Positions: []protocol.Position{
+			posOf(`"billing-team"`, 3),
+			posOf("inner field comment", 3),
+			posOf("  \n  Order parent_order", 1),
+		},
+	})
+	if err != nil || len(selRanges) != 3 {
+		t.Fatalf("SelectionRange = %+v (err=%v), want 3 chains", selRanges, err)
+	}
+	for idx, sr := range selRanges {
+		depth := 0
+		for cur := &sr; cur != nil; cur = cur.Parent {
+			depth++
+			if cur.Parent != nil {
+				p := cur.Parent.Range
+				c := cur.Range
+				if p.Start.Line > c.Start.Line || (p.Start.Line == c.Start.Line && p.Start.Character > c.Start.Character) ||
+					p.End.Line < c.End.Line || (p.End.Line == c.End.Line && p.End.Character < c.End.Character) {
+					t.Fatalf("SelectionRange[%d] parent %+v does not contain child %+v", idx, p, c)
+				}
+			}
+		}
+		if depth < 4 {
+			t.Fatalf("SelectionRange[%d] depth = %d, want >= 4 nested syntactic levels", idx, depth)
+		}
+	}
+
+	// 3. `SymbolTagDeprecated` on `DocumentSymbol` and `WorkspaceSymbol`!
+	docSymsRes, err := sess.peer.DocumentSymbol(sess.ctx, &protocol.DocumentSymbolParams{
+		TextDocument: protocol.TextDocumentIdentifier{URI: orderURI},
+	})
+	if err != nil {
+		t.Fatalf("DocumentSymbol: %v", err)
+	}
+	docSyms := docSymsRes.(protocol.DocumentSymbolSlice)
+	sawDepOrder, sawDepParentField, sawDepEnumVal := false, false, false
+	for _, ds := range docSyms {
+		if ds.Name == "Order" && slices.Contains(ds.Tags, protocol.SymbolTagDeprecated) {
+			sawDepOrder = true
+			for _, ch := range ds.Children {
+				if ch.Name == "parent_order" && slices.Contains(ch.Tags, protocol.SymbolTagDeprecated) {
+					sawDepParentField = true
+				}
+			}
+		}
+		if ds.Name == "OrderState" && slices.Contains(ds.Tags, protocol.SymbolTagDeprecated) {
+			for _, ch := range ds.Children {
+				if ch.Name == "ORDER_STATE_LEGACY" && slices.Contains(ch.Tags, protocol.SymbolTagDeprecated) {
+					sawDepEnumVal = true
+				}
+			}
+		}
+	}
+	if !sawDepOrder || !sawDepParentField || !sawDepEnumVal {
+		t.Fatalf("DocumentSymbol missing SymbolTagDeprecated (Order=%v, parent_order=%v, ORDER_STATE_LEGACY=%v): %+v",
+			sawDepOrder, sawDepParentField, sawDepEnumVal, docSyms)
+	}
+
+	wsSymsRes, err := sess.peer.Symbols(sess.ctx, &protocol.WorkspaceSymbolParams{Query: "ORDER_STATE_LEGACY"})
+	if err != nil {
+		t.Fatalf("Symbols: %v", err)
+	}
+	sawWSDeprecated := false
+	switch list := wsSymsRes.(type) {
+	case protocol.SymbolInformationSlice:
+		if len(list) == 1 && slices.Contains(list[0].Tags, protocol.SymbolTagDeprecated) {
+			sawWSDeprecated = true
+		}
+	case protocol.WorkspaceSymbolSlice:
+		if len(list) == 1 && slices.Contains(list[0].Tags, protocol.SymbolTagDeprecated) {
+			sawWSDeprecated = true
+		}
+	}
+	if !sawWSDeprecated {
+		t.Fatalf("WorkspaceSymbol expected SymbolTagDeprecated on ORDER_STATE_LEGACY, got %#v", wsSymsRes)
+	}
+
+	sess.cleanShutdown(t)
+}
+
+// TestSuggestedImportQuickFixDynamicYAMLAndDepTidyExecuteCommand verifies `REQ-editor-refactoring-and-actions`
+// and `REQ-editor-intelligence`:
+//   - 1-click QuickFix `Import "<path>"` CodeActions on pasted unresolved types and custom options
+//   - Dynamic YAML completions in `pb.yaml` (`lint`/`breaking` rule IDs & tags, `generate.overrides[].option`
+//     `FileOptions` names & custom `FileOptions` extensions) and `*.test.yaml` (`rules` & `want[].rule`)
+//   - Live `pb.dep.download` and `pb.dep.tidy` execution via `workspace/executeCommand` over a hermetic proxy,
+//     withdrawing `unpinned` diagnostics and immediately powering `.proto` completions
+func TestSuggestedImportQuickFixDynamicYAMLAndDepTidyExecuteCommand(t *testing.T) {
+	proxySrv := pbtest.NewProxyServer(t, pbtest.ModuleSpec{
+		Path:    "github.com/acme/remoteopts",
+		Version: "v0.2.0",
+		Files: map[string]string{
+			"pb.yaml": "module: github.com/acme/remoteopts\n",
+			"remote/v1/opts.proto": `edition = "2024";
+package remote.v1;
+
+import "google/protobuf/descriptor.proto";
+
+export message RemoteIdentity {
+  string subject = 1;
+}
+
+export message FileMeta {
+  string env = 1;
+  repeated string tags = 2;
+}
+
+extend google.protobuf.MessageOptions {
+  string service_tier = 53200;
+}
+
+extend google.protobuf.FileOptions {
+  string org_unit = 53201;
+  repeated string ignored_list = 53202;
+  FileMeta file_meta = 53203;
+}
+
+extend google.protobuf.FeatureSet {
+  FileMeta custom_feat = 53210;
+}
+`,
+		},
+	})
+	clientOpts := proxySrv.ClientOptions(t)
+
+	projDir := t.TempDir()
+	pbtest.WriteFilesIn(t, projDir, map[string]string{
+		"pb.yaml": `module: github.com/acme/consumer
+deps:
+  github.com/acme/remoteopts: v0.2.0
+lint:
+  rulesets:
+    - alias: org
+      path: ./rules
+  enable:
+    - org:STYLE
+trust:
+  allow_local: true
+generate:
+  plugins:
+    - local: protoc-gen-go
+      out: gen/go
+  overrides:
+    - files: ["**/*.proto"]
+      option: go_package
+      value: "example.com/consumer"
+`,
+		"rules/org.rules.yaml": `celEnv: 1
+rules:
+  - id: MESSAGE_PASCAL
+    kind: lint
+    target: message
+    severity: error
+    tags: [STYLE]
+    params:
+      - name: prefix
+        type: string
+        default: ""
+    cel: "true"
+    message: ok
+  - id: NO_FILE_DELETE
+    kind: breaking
+    target: file
+    severity: error
+    tags: [WIRE]
+    cel: "true"
+    message: deleted
+`,
+		"rules/org.test.yaml": `rules:
+  - MESSAGE_PASCAL
+cases:
+  - name: basic
+    files:
+      a.proto: |
+        syntax = "proto3";
+        message Foo {}
+    want: []
+`,
+		"app/v1/user.proto": `edition = "2024";
+package app.v1;
+
+export message User {
+  google.protobuf.Timestamp created_at = 1;
+}
+`,
+	})
+
+	sess := startSession(t, lsp.Options{
+		ClientOptions: clientOpts,
+		Getenv:        func(string) string { return "" },
+	})
+	if _, err := sess.peer.Initialize(sess.ctx, &protocol.InitializeParams{
+		WorkspaceFoldersInitializeParams: protocol.WorkspaceFoldersInitializeParams{
+			WorkspaceFolders: protocol.NewNullable([]protocol.WorkspaceFolder{{URI: fileURI(projDir), Name: "consumer"}}),
+		},
+		Capabilities: protocol.ClientCapabilities{
+			General: &protocol.GeneralClientCapabilities{
+				PositionEncodings: []protocol.PositionEncodingKind{protocol.PositionEncodingKindUTF8},
+			},
+		},
+	}); err != nil {
+		t.Fatalf("Initialize: %v", err)
+	}
+	_ = sess.peer.Initialized(sess.ctx, &protocol.InitializedParams{})
+	sess.waitEval(t)
+
+	manifestURI := fileURI(filepath.Join(projDir, "pb.yaml"))
+	userURI := fileURI(filepath.Join(projDir, "app/v1/user.proto"))
+	testYAMLURI := fileURI(filepath.Join(projDir, "rules/org.test.yaml"))
+
+	// 1. Passive evaluation MUST NOT write `pb.lock` on disk and MUST publish `unpinned` on `pb.yaml`!
+	if _, stErr := os.Stat(filepath.Join(projDir, "pb.lock")); !os.IsNotExist(stErr) {
+		t.Fatalf("passive LSP evaluation wrote pb.lock before user invoked pb.dep.tidy/download")
+	}
+	unpDiags := sess.client.diagsFor(manifestURI)
+	if len(unpDiags) != 1 || fmt.Sprint(unpDiags[0].Code) != "unpinned" {
+		t.Fatalf("expected unpinned diagnostic on pb.yaml, got %+v", unpDiags)
+	}
+
+	// CodeAction on `pb.yaml` returns `"Run pb dep tidy"` and `"Run pb dep download"` with arguments -> execute `"pb.dep.download"`!
+	unpActions, err := sess.peer.CodeAction(sess.ctx, &protocol.CodeActionParams{
+		TextDocument: protocol.TextDocumentIdentifier{URI: manifestURI},
+		Range:        unpDiags[0].Range,
+		Context:      protocol.CodeActionContext{Diagnostics: unpDiags},
+	})
+	if err != nil {
+		t.Fatalf("CodeAction(unpinned): %v", err)
+	}
+	var downloadCmd *protocol.Command
+	for _, entry := range unpActions {
+		if ca, ok := entry.(*protocol.CodeAction); ok && ca.Command.Command == "pb.dep.download" {
+			downloadCmd = &ca.Command
+			break
+		}
+	}
+	if downloadCmd == nil {
+		t.Fatalf("expected Run pb dep download CodeAction on unpinned diagnostic, got %+v", unpActions)
+	}
+	depResAny, err := sess.peer.ExecuteCommand(sess.ctx, &protocol.ExecuteCommandParams{
+		Command:   downloadCmd.Command,
+		Arguments: downloadCmd.Arguments,
+	})
+	if err != nil {
+		t.Fatalf("ExecuteCommand(pb.dep.download): %v", err)
+	}
+	var depRes lsp.DepCommandResult
+	if uErr := protocol.Unmarshal(depResAny, &depRes); uErr != nil || depRes.Modules != 1 {
+		t.Fatalf("DepCommandResult = %+v (err=%v), want Modules=1", depRes, uErr)
+	}
+	sess.waitEval(t)
+
+	// `pb.lock` now exists AND `unpinned` diagnostic on `pb.yaml` is withdrawn (`[]`)!
+	if _, stErr := os.Stat(filepath.Join(projDir, "pb.lock")); stErr != nil {
+		t.Fatalf("expected pb.lock written after pb.dep.download: %v", stErr)
+	}
+	if afterDiags := sess.client.diagsFor(manifestURI); len(afterDiags) != 0 {
+		t.Fatalf("expected 0 diagnostics on pb.yaml after pb.dep.download, got %+v", afterDiags)
+	}
+
+	// 2. QuickFix `Import "<path>"` CodeActions on unresolved `google.protobuf.Timestamp`, `remote.v1.RemoteIdentity`,
+	//    whitespace-less `option(remote.v1.service_tier)`, and chained `option features.(remote.v1.custom_feat).env`!
+	chainedFeatProto := `edition = "2024";
+package app.v1;
+
+option features.(remote.v1.custom_feat).env = "prod";
+
+export message User {
+  string id = 1;
+}
+`
+	_ = sess.peer.DidOpen(sess.ctx, &protocol.DidOpenTextDocumentParams{
+		TextDocument: protocol.TextDocumentItem{URI: userURI, Version: 1, Text: chainedFeatProto},
+	})
+	sess.waitEval(t)
+	featPos := protocol.ByteOffsetToPosition([]byte(chainedFeatProto), strings.Index(chainedFeatProto, "features.(remote.v1.custom_feat)"), protocol.PositionEncodingKindUTF8)
+	featCAs, err := sess.peer.CodeAction(sess.ctx, &protocol.CodeActionParams{
+		TextDocument: protocol.TextDocumentIdentifier{URI: userURI},
+		Range:        protocol.Range{Start: featPos, End: featPos},
+	})
+	if err != nil {
+		t.Fatalf("CodeAction(chained features.(remote.v1.custom_feat)): %v", err)
+	}
+	sawChainedImp := false
+	for _, entry := range featCAs {
+		if ca, ok := entry.(*protocol.CodeAction); ok && ca.Title == `Import "remote/v1/opts.proto"` {
+			sawChainedImp = true
+			break
+		}
+	}
+	if !sawChainedImp {
+		t.Fatalf("expected QuickFix Import \"remote/v1/opts.proto\" at start of chained features.(remote.v1.custom_feat), got %+v", featCAs)
+	}
+
+	pastedProto := `edition = "2024";
+package app.v1;
+
+export message User {
+  option(remote.v1.service_tier) = "gold";
+  google.protobuf.Timestamp created_at = 1;
+  remote.v1.RemoteIdentity identity = 2;
+}
+`
+	_ = sess.peer.DidChange(sess.ctx, &protocol.DidChangeTextDocumentParams{
+		TextDocument:   protocol.VersionedTextDocumentIdentifier{TextDocumentIdentifier: protocol.TextDocumentIdentifier{URI: userURI}, Version: 2},
+		ContentChanges: []protocol.TextDocumentContentChangeEvent{&protocol.TextDocumentContentChangeWholeDocument{Text: pastedProto}},
+	})
+	sess.waitEval(t)
+	uDiags := sess.client.diagsFor(userURI)
+	if len(uDiags) == 0 {
+		t.Fatal("expected unresolved symbol diagnostics on pasted user.proto")
+	}
+
+	// Verify clicking directly on `(` of whitespace-less `option(remote.v1.service_tier)` ALSO offers `Import "remote/v1/opts.proto"`!
+	parenOff := strings.Index(pastedProto, "(remote.v1.service_tier)")
+	parenPos := protocol.ByteOffsetToPosition([]byte(pastedProto), parenOff, protocol.PositionEncodingKindUTF8)
+	parenCAs, err := sess.peer.CodeAction(sess.ctx, &protocol.CodeActionParams{
+		TextDocument: protocol.TextDocumentIdentifier{URI: userURI},
+		Range:        protocol.Range{Start: parenPos, End: parenPos},
+	})
+	if err != nil {
+		t.Fatalf("CodeAction(option(remote.v1.service_tier) at '('): %v", err)
+	}
+	sawParenImp := false
+	for _, entry := range parenCAs {
+		if ca, ok := entry.(*protocol.CodeAction); ok && ca.Title == `Import "remote/v1/opts.proto"` {
+			sawParenImp = true
+			break
+		}
+	}
+	if !sawParenImp {
+		t.Fatalf("expected QuickFix Import \"remote/v1/opts.proto\" at '(' of option(remote.v1.service_tier), got %+v", parenCAs)
+	}
+
+	applyImportQuickFixAt := func(cur string, version int32, targetSub, wantTitle string) string {
+		idx := strings.Index(cur, targetSub)
+		if idx < 0 {
+			t.Fatalf("missing %q in:\n%s", targetSub, cur)
+		}
+		pos := protocol.ByteOffsetToPosition([]byte(cur), idx+2, protocol.PositionEncodingKindUTF8)
+		cas, cErr := sess.peer.CodeAction(sess.ctx, &protocol.CodeActionParams{
+			TextDocument: protocol.TextDocumentIdentifier{URI: userURI},
+			Range:        protocol.Range{Start: pos, End: pos},
+		})
+		if cErr != nil {
+			t.Fatalf("CodeAction(%s): %v", targetSub, cErr)
+		}
+		var chosen *protocol.CodeAction
+		for _, entry := range cas {
+			if ca, ok := entry.(*protocol.CodeAction); ok && ca.Title == wantTitle {
+				chosen = ca
+				break
+			}
+		}
+		if chosen == nil || chosen.Edit == nil {
+			t.Fatalf("expected QuickFix %q at %q, got %+v", wantTitle, targetSub, cas)
+		}
+		updated, aErr := protocol.ApplyTextEdits([]byte(cur), chosen.Edit.Changes[userURI], protocol.PositionEncodingKindUTF8)
+		if aErr != nil {
+			t.Fatalf("ApplyTextEdits(%s): %v", wantTitle, aErr)
+		}
+		_ = sess.peer.DidChange(sess.ctx, &protocol.DidChangeTextDocumentParams{
+			TextDocument:   protocol.VersionedTextDocumentIdentifier{TextDocumentIdentifier: protocol.TextDocumentIdentifier{URI: userURI}, Version: version},
+			ContentChanges: []protocol.TextDocumentContentChangeEvent{&protocol.TextDocumentContentChangeWholeDocument{Text: string(updated)}},
+		})
+		sess.waitEval(t)
+		return string(updated)
+	}
+
+	step1 := applyImportQuickFixAt(pastedProto, 3, "remote.v1.service_tier", `Import "remote/v1/opts.proto"`)
+	step2 := applyImportQuickFixAt(step1, 4, "Timestamp created_at", `Import "google/protobuf/timestamp.proto"`)
+	if finalDiags := sess.client.diagsFor(userURI); len(finalDiags) != 0 {
+		t.Fatalf("expected 0 diagnostics after applying Import QuickFixes, got %+v\nsource:\n%s", finalDiags, step2)
+	}
+
+	// 3. Dynamic YAML completions in `pb.yaml` (`lint.enable`, `lint.params`, `breaking.enable`, `generate.overrides[].option`)
+	//    and `rules/org.test.yaml` (`rules` & `want[].rule`)!
+	yamlDraft := `module: github.com/acme/consumer
+deps:
+  github.com/acme/remoteopts: v0.2.0
+lint:
+  rulesets:
+    - alias: org
+      path: ./rules
+  enable:
+    - org:
+  params:
+    
+breaking:
+  rulesets:
+    - alias: org
+      path: ./rules
+  enable: [
+generate:
+  overrides:
+    - files: ["**/*.proto"]
+      option: 
+`
+	_ = sess.peer.DidOpen(sess.ctx, &protocol.DidOpenTextDocumentParams{
+		TextDocument: protocol.TextDocumentItem{URI: manifestURI, Version: 1, Text: yamlDraft},
+	})
+	// Wait for debounced evaluation on the incomplete `yamlDraft` so `cs.world` becomes nil,
+	// exercising `lastWorld` / `lastProto` retention across broken manifest edits!
+	sess.waitEval(t)
+
+	lintEnablePos := protocol.ByteOffsetToPosition([]byte(yamlDraft), strings.Index(yamlDraft, "    - org:\n")+len("    - org:"), protocol.PositionEncodingKindUTF8)
+	lintEnableComp, err := sess.peer.Completion(sess.ctx, &protocol.CompletionParams{
+		TextDocumentPositionParams: protocol.TextDocumentPositionParams{TextDocument: protocol.TextDocumentIdentifier{URI: manifestURI}, Position: lintEnablePos},
+	})
+	if err != nil {
+		t.Fatalf("Completion(pb.yaml lint.enable): %v", err)
+	}
+	lintEnableItems := lintEnableComp.(protocol.CompletionItemSlice)
+	if _, ok := findCompletionItemByLabel(lintEnableItems, "org:MESSAGE_PASCAL"); !ok {
+		t.Fatalf("expected org:MESSAGE_PASCAL in lint.enable, got %+v", lintEnableItems)
+	}
+	if _, ok := findCompletionItemByLabel(lintEnableItems, "org:STYLE"); !ok {
+		t.Fatalf("expected org:STYLE tag in lint.enable, got %+v", lintEnableItems)
+	}
+	if _, badBrk := findCompletionItemByLabel(lintEnableItems, "org:NO_FILE_DELETE"); badBrk {
+		t.Fatalf("breaking rule leaked into lint.enable completions: %+v", lintEnableItems)
+	}
+
+	lintParamsPos := protocol.ByteOffsetToPosition([]byte(yamlDraft), strings.Index(yamlDraft, "  params:\n    ")+len("  params:\n    "), protocol.PositionEncodingKindUTF8)
+	lintParamsComp, err := sess.peer.Completion(sess.ctx, &protocol.CompletionParams{
+		TextDocumentPositionParams: protocol.TextDocumentPositionParams{TextDocument: protocol.TextDocumentIdentifier{URI: manifestURI}, Position: lintParamsPos},
+	})
+	if err != nil {
+		t.Fatalf("Completion(pb.yaml lint.params): %v", err)
+	}
+	if _, ok := findCompletionItemByLabel(lintParamsComp.(protocol.CompletionItemSlice), "org:MESSAGE_PASCAL"); !ok {
+		t.Fatalf("expected parameterized rule org:MESSAGE_PASCAL in lint.params, got %+v", lintParamsComp)
+	}
+
+	brkEnablePos := protocol.ByteOffsetToPosition([]byte(yamlDraft), strings.Index(yamlDraft, "  enable: [")+len("  enable: ["), protocol.PositionEncodingKindUTF8)
+	brkEnableComp, err := sess.peer.Completion(sess.ctx, &protocol.CompletionParams{
+		TextDocumentPositionParams: protocol.TextDocumentPositionParams{TextDocument: protocol.TextDocumentIdentifier{URI: manifestURI}, Position: brkEnablePos},
+	})
+	if err != nil {
+		t.Fatalf("Completion(pb.yaml breaking.enable): %v", err)
+	}
+	if _, ok := findCompletionItemByLabel(brkEnableComp.(protocol.CompletionItemSlice), "org:NO_FILE_DELETE"); !ok {
+		t.Fatalf("expected org:NO_FILE_DELETE in breaking.enable, got %+v", brkEnableComp)
+	}
+
+	ovOptPos := protocol.ByteOffsetToPosition([]byte(yamlDraft), strings.Index(yamlDraft, "      option: ")+len("      option: "), protocol.PositionEncodingKindUTF8)
+	ovOptComp, err := sess.peer.Completion(sess.ctx, &protocol.CompletionParams{
+		TextDocumentPositionParams: protocol.TextDocumentPositionParams{TextDocument: protocol.TextDocumentIdentifier{URI: manifestURI}, Position: ovOptPos},
+	})
+	if err != nil {
+		t.Fatalf("Completion(pb.yaml generate.overrides[].option): %v", err)
+	}
+	ovOptItems := ovOptComp.(protocol.CompletionItemSlice)
+	if _, ok := findCompletionItemByLabel(ovOptItems, "go_package"); !ok {
+		t.Fatalf("expected go_package in generate.overrides[].option, got %+v", ovOptItems)
+	}
+	if _, ok := findCompletionItemByLabel(ovOptItems, "(remote.v1.org_unit)"); !ok {
+		t.Fatalf("expected custom FileOptions extension (remote.v1.org_unit) in generate.overrides[].option, got %+v", ovOptItems)
+	}
+	if _, ok := findCompletionItemByLabel(ovOptItems, "(remote.v1.file_meta).env"); !ok {
+		t.Fatalf("expected custom message subfield (remote.v1.file_meta).env in generate.overrides[].option, got %+v", ovOptItems)
+	}
+	for _, invalidOpt := range []string{"(remote.v1.ignored_list)", "(remote.v1.file_meta)", "(remote.v1.file_meta).tags"} {
+		if _, leaked := findCompletionItemByLabel(ovOptItems, invalidOpt); leaked {
+			t.Fatalf("non-scalar/repeated FileOptions target %q leaked into generate.overrides[].option: %+v", invalidOpt, ovOptItems)
+		}
+	}
+
+	// `*.test.yaml` `rules` & `want[].rule` completions from sibling `org.rules.yaml`!
+	testSuiteDraft := `rules:
+  - 
+cases:
+  - name: basic
+    files:
+      a.proto: "syntax = \"proto3\";\nmessage Foo {}\n"
+    want:
+      - rule: 
+`
+	_ = sess.peer.DidOpen(sess.ctx, &protocol.DidOpenTextDocumentParams{
+		TextDocument: protocol.TextDocumentItem{URI: testYAMLURI, Version: 1, Text: testSuiteDraft},
+	})
+	suiteRulesPos := protocol.ByteOffsetToPosition([]byte(testSuiteDraft), strings.Index(testSuiteDraft, "  - \n")+len("  - "), protocol.PositionEncodingKindUTF8)
+	suiteRulesComp, err := sess.peer.Completion(sess.ctx, &protocol.CompletionParams{
+		TextDocumentPositionParams: protocol.TextDocumentPositionParams{TextDocument: protocol.TextDocumentIdentifier{URI: testYAMLURI}, Position: suiteRulesPos},
+	})
+	if err != nil {
+		t.Fatalf("Completion(org.test.yaml rules): %v", err)
+	}
+	suiteRulesItems := suiteRulesComp.(protocol.CompletionItemSlice)
+	if _, ok := findCompletionItemByLabel(suiteRulesItems, "MESSAGE_PASCAL"); !ok {
+		t.Fatalf("expected MESSAGE_PASCAL in org.test.yaml rules, got %+v", suiteRulesItems)
+	}
+	if _, ok := findCompletionItemByLabel(suiteRulesItems, "STYLE"); !ok {
+		t.Fatalf("expected STYLE tag in org.test.yaml rules, got %+v", suiteRulesItems)
+	}
+
+	suiteWantRulePos := protocol.ByteOffsetToPosition([]byte(testSuiteDraft), strings.Index(testSuiteDraft, "      - rule: ")+len("      - rule: "), protocol.PositionEncodingKindUTF8)
+	suiteWantRuleComp, err := sess.peer.Completion(sess.ctx, &protocol.CompletionParams{
+		TextDocumentPositionParams: protocol.TextDocumentPositionParams{TextDocument: protocol.TextDocumentIdentifier{URI: testYAMLURI}, Position: suiteWantRulePos},
+	})
+	if err != nil {
+		t.Fatalf("Completion(org.test.yaml want[].rule): %v", err)
+	}
+	suiteWantRuleItems := suiteWantRuleComp.(protocol.CompletionItemSlice)
+	if _, ok := findCompletionItemByLabel(suiteWantRuleItems, "MESSAGE_PASCAL"); !ok {
+		t.Fatalf("expected MESSAGE_PASCAL in org.test.yaml want[].rule, got %+v", suiteWantRuleItems)
+	}
+	if _, leakedTag := findCompletionItemByLabel(suiteWantRuleItems, "STYLE"); leakedTag {
+		t.Fatalf("tag STYLE should not be offered for want[].rule (which requires a concrete rule ID): %+v", suiteWantRuleItems)
+	}
+
+	// 4. `pb.dep.tidy` MUST fail closed (`InvalidRequest`) while unsaved buffer edits exist, then succeed
+	//    once buffers are saved/closed, pruning unused `github.com/acme/remoteopts` from `pb.yaml`!
+	if _, dirtyErr := sess.peer.ExecuteCommand(sess.ctx, &protocol.ExecuteCommandParams{
+		Command:   "pb.dep.tidy",
+		Arguments: []protocol.LSPAny{mustRawJSON(t, projDir)},
+	}); dirtyErr == nil || !strings.Contains(dirtyErr.Error(), "unsaved changes") {
+		t.Fatalf("expected pb.dep.tidy refusal on dirty buffers, got %v", dirtyErr)
+	}
+
+	for _, openU := range []uri.URI{manifestURI, userURI, testYAMLURI} {
+		_ = sess.peer.DidClose(sess.ctx, &protocol.DidCloseTextDocumentParams{
+			TextDocument: protocol.TextDocumentIdentifier{URI: openU},
+		})
+	}
+	if err := os.WriteFile(filepath.Join(projDir, "app/v1/user.proto"), []byte(`edition = "2024";
+package app.v1;
+
+import "google/protobuf/timestamp.proto";
+
+export message User {
+  google.protobuf.Timestamp created_at = 1;
+}
+`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	sess.waitEval(t)
+
+	tidyResAny, err := sess.peer.ExecuteCommand(sess.ctx, &protocol.ExecuteCommandParams{
+		Command:   "pb.dep.tidy",
+		Arguments: []protocol.LSPAny{mustRawJSON(t, projDir)},
+	})
+	if err != nil {
+		t.Fatalf("ExecuteCommand(pb.dep.tidy): %v", err)
+	}
+	var tidyRes lsp.DepCommandResult
+	if uErr := protocol.Unmarshal(tidyResAny, &tidyRes); uErr != nil || tidyRes.Modules != 0 {
+		t.Fatalf("DepCommandResult(tidy) = %+v (err=%v), want Modules=0", tidyRes, uErr)
+	}
+	sess.waitEval(t)
+	tidiedManifest, err := os.ReadFile(filepath.Join(projDir, "pb.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Contains(tidiedManifest, []byte("remoteopts")) {
+		t.Fatalf("expected pb.dep.tidy to prune unused remoteopts from pb.yaml, got:\n%s", string(tidiedManifest))
+	}
+	if mDiags := sess.client.diagsFor(manifestURI); len(mDiags) != 0 {
+		t.Fatalf("expected 0 diagnostics on pb.yaml after pb.dep.tidy, got %+v", mDiags)
+	}
+
+	sess.cleanShutdown(t)
+
+	// 5. `pb.work` member `pb.yaml` dynamic completions (`lint.enable` external/sibling rulesets AND
+	//    `generate.overrides[].option` custom `FileOptions` extensions from `/repo/pb.lock`)!
+	binExtSrcDir := t.TempDir()
+	pbtest.WriteFilesIn(t, binExtSrcDir, map[string]string{
+		"pb.yaml": "module: github.com/acme/binext\n",
+		"binext/v1/fopts.proto": `edition = "2024";
+package binext.v1;
+import "google/protobuf/descriptor.proto";
+extend google.protobuf.FileOptions {
+  string release_track = 53300;
+}
+`,
+	})
+	binExtWorld, err := schema.LoadWorld(t.Context(), schema.WorldOptions{WorkingDir: binExtSrcDir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	binExtComp, err := binExtWorld.CompileEntries(t.Context(), []string{"binext/v1/fopts.proto"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	binExtBytes, err := proto.Marshal(binExtComp.DescriptorSet(schema.DescriptorSetOptions{RetainOptions: true}))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	wsDir := t.TempDir()
+	pbtest.WriteFilesIn(t, wsDir, map[string]string{
+		"pb.work":          "use:\n  - orders\n  - rulesmod\n",
+		"rulesmod/pb.yaml": "module: github.com/acme/rulesmod\n",
+		"rulesmod/style.rules.yaml": `celEnv: 1
+rules:
+  - id: ORDER_NAMING
+    kind: lint
+    target: message
+    severity: error
+    tags: [ORDERS]
+    cel: "true"
+    message: ok
+`,
+		"orders/pb.yaml": `module: github.com/acme/orders
+deps:
+  github.com/acme/remoteopts: v0.2.0
+lint:
+  inputs:
+    - path: .
+    - descriptor_set: binext.binpb
+  rulesets:
+    - alias: rmod
+      path: github.com/acme/rulesmod
+      version: v0.1.0
+`,
+		"orders/acme/orders/v1/order.proto": "edition = \"2024\";\npackage acme.orders.v1;\nexport message Order { string id = 1; }\n",
+	})
+	if err := os.WriteFile(filepath.Join(wsDir, "orders/binext.binpb"), binExtBytes, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	wsSess := startSession(t, lsp.Options{
+		ClientOptions: clientOpts,
+		Getenv:        func(string) string { return "" },
+	})
+	if _, err := wsSess.peer.Initialize(wsSess.ctx, &protocol.InitializeParams{
+		WorkspaceFoldersInitializeParams: protocol.WorkspaceFoldersInitializeParams{
+			WorkspaceFolders: protocol.NewNullable([]protocol.WorkspaceFolder{{URI: fileURI(wsDir), Name: "ws"}}),
+		},
+		Capabilities: protocol.ClientCapabilities{
+			General: &protocol.GeneralClientCapabilities{
+				PositionEncodings: []protocol.PositionEncodingKind{protocol.PositionEncodingKindUTF8},
+			},
+		},
+	}); err != nil {
+		t.Fatalf("wsSess Initialize: %v", err)
+	}
+	_ = wsSess.peer.Initialized(wsSess.ctx, &protocol.InitializedParams{})
+	wsSess.waitEval(t)
+
+	// Invoke `pb.dep.download` passing the member subdirectory `orders` -> MUST write `/wsDir/pb.lock`!
+	if _, err := wsSess.peer.ExecuteCommand(wsSess.ctx, &protocol.ExecuteCommandParams{
+		Command:   "pb.dep.download",
+		Arguments: []protocol.LSPAny{mustRawJSON(t, filepath.Join(wsDir, "orders"))},
+	}); err != nil {
+		t.Fatalf("ExecuteCommand(ws orders pb.dep.download): %v", err)
+	}
+	wsSess.waitEval(t)
+
+	ordersManifestURI := fileURI(filepath.Join(wsDir, "orders/pb.yaml"))
+	ordersDraft := `module: github.com/acme/orders
+deps:
+  github.com/acme/remoteopts: v0.2.0
+lint:
+  rulesets:
+    - alias: rmod
+      path: github.com/acme/rulesmod
+      version: v0.1.0
+  enable:
+    - rmod:
+generate:
+  overrides:
+    - files: ["**/*.proto"]
+      option: 
+`
+	_ = wsSess.peer.DidOpen(wsSess.ctx, &protocol.DidOpenTextDocumentParams{
+		TextDocument: protocol.TextDocumentItem{URI: ordersManifestURI, Version: 1, Text: ordersDraft},
+	})
+	wsSess.waitEval(t)
+	rmodPos := protocol.ByteOffsetToPosition([]byte(ordersDraft), strings.Index(ordersDraft, "    - rmod:\n")+len("    - rmod:"), protocol.PositionEncodingKindUTF8)
+	rmodComp, err := wsSess.peer.Completion(wsSess.ctx, &protocol.CompletionParams{
+		TextDocumentPositionParams: protocol.TextDocumentPositionParams{TextDocument: protocol.TextDocumentIdentifier{URI: ordersManifestURI}, Position: rmodPos},
+	})
+	if err != nil {
+		t.Fatalf("Completion(orders/pb.yaml lint.enable): %v", err)
+	}
+	if _, ok := findCompletionItemByLabel(rmodComp.(protocol.CompletionItemSlice), "rmod:ORDER_NAMING"); !ok {
+		t.Fatalf("expected rmod:ORDER_NAMING in pb.work member orders/pb.yaml lint.enable, got %+v", rmodComp)
+	}
+	wsOptPos := protocol.ByteOffsetToPosition([]byte(ordersDraft), strings.Index(ordersDraft, "      option: ")+len("      option: "), protocol.PositionEncodingKindUTF8)
+	wsOptComp, err := wsSess.peer.Completion(wsSess.ctx, &protocol.CompletionParams{
+		TextDocumentPositionParams: protocol.TextDocumentPositionParams{TextDocument: protocol.TextDocumentIdentifier{URI: ordersManifestURI}, Position: wsOptPos},
+	})
+	if err != nil {
+		t.Fatalf("Completion(orders/pb.yaml generate.overrides[].option): %v", err)
+	}
+	wsOptItems := wsOptComp.(protocol.CompletionItemSlice)
+	if _, ok := findCompletionItemByLabel(wsOptItems, "(remote.v1.file_meta).env"); !ok {
+		t.Fatalf("expected (remote.v1.file_meta).env in pb.work member orders/pb.yaml generate.overrides[].option, got %+v", wsOptItems)
+	}
+	if _, ok := findCompletionItemByLabel(wsOptItems, "(binext.v1.release_track)"); !ok {
+		t.Fatalf("expected .binpb (binext.v1.release_track) retained via lastProto after broken orders/pb.yaml eval, got %+v", wsOptItems)
+	}
+	wsSess.cleanShutdown(t)
+}

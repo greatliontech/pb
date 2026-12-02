@@ -1,20 +1,25 @@
 package lsp
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"crypto/sha256"
 	"fmt"
 	"maps"
+	"path/filepath"
 	"slices"
 	"strings"
 
 	"github.com/greatliontech/lsp/protocol"
 	"github.com/greatliontech/lsp/uri"
 	"github.com/greatliontech/protoc-go/compile"
+	"github.com/greatliontech/protoc-go/source"
+	"github.com/greatliontech/protoc-go/span"
 	"github.com/greatliontech/protoc-go/workspace"
 	"google.golang.org/protobuf/reflect/protoreflect"
 
+	"github.com/greatliontech/pb/internal/config"
 	"github.com/greatliontech/pb/internal/schema"
 )
 
@@ -206,13 +211,15 @@ func (s *Server) resolveFileContext(snap *Snapshot, docURI uri.URI) (*protoConte
 		}
 	}
 
-	// Live-buffer overlay: when `DidOpen`/`DidChange` updated `snap` before async `runEvaluation`
-	// has committed `s.contexts`, overlay `curBytes` onto the matching `workspace.Snapshot` so
-	// `Completion`, `SemanticTokensFull`, `Hover`, and `Definition` retain full multi-file context!
+	// Live-buffer overlay: when `DidOpen`/`DidChange` updated `snap` (including brand-new unsaved
+	// `.proto` buffers not yet on disk) before async `runEvaluation` has committed `s.contexts`,
+	// overlay `curBytes` onto the matching `workspace.Snapshot` so `Completion`, `SemanticTokensFull`,
+	// `Hover`, `DocumentHighlight`, and `Definition` retain full multi-file context!
 	if hasBytes {
+		var baseCS *contextState
 		pickCandidate := func(requireOwned bool) (*protoContext, *protoFile) {
 			for _, cs := range ctxStates {
-				for _, cand := range []*protoContext{cs.current, cs.latest, cs.lastCompiling} {
+				for _, cand := range []*protoContext{cs.current, cs.latest, cs.lastCompiling, cs.lastProto} {
 					if cand == nil || cand.wsSnap == nil {
 						continue
 					}
@@ -220,6 +227,7 @@ func (s *Server) resolveFileContext(snap *Snapshot, docURI uri.URI) (*protoConte
 					if f == nil || f.isWKT || (requireOwned && !f.owned) || cand.wsSnap.IsReadOnly(f.importPath) {
 						continue
 					}
+					baseCS = cs
 					return cand, f
 				}
 			}
@@ -229,8 +237,39 @@ func (s *Server) resolveFileContext(snap *Snapshot, docURI uri.URI) (*protoConte
 		if baseCtx == nil {
 			baseCtx, baseF = pickCandidate(false)
 		}
+		if baseCtx == nil && !s.isReadOnlyURI(cu) {
+			if absPath, okAbs := uriToFilePath(cu); okAbs && strings.HasSuffix(absPath, ".proto") {
+				bestLen := -1
+				for _, cs := range ctxStates {
+					w := cs.effectiveWorld()
+					if w == nil {
+						continue
+					}
+					impPath, incLen, okImp := deriveOwnedImportPath(w, absPath)
+					if !okImp || incLen <= bestLen {
+						continue
+					}
+					for _, cand := range []*protoContext{cs.current, cs.latest, cs.lastCompiling, cs.lastProto} {
+						if cand == nil || cand.wsSnap == nil || cand.wsSnap.IsReadOnly(impPath) {
+							continue
+						}
+						bestLen = incLen
+						baseCS = cs
+						baseCtx = cand
+						baseF = &protoFile{
+							importPath: impPath,
+							absPath:    absPath,
+							uri:        cu,
+							owned:      true,
+							editable:   true,
+						}
+						break
+					}
+				}
+			}
+		}
 		if baseCtx != nil && baseF != nil {
-			if liveSnap, err := baseCtx.wsSnap.Open(baseF.importPath, curBytes); err == nil {
+			if liveSnap, err := overlayWorkspaceProto(baseCtx.wsSnap, baseF.importPath, curBytes); err == nil {
 				byURI := maps.Clone(baseCtx.byURI)
 				byImport := maps.Clone(baseCtx.byImport)
 				liveF := &protoFile{
@@ -245,23 +284,39 @@ func (s *Server) resolveFileContext(snap *Snapshot, docURI uri.URI) (*protoConte
 				}
 				byURI[cu] = liveF
 				byImport[baseF.importPath] = liveF
+				overlaid := map[string]bool{baseF.importPath: true}
 
 				for _, openU := range slices.SortedFunc(maps.Keys(snap.openByURI), func(a, b uri.URI) int {
 					return strings.Compare(string(a), string(b))
 				}) {
-					if openU == cu {
-						continue
-					}
-					of := baseCtx.byURI[openU]
-					if of == nil || of.isWKT || baseCtx.wsSnap.IsReadOnly(of.importPath) {
+					if openU == cu || s.isReadOnlyURI(openU) {
 						continue
 					}
 					doc := snap.openByURI[openU]
 					oh := sha256.Sum256(doc.text)
-					if oh == of.sha256 {
+					of := baseCtx.byURI[openU]
+					if of == nil && baseCS != nil && config.IsProtoFileName(filepath.Base(doc.absPath)) {
+						if w := baseCS.effectiveWorld(); w != nil {
+							if impPath, _, okImp := deriveOwnedImportPath(w, doc.absPath); okImp && !baseCtx.wsSnap.IsReadOnly(impPath) {
+								of = &protoFile{
+									importPath: impPath,
+									absPath:    doc.absPath,
+									uri:        openU,
+									owned:      true,
+									editable:   true,
+								}
+							}
+						}
+					}
+					if of == nil || of.isWKT || overlaid[of.importPath] || baseCtx.wsSnap.IsReadOnly(of.importPath) {
 						continue
 					}
-					if nextSnap, oErr := liveSnap.Open(of.importPath, doc.text); oErr == nil {
+					if len(of.text) > 0 && oh == of.sha256 {
+						overlaid[of.importPath] = true
+						continue
+					}
+					if nextSnap, oErr := overlayWorkspaceProto(liveSnap, of.importPath, doc.text); oErr == nil {
+						overlaid[of.importPath] = true
 						liveSnap = nextSnap
 						olf := &protoFile{
 							importPath: of.importPath,
@@ -289,6 +344,80 @@ func (s *Server) resolveFileContext(snap *Snapshot, docURI uri.URI) (*protoConte
 	}
 
 	return nil, nil
+}
+
+func overlayWorkspaceProto(wsSnap *workspace.Snapshot, importPath string, content []byte) (*workspace.Snapshot, error) {
+	if wsSnap.Exists(importPath) {
+		return wsSnap.Open(importPath, content)
+	}
+	return wsSnap.Create(importPath, content)
+}
+
+func deriveOwnedImportPath(world *schema.World, absPath string) (string, int, bool) {
+	if world == nil || !config.IsProtoFileName(filepath.Base(absPath)) {
+		return "", 0, false
+	}
+	cleanFile, err := canonicalFilePath(absPath)
+	if err != nil {
+		return "", 0, false
+	}
+	maxUnownedLen := -1
+	for _, src := range world.Sources {
+		if src.IsOwned() {
+			continue
+		}
+		for _, rawDir := range []string{src.IncludeDir, src.ModuleDir} {
+			uDir := canonicalDirPath(rawDir)
+			if uDir == "" {
+				continue
+			}
+			rel, rErr := filepath.Rel(uDir, cleanFile)
+			if rErr == nil && rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+				if len(uDir) > maxUnownedLen {
+					maxUnownedLen = len(uDir)
+				}
+			}
+		}
+	}
+
+	bestImp := ""
+	bestLen := -1
+	for _, src := range world.Sources {
+		if !src.IsOwned() || src.IncludeDir == "" {
+			continue
+		}
+		// Consumer manifests (`module == ""`) collect zero `.proto` files (`REQ-schema-worlds`).
+		if src.Kind == schema.SourceOwned && src.Module == "" {
+			continue
+		}
+		incDir := canonicalDirPath(src.IncludeDir)
+		if incDir == "" || len(incDir) <= maxUnownedLen {
+			continue
+		}
+		rel, rErr := filepath.Rel(incDir, cleanFile)
+		if rErr != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			continue
+		}
+		imp := filepath.ToSlash(rel)
+		skippedSubtree := false
+		for seg := range strings.SplitSeq(imp, "/") {
+			if seg == ".git" || seg == "@v" || seg == "node_modules" {
+				skippedSubtree = true
+				break
+			}
+		}
+		if skippedSubtree || schema.IsWellKnownImport(imp) || source.ValidatePath(imp) != nil {
+			continue
+		}
+		if len(incDir) > bestLen {
+			bestLen = len(incDir)
+			bestImp = imp
+		}
+	}
+	if bestLen < 0 {
+		return "", 0, false
+	}
+	return bestImp, bestLen, true
 }
 
 func (s *Server) currentBytesForURI(snap *Snapshot, cu uri.URI) ([]byte, bool) {
@@ -594,10 +723,15 @@ func convertDocumentSymbols(syms []workspace.DocumentSymbol, m *protocol.Mapper)
 			d := ds.Detail
 			detPtr = &d
 		}
+		var tags []protocol.SymbolTag
+		if ds.Deprecated {
+			tags = []protocol.SymbolTag{protocol.SymbolTagDeprecated}
+		}
 		out = append(out, protocol.DocumentSymbol{
 			Name:           ds.Name,
 			Detail:         detPtr,
 			Kind:           sk,
+			Tags:           tags,
 			Range:          m.OffsetRange(ds.Span.Start, ds.Span.End),
 			SelectionRange: m.OffsetRange(ds.SelectionSpan.Start, ds.SelectionSpan.End),
 			Children:       convertDocumentSymbols(ds.Children, m),
@@ -675,10 +809,15 @@ func (s *Server) Symbols(ctx context.Context, params *protocol.WorkspaceSymbolPa
 				c := string(ws.ContainerName)
 				containerPtr = &c
 			}
+			var tags []protocol.SymbolTag
+			if ws.Deprecated {
+				tags = []protocol.SymbolTag{protocol.SymbolTagDeprecated}
+			}
 			sym := protocol.WorkspaceSymbol{
 				BaseSymbolInformation: protocol.BaseSymbolInformation{
 					Name:          ws.Name,
 					Kind:          compileSymbolKindToLSP(ws.Kind),
+					Tags:          tags,
 					ContainerName: containerPtr,
 				},
 				Location: &protocol.Location{
@@ -711,5 +850,105 @@ func (s *Server) Symbols(ctx context.Context, params *protocol.WorkspaceSymbolPa
 			strings.Compare(ca, cb),
 		)
 	})
+	return out, nil
+}
+
+// DocumentHighlight serves single-file `read`/`write` symbol, package, and import highlights
+// for `.proto` buffers (`REQ-editor-navigation`).
+func (s *Server) DocumentHighlight(ctx context.Context, params *protocol.DocumentHighlightParams) ([]protocol.DocumentHighlight, error) {
+	if params == nil {
+		return nil, nil
+	}
+	snap := s.snapshotForRequest(ctx)
+	cu := uri.Canonicalize(string(params.TextDocument.URI))
+	raw, hasRaw := s.currentBytesForURI(snap, cu)
+
+	var wsSnap *workspace.Snapshot
+	var impPath string
+	var mapper *protocol.Mapper
+	if pctx, f := s.resolveFileContext(snap, cu); pctx != nil && pctx.wsSnap != nil && f != nil && (!hasRaw || bytes.Equal(f.text, raw)) {
+		wsSnap = pctx.wsSnap
+		impPath = f.importPath
+		mapper = f.mapper
+	} else if hasRaw && strings.HasSuffix(string(cu), ".proto") {
+		wsSnap, impPath = s.ephemeralSnapshot(raw)
+		mapper = protocol.NewMapper(raw, snap.enc)
+	}
+	if wsSnap == nil || mapper == nil {
+		return nil, nil
+	}
+	offset := mapper.PositionOffset(params.Position)
+	hls, err := wsSnap.DocumentHighlights(impPath, offset)
+	if err != nil || len(hls) == 0 {
+		return nil, nil
+	}
+	out := make([]protocol.DocumentHighlight, 0, len(hls))
+	for _, h := range hls {
+		kind := protocol.DocumentHighlightKindText
+		switch h.Kind {
+		case workspace.HighlightWrite:
+			kind = protocol.DocumentHighlightKindWrite
+		case workspace.HighlightRead:
+			kind = protocol.DocumentHighlightKindRead
+		}
+		out = append(out, protocol.DocumentHighlight{
+			Range: mapper.OffsetRange(h.Span.Start, h.Span.End),
+			Kind:  kind,
+		})
+	}
+	return out, nil
+}
+
+// SelectionRange computes strictly expanding inner-to-outer syntactic selection ranges
+// for `.proto` buffers (`REQ-editor-intelligence`).
+func (s *Server) SelectionRange(ctx context.Context, params *protocol.SelectionRangeParams) ([]protocol.SelectionRange, error) {
+	if params == nil || len(params.Positions) == 0 {
+		return []protocol.SelectionRange{}, nil
+	}
+	snap := s.snapshotForRequest(ctx)
+	cu := uri.Canonicalize(string(params.TextDocument.URI))
+	raw, ok := s.currentBytesForURI(snap, cu)
+	if !ok || !strings.HasSuffix(string(cu), ".proto") {
+		return []protocol.SelectionRange{}, nil
+	}
+	mapper := protocol.NewMapper(raw, snap.enc)
+	offsets := make([]int, len(params.Positions))
+	for i, pos := range params.Positions {
+		offsets[i] = mapper.PositionOffset(pos)
+	}
+
+	var chains [][]span.Span
+	if pctx, f := s.resolveFileContext(snap, cu); pctx != nil && pctx.wsSnap != nil && f != nil && bytes.Equal(f.text, raw) {
+		if res, err := pctx.wsSnap.SelectionRanges(f.importPath, offsets); err == nil {
+			chains = res
+		}
+	}
+	if chains == nil {
+		chains = workspace.SelectionRangesFromTree(parseProtoLenient(string(cu), raw), offsets)
+	}
+
+	out := make([]protocol.SelectionRange, len(params.Positions))
+	for i, chain := range chains {
+		if len(chain) == 0 {
+			pos := params.Positions[i]
+			out[i] = protocol.SelectionRange{Range: protocol.Range{Start: pos, End: pos}}
+			continue
+		}
+		var parent *protocol.SelectionRange
+		for j := len(chain) - 1; j >= 0; j-- {
+			rng := mapper.OffsetRange(chain[j].Start, chain[j].End)
+			if parent != nil && parent.Range == rng {
+				continue
+			}
+			cur := &protocol.SelectionRange{
+				Range:  rng,
+				Parent: parent,
+			}
+			parent = cur
+		}
+		if parent != nil {
+			out[i] = *parent
+		}
+	}
 	return out, nil
 }

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -19,6 +20,8 @@ import (
 
 	"github.com/greatliontech/pb/internal/check"
 	"github.com/greatliontech/pb/internal/config"
+	"github.com/greatliontech/pb/internal/dep"
+	"github.com/greatliontech/pb/internal/mod"
 	"github.com/greatliontech/pb/internal/schema"
 )
 
@@ -525,16 +528,33 @@ func (s *Server) CodeAction(ctx context.Context, params *protocol.CodeActionPara
 	if !addedUnpinned && allowsKind(qfKind) {
 		for _, cd := range params.Context.Diagnostics {
 			if fmt.Sprint(cd.Code) == "unpinned" {
-				actions = append(actions, &protocol.CodeAction{
-					Title:       "Run pb dep tidy",
-					Kind:        &qfKind,
-					IsPreferred: boolPtr(true),
-					Diagnostics: []protocol.Diagnostic{cd},
-					Command: protocol.Command{
-						Title:   "Run pb dep tidy",
-						Command: "pb.dep.tidy",
+				var args []protocol.LSPAny
+				if absPath, ok := uriToFilePath(cu); ok {
+					args = []protocol.LSPAny{mustLSPAny(filepath.Dir(absPath))}
+				}
+				actions = append(actions,
+					&protocol.CodeAction{
+						Title:       "Run pb dep tidy",
+						Kind:        &qfKind,
+						IsPreferred: boolPtr(true),
+						Diagnostics: []protocol.Diagnostic{cd},
+						Command: protocol.Command{
+							Title:     "Run pb dep tidy",
+							Command:   "pb.dep.tidy",
+							Arguments: args,
+						},
 					},
-				})
+					&protocol.CodeAction{
+						Title:       "Run pb dep download",
+						Kind:        &qfKind,
+						Diagnostics: []protocol.Diagnostic{cd},
+						Command: protocol.Command{
+							Title:     "Run pb dep download",
+							Command:   "pb.dep.download",
+							Arguments: args,
+						},
+					},
+				)
 				break
 			}
 		}
@@ -542,6 +562,11 @@ func (s *Server) CodeAction(ctx context.Context, params *protocol.CodeActionPara
 
 	if readOnly || !hasRaw || mapper == nil || !strings.HasSuffix(string(cu), ".proto") {
 		return actions, nil
+	}
+
+	// (3a) Missing-import QuickFix (`Import "<path>"`) on unresolved `.proto` references (`REQ-editor-refactoring-and-actions`).
+	if allowsKind(qfKind) {
+		actions = append(actions, s.computeSuggestedImportActions(snap, cu, raw, mapper, params.Range, storedFixes, qfKind)...)
 	}
 
 	// (3) Unused-import removal (`REQ-editor-refactoring-and-actions`).
@@ -668,6 +693,93 @@ func fullLineDeleteBounds(raw []byte, startB, endB int) (int, int) {
 		le++
 	}
 	return ls, le
+}
+
+func (s *Server) computeSuggestedImportActions(
+	snap *Snapshot,
+	cu uri.URI,
+	raw []byte,
+	mapper *protocol.Mapper,
+	reqRange protocol.Range,
+	storedFixes []publishedDiagnostic,
+	qfKind protocol.CodeActionKind,
+) []protocol.CommandOrCodeAction {
+	pctx, f := s.resolveFileContext(snap, cu)
+	if pctx == nil || pctx.wsSnap == nil || f == nil || !f.editable || f.isWKT {
+		return nil
+	}
+
+	type importProbe struct {
+		startOff int
+		endOff   int
+		diags    []protocol.Diagnostic
+	}
+	var probes []importProbe
+	for _, pd := range storedFixes {
+		if pd.rule == "" && pd.diag.Severity == protocol.DiagnosticSeverityError && rangesOverlap(pd.diag.Range, reqRange) {
+			probes = append(probes, importProbe{
+				startOff: mapper.PositionOffset(pd.diag.Range.Start),
+				endOff:   mapper.PositionOffset(pd.diag.Range.End),
+				diags:    []protocol.Diagnostic{pd.diag},
+			})
+		}
+	}
+	probes = append(probes, importProbe{
+		startOff: mapper.PositionOffset(reqRange.Start),
+		endOff:   mapper.PositionOffset(reqRange.End),
+	})
+
+	suggestAtProbe := func(pr importProbe) []string {
+		if suggested, err := pctx.wsSnap.SuggestedImports(f.importPath, pr.startOff); err == nil && len(suggested) > 0 {
+			return suggested
+		}
+		scanEnd := min(max(pr.startOff, pr.endOff), len(raw))
+		if scanEnd == pr.startOff && pr.startOff < len(raw) && (raw[pr.startOff] == '(' || raw[pr.startOff] == '[') {
+			scanEnd = pr.startOff + 1
+		}
+		var combined []string
+		for i := max(0, pr.startOff); i < scanEnd; i++ {
+			if raw[i] == '(' || raw[i] == '[' {
+				if sub, err := pctx.wsSnap.SuggestedImports(f.importPath, i+1); err == nil && len(sub) > 0 {
+					combined = append(combined, sub...)
+				}
+			}
+		}
+		slices.Sort(combined)
+		return slices.Compact(combined)
+	}
+
+	seenImp := make(map[string]bool)
+	var out []protocol.CommandOrCodeAction
+	for _, pr := range probes {
+		suggested := suggestAtProbe(pr)
+		if len(suggested) == 0 {
+			continue
+		}
+		for _, impPath := range suggested {
+			if seenImp[impPath] {
+				continue
+			}
+			edits, ok := buildAutoImportTextEdit(raw, mapper, impPath, nil)
+			if !ok || len(edits) == 0 {
+				continue
+			}
+			seenImp[impPath] = true
+			preferred := len(suggested) == 1 && len(pr.diags) > 0
+			out = append(out, &protocol.CodeAction{
+				Title:       fmt.Sprintf("Import %q", impPath),
+				Kind:        &qfKind,
+				IsPreferred: boolPtr(preferred),
+				Diagnostics: pr.diags,
+				Edit: &protocol.WorkspaceEdit{
+					Changes: map[uri.URI][]protocol.TextEdit{
+						cu: edits,
+					},
+				},
+			})
+		}
+	}
+	return out
 }
 
 func (s *Server) computeNextFieldNumberAction(
@@ -798,13 +910,132 @@ type TestCommandResult struct {
 	Cases  []check.TestCaseResult `json:"cases"`
 }
 
+// DepCommandResult is the structured payload returned by `workspace/executeCommand`
+// for `"pb.dep.tidy"` and `"pb.dep.download"` (`REQ-editor-refactoring-and-actions`).
+type DepCommandResult struct {
+	Modules  int `json:"modules"`
+	Rulesets int `json:"rulesets"`
+	Plugins  int `json:"plugins"`
+}
+
 // ExecuteCommand executes `"pb.test"` and `"pb.test.rule"` read-only over the active
-// snapshot overlay without mutating disk (`REQ-editor-refactoring-and-actions`).
+// snapshot overlay without mutating disk, plus explicit user-invoked `"pb.dep.tidy"`
+// and `"pb.dep.download"` dependency reconciliation (`REQ-editor-refactoring-and-actions`).
 func (s *Server) ExecuteCommand(ctx context.Context, params *protocol.ExecuteCommandParams) (protocol.LSPAny, error) {
 	if params == nil {
 		return nil, jsonrpc2.ErrInvalidParams
 	}
 	switch params.Command {
+	case "pb.dep.tidy", "pb.dep.download":
+		snap := s.snapshotForRequest(ctx)
+		workDir := ""
+		if len(params.Arguments) >= 1 {
+			rawArg, ok := decodeLSPAnyString(params.Arguments[0])
+			if !ok || strings.TrimSpace(rawArg) == "" {
+				return nil, jsonrpc2.NewError(jsonrpc2.InvalidParams, "project directory argument must be a non-empty string")
+			}
+			if strings.HasPrefix(rawArg, "file://") {
+				p, okP := uriToFilePath(uri.URI(rawArg))
+				if !okP {
+					return nil, jsonrpc2.NewError(jsonrpc2.InvalidParams, fmt.Sprintf("invalid file URI %q", rawArg))
+				}
+				workDir = p
+			} else {
+				workDir = canonicalDirPath(rawArg)
+			}
+			if info, stErr := os.Stat(workDir); stErr == nil && !info.IsDir() {
+				workDir = filepath.Dir(workDir)
+			}
+		} else if len(snap.workspaceFolders) == 1 {
+			workDir = snap.workspaceFolders[0]
+		} else {
+			return nil, jsonrpc2.NewError(jsonrpc2.InvalidParams, "missing project directory argument")
+		}
+
+		overlay, ovErr := snap.BuildOverlay()
+		if ovErr != nil {
+			return nil, jsonrpc2.NewError(jsonrpc2.InternalError, ovErr.Error())
+		}
+		layout, err := config.Discover(workDir)
+		if err != nil {
+			if dirtyPath, dirty := overlay.DiffersFromDiskUnder(workDir); dirty {
+				return nil, jsonrpc2.NewError(jsonrpc2.InvalidRequest, fmt.Sprintf("cannot run %s with unsaved changes in %s; save all modified project files first", params.Command, filepath.Base(dirtyPath)))
+			}
+			return nil, jsonrpc2.NewError(jsonrpc2.InternalError, err.Error())
+		}
+
+		checkDirs := []string{layout.RootDir}
+		var replacements map[string]mod.ResolvedReplace
+		if layout.Mode == config.ModeWorkspace {
+			for _, mm := range layout.Members {
+				checkDirs = append(checkDirs, filepath.Join(layout.RootDir, filepath.FromSlash(mm.UseDir)))
+			}
+			replacements, _ = mod.ComposeReplacements(layout.RootDir, layout.Work, layout.Members)
+		} else {
+			replacements, _ = mod.ComposeReplacements(layout.RootDir, nil, []config.MemberManifest{{UseDir: ".", Manifest: layout.RootManifest}})
+		}
+		for _, rep := range replacements {
+			if rep.IsDir() && rep.AbsDir != "" {
+				checkDirs = append(checkDirs, rep.AbsDir)
+			}
+		}
+		for _, d := range checkDirs {
+			if dirtyPath, dirty := overlay.DiffersFromDiskUnder(d); dirty {
+				return nil, jsonrpc2.NewError(jsonrpc2.InvalidRequest, fmt.Sprintf("cannot run %s with unsaved changes in %s; save all modified project files first", params.Command, filepath.Base(dirtyPath)))
+			}
+		}
+
+		lf, err := dep.TidyProject(ctx, dep.TidyOptions{
+			WorkingDir:      workDir,
+			CacheDir:        s.cacheDir,
+			Cache:           s.modCache,
+			ClientOptions:   s.opts.ClientOptions,
+			MachineSettings: s.opts.MachineSettings,
+			TrustedRoot:     s.trustedRoot,
+			OCITransport:    s.opts.OCITransport,
+			DownloadOnly:    params.Command == "pb.dep.download",
+			Getenv:          s.getenv,
+		})
+		if err != nil {
+			return nil, jsonrpc2.NewError(jsonrpc2.InternalError, err.Error())
+		}
+
+		clearPaths := []string{layout.LockPath}
+		if layout.Mode == config.ModeWorkspace {
+			clearPaths = append(clearPaths, filepath.Join(layout.RootDir, config.WorkFileName))
+			for _, mm := range layout.Members {
+				clearPaths = append(clearPaths, filepath.Join(layout.RootDir, filepath.FromSlash(mm.UseDir), config.ManifestFileName))
+			}
+		} else {
+			clearPaths = append(clearPaths, filepath.Join(layout.RootDir, config.ManifestFileName))
+		}
+
+		s.mu.Lock()
+		for _, p := range clearPaths {
+			if p == "" {
+				continue
+			}
+			if _, stErr := os.Lstat(p); stErr == nil {
+				if next, dErr := s.fsDelta.Without(p); dErr == nil {
+					s.fsDelta = next
+				}
+			}
+		}
+		ready := s.initializedStarted
+		s.mu.Unlock()
+
+		if ready {
+			s.triggerEvaluation()
+		}
+
+		var res DepCommandResult
+		if lf != nil {
+			res.Modules = len(lf.Modules)
+			res.Rulesets = len(lf.Rulesets)
+			res.Plugins = len(lf.Plugins)
+		}
+		return mustLSPAny(res), nil
+
 	case "pb.test", "pb.test.rule":
 		if len(params.Arguments) < 1 {
 			return nil, jsonrpc2.NewError(jsonrpc2.InvalidParams, "missing rule file URI argument")

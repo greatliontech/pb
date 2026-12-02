@@ -10,7 +10,7 @@ require (
 	github.com/greatliontech/glob v0.3.0
 	github.com/greatliontech/lsp v0.2.0
 	github.com/greatliontech/ocifs v0.14.0
-	github.com/greatliontech/protoc-go v0.4.0
+	github.com/greatliontech/protoc-go v0.5.0
 	github.com/greatliontech/provenance v0.1.1
 	github.com/greatliontech/sandbox v0.10.0
 	github.com/greatliontech/stipulator/stipulate/structural v0.3.1

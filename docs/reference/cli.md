@@ -477,9 +477,9 @@ Build and push a multi-platform OCI plugin image index (or push an existing OCI 
 pb lsp [flags]
 ```
 
-Start `pb`'s Language Server Protocol 3.18 server over `stdio` (`Content-Length`-framed JSON-RPC 2.0). Always operates strictly offline (`OfflineOnly: true`) over cached dependencies and live editor buffer overlays without mutating project files on disk.
+Start `pb`'s Language Server Protocol 3.18 server over `stdio` (`Content-Length`-framed JSON-RPC 2.0). Passive evaluation operates strictly offline (`OfflineOnly: true`) over cached dependencies, `.binpb` `descriptor_set` inputs, and live editor buffer overlays without mutating project files or `pb.lock` behind the user's back; explicit `pb.dep.tidy` and `pb.dep.download` commands reconcile dependencies on user invocation.
 
-Supports `.proto`, `pb.yaml`, `pb.work`, `*.rules.yaml`, `*.test.yaml`, and machine `pb/config.yaml` (live diagnostics, go-to-definition including materialized read-only `file://` dependency paths under `PBCACHE`, find-references, hover, completions, semantic tokens, cross-file rename, rule quick-fix and organize-imports code actions, `pb test` CodeLens, folding ranges, and document formatting).
+Supports `.proto`, `pb.yaml`, `pb.work`, `*.rules.yaml`, `*.test.yaml`, and machine `pb/config.yaml` (live diagnostics, go-to-definition including materialized read-only `file://` dependency paths under `PBCACHE`, find-references, document highlights, selection ranges, hover, auto-import and textformat option aggregate completions, dynamic YAML rule/`FileOptions` completions, semantic tokens, cross-file rename, rule quick-fix, missing-import, and organize-imports code actions, `pb test` CodeLens, folding ranges, and document formatting).
 
 | Flag | Short | Type | Default | Description |
 | :--- | :--- | :--- | :--- | :--- |

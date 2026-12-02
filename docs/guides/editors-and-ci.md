@@ -4,10 +4,10 @@
 
 ## 1. Language Server (`pb lsp`)
 
-`pb` embeds a full LSP 3.18 server (`pb lsp`) over `stdio` with zero external daemons and zero disk writes. It always runs strictly offline over cached dependencies and unsaved in-memory editor buffers across:
+`pb` embeds a full LSP 3.18 server (`pb lsp`) over `stdio` with zero external daemons. Passive evaluation runs strictly offline and read-only over cached dependencies, `.binpb` `descriptor_set` inputs, and unsaved in-memory editor buffers across:
 
-- **`.proto`** (`proto2`, `proto3`, and Editions `2023`..`2026`): live syntax/type/lint diagnostics, go-to-definition (including read-only `PBCACHE` dependency files), find-references, hover documentation + wire tag/FeatureSet details, context-aware completions, semantic tokens, cross-file rename, rule Quick Fix (`fix.replacement_cel`) and Organize Imports code actions, folding ranges, and `pb fmt` formatting.
-- **`pb.yaml`, `pb.work`, `*.rules.yaml`, `*.test.yaml`, and `pb/config.yaml`**: live strict-YAML and schema diagnostics, context-aware key/enum/`celEnv: 1` completions, `pb test` CodeLens (`Run rule tests`), and canonical `pb fmt` formatting.
+- **`.proto`** (`proto2`, `proto3`, and Editions `2023`..`2026`): live syntax/type/lint diagnostics, go-to-definition (including read-only `PBCACHE` dependency files), find-references, single-file `read`/`write` document highlights, inner-to-outer selection ranges, hover documentation + wire tag/FeatureSet details, context-aware completions (with `gopls`-style auto-import `additionalTextEdits` across unimported messages, enums, WKTs, and custom options, plus descriptor-driven `{ ... }` / `[...]` / `[ext]` / `[type.googleapis.com/...]` textformat option aggregates), semantic tokens, cross-file rename, Quick Fix code actions (`fix.replacement_cel`, missing `import "..."` insertion, field-number assignment, Organize Imports), folding ranges, and `pb fmt` formatting.
+- **`pb.yaml`, `pb.work`, `*.rules.yaml`, `*.test.yaml`, and `pb/config.yaml`**: live strict-YAML and schema diagnostics, context-aware key/enum/`celEnv: 1` completions plus dynamic `lint`/`breaking` rule ID & tag, `*.test.yaml` rule, and `generate.overrides[].option` `FileOptions` completions, explicit `pb.dep.tidy` / `pb.dep.download` Quick Fix commands on `unpinned` diagnostics, `pb test` CodeLens (`Run rule tests`), and canonical `pb fmt` formatting.
 
 ### Editor Clients
 

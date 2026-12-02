@@ -37,8 +37,8 @@ github.com/greatliontech/lsp v0.2.0 h1:+ZSr6C/BMiE01ninL+eNPd2G3wiQI5KpK+0gKzrl0
 github.com/greatliontech/lsp v0.2.0/go.mod h1:qc5OoXeOUHM2ziyxkHZTO6L/ApQ0fzbF5sMdYiHX7wg=
 github.com/greatliontech/ocifs v0.14.0 h1:yS47UCxwTVEbaUj+rd1eDNmC1za9vqvi2gDKLGf8df0=
 github.com/greatliontech/ocifs v0.14.0/go.mod h1:mRTmjJ3W5Iloth6MNuOMw8me6jc02aVcHxrl2CkphKg=
-github.com/greatliontech/protoc-go v0.4.0 h1:lJ2psznLfjQjMvPJ2ZME1I3Px4yJoSLfWlB2/s5Bs2k=
-github.com/greatliontech/protoc-go v0.4.0/go.mod h1:exr6WvaKhH2MV6Ida3YB/EemvUgb2pqMYhhxIMZvRJY=
+github.com/greatliontech/protoc-go v0.5.0 h1:gYXSVQE8tuT7u7rvRXlSEANHLCtM1Ug1co6TlMKGklM=
+github.com/greatliontech/protoc-go v0.5.0/go.mod h1:exr6WvaKhH2MV6Ida3YB/EemvUgb2pqMYhhxIMZvRJY=
 github.com/greatliontech/provenance v0.1.1 h1:aVj1mj+eQhyW/IXKQXLWsjKcpruiQuut2EQVyAzuk64=
 github.com/greatliontech/provenance v0.1.1/go.mod h1:sqkBoBQiKVSNdGOMQOX03yM28Lxqd3uNKaVrTfZtGSQ=
 github.com/greatliontech/sandbox v0.10.0 h1:YFY9vbDt7vdbVS6yAyktz+tzfGz5x5cg6beAh/UsT1A=

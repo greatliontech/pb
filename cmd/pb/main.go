@@ -321,9 +321,11 @@ func lspCmd(env *cliEnv) *cobra.Command {
 		Short: "Start the LSP 3.18 language server over stdio",
 		Long: `Start pb's Language Server Protocol 3.18 server over stdio (Content-Length
 JSON-RPC 2.0), providing live diagnostics, go-to-definition, find-references,
-hover, completions, semantic tokens, cross-file rename, quick-fixes, CodeLens
-rule testing, and formatting across .proto, pb.yaml, pb.work, *.rules.yaml,
-*.test.yaml, and pb/config.yaml without mutating project files on disk.`,
+document highlights, selection ranges, hover, auto-import and option aggregate
+completions, semantic tokens, cross-file rename, quick-fixes, explicit
+pb.dep.tidy / pb.dep.download commands, CodeLens rule testing, and formatting
+across .proto, pb.yaml, pb.work, *.rules.yaml, *.test.yaml, and pb/config.yaml
+with passive offline snapshot evaluation.`,
 		Example: `  # Launch pb lsp over stdio from an editor client
   pb lsp
 
@@ -352,8 +354,10 @@ rule testing, and formatting across .proto, pb.yaml, pb.work, *.rules.yaml,
 				ConfigPath:      cfgPath,
 				CacheDir:        mc.cacheDir,
 				Cache:           mc.cache,
+				ClientOptions:   mc.clientOpts,
 				MachineSettings: mc.ms,
 				TrustedRoot:     mc.trustedRoot,
+				OCITransport:    env.ociTransport,
 				Getenv:          env.rawGetenv(),
 			})
 			if err != nil {

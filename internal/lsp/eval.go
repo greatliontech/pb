@@ -386,6 +386,8 @@ func (s *Server) loadContextWorld(
 	}
 	if prev != nil {
 		cs.lastCompiling = prev.lastCompiling
+		cs.lastProto = cmp.Or(prev.latest, prev.lastCompiling, prev.current, prev.lastProto)
+		cs.lastWorld = prev.effectiveWorld()
 	}
 
 	wOpts := schema.WorldOptions{
@@ -411,6 +413,7 @@ func (s *Server) loadContextWorld(
 		return cs
 	}
 	cs.world = world
+	cs.lastWorld = world
 	return cs
 }
 
@@ -519,6 +522,7 @@ func (s *Server) evaluateLoadedContext(
 		cs.wsSnap = wsSnap
 		cs.readOnlySig = roSig
 		cs.current = buildProtoContext(world, wsSnap, editableHostPaths, s.wkt, snap.enc)
+		cs.lastProto = cs.current
 	}
 
 	if len(entries) == 0 {

@@ -1,9 +1,11 @@
 package schema
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"io/fs"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -230,6 +232,41 @@ func (o *Overlay) HasOverlayFilesUnder(absDir string) bool {
 		}
 	}
 	return false
+}
+
+// DiffersFromDiskUnder reports whether any overlay entry at or beneath `absDir`
+// differs from the current regular file state on disk, returning the first
+// sorted path that differs.
+func (o *Overlay) DiffersFromDiskUnder(absDir string) (string, bool) {
+	if o == nil || len(o.entries) == 0 {
+		return "", false
+	}
+	cleanDir, err := cleanAbsDirPath(absDir)
+	if err != nil {
+		cleanDir = filepath.Clean(absDir)
+	}
+	prefix := cleanDir + string(filepath.Separator)
+	for _, p := range slices.Sorted(maps.Keys(o.entries)) {
+		if p != cleanDir && !strings.HasPrefix(p, prefix) {
+			continue
+		}
+		ent := o.entries[p]
+		info, stErr := os.Lstat(p)
+		if ent.deleted {
+			if stErr == nil {
+				return p, true
+			}
+			continue
+		}
+		if stErr != nil || !info.Mode().IsRegular() {
+			return p, true
+		}
+		diskB, rErr := os.ReadFile(p)
+		if rErr != nil || !bytes.Equal(diskB, ent.data) {
+			return p, true
+		}
+	}
+	return "", false
 }
 
 // OverlayFile holds one regular file's host path and content bytes inside a walked root.
