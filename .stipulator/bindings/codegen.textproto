@@ -73,8 +73,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-codegen-request"
-  content_hash: "db7005cd9929050267e52a971328e774fe5490b091dbe2f69c9ce2b5312f1997"
-  source_hash: "560164964ffb19331b256eed5570b2df4d21a9f4e8b94dce8193b5d2a9c1b50a"
+  content_hash: "a78dcc9237cd013d8853400014ca2007ee82675820254a08dc1b5bfcd4e2022e"
+  source_hash: "12d9029329b1a95d03553dff9af83619b48bcc301c6f094d021cbe57ef18849d"
   backend: "go"
   symbol: "github.com/greatliontech/pb/internal/gen.buildCodeGeneratorRequest"
   role: BINDING_ROLE_IMPLEMENTS
@@ -83,8 +83,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-codegen-request"
-  content_hash: "db7005cd9929050267e52a971328e774fe5490b091dbe2f69c9ce2b5312f1997"
-  source_hash: "560164964ffb19331b256eed5570b2df4d21a9f4e8b94dce8193b5d2a9c1b50a"
+  content_hash: "a78dcc9237cd013d8853400014ca2007ee82675820254a08dc1b5bfcd4e2022e"
+  source_hash: "12d9029329b1a95d03553dff9af83619b48bcc301c6f094d021cbe57ef18849d"
   backend: "go"
   symbol: "github.com/greatliontech/pb/internal/gen.TestDeclarativeAndDerivedFileOptionOverridesAndRequestWire"
   role: BINDING_ROLE_TESTS

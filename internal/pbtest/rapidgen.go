@@ -233,7 +233,7 @@ func GenManifest() *rapid.Generator[*config.Manifest] {
 						{
 							Ref:            "ghcr.io/acme/protoc-gen-go:v1.36.0",
 							Out:            "gen/go",
-							Opt:            "paths=source_relative",
+							Opt:            []string{"paths=source_relative"},
 							IncludeImports: incImp,
 							IncludeWKT:     incImp && rapid.Bool().Draw(rt, "incWKT"),
 						},

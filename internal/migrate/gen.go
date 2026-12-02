@@ -426,9 +426,10 @@ func translateGenJob(
 			}
 		}
 
-		if kept && p.Opt != "" {
-			spec.Opt = p.Opt
-			report(mapped(key+".opt "+p.Opt, targetPrefix+".plugins.opt: "+p.Opt))
+		if kept && len(p.Opt) > 0 {
+			spec.Opt = slices.Clone(p.Opt)
+			joined := spec.Parameter()
+			report(mapped(key+".opt "+joined, targetPrefix+".plugins.opt: "+joined))
 		}
 		if kept && p.IncludeImports {
 			spec.IncludeImports = true

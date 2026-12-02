@@ -105,11 +105,17 @@ type PluginSpec struct {
 	Ref            string   // oci scheme (`<registry>/<repo>:<tag>`)
 	Local          []string // local scheme (executable + optional args)
 	Out            string
-	Opt            string
+	Opt            []string // optional plugin parameter scalars (joined with `,` on the wire)
 	Files          []string
 	IncludeImports bool
 	IncludeWKT     bool
 	Clean          bool
+}
+
+// Parameter returns the wire `CodeGeneratorRequest.parameter` string for the plugin,
+// joining multiple `Opt` entries with `,` in declaration order.
+func (p PluginSpec) Parameter() string {
+	return strings.Join(p.Opt, ",")
 }
 
 // OverrideSpec configures one declarative or CEL file-option override.
@@ -975,11 +981,31 @@ func parsePluginSpecs(n ast.Node, where string) ([]PluginSpec, error) {
 				return nil
 			}},
 			Field{Name: "opt", Read: func(v ast.Node) error {
+				if seq, isSeq := v.(*ast.SequenceNode); isSeq {
+					if len(seq.Values) == 0 {
+						return fmt.Errorf("%w: %s.opt must be a non-empty list", ErrInvalidSchema, iw)
+					}
+					opts := make([]string, 0, len(seq.Values))
+					for idx, elem := range seq.Values {
+						s, ok := TextScalar(elem, true)
+						if !ok {
+							return fmt.Errorf("%w: %s.opt[%d] must be a scalar", ErrInvalidSchema, iw, idx)
+						}
+						if s == "" {
+							return fmt.Errorf("%w: %s.opt[%d] must not be empty", ErrInvalidSchema, iw, idx)
+						}
+						opts = append(opts, s)
+					}
+					p.Opt = opts
+					return nil
+				}
 				s, ok := TextScalar(v, true)
 				if !ok {
-					return fmt.Errorf("%w: %s.opt must be a string scalar", ErrInvalidSchema, iw)
+					return fmt.Errorf("%w: %s.opt must be a scalar or non-empty list", ErrInvalidSchema, iw)
 				}
-				p.Opt = s
+				if s != "" {
+					p.Opt = []string{s}
+				}
 				return nil
 			}},
 			Field{Name: "files", Read: func(v ast.Node) error {

@@ -186,7 +186,7 @@ Each plugin entry specifies **exactly one** of `ref` or `local`, plus required `
 | `ref` | `string` | 1 of 2 | Lowercase OCI plugin image reference `<registry>/<repo>:<tag>` (`localhost`, `<host>:<port>`, or dotted DNS `<host>`; explicit `:<tag>` required; `@digest` and Docker Hub single-segment `docker.io/ubuntu:tag` short names are forbidden because `pb.lock` pins digests). |
 | `local` | `string \| string[]` | 1 of 2 | Host plugin executable or `[cmd, arg1, ...]` argv vector. Requires `trust.allow_local: true`; still runs inside `sandbox` with network denied and resource bounds enforced, and never writes `pb.lock` pins. |
 | `out` | `string` | Yes | Clean relative output directory (`gen/go`, `.`, etc.). Confined via `os.Root` and committed atomically after all plugins succeed. |
-| `opt` | `string \| bool \| number` | No | Plugin `parameter` scalar string (pass comma-separated options in one string, e.g. `opt: paths=source_relative,Mfoo.proto=bar`). |
+| `opt` | `string \| bool \| number \| (string \| bool \| number)[]` | No | Plugin `parameter` option scalar or non-empty list of option scalars joined with `,` in declaration order (e.g. `opt: paths=source_relative` or `opt: [paths=source_relative, Mfoo.proto=bar]`). |
 | `files` | `string[]` | No | Non-empty list of path globs restricting `file_to_generate` for this plugin. |
 | `include_imports` | `bool` | No | Include transitive non-WKT imports in `file_to_generate`. |
 | `include_wkt` | `bool` | No | Include Google Well-Known Types in `file_to_generate` (requires `include_imports: true`). |

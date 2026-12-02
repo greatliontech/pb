@@ -10,11 +10,13 @@ import (
 	"encoding/hex"
 	"encoding/pem"
 	"errors"
+	"fmt"
 	"io/fs"
 	"math"
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 
@@ -162,6 +164,15 @@ func TestCanonicalEmissionProperty(t *testing.T) {
 			rapid.SampledFrom(hazards),
 			rapid.StringMatching(`[A-Za-z0-9_./:@*?-]{0,24}`),
 		).Draw(rt, "optVal")
+		optCount := rapid.IntRange(0, 3).Draw(rt, "optCount")
+		var optItems []string
+		for i := range optCount {
+			it := rapid.OneOf(
+				rapid.SampledFrom(hazards[1:]), // non-empty hazards
+				rapid.StringMatching(`[A-Za-z0-9_./:@*?=-]{1,24}`),
+			).Draw(rt, fmt.Sprintf("optItem_%d", i))
+			optItems = append(optItems, it)
+		}
 		dynParam := drawParamValue(rt, "dynParam", 0)
 
 		modSeg := rapid.StringMatching(`[a-z][a-z0-9_-]{0,8}`).Draw(rt, "modSeg")
@@ -194,7 +205,7 @@ func TestCanonicalEmissionProperty(t *testing.T) {
 					Plugins: []config.PluginSpec{{
 						Ref: "ghcr.io/greatliontech/pb-plugins/protocolbuffers/go:v1.36.12",
 						Out: "gen/go",
-						Opt: optVal,
+						Opt: optItems,
 					}},
 				},
 			},
@@ -223,8 +234,9 @@ func TestCanonicalEmissionProperty(t *testing.T) {
 		if parsed.Breaking == nil || parsed.Breaking.HasEnable {
 			rt.Fatalf("empty breaking config flipped HasEnable: %+v", parsed.Breaking)
 		}
-		if parsed.Generate.Plugins[0].Opt != optVal {
-			rt.Fatalf("opt round-trip mismatch: got %q, want %q", parsed.Generate.Plugins[0].Opt, optVal)
+		if !slices.Equal(parsed.Generate.Plugins[0].Opt, optItems) ||
+			parsed.Generate.Plugins[0].Parameter() != strings.Join(optItems, ",") {
+			rt.Fatalf("opt round-trip mismatch: got %q (%q), want %q", parsed.Generate.Plugins[0].Opt, parsed.Generate.Plugins[0].Parameter(), optItems)
 		}
 		if parsed.Lint.Params["buf:SERVICE_SUFFIX"]["suffix"].Str != optVal {
 			rt.Fatalf("param round-trip mismatch: got %q, want %q", parsed.Lint.Params["buf:SERVICE_SUFFIX"]["suffix"].Str, optVal)
@@ -330,8 +342,8 @@ func TestManifestSchemaAndTrustKeyValidation(t *testing.T) {
 					{Files: []string{"legacy/**", "vendor/**"}, Option: "go_package", Preserve: true},
 				},
 				Plugins: []config.PluginSpec{
-					{Ref: "ghcr.io/greatliontech/pb-plugins/protocolbuffers/go:v1.36.12", Out: "gen/go"},
-					{Local: []string{"protoc-gen-custom", "--fast"}, Out: "gen/custom", IncludeImports: true, IncludeWKT: true},
+					{Ref: "ghcr.io/greatliontech/pb-plugins/protocolbuffers/go:v1.36.12", Out: "gen/go", Opt: []string{"paths=source_relative", "Mfoo.proto=bar"}},
+					{Local: []string{"protoc-gen-custom", "--fast"}, Out: "gen/custom", Opt: []string{"fast=true"}, IncludeImports: true, IncludeWKT: true},
 				},
 			},
 			Jobs: map[string]config.GenerateJob{
@@ -362,8 +374,45 @@ func TestManifestSchemaAndTrustKeyValidation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ParseManifest: %v", err)
 	}
-	if got.Root != "api/proto" || !got.Generate.Overrides[1].Preserve || len(got.Generate.Jobs["sdk"].Plugins) != 1 {
+	if got.Root != "api/proto" || !got.Generate.Overrides[1].Preserve || len(got.Generate.Jobs["sdk"].Plugins) != 1 ||
+		got.Generate.Plugins[0].Parameter() != "paths=source_relative,Mfoo.proto=bar" ||
+		got.Generate.Plugins[1].Parameter() != "fast=true" {
 		t.Fatalf("unexpected parsed manifest: %+v", got)
+	}
+
+	// Verify scalar/list `opt` forms (including 1-item list collapse with comment preservation, bool/number scalars, and empty scalar normalization).
+	optFormsSrc := []byte(`module: github.com/acme/optforms
+generate:
+  plugins:
+    - ref: ghcr.io/greatliontech/pb-plugins/protocolbuffers/go:v1.36.12
+      out: gen/one
+      opt:
+        - paths=source_relative # keep inline comment
+    - ref: ghcr.io/greatliontech/pb-plugins/bufbuild/es:v2.2.5
+      out: gen/es
+      opt:
+        - target=ts
+        - true
+        - 42
+    - ref: ghcr.io/greatliontech/pb-plugins/connectrpc/go:v1.18.1
+      out: gen/empty
+      opt: ""
+`)
+	optFmt, err := config.FormatManifestSource(optFormsSrc)
+	if err != nil {
+		t.Fatalf("FormatManifestSource(optFormsSrc): %v", err)
+	}
+	if !strings.Contains(string(optFmt), "opt: paths=source_relative # keep inline comment\n") {
+		t.Fatalf("expected 1-item opt list to collapse to scalar preserving inline comment:\n%s", optFmt)
+	}
+	optParsed, err := config.ParseManifest(optFmt)
+	if err != nil {
+		t.Fatalf("ParseManifest(optFmt): %v", err)
+	}
+	if optParsed.Generate.Plugins[0].Parameter() != "paths=source_relative" ||
+		optParsed.Generate.Plugins[1].Parameter() != "target=ts,true,42" ||
+		len(optParsed.Generate.Plugins[2].Opt) != 0 || optParsed.Generate.Plugins[2].Parameter() != "" {
+		t.Fatalf("unexpected parsed opt forms: %+v", optParsed.Generate.Plugins)
 	}
 
 	// Rejections required by REQ-cfg-manifest-schema & REQ-trust-policy-eval:
@@ -377,6 +426,10 @@ func TestManifestSchemaAndTrustKeyValidation(t *testing.T) {
 		{"self replacement", "module: github.com/acme/a\nreplace:\n  github.com/acme/a: ../other\n"},
 		{"moduleless generate without inputs", "generate:\n  plugins:\n    - ref: ghcr.io/greatliontech/pb-plugins/protocolbuffers/go:v1.36.12\n      out: gen\n"},
 		{"include_wkt without include_imports", "module: github.com/acme/a\ngenerate:\n  plugins:\n    - ref: ghcr.io/greatliontech/pb-plugins/protocolbuffers/go:v1.36.12\n      out: gen\n      include_wkt: true\n"},
+		{"plugin opt empty list rejected", "module: github.com/acme/a\ngenerate:\n  plugins:\n    - ref: ghcr.io/greatliontech/pb-plugins/protocolbuffers/go:v1.36.12\n      out: gen\n      opt: []\n"},
+		{"plugin opt empty string item rejected", "module: github.com/acme/a\ngenerate:\n  plugins:\n    - ref: ghcr.io/greatliontech/pb-plugins/protocolbuffers/go:v1.36.12\n      out: gen\n      opt:\n        - paths=source_relative\n        - \"\"\n"},
+		{"plugin opt null item rejected", "module: github.com/acme/a\ngenerate:\n  plugins:\n    - ref: ghcr.io/greatliontech/pb-plugins/protocolbuffers/go:v1.36.12\n      out: gen\n      opt:\n        - null\n"},
+		{"plugin opt mapping rejected", "module: github.com/acme/a\ngenerate:\n  plugins:\n    - ref: ghcr.io/greatliontech/pb-plugins/protocolbuffers/go:v1.36.12\n      out: gen\n      opt:\n        paths: source_relative\n"},
 		{"plugin ref with digest", "module: github.com/acme/a\ngenerate:\n  plugins:\n    - ref: ghcr.io/acme/p:v1.0.0@sha256:0000000000000000000000000000000000000000000000000000000000000000\n      out: gen\n"},
 		{"docker hub short name", "module: github.com/acme/a\ngenerate:\n  plugins:\n    - ref: docker.io/protoc-gen-go:v1.0.0\n      out: gen\n"},
 		{"PKIX key in trust.modules", "module: github.com/acme/a\ntrust:\n  modules:\n    - prefix: github.com/acme/\n      keys:\n        - " + config.Spell(pemPub) + "\n"},

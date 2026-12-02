@@ -93,7 +93,7 @@ type bufPlugin struct {
 	Local          []string
 	ProtocBuiltin  string
 	Out            string
-	Opt            string
+	Opt            []string
 	IncludeImports bool
 	IncludeWKT     bool
 	Unmodeled      []string
@@ -930,7 +930,7 @@ func (r *bufReader) readPlugin(n ast.Node, where string) (bufPlugin, error) {
 		if p.Out == "" {
 			return p, fmt.Errorf("%w: %s is missing out", ErrInvalidBuf, where)
 		}
-		p.Opt = strings.Join(opts, ",")
+		p.Opt = normalizeBufOpts(opts)
 		p.Unmodeled = append([]string(nil), r.unmodeled[before:]...)
 		r.unmodeled = r.unmodeled[:before]
 		return p, nil
@@ -971,10 +971,24 @@ func (r *bufReader) readPlugin(n ast.Node, where string) (bufPlugin, error) {
 	if p.Out == "" {
 		return p, fmt.Errorf("%w: %s is missing out", ErrInvalidBuf, where)
 	}
-	p.Opt = strings.Join(opts, ",")
+	p.Opt = normalizeBufOpts(opts)
 	p.Unmodeled = append([]string(nil), r.unmodeled[before:]...)
 	r.unmodeled = r.unmodeled[:before]
 	return p, nil
+}
+
+func normalizeBufOpts(opts []string) []string {
+	if len(opts) == 0 {
+		return nil
+	}
+	if slices.Contains(opts, "") {
+		joined := strings.Join(opts, ",")
+		if joined == "" {
+			return nil
+		}
+		return []string{joined}
+	}
+	return slices.Clone(opts)
 }
 
 func checkOptionName(raw, where string, known map[string]bool) (string, error) {

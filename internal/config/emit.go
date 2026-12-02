@@ -811,6 +811,26 @@ func emitOrderedStrings(e *yamlEmitter, key string, vals []string, kv *ast.Mappi
 	})
 }
 
+func emitScalarOrStrings(e *yamlEmitter, key string, vals []string, kv *ast.MappingValueNode, ann *yamlAnn) {
+	switch len(vals) {
+	case 0:
+		e.carry(ann.kvOf(kv))
+	case 1:
+		nc := ann.kvOf(kv)
+		if seq := kvSequence(kv); seq != nil && len(seq.Values) == 1 {
+			elemNC := ann.seqElemAt(seq, 0)
+			if nc.inline == "" && len(elemNC.head) == 0 && len(elemNC.foot) == 0 {
+				nc.inline = elemNC.inline
+			} else {
+				mergeCollapsedChild(&nc, elemNC)
+			}
+		}
+		e.scalar(key, vals[0], nc)
+	default:
+		emitOrderedStrings(e, key, vals, kv, ann)
+	}
+}
+
 func emitParamNode(e *yamlEmitter, key string, kv *ast.MappingValueNode, valNode ast.Node, pv ParamValue, ann *yamlAnn) {
 	nc := ann.kvOf(kv)
 	switch pv.Kind {
@@ -1265,27 +1285,9 @@ func emitGenerateJobBody(e *yamlEmitter, sub map[string]*ast.MappingValueNode, j
 					if p.Ref != "" {
 						e.scalar("ref", p.Ref, ann.kvOf(psub["ref"]))
 					}
-					if len(p.Local) == 1 {
-						lkv := psub["local"]
-						lnc := ann.kvOf(lkv)
-						if lseq := kvSequence(lkv); lseq != nil && len(lseq.Values) == 1 {
-							elemNC := ann.seqElemAt(lseq, 0)
-							if lnc.inline == "" && len(elemNC.head) == 0 && len(elemNC.foot) == 0 {
-								lnc.inline = elemNC.inline
-							} else {
-								mergeCollapsedChild(&lnc, elemNC)
-							}
-						}
-						e.scalar("local", p.Local[0], lnc)
-					} else if len(p.Local) > 1 {
-						emitOrderedStrings(e, "local", p.Local, psub["local"], ann)
-					}
+					emitScalarOrStrings(e, "local", p.Local, psub["local"], ann)
 					e.scalar("out", p.Out, ann.kvOf(psub["out"]))
-					if p.Opt != "" {
-						e.scalar("opt", p.Opt, ann.kvOf(psub["opt"]))
-					} else {
-						e.carry(ann.kvOf(psub["opt"]))
-					}
+					emitScalarOrStrings(e, "opt", p.Opt, psub["opt"], ann)
 					emitOrderedStrings(e, "files", p.Files, psub["files"], ann)
 					if p.IncludeImports {
 						e.literal("include_imports", "true", ann.kvOf(psub["include_imports"]))

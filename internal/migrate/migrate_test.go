@@ -1190,7 +1190,9 @@ plugins:
     opt: paths=source_relative
   - remote: buf.build/connectrpc/go
     out: gen/go
-    opt: paths=source_relative
+    opt:
+      - paths=source_relative
+      - simple
 `,
 		"buf.gen.sdk.yaml": `version: v2
 inputs:
@@ -1253,8 +1255,11 @@ plugins:
 		t.Fatalf("unexpected default generate block: %+v", m.Generate)
 	}
 	if m.Generate.Plugins[0].Ref != "ghcr.io/greatliontech/pb-plugins/protocolbuffers/go:v1.36.5" ||
-		m.Generate.Plugins[1].Ref != "ghcr.io/greatliontech/pb-plugins/connectrpc/go:v1.18.1" {
-		t.Fatalf("unexpected resolved plugin refs: %+v", m.Generate.Plugins)
+		!slices.Equal(m.Generate.Plugins[0].Opt, []string{"paths=source_relative"}) ||
+		m.Generate.Plugins[1].Ref != "ghcr.io/greatliontech/pb-plugins/connectrpc/go:v1.18.1" ||
+		!slices.Equal(m.Generate.Plugins[1].Opt, []string{"paths=source_relative", "simple"}) ||
+		m.Generate.Plugins[1].Parameter() != "paths=source_relative,simple" {
+		t.Fatalf("unexpected resolved plugin refs/opts: %+v", m.Generate.Plugins)
 	}
 	sdkJob, ok := m.Generate.Jobs["sdk"]
 	if !ok || len(sdkJob.Plugins) != 2 || len(sdkJob.Inputs) != 1 || !slices.Equal(sdkJob.Inputs[0].Files, []string{"acme/v1/**"}) {

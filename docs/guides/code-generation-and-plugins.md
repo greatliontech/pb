@@ -48,7 +48,9 @@ generate:
   plugins:
     - ref: ghcr.io/greatliontech/pb-plugins/bufbuild/es:v2.2.5
       out: src/gen
-      opt: target=ts
+      opt:
+        - target=ts
+        - import_extension=none
 ```
 
 ---

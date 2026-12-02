@@ -1177,6 +1177,7 @@ func buildCodeGeneratorRequestAndFiles(inputs *CompiledInputs, plugin config.Plu
 		}
 	}
 
+	param := plugin.Parameter()
 	if len(fileToGenerate) == 0 {
 		protoFile := make([]*descriptorpb.FileDescriptorProto, 0, len(entryOrder))
 		for _, p := range entryOrder {
@@ -1185,8 +1186,8 @@ func buildCodeGeneratorRequestAndFiles(inputs *CompiledInputs, plugin config.Plu
 		req := &pluginpb.CodeGeneratorRequest{
 			ProtoFile: protoFile,
 		}
-		if plugin.Opt != "" {
-			req.Parameter = proto.String(plugin.Opt)
+		if param != "" {
+			req.Parameter = proto.String(param)
 		}
 		return req, nil, nil
 	}
@@ -1205,7 +1206,7 @@ func buildCodeGeneratorRequestAndFiles(inputs *CompiledInputs, plugin config.Plu
 	}
 	req, err := protoplugin.BuildRequestFromSet(descSet, protoplugin.RequestOptions{
 		FilesToGenerate:   fileToGenerate,
-		Parameter:         plugin.Opt,
+		Parameter:         param,
 		IncludeSourceInfo: true,
 	})
 	if err != nil {

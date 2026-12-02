@@ -866,7 +866,7 @@ message Payload {
 	pluginSpec := config.PluginSpec{
 		Ref:            "ghcr.io/acme/p:v1",
 		Out:            "gen",
-		Opt:            "paths=source_relative,Mfoo=bar",
+		Opt:            []string{"paths=source_relative", "Mfoo=bar"},
 		Files:          []string{"billing_service/**"},
 		IncludeImports: true,
 		IncludeWKT:     false,
