@@ -74,6 +74,7 @@ type summaryDoc struct {
 	Hostname         string            ` + "`json:\"hostname\"`" + `
 	DialBlocked      bool              ` + "`json:\"dial_blocked\"`" + `
 	ProbePathMissing bool              ` + "`json:\"probe_path_missing\"`" + `
+	ProbeReadBlocked bool              ` + "`json:\"probe_read_blocked\"`" + `
 }
 
 func main() {
@@ -168,9 +169,13 @@ func main() {
 		}
 	}
 	probeMissing := false
+	probeReadBlocked := false
 	if probePath := params["probe_path"]; probePath != "" {
 		if _, sErr := os.Stat(probePath); sErr != nil {
 			probeMissing = true
+		}
+		if _, rErr := os.ReadFile(probePath); rErr != nil {
+			probeReadBlocked = true
 		}
 	}
 
@@ -190,6 +195,7 @@ func main() {
 		Hostname:         hn,
 		DialBlocked:      dialBlocked,
 		ProbePathMissing: probeMissing,
+		ProbeReadBlocked: probeReadBlocked,
 	}
 	for _, fp := range req.GetProtoFile() {
 		doc.ProtoFiles = append(doc.ProtoFiles, fp.GetName())

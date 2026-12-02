@@ -13,6 +13,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -55,6 +56,66 @@ func attachBundleReferrer(t testing.TB, rt http.RoundTripper, repoStr string, su
 func attachSimpleSigningTag(t testing.TB, rt http.RoundTripper, repoStr string, subjectDigest v1.Hash, envs ...provenance.SimpleSigningEnvelope) {
 	t.Helper()
 	ocitest.AttachSimpleSigningTag(t, rt, repoStr, subjectDigest, envs...)
+}
+
+// assertProbeReadableUnsandboxed executes `pluginBin` directly outside `sandbox`
+// against `probeFile` and verifies both `os.Stat` and `os.ReadFile` succeed, so
+// subsequent sandboxed assertions (`ProbeReadBlocked == true`) cannot pass due
+// to path mangling or unreadable test fixtures.
+func assertProbeReadableUnsandboxed(t testing.TB, pluginBin, probeFile string) {
+	t.Helper()
+	param := "probe_path=" + filepath.ToSlash(probeFile)
+	reqBytes, err := proto.Marshal(&pluginpb.CodeGeneratorRequest{
+		Parameter: &param,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command(pluginBin)
+	cmd.Stdin = bytes.NewReader(reqBytes)
+	out, err := cmd.Output()
+	if err != nil {
+		t.Fatalf("unsandboxed probe plugin failed: %v", err)
+	}
+	var resp pluginpb.CodeGeneratorResponse
+	if err := proto.Unmarshal(out, &resp); err != nil {
+		t.Fatal(err)
+	}
+	if len(resp.File) != 1 {
+		t.Fatalf("expected 1 summary file from unsandboxed probe, got %d", len(resp.File))
+	}
+	var doc struct {
+		ProbePathMissing bool `json:"probe_path_missing"`
+		ProbeReadBlocked bool `json:"probe_read_blocked"`
+	}
+	if err := json.Unmarshal([]byte(resp.File[0].GetContent()), &doc); err != nil {
+		t.Fatal(err)
+	}
+	if doc.ProbePathMissing || doc.ProbeReadBlocked {
+		t.Fatalf("unsandboxed plugin could not stat/read %s: %+v", probeFile, doc)
+	}
+}
+
+// unexpectedOCISandboxEnvKeys returns any environment variable keys visible inside
+// an OCI sandbox with `Spec.Env = []string{}` beyond the platform's own launch
+// substrate: zero keys on Linux and macOS, and on Windows `AppContainer` (`sandbox.OS`)
+// only `LOCALAPPDATA`, `SystemRoot`, `TEMP`, and `TMP` (redirected to the package's
+// private directory by Win32 AppContainer launch; see `sandbox` `containerEnv`).
+func unexpectedOCISandboxEnvKeys(keys []string) []string {
+	if runtime.GOOS != "windows" {
+		return keys
+	}
+	var unexpected []string
+	for _, k := range keys {
+		if strings.EqualFold(k, "LOCALAPPDATA") ||
+			strings.EqualFold(k, "SystemRoot") ||
+			strings.EqualFold(k, "TEMP") ||
+			strings.EqualFold(k, "TMP") {
+			continue
+		}
+		unexpected = append(unexpected, k)
+	}
+	return unexpected
 }
 
 func pushTestPluginImage(t testing.TB, rt http.RoundTripper, ref string, pluginBin string, platforms ...string) *ocifs.Published {
@@ -747,6 +808,7 @@ func TestSandboxRunnerIsolationEnvNetworkAndResourceBounds(t *testing.T) {
 	if err := os.WriteFile(secretFile, []byte("super-secret"), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	assertProbeReadableUnsandboxed(t, pluginBin, secretFile)
 	pbtest.WriteFilesIn(t, projDir, map[string]string{
 		"pb.yaml": fmt.Sprintf(`module: github.com/acme/sandboxtest
 generate:
@@ -763,8 +825,14 @@ message Msg { string id = 1; }
 
 	// Run with `--runner native` and ambient secret env vars; verify the OCI plugin:
 	// - cannot dial `ln.Addr()` (`DialBlocked == true`)
-	// - cannot stat `secretFile` (`ProbePathMissing == true`)
-	// - sees ZERO host environment variables (`len(EnvKeys) == 0`)!
+	// - cannot read `secretFile` (`ProbeReadBlocked == true`, plus `ProbePathMissing == true`
+	//   everywhere except Linux `sandbox.OS` where Landlock denies `open` with `EACCES` without
+	//   a mount namespace and leaves `stat(2)` unmediated per `man 7 landlock`)
+	// - sees ZERO ambient host environment variables (`unexpectedOCISandboxEnvKeys` is empty)!
+	reachedTier, _, reachErr := sandbox.Reach(ctx, sandbox.Spec{})
+	if reachErr != nil {
+		t.Fatalf("sandbox.Reach: %v", reachErr)
+	}
 	cacheDir := t.TempDir()
 	_, err = Generate(ctx, GenerateOptions{
 		WorkingDir:    projDir,
@@ -797,6 +865,7 @@ message Msg { string id = 1; }
 		Hostname         string   `json:"hostname"`
 		DialBlocked      bool     `json:"dial_blocked"`
 		ProbePathMissing bool     `json:"probe_path_missing"`
+		ProbeReadBlocked bool     `json:"probe_read_blocked"`
 	}
 	if err := json.Unmarshal(rawSummary, &parsed); err != nil {
 		t.Fatal(err)
@@ -804,11 +873,14 @@ message Msg { string id = 1; }
 	if !parsed.DialBlocked {
 		t.Fatal("OCI plugin inside sandbox was able to establish a TCP connection (Network: false failed!)")
 	}
-	if !parsed.ProbePathMissing {
-		t.Fatal("OCI plugin inside sandbox was able to stat host project secret file!")
+	if !parsed.ProbeReadBlocked {
+		t.Fatal("OCI plugin inside sandbox was able to read host project secret file!")
 	}
-	if len(parsed.EnvKeys) != 0 {
-		t.Fatalf("OCI plugin leaked ambient host environment variables: %v", parsed.EnvKeys)
+	if (reachedTier == sandbox.Strong || runtime.GOOS != "linux") && !parsed.ProbePathMissing {
+		t.Fatalf("OCI plugin inside %s/%s sandbox was able to stat host project secret file!", runtime.GOOS, reachedTier)
+	}
+	if leaked := unexpectedOCISandboxEnvKeys(parsed.EnvKeys); len(leaked) != 0 {
+		t.Fatalf("OCI plugin leaked ambient host environment variables: %v (all=%v)", leaked, parsed.EnvKeys)
 	}
 
 	// 3. Enforce wall-clock timeout (`ErrBoundExceeded`) and `sandbox.KillExitCode` (`137`) recognition!
@@ -1383,6 +1455,7 @@ func TestRunOnOSRow(t *testing.T) {
 	if err := os.WriteFile(secretFile, []byte("secret"), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	assertProbeReadableUnsandboxed(t, pluginBin, secretFile)
 	pbtest.WriteFilesIn(t, projDir, map[string]string{
 		"pb.yaml": fmt.Sprintf(`module: github.com/acme/osrow
 generate:
@@ -1412,11 +1485,16 @@ generate:
 		EnvKeys          []string `json:"env_keys"`
 		DialBlocked      bool     `json:"dial_blocked"`
 		ProbePathMissing bool     `json:"probe_path_missing"`
+		ProbeReadBlocked bool     `json:"probe_read_blocked"`
 	}
 	if err := json.Unmarshal(rawSummary, &doc); err != nil {
 		t.Fatal(err)
 	}
-	if !doc.DialBlocked || !doc.ProbePathMissing || len(doc.EnvKeys) != 0 {
+	// On Linux `sandbox.OS`, Landlock restricts the world at its host paths without a
+	// mount namespace (`open`/`ReadFile` denied with `EACCES`, while `stat(2)` is
+	// intentionally unmediated by the kernel's Landlock LSM; see `man 7 landlock`).
+	// On macOS Seatbelt and Windows AppContainer, both `stat` and `open` are denied.
+	if !doc.DialBlocked || !doc.ProbeReadBlocked || (runtime.GOOS != "linux" && !doc.ProbePathMissing) || len(unexpectedOCISandboxEnvKeys(doc.EnvKeys)) != 0 {
 		t.Fatalf("unexpected OS-row isolation summary: %+v", doc)
 	}
 }

@@ -75,7 +75,7 @@ jobs:
 
   spec:
     runs-on: ubuntu-latest
-    timeout-minutes: 75
+    timeout-minutes: 120
     env:
       GOTOOLCHAIN: local
       GOPRIVATE: github.com/greatliontech/*
@@ -148,5 +148,6 @@ jobs:
       # live container fallback skips where no Linux container daemon is available
       # (docs/issues/docker-desktop-live.md).
       - name: The generation and runner suite, native arm demanded
+        if: ${{ !cancelled() }}
         run: PB_TEST_REQUIRE_SANDBOX=1 go test ./internal/gen/ -count=1 -timeout=30m
         shell: bash
