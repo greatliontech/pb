@@ -277,7 +277,7 @@ pb test --rule ENUM_ZERO_UNSPECIFIED ./rules
 pb export <dir> [flags] [targets...]
 ```
 
-Verify compilation of the active `.proto` closure and materialize `.proto` files at their canonical import paths inside `<dir>`. Writes the target's non-WKT `.proto` import closure (owned files plus imported dependency files, minus `--exclude`) by default, or all non-WKT `.proto` files across owned and build-list dependency modules (including unimported files) when `--all` is set.
+Verify compilation of the active `.proto` closure and materialize `.proto` files at their canonical import paths inside `<dir>` (`<dir>` must be non-existent with an existing parent directory, or an empty directory, and must lie outside owned module/workspace directories). Writes the target's non-WKT `.proto` import closure (owned files plus imported dependency files, minus `--exclude`) by default, or all non-WKT `.proto` files across owned and build-list dependency modules (including unimported files) when `--all` is set.
 
 | Flag | Short | Type | Default | Description |
 | :--- | :--- | :--- | :--- | :--- |
@@ -288,8 +288,8 @@ Verify compilation of the active `.proto` closure and materialize `.proto` files
 | `--locked` | — | `bool` | `false` | Fail if `pb.lock` is missing or out of date. |
 
 ```sh
-pb export ./dist/proto
-pb export ./dist/proto --all --exclude github.com/googleapis/googleapis
+pb export ../exported-proto
+pb export ../exported-proto --all --exclude github.com/googleapis/googleapis
 ```
 
 ---

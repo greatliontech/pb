@@ -66,11 +66,11 @@ func exportCmd(env *cliEnv) *cobra.Command {
 		Long: `Verify compilation of the active .proto closure and materialize canonical import
 paths into <dir> (the non-WKT .proto import closure by default, or all non-WKT
 owned and build-list dependency .proto files when --all is set).`,
-		Example: `  # Export the target's non-WKT .proto import closure into ./dist/proto
-  pb export ./dist/proto
+		Example: `  # Export the target's non-WKT .proto import closure into ../exported-proto
+  pb export ../exported-proto
 
   # Export all non-WKT files across owned and dependency modules excluding googleapis
-  pb export ./dist/proto --all --exclude github.com/googleapis/googleapis`,
+  pb export ../exported-proto --all --exclude github.com/googleapis/googleapis`,
 		Args: cobra.MinimumNArgs(1),
 		RunE: func(c *cobra.Command, args []string) error {
 			mc, err := env.loadMachineContext()

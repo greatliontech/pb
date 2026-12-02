@@ -1,0 +1,535 @@
+package main
+
+import (
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+
+	git "github.com/greatliontech/git-go"
+	"github.com/greatliontech/git-go/gitdir"
+	"github.com/greatliontech/git-go/object"
+	"github.com/greatliontech/git-go/reference"
+
+	"github.com/greatliontech/pb/internal/pbtest"
+	"github.com/greatliontech/pb/internal/pbtest/gittest"
+	"github.com/greatliontech/pb/internal/pbtest/ocitest"
+)
+
+func initEmptyGitRepo(t *testing.T, repoDir string) {
+	t.Helper()
+	repo, err := git.Init(t.Context(), repoDir, git.DefaultInitOptions())
+	if err != nil {
+		t.Fatalf("git.Init: %v", err)
+	}
+	if err := gitdir.Close(repo); err != nil {
+		t.Fatalf("gitdir.Close: %v", err)
+	}
+}
+
+func commitMainBranch(t *testing.T, repoDir string, files map[string]string) {
+	t.Helper()
+	ctx := t.Context()
+	repo, err := git.Open(ctx, filepath.Join(repoDir, ".git"), git.DefaultOpenOptions())
+	if err != nil {
+		t.Fatalf("git.Open: %v", err)
+	}
+	defer func() { _ = gitdir.Close(repo) }()
+
+	gFiles := make([]gittest.File, 0, len(files))
+	for rel, content := range files {
+		gFiles = append(gFiles, gittest.File{
+			Path: rel,
+			Mode: object.ModeRegular,
+			Data: []byte(content),
+		})
+	}
+	tree := gittest.PersistTree(t, repo.Objects(), repo.Format(), gFiles)
+	ident := object.Identity{
+		Name:  "PB Test",
+		Email: "pb@example.test",
+		When:  object.RecordedTime{Seconds: 1_700_000_000},
+	}
+	cm, err := object.NewCommit(ctx, repo.Format(), object.CommitSpec{
+		Tree:      tree,
+		Author:    ident,
+		Committer: ident,
+		Message:   object.NewStringContent("Initial orders schema\n"),
+	})
+	if err != nil {
+		t.Fatalf("NewCommit: %v", err)
+	}
+	if err := repo.Objects().Persist(ctx, cm); err != nil {
+		t.Fatalf("Persist(commit): %v", err)
+	}
+	mainRef := reference.MustNewName("refs/heads/main")
+	if _, err := repo.RawReferences().Update(ctx, reference.Batch{
+		Updates: []reference.Update{
+			{Name: mainRef, Old: reference.ExpectAny(), New: reference.SetDirect(cm.ID())},
+			{Name: reference.MustNewName("HEAD"), Old: reference.ExpectAny(), New: reference.SetSymbolic(mainRef), NoDeref: true},
+		},
+	}); err != nil {
+		t.Fatalf("RawReferences.Update: %v", err)
+	}
+}
+
+func isolatedCLIEnvMap(t *testing.T) map[string]string {
+	t.Helper()
+	root := t.TempDir()
+	home := filepath.Join(root, "home")
+	xdgCfg := filepath.Join(root, "xdg-config")
+	xdgCache := filepath.Join(root, "xdg-cache")
+	appData := filepath.Join(root, "appdata")
+	localAppData := filepath.Join(root, "localappdata")
+	progData := filepath.Join(root, "programdata")
+	pbCache := filepath.Join(root, "pbcache")
+	for _, d := range []string{home, xdgCfg, xdgCache, appData, localAppData, progData, pbCache} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return map[string]string{
+		"HOME":            home,
+		"USERPROFILE":     home,
+		"XDG_CONFIG_HOME": xdgCfg,
+		"XDG_CACHE_HOME":  xdgCache,
+		"APPDATA":         appData,
+		"AppData":         appData,
+		"LOCALAPPDATA":    localAppData,
+		"LocalAppData":    localAppData,
+		"ProgramData":     progData,
+		"PROGRAMDATA":     progData,
+		"PBCACHE":         pbCache,
+	}
+}
+
+func TestGuidesAndReadmeSnippetsLinksAndRuleSuites(t *testing.T) {
+	t.Parallel()
+
+	readmePath, readmeRaw := readRepoDoc(t, "README.md")
+	docsIndexPath, docsIndexRaw := readRepoDoc(t, "docs/README.md")
+
+	verifyMarkdownRelativeLinks(t, readmePath, readmeRaw)
+	verifyMarkdownRelativeLinks(t, docsIndexPath, docsIndexRaw)
+	readmeSnips := verifyMarkdownTitledSnippets(t, readmePath, readmeRaw, true)
+	if len(readmeSnips) == 0 {
+		t.Fatal("expected at least one verified titled snippet in README.md")
+	}
+
+	guidesDir := filepath.Join("..", "..", "docs", "guides")
+	entries, err := os.ReadDir(guidesDir)
+	if err != nil {
+		t.Fatalf("reading %s: %v", guidesDir, err)
+	}
+
+	var guideFiles []string
+	for _, e := range entries {
+		if !e.IsDir() && strings.HasSuffix(e.Name(), ".md") {
+			guideFiles = append(guideFiles, e.Name())
+		}
+	}
+	slices.Sort(guideFiles)
+	wantGuides := []string{
+		"code-generation-and-plugins.md",
+		"editors-and-ci.md",
+		"getting-started.md",
+		"lint-breaking-and-rules.md",
+		"migrating-from-buf.md",
+		"modules-and-workspaces.md",
+		"private-origins-and-registries.md",
+		"provenance-and-trust.md",
+	}
+	if !slices.Equal(guideFiles, wantGuides) {
+		t.Fatalf("docs/guides/*.md = %v, want %v", guideFiles, wantGuides)
+	}
+
+	var lintGuideSnips []titledFenceSnippet
+	totalGuideSnips := 0
+	for _, name := range guideFiles {
+		if !strings.Contains(docsIndexRaw, "guides/"+name) {
+			t.Errorf("docs/README.md does not link to guides/%s", name)
+		}
+		if !strings.Contains(readmeRaw, "docs/guides/"+name) {
+			t.Errorf("README.md does not link to docs/guides/%s", name)
+		}
+		gPath, gRaw := readRepoDoc(t, "docs/guides/"+name)
+		verifyMarkdownRelativeLinks(t, gPath, gRaw)
+		snips := verifyMarkdownTitledSnippets(t, gPath, gRaw, true)
+		if name == "lint-breaking-and-rules.md" {
+			lintGuideSnips = snips
+		}
+		totalGuideSnips += len(snips)
+		if strings.Contains(gRaw, "pb migrate --config") {
+			t.Errorf("%s documents removed flag 'pb migrate --config'", gPath)
+		}
+	}
+	if totalGuideSnips < 12 {
+		t.Fatalf("expected at least 12 verified titled snippets across docs/guides/*.md, got %d", totalGuideSnips)
+	}
+
+	// Execute `rules/acme.rules.yaml` + `rules/acme.test.yaml` from `docs/guides/lint-breaking-and-rules.md`
+	// through the real `pb test` CLI command!
+	suiteDir := t.TempDir()
+	envMap := isolatedCLIEnvMap(t)
+	wroteRuleSuite := 0
+	for _, sn := range lintGuideSnips {
+		if sn.title == "rules/acme.rules.yaml" || sn.title == "rules/acme.test.yaml" {
+			dst := filepath.Join(suiteDir, filepath.FromSlash(sn.title))
+			if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(dst, []byte(sn.body), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			wroteRuleSuite++
+		}
+	}
+	if wroteRuleSuite != 2 {
+		t.Fatalf("expected rules/acme.rules.yaml and rules/acme.test.yaml in lint-breaking-and-rules.md, got %d", wroteRuleSuite)
+	}
+	res := execCLI(t, suiteDir, envMap, "", nil, nil, "test", "./rules")
+	if res.code != 0 || !strings.Contains(res.stdout, "2 passed") {
+		t.Fatalf("pb test ./rules on lint-breaking-and-rules.md fixtures failed: code=%d stdout=%q stderr=%q",
+			res.code, res.stdout, res.stderr)
+	}
+}
+
+func TestDocumentedEndToEndWorkflows(t *testing.T) {
+	t.Parallel()
+
+	// Pre-populate a hermetic module proxy serving `github.com/greatliontech/buf-rules@v0.3.0`,
+	// `github.com/bufbuild/protovalidate/proto/protovalidate@v0.10.0`,
+	// `github.com/googleapis/googleapis@v0.0.0-20260115120000-0123456789ab`, and
+	// `github.com/acme/common@v1.3.0` so documented workflows execute with zero external network I/O.
+	_, clientOpts := startTestModuleProxy(t, map[string][]pbtest.ModuleSpec{
+		"github.com/greatliontech/buf-rules": {
+			buildProxyModuleVer(t, "github.com/greatliontech/buf-rules", "v0.3.0", map[string]string{
+				"pb.yaml": "module: github.com/greatliontech/buf-rules\n",
+				"buf.rules.yaml": `celEnv: 1
+rules:
+  - id: FIELD_LOWER_SNAKE_CASE
+    kind: lint
+    target: field
+    severity: error
+    tags:
+      - STANDARD
+    cel: field.name == case(field.name, "snake")
+    message:
+      cel: "\"field \" + field.name + \" must be lower_snake_case\""
+  - id: ENUM_ZERO_VALUE_SUFFIX
+    kind: lint
+    target: enum-value
+    severity: error
+    tags:
+      - STANDARD
+    params:
+      - name: suffix
+        type: string
+        default: _UNSPECIFIED
+    cel: enumValue.number != 0 || enumValue.name.endsWith(params.suffix)
+    message:
+      cel: "\"zero enum value \" + enumValue.name + \" must end with \" + params.suffix"
+  - id: FILE_NO_DELETE
+    kind: breaking
+    target: file
+    severity: error
+    tags:
+      - FILE
+    params:
+      - name: ignore_unstable_packages
+        type: bool
+        default: false
+    cel: new != null
+    message:
+      cel: "\"file \" + old.name + \" was deleted\""
+`,
+			}),
+		},
+		"github.com/bufbuild/protovalidate/proto/protovalidate": {
+			buildProxyModuleVer(t, "github.com/bufbuild/protovalidate/proto/protovalidate", "v0.10.0", map[string]string{
+				"pb.yaml": "module: github.com/bufbuild/protovalidate/proto/protovalidate\n",
+				"buf/validate/validate.proto": `syntax = "proto3";
+
+package buf.validate;
+`,
+			}),
+		},
+		"github.com/googleapis/googleapis": {
+			buildProxyModuleVer(t, "github.com/googleapis/googleapis", "v0.0.0-20260115120000-0123456789ab", map[string]string{
+				"google/type/money.proto": `syntax = "proto3";
+
+package google.type;
+
+message Money {
+  string currency_code = 1;
+}
+`,
+			}),
+		},
+		"github.com/acme/common": {
+			buildProxyModuleVer(t, "github.com/acme/common", "v1.3.0", map[string]string{
+				"pb.yaml": "module: github.com/acme/common\n",
+				"acme/common/v1/money.proto": `syntax = "proto3";
+
+package acme.common.v1;
+
+message Money {
+  string currency_code = 1;
+  int64 units = 2;
+}
+`,
+			}),
+		},
+	})
+
+	// 1. Getting Started linear workflow: `pb init` -> `root: proto` -> `pb fmt` -> `pb ls-files` ->
+	//    `pb build` -> `pb convert` -> `pb dep get` + `pb dep verify` -> Step 5 `pb.yaml` (`breaking.against: main`) ->
+	//    `pb dep tidy` -> `pb lint` -> initial `main` Git commit -> `pb check` -> `pb export`.
+	t.Run("getting_started_linear_walkthrough", func(t *testing.T) {
+		dir := t.TempDir()
+		envMap := isolatedCLIEnvMap(t)
+
+		initEmptyGitRepo(t, dir)
+		if r := execCLI(t, dir, envMap, "", clientOpts, nil, "init", "github.com/acme/orders"); r.code != 0 {
+			t.Fatalf("pb init failed: %+v", r)
+		}
+		_, gsRaw := readRepoDoc(t, "docs/guides/getting-started.md")
+		gsSnips := extractFenceSnippets(t, "getting-started.md", gsRaw, false)
+		var orderProto, step5PBYAML string
+		for _, sn := range gsSnips {
+			if sn.title == "proto/acme/orders/v1/order.proto" {
+				orderProto = sn.body
+			}
+			if sn.title == "pb.yaml" && strings.Contains(sn.body, "against: main") {
+				step5PBYAML = sn.body
+			}
+		}
+		if orderProto == "" || step5PBYAML == "" {
+			t.Fatal("missing expected order.proto or step 5 pb.yaml snippet in getting-started.md")
+		}
+		if err := os.WriteFile(filepath.Join(dir, "pb.yaml"), []byte("module: github.com/acme/orders\nroot: proto\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		protoFile := filepath.Join(dir, "proto", "acme", "orders", "v1", "order.proto")
+		if err := os.MkdirAll(filepath.Dir(protoFile), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(protoFile, []byte(orderProto), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		if r := execCLI(t, dir, envMap, "", clientOpts, nil, "fmt", "--check"); r.code != 0 {
+			t.Fatalf("pb fmt --check failed: %+v", r)
+		}
+		lsRes := execCLI(t, dir, envMap, "", clientOpts, nil, "ls-files")
+		if lsRes.code != 0 || strings.TrimSpace(lsRes.stdout) != "proto/acme/orders/v1/order.proto" {
+			t.Fatalf("pb ls-files = %+v", lsRes)
+		}
+		binpbPath := filepath.Join(dir, "orders.binpb")
+		if r := execCLI(t, dir, envMap, "", clientOpts, nil, "build", "-o", binpbPath); r.code != 0 {
+			t.Fatalf("pb build failed: %+v", r)
+		}
+		toBin := execCLI(t, dir, envMap, `{"orderId":"ord_1","totalCents":"4200"}`, clientOpts, nil,
+			"convert", "--descriptor-set", binpbPath, "--type", "acme.orders.v1.Order", "--from", "json", "--to", "bin")
+		if toBin.code != 0 || len(toBin.stdout) == 0 {
+			t.Fatalf("pb convert json->bin failed: %+v", toBin)
+		}
+		toJSON := execCLI(t, dir, envMap, toBin.stdout, clientOpts, nil,
+			"convert", "--descriptor-set", binpbPath, "--type", "acme.orders.v1.Order", "--from", "bin", "--to", "json")
+		if toJSON.code != 0 || !strings.Contains(toJSON.stdout, "ord_1") {
+			t.Fatalf("pb convert bin->json failed: %+v", toJSON)
+		}
+
+		// Step 4: `pb dep get` + `pb dep verify`.
+		if r := execCLI(t, dir, envMap, "", clientOpts, nil, "dep", "get", "github.com/bufbuild/protovalidate/proto/protovalidate@latest"); r.code != 0 {
+			t.Fatalf("pb dep get failed: %+v", r)
+		}
+		if r := execCLI(t, dir, envMap, "", clientOpts, nil, "dep", "verify"); r.code != 0 {
+			t.Fatalf("pb dep verify failed: %+v", r)
+		}
+
+		// Step 5: write Step 5 `pb.yaml` (`breaking.against: main`), run `pb dep tidy` + `pb lint` BEFORE any commit,
+		// commit baseline on `main` via in-process `gittest`, and run `pb check`!
+		if err := os.WriteFile(filepath.Join(dir, "pb.yaml"), []byte(step5PBYAML), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if r := execCLI(t, dir, envMap, "", clientOpts, nil, "dep", "tidy"); r.code != 0 {
+			t.Fatalf("pb dep tidy (step 5) failed: %+v", r)
+		}
+		if r := execCLI(t, dir, envMap, "", clientOpts, nil, "lint"); r.code != 0 {
+			t.Fatalf("pb lint before initial commit failed: %+v", r)
+		}
+		pbBytes, _ := os.ReadFile(filepath.Join(dir, "pb.yaml"))
+		lockBytes, _ := os.ReadFile(filepath.Join(dir, "pb.lock"))
+		commitMainBranch(t, dir, map[string]string{
+			"pb.yaml":                          string(pbBytes),
+			"pb.lock":                          string(lockBytes),
+			"proto/acme/orders/v1/order.proto": orderProto,
+		})
+		if r := execCLI(t, dir, envMap, "", clientOpts, nil, "check"); r.code != 0 {
+			t.Fatalf("pb check against main failed: %+v", r)
+		}
+
+		exportDir := filepath.Join(t.TempDir(), "exported-proto")
+		if r := execCLI(t, dir, envMap, "", clientOpts, nil, "export", exportDir); r.code != 0 {
+			t.Fatalf("pb export failed: %+v", r)
+		}
+		if _, err := os.Stat(filepath.Join(exportDir, "acme", "orders", "v1", "order.proto")); err != nil {
+			t.Fatalf("expected exported order.proto: %v", err)
+		}
+	})
+
+	// 2. Exact `migrating-from-buf.md` Before & After parity + `--dir proto --remove-buf` comment rewrite!
+	t.Run("buf_migrate_exact_guide_example_and_subdir", func(t *testing.T) {
+		_, migRaw := readRepoDoc(t, "docs/guides/migrating-from-buf.md")
+		migSnips := extractFenceSnippets(t, "migrating-from-buf.md", migRaw, false)
+		var guideBufYAML, guideBufGenYAML, wantMigratedPBYAML string
+		for _, sn := range migSnips {
+			switch sn.title {
+			case "buf.yaml":
+				guideBufYAML = sn.body
+			case "buf.gen.yaml":
+				guideBufGenYAML = sn.body
+			case "pb.yaml":
+				wantMigratedPBYAML = sn.body
+			}
+		}
+		if guideBufYAML == "" || guideBufGenYAML == "" || wantMigratedPBYAML == "" {
+			t.Fatal("missing buf.yaml, buf.gen.yaml, or pb.yaml snippet in migrating-from-buf.md")
+		}
+
+		reg := ocitest.NewRegistry(t, "ghcr.io/greatliontech/pb-plugins/protocolbuffers/go:v1.36.11")
+
+		exDir := t.TempDir()
+		envMap := isolatedCLIEnvMap(t)
+		if err := os.MkdirAll(filepath.Join(exDir, "proto", "acme", "orders", "v1"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(exDir, "buf.yaml"), []byte(guideBufYAML), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(exDir, "buf.gen.yaml"), []byte(guideBufGenYAML), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		srcProto := `syntax = "proto3";
+
+package acme.orders.v1;
+
+import "buf/validate/validate.proto";
+import "google/type/money.proto";
+
+enum OrderState {
+  ORDER_STATE_UNKNOWN = 0;
+}
+
+message Order {
+  // buf:lint:ignore FIELD_LOWER_SNAKE_CASE
+  string orderID = 1;
+  google.type.Money total = 2;
+}
+`
+		protoPath := filepath.Join(exDir, "proto", "acme", "orders", "v1", "order.proto")
+		if err := os.WriteFile(protoPath, []byte(srcProto), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		migRes := execCLI(t, exDir, envMap, "", clientOpts, reg.RewriteTransport(),
+			"migrate", "--module", "github.com/acme/orders", "--remove-buf")
+		if migRes.code != 0 {
+			t.Fatalf("pb migrate on migrating-from-buf.md example failed: %+v", migRes)
+		}
+		gotPBYAMLBytes, err := os.ReadFile(filepath.Join(exDir, "pb.yaml"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(gotPBYAMLBytes) != wantMigratedPBYAML {
+			t.Fatalf("migrating-from-buf.md Migrated pb.yaml drifted from actual pb migrate output:\ngot:\n%s\nwant:\n%s",
+				string(gotPBYAMLBytes), wantMigratedPBYAML)
+		}
+		rewritten, err := os.ReadFile(protoPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(string(rewritten), "// pb:ignore buf:FIELD_LOWER_SNAKE_CASE") {
+			t.Fatalf("expected // pb:ignore rewrite in order.proto, got:\n%s", rewritten)
+		}
+
+		// Also verify `pb migrate --dir subdir` when buf.yaml lives in a subdirectory.
+		subRepoDir := t.TempDir()
+		if err := os.MkdirAll(filepath.Join(subRepoDir, "proto", "acme", "v1"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(subRepoDir, "proto", "buf.yaml"), []byte("version: v2\nlint:\n  use:\n    - STANDARD\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(subRepoDir, "proto", "acme", "v1", "ping.proto"), []byte("syntax = \"proto3\";\n\npackage acme.v1;\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if r := execCLI(t, subRepoDir, isolatedCLIEnvMap(t), "", clientOpts, nil,
+			"migrate", "--dir", "proto", "--module", "github.com/acme/ping", "--remove-buf"); r.code != 0 {
+			t.Fatalf("pb migrate --dir proto failed: %+v", r)
+		}
+		if _, err := os.Stat(filepath.Join(subRepoDir, "proto", "buf.yaml")); !os.IsNotExist(err) {
+			t.Fatalf("expected --remove-buf to delete proto/buf.yaml, stat err=%v", err)
+		}
+	})
+
+	// 3. Multi-module `pb.work` workspace + `.proto`-less consumer manifest + `pb dep` lifecycle.
+	t.Run("workspace_and_consumer_manifest", func(t *testing.T) {
+		wsDir := t.TempDir()
+		envMap := isolatedCLIEnvMap(t)
+		ordersDir := filepath.Join(wsDir, "apis", "orders", "acme", "orders", "v1")
+		checkoutDir := filepath.Join(wsDir, "services", "checkout")
+		if err := os.MkdirAll(ordersDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(checkoutDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(wsDir, "pb.work"), []byte("use:\n  - apis/orders\n  - services/checkout\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(wsDir, "apis", "orders", "pb.yaml"), []byte("module: github.com/acme/orders\ndeps:\n  github.com/acme/common: v1.3.0\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(ordersDir, "order.proto"), []byte(`syntax = "proto3";
+
+package acme.orders.v1;
+
+import "acme/common/v1/money.proto";
+
+message Order {
+  acme.common.v1.Money total = 1;
+}
+`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		// Consumer project without `module:`, selecting `github.com/acme/orders` in `lint.inputs`!
+		if err := os.WriteFile(filepath.Join(checkoutDir, "pb.yaml"), []byte(`deps:
+  github.com/acme/orders: v0.1.0
+lint:
+  inputs:
+    - module: github.com/acme/orders
+`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		if r := execCLI(t, wsDir, envMap, "", clientOpts, nil, "dep", "tidy"); r.code != 0 {
+			t.Fatalf("pb dep tidy failed: %+v", r)
+		}
+		if r := execCLI(t, wsDir, envMap, "", clientOpts, nil, "dep", "tidy", "--locked"); r.code != 0 {
+			t.Fatalf("pb dep tidy --locked failed: %+v", r)
+		}
+		if r := execCLI(t, wsDir, envMap, "", clientOpts, nil, "dep", "verify"); r.code != 0 {
+			t.Fatalf("pb dep verify failed: %+v", r)
+		}
+		whyRes := execCLI(t, wsDir, envMap, "", clientOpts, nil, "dep", "why", "--locked", "github.com/acme/common")
+		if whyRes.code != 0 || !strings.Contains(whyRes.stdout, "github.com/acme/orders") {
+			t.Fatalf("pb dep why failed: %+v", whyRes)
+		}
+		if r := execCLI(t, checkoutDir, envMap, "", clientOpts, nil, "check", "--locked"); r.code != 0 {
+			t.Fatalf("consumer pb check --locked failed: %+v", r)
+		}
+	})
+}

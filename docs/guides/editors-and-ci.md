@@ -1,0 +1,119 @@
+# Editor Integration (`pb lsp`) & CI Pipelines
+
+---
+
+## 1. Language Server (`pb lsp`)
+
+`pb` embeds a full LSP 3.18 server (`pb lsp`) over `stdio` with zero external daemons and zero disk writes. It always runs strictly offline over cached dependencies and unsaved in-memory editor buffers across:
+
+- **`.proto`** (`proto2`, `proto3`, and Editions `2023`..`2026`): live syntax/type/lint diagnostics, go-to-definition (including read-only `PBCACHE` dependency files), find-references, hover documentation + wire tag/FeatureSet details, context-aware completions, semantic tokens, cross-file rename, rule Quick Fix (`fix.replacement_cel`) and Organize Imports code actions, folding ranges, and `pb fmt` formatting.
+- **`pb.yaml`, `pb.work`, `*.rules.yaml`, `*.test.yaml`, and `pb/config.yaml`**: live strict-YAML and schema diagnostics, context-aware key/enum/`celEnv: 1` completions, `pb test` CodeLens (`Run rule tests`), and canonical `pb fmt` formatting.
+
+### Editor Clients
+
+- **VS Code / Cursor**: Install [`vscode-pb`](https://github.com/greatliontech/vscode-pb) (launches `pb lsp` automatically and registers `pb.test` / `pb.test.rule` CodeLens commands).
+- **Neovim (`0.11+`)**: Install [`pb.nvim`](https://github.com/greatliontech/pb.nvim), or configure `vim.lsp.config`:
+  ```lua
+  vim.lsp.config('pb', {
+    cmd = { 'pb', 'lsp' },
+    filetypes = { 'proto', 'yaml' },
+    root_markers = { 'pb.work', 'pb.yaml', '.git' },
+  })
+  vim.lsp.enable('pb')
+  ```
+- **JetBrains IDEs (IntelliJ, GoLand, CLion)**: Install [`intellij-pb`](https://github.com/greatliontech/intellij-pb).
+
+### JSON Schemas for YAML Tooling
+
+Draft 2020-12 JSON Schemas for `yaml-language-server` and IDEs ship in [`schemas/`](../../schemas):
+
+- [`schemas/pb.schema.json`](../../schemas/pb.schema.json) (`pb.yaml`)
+- [`schemas/pb.work.schema.json`](../../schemas/pb.work.schema.json) (`pb.work`)
+- [`schemas/pb.rules.schema.json`](../../schemas/pb.rules.schema.json) (`*.rules.yaml`)
+- [`schemas/pb.test.schema.json`](../../schemas/pb.test.schema.json) (`*.test.yaml`)
+- [`schemas/pb.config.schema.json`](../../schemas/pb.config.schema.json) (`pb/config.yaml`)
+
+Add `# yaml-language-server: $schema=https://greatliontech.github.io/pb/schemas/pb.schema.json` at the top of `pb.yaml` (preserved across `pb fmt -w`).
+
+---
+
+## 2. Shell Completions
+
+```sh
+# Bash
+source <(pb completion bash)
+
+# Zsh
+mkdir -p ~/.local/share/zsh/site-functions
+pb completion zsh > ~/.local/share/zsh/site-functions/_pb
+
+# Fish
+pb completion fish > ~/.config/fish/completions/pb.fish
+
+# PowerShell
+pb completion powershell | Out-String | Invoke-Expression
+```
+
+---
+
+## 3. Continuous Integration Pipelines
+
+### Recommended CI Gate Sequence
+
+1. **`pb fmt --check -d`** — Reject unformatted `.proto` or `pb` YAML files with a unified diff.
+2. **`pb dep tidy --locked`** — Verify `pb.yaml` `deps` are minimal and `pb.lock` is 100% synchronized.
+3. **`pb dep download --locked` + `pb dep verify`** — Warm `PBCACHE` and verify every archive digest, Git Merkle tree binding, OCI digest, and provenance signature offline.
+4. **`pb test --locked`** — Run any local `*_test.proto` and `*.test.yaml` rule suites.
+5. **`pb check --locked --against origin/main`** (or `--against https://github.com/<org>/<repo>.git#main` in shallow clones) — Run lint and breaking-change checks.
+6. **`pb generate --locked && git diff --exit-code`** — Verify committed generated code is up to date.
+
+### GitHub Actions Example
+
+```yaml title=".github/workflows/proto.yml"
+name: Protobuf CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  proto:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: stable
+
+      - name: Install pb
+        run: go install github.com/greatliontech/pb/cmd/pb@latest
+
+      - name: Cache PBCACHE
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/pb
+          key: pb-${{ runner.os }}-${{ hashFiles('**/pb.lock') }}
+          restore-keys: pb-${{ runner.os }}-
+
+      - name: Verify formatting, lockfile, provenance, checks, and generated code
+        run: |
+          pb fmt --check -d
+          pb dep tidy --locked
+          pb dep download --locked
+          pb dep verify
+          pb check --locked --against origin/main
+          pb generate --locked
+          git diff --exit-code
+```
+
+### Shallow Clones Without Full Git History
+
+If your CI runner checks out with `fetch-depth: 1`, pass a remote Git baseline URL to `pb check` / `pb breaking` so `pb` fetches only the baseline tree in-process via `git-go`:
+
+```sh
+pb check --locked --against https://github.com/acme/orders.git#main
+```

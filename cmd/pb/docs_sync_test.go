@@ -358,11 +358,32 @@ func verifyMarkdownTitledSnippets(t *testing.T, mdPath string, raw string, requi
 				}
 			}
 
+		case isAllowedExternalYAMLTitle(sn.title):
+			// Explicit non-pb YAML examples in guides (Buf migration inputs and GitHub Actions workflows):
+			// verify valid strict UTF-8 YAML mapping without allowing mistitled pb YAML files to bypass pb fmt.
+			if _, err := config.Doc(src); err != nil {
+				t.Errorf("%s:%d (%s): invalid YAML snippet: %v", sn.file, sn.line, sn.title, err)
+			}
+
 		default:
 			t.Errorf("%s:%d: unsupported snippet title %q", sn.file, sn.line, sn.title)
 		}
 	}
 	return snippets
+}
+
+func isAllowedExternalYAMLTitle(title string) bool {
+	slash := filepath.ToSlash(title)
+	base := filepath.Base(slash)
+	switch base {
+	case "buf.yaml", "buf.work.yaml", "buf.lock", "buf.gen.yaml":
+		return true
+	}
+	if strings.HasPrefix(base, "buf.gen.") && strings.HasSuffix(base, ".yaml") {
+		return true
+	}
+	return strings.HasPrefix(slash, ".github/workflows/") &&
+		(strings.HasSuffix(slash, ".yml") || strings.HasSuffix(slash, ".yaml"))
 }
 
 func readRepoDoc(t *testing.T, relFromRepoRoot string) (string, string) {

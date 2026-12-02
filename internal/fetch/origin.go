@@ -208,8 +208,9 @@ func (s *httpsOnlyCredSource) ReportOutcome(ctx context.Context, outcome credent
 }
 
 // buildKnownHostsVerifier constructs a `git-go` `tssh.HostKeyVerifier` backed by OpenSSH `known_hosts`
-// (`SSH_KNOWN_HOSTS` when non-empty, else user `~/.ssh/known_hosts` and system `/etc/ssh/ssh_known_hosts`; `REQ-mod-private-transport`).
-func buildKnownHostsVerifier(sshKnownHostsEnv, homeDir string) (tssh.HostKeyVerifier, error) {
+// (`SSH_KNOWN_HOSTS` when non-empty, else user `~/.ssh/known_hosts` and system `/etc/ssh/ssh_known_hosts`
+// or `%ProgramData%\ssh\ssh_known_hosts` on Windows; `REQ-mod-private-transport`).
+func buildKnownHostsVerifier(sshKnownHostsEnv, homeDir, programData string) (tssh.HostKeyVerifier, error) {
 	var files []string
 	if strings.TrimSpace(sshKnownHostsEnv) != "" {
 		for p := range strings.SplitSeq(sshKnownHostsEnv, string(os.PathListSeparator)) {
@@ -223,17 +224,7 @@ func buildKnownHostsVerifier(sshKnownHostsEnv, homeDir string) (tssh.HostKeyVeri
 			files = append(files, p)
 		}
 	} else {
-		var candidates []string
-		if homeDir != "" {
-			candidates = append(candidates,
-				filepath.Join(homeDir, ".ssh", "known_hosts"),
-				filepath.Join(homeDir, ".ssh", "known_hosts2"),
-			)
-		}
-		if runtime.GOOS != "windows" {
-			candidates = append(candidates, "/etc/ssh/ssh_known_hosts", "/etc/ssh/ssh_known_hosts2")
-		}
-		for _, c := range candidates {
+		for _, c := range defaultKnownHostsCandidates(runtime.GOOS, homeDir, programData) {
 			if info, err := os.Stat(c); err == nil && !info.IsDir() {
 				files = append(files, c)
 			}
@@ -249,6 +240,29 @@ func buildKnownHostsVerifier(sshKnownHostsEnv, homeDir string) (tssh.HostKeyVeri
 		return nil, fmt.Errorf("parsing known_hosts: %w", err)
 	}
 	return tssh.HostKeyCallbackVerifier(cb), nil
+}
+
+func defaultKnownHostsCandidates(goos, homeDir, programData string) []string {
+	var candidates []string
+	if homeDir != "" {
+		candidates = append(candidates,
+			filepath.Join(homeDir, ".ssh", "known_hosts"),
+			filepath.Join(homeDir, ".ssh", "known_hosts2"),
+		)
+	}
+	if goos == "windows" {
+		pd := strings.TrimSpace(programData)
+		if pd == "" {
+			pd = `C:\ProgramData`
+		}
+		candidates = append(candidates,
+			filepath.Join(pd, "ssh", "ssh_known_hosts"),
+			filepath.Join(pd, "ssh", "ssh_known_hosts2"),
+		)
+	} else {
+		candidates = append(candidates, "/etc/ssh/ssh_known_hosts", "/etc/ssh/ssh_known_hosts2")
+	}
+	return candidates
 }
 
 // OriginPath derives the canonical `pb` module path for `dir` from the enclosing Git repository's

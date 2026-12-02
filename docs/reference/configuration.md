@@ -104,19 +104,19 @@ trust:
     - prefix: github.com/acme/
       posture: require-provenance
       issuer: https://token.actions.githubusercontent.com
-      san: https://github.com/acme/*
+      san: https://github.com/acme/**
   plugins:
     - prefix: ghcr.io/greatliontech/
       posture: require-provenance
       issuer: https://token.actions.githubusercontent.com
-      san: https://github.com/greatliontech/*
+      san: https://github.com/greatliontech/**
 ```
 
 ### Top-Level `pb.yaml` Fields
 
 | Key | Type | Default | Description |
 | :--- | :--- | :--- | :--- |
-| `module` | `string` | *(omitted for consumer manifests)* | Canonical module path `<host>/<segments...>[/vN]` (lowercase DNS host with `>= 2` labels). Omit for non-published SDK/service consumer manifests that generate or check external `inputs`. |
+| `module` | `string` | *(omitted for consumer manifests)* | Canonical module path `<host>/<segments...>` (lowercase DNS host with `>= 2` labels; never uses `/vN` major-version suffixes). Omit for non-published SDK/service consumer manifests that generate or check external `inputs`. |
 | `root` | `string` | `"."` | Clean forward-slash relative subdirectory holding the module's `.proto` root (`proto`, `api/proto`, etc.). Permitted only when `module` is set; omitted on canonical emission when `"."`. |
 | `deps` | `map<modulePath, semver>` | `{}` | Direct `.proto` module requirements (`vMAJOR.MINOR.PATCH[-PRERELEASE]` or canonical pseudo-version). Reconciled via Pure Minimal Version Selection (MVS). |
 | `replace` | `map<modulePath, string>` | `{}` | Root-only dependency substitutions mapping `<module-path>` to either a local directory (`./...`, `../...`, `/...`) or `<module-path>@<version>`. Ignored when `pb.yaml` is loaded as an external dependency. |
@@ -225,7 +225,7 @@ Overrides mutate `google.protobuf.FileOptions` — scalar/enum fields (`go_packa
 | `prefix` | `string` | Yes | Unique module path prefix (`github.com/acme/`) or OCI registry/repo prefix (`ghcr.io/acme/`). |
 | `posture` | `"allow-unsigned" \| "require-provenance"` | No | Rule posture (defaults to `"require-provenance"`). When `"allow-unsigned"`, `issuer`, `san`, and `keys` are forbidden. |
 | `issuer` | `string` | With `san` | Expected OIDC issuer glob (`https://token.actions.githubusercontent.com`). Must be paired with `san`; mutually exclusive with `keys`. |
-| `san` | `string` | With `issuer` | Expected Fulcio Subject Alternative Name glob (`https://github.com/acme/*`, where `*` stays within one `/` segment and `**` crosses `/`). Must be paired with `issuer`; mutually exclusive with `keys`. |
+| `san` | `string` | With `issuer` | Expected Fulcio Subject Alternative Name glob (`https://github.com/acme/**`, where `*` stays within one `/` segment and `**` crosses `/`). Must be paired with `issuer`; mutually exclusive with `keys`. |
 | `keys` | `string[]` | No | Non-empty list of full public keys (OpenSSH `ssh-ed25519 ...` lines or armored `PGP PUBLIC KEY BLOCK`s in `trust.modules`; PEM `PUBLIC KEY` SPKI blocks in `trust.plugins`). Mutually exclusive with `{issuer, san}`. |
 
 > [!IMPORTANT]
@@ -253,7 +253,7 @@ trust:
     - prefix: github.com/acme/
       posture: require-provenance
       issuer: https://token.actions.githubusercontent.com
-      san: https://github.com/acme/*
+      san: https://github.com/acme/**
 ```
 
 | Key | Type | Required | Description |

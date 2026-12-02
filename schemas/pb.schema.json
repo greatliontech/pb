@@ -40,7 +40,7 @@
   "properties": {
     "module": {
       "$ref": "#/$defs/modulePath",
-      "description": "Canonical module path (<host>/<owner>/<repo>[/<subpath>][/vN]); omit for non-published consumer projects."
+      "description": "Canonical module path (<host>/<owner>/<repo>[/<subpath>]); omit for non-published consumer projects."
     },
     "root": {
       "$ref": "#/$defs/cleanRelDir",

@@ -3488,6 +3488,45 @@ func TestPrivateGitSSHEndpointOverridesMergedAuthAndHTTPSMetaSkip(t *testing.T) 
 	}, func(e error) bool { return errors.Is(e, errBusy) }); !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("dialWindowsNamedPipe persistent busy expected DeadlineExceeded, got %v", err)
 	}
+
+	// Verify `defaultKnownHostsCandidates` and `lookupProgramData` cover `%ProgramData%\ssh\ssh_known_hosts`
+	// (with `PROGRAMDATA` and `C:\ProgramData` fallbacks) on Windows and `/etc/ssh/ssh_known_hosts` on Unix.
+	winCandidates := defaultKnownHostsCandidates("windows", `C:\Users\alice`, `D:\ProgramData`)
+	wantWin := []string{
+		filepath.Join(`C:\Users\alice`, ".ssh", "known_hosts"),
+		filepath.Join(`C:\Users\alice`, ".ssh", "known_hosts2"),
+		filepath.Join(`D:\ProgramData`, "ssh", "ssh_known_hosts"),
+		filepath.Join(`D:\ProgramData`, "ssh", "ssh_known_hosts2"),
+	}
+	if !slices.Equal(winCandidates, wantWin) {
+		t.Fatalf("windows known_hosts candidates = %v, want %v", winCandidates, wantWin)
+	}
+	winFallback := defaultKnownHostsCandidates("windows", "", "   ")
+	wantWinFallback := []string{
+		filepath.Join(`C:\ProgramData`, "ssh", "ssh_known_hosts"),
+		filepath.Join(`C:\ProgramData`, "ssh", "ssh_known_hosts2"),
+	}
+	if !slices.Equal(winFallback, wantWinFallback) {
+		t.Fatalf("windows fallback known_hosts candidates = %v, want %v", winFallback, wantWinFallback)
+	}
+	unixCandidates := defaultKnownHostsCandidates("linux", "/home/alice", "")
+	wantUnix := []string{
+		filepath.Join("/home/alice", ".ssh", "known_hosts"),
+		filepath.Join("/home/alice", ".ssh", "known_hosts2"),
+		"/etc/ssh/ssh_known_hosts",
+		"/etc/ssh/ssh_known_hosts2",
+	}
+	if !slices.Equal(unixCandidates, wantUnix) {
+		t.Fatalf("linux known_hosts candidates = %v, want %v", unixCandidates, wantUnix)
+	}
+	if got := lookupProgramData(func(k string) string {
+		if k == "PROGRAMDATA" {
+			return ` E:\PD `
+		}
+		return ""
+	}); got != `E:\PD` {
+		t.Fatalf("lookupProgramData(PROGRAMDATA) = %q, want %q", got, `E:\PD`)
+	}
 }
 
 func TestPrivateGitHTTPSCredentialHelperAndGitCredentialsFallback(t *testing.T) {

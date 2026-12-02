@@ -2,6 +2,19 @@
 
 `pb` is a single static pure-Go (`CGO_ENABLED=0`) Protocol Buffers toolchain for decentralized Git module management, parameterized CEL linting and breaking-change detection, sandboxed OCI code generation, zero-configuration canonical formatting, one-shot Buf migration, and LSP 3.18 editor integration.
 
+## Guides
+
+Task-oriented walkthroughs and end-to-end recipes:
+
+- **[Getting Started](guides/getting-started.md)** — Install `pb`, initialize `pb.yaml`, compile `.proto` schemas, manage dependencies, lint/check, and generate code.
+- **[Migrating from Buf](guides/migrating-from-buf.md)** — One-shot conversion of `buf.yaml`, `buf.work.yaml`, `buf.lock`, and `buf.gen*.yaml` via `pb migrate`.
+- **[Modules & Workspaces](guides/modules-and-workspaces.md)** — Decentralized Git module paths, `root:`, Pure Minimal Version Selection (MVS), pseudo-versions, `pb.work`, and `--locked` CI builds.
+- **[Private Origins, Proxies & OCI Registries](guides/private-origins-and-registries.md)** — Private Git over HTTPS (`.netrc`, Git `credential.helper`, `~/.git-credentials`) and SSH (`PBSSH` host/user/port overrides, Unix/Windows SSH agents & keys), corporate proxies (`PBPROXY`, `PBNOPROXY`), and private OCI plugin registries.
+- **[Supply-Chain Provenance & Trust Policy](guides/provenance-and-trust.md)** — 100% offline Sigstore keyless OIDC, SSH/OpenPGP/PKIX pinned keys, Git Merkle tree-skeleton binding, `PBTRUSTEDROOT`, and no-downgrade `pb.lock` enforcement.
+- **[Lint, Breaking & Custom Rules](guides/lint-breaking-and-rules.md)** — Configuring `buf-rules`, breaking baselines (`--against`), `// pb:ignore`, authoring custom `*.rules.yaml` rules + `--fix`, and testing with `pb test`.
+- **[Code Generation, Overrides & OCI Plugins](guides/code-generation-and-plugins.md)** — Schema-owning vs. `.proto`-less consumer manifests, `generate.overrides` (`value`, `cel`, `preserve: true`), named `jobs`, OS sandboxing, and daemonless `pb plugin {build, push}`.
+- **[Editor Integration (`pb lsp`) & CI Pipelines](guides/editors-and-ci.md)** — VS Code, Neovim, and JetBrains setup, JSON Schemas, shell completions, and GitHub Actions / shallow-clone CI pipelines.
+
 ## Reference
 
 Exhaustive command-line, configuration, and CEL environment manuals verified continuously against the live `pb` binary, JSON Schemas, and CEL type-checker:

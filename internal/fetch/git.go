@@ -1336,7 +1336,12 @@ func DialRemoteRepo(
 			}
 		}
 		if !isHTTPSURL && sshCarrier == nil {
-			sc, sErr := DefaultSSHCarrier(envLookup("SSH_AUTH_SOCK"), envLookup("SSH_KNOWN_HOSTS"), homeDir)
+			sc, sErr := defaultSSHCarrierWithProgramData(
+				envLookup("SSH_AUTH_SOCK"),
+				envLookup("SSH_KNOWN_HOSTS"),
+				homeDir,
+				lookupProgramData(envLookup),
+			)
 			if sErr != nil {
 				return nil, sErr
 			}
@@ -1576,7 +1581,18 @@ func ResolveGitDiscoveryOptions(ctx context.Context, getenv func(string) string)
 // Windows) with readable unencrypted `~/.ssh/{id_ed25519,id_ecdsa,id_rsa}` keys in
 // a single deduplicated `publickey` method and `known_hosts` verification (`REQ-mod-private-transport`).
 func DefaultSSHCarrier(sshAuthSock, sshKnownHostsEnv, homeDir string) (transport.Carrier, error) {
-	verifier, err := buildKnownHostsVerifier(sshKnownHostsEnv, homeDir)
+	return defaultSSHCarrierWithProgramData(sshAuthSock, sshKnownHostsEnv, homeDir, lookupProgramData(os.Getenv))
+}
+
+func lookupProgramData(envLookup func(string) string) string {
+	if pd := strings.TrimSpace(envLookup("ProgramData")); pd != "" {
+		return pd
+	}
+	return strings.TrimSpace(envLookup("PROGRAMDATA"))
+}
+
+func defaultSSHCarrierWithProgramData(sshAuthSock, sshKnownHostsEnv, homeDir, programData string) (transport.Carrier, error) {
+	verifier, err := buildKnownHostsVerifier(sshKnownHostsEnv, homeDir, programData)
 	if err != nil {
 		return nil, err
 	}
