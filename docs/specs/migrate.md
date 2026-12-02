@@ -39,6 +39,8 @@
 
 **REQ-mig-generation** (behavior): `buf.gen.yaml` (into default `generate`) and `buf.gen.<name>.yaml` templates (into `generate.jobs.<name>`) MUST map `remote`/`plugin` BSR entries via `--plugin` or the `ghcr.io/greatliontech/pb-plugins/<owner>/<plugin>` catalog below (resolving explicit versions or highest published `v*` tag), map `local`/`path`/bare `protoc-gen-<name>` entries to `local` while setting `trust.allow_local: true`, map Buf v1/v2 `managed` mode (`enabled`, prefixes, suffixes, `override`, `disable`, `except`) to explicit `value`, `cel`, and `preserve: true` `generate.overrides` entries (`REQ-codegen-overrides`), and map `inputs` directory paths to `inputs`/`files` globs:
 
+- `buf.build/anthropics/buffa`
+- `buf.build/anthropics/connect-rust`
 - `buf.build/apple/swift`
 - `buf.build/bufbuild/connect-es`
 - `buf.build/bufbuild/connect-go`

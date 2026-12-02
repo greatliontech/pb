@@ -38,7 +38,7 @@ func targetSetRule(id string) bool {
 }
 
 // rulesetRules catalogs the 113 canonical Buf lint and breaking rules declared by `github.com/greatliontech/buf-rules`
-// (verified against `internal/check/testdata/buf` in `TestRulesetTableMatchesCorpus`).
+// (verified against `internal/check/testdata/buf` in `TestSpecTablesAndRulesetCorpusSync`).
 var rulesetRules = map[string]rulesetRule{
 	"COMMENT_ENUM":                                   {check.KindLint, check.TargetEnum, "COMMENTS"},
 	"COMMENT_ENUM_VALUE":                             {check.KindLint, check.TargetEnumValue, "COMMENTS"},

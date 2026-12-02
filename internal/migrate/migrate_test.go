@@ -101,7 +101,7 @@ func TestSpecTablesAndRulesetCorpusSync(t *testing.T) {
 	}
 	specText := strings.ReplaceAll(string(specBytes), "\r\n", "\n")
 
-	// 1. Verify 12-entry BSR dependency table (`REQ-mig-deps`).
+	// 1. Verify 14-entry BSR dependency table (`REQ-mig-deps`).
 	wantDeps := make(map[string]depEntry)
 	depRowRE := regexp.MustCompile("^\\| `(buf\\.build/[^`]+)` \\| ([^|]+) \\|([^|]*)\\|$")
 	codeSpanRE := regexp.MustCompile("`([^`]+)`")
@@ -143,7 +143,7 @@ func TestSpecTablesAndRulesetCorpusSync(t *testing.T) {
 		}
 	}
 
-	// 3. Verify 71-entry plugin catalog (`REQ-mig-generation`).
+	// 3. Verify 73-entry plugin catalog (`REQ-mig-generation`).
 	var wantCatalog []string
 	catRE := regexp.MustCompile("^- `(buf\\.build/[^`]+)`$")
 	for _, line := range strings.Split(specText, "\n") {
@@ -151,8 +151,8 @@ func TestSpecTablesAndRulesetCorpusSync(t *testing.T) {
 			wantCatalog = append(wantCatalog, m[1])
 		}
 	}
-	if len(wantCatalog) != 71 {
-		t.Fatalf("expected 71 plugin catalog entries in spec, got %d", len(wantCatalog))
+	if len(wantCatalog) != 73 {
+		t.Fatalf("expected 73 plugin catalog entries in spec, got %d", len(wantCatalog))
 	}
 	if !slices.IsSorted(Catalog) || !slices.Equal(Catalog, wantCatalog) {
 		t.Fatalf("Catalog does not match docs/specs/migrate.md (%d vs %d)", len(Catalog), len(wantCatalog))

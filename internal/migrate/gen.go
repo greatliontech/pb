@@ -25,9 +25,11 @@ import (
 // catalogRegistry is the OCI registry prefix hosting the `pb-plugins` catalog (`REQ-mig-generation`).
 const catalogRegistry = "ghcr.io/greatliontech/pb-plugins"
 
-// Catalog lists the 71 canonical BSR plugin names mapped to `ghcr.io/greatliontech/pb-plugins/<owner>/<plugin>`
-// (`REQ-mig-generation`, verified by `TestPluginCatalogMatchesSpec`).
+// Catalog lists the 73 canonical BSR plugin names mapped to `ghcr.io/greatliontech/pb-plugins/<owner>/<plugin>`
+// (`REQ-mig-generation`, verified by `TestSpecTablesAndRulesetCorpusSync`).
 var Catalog = []string{
+	"buf.build/anthropics/buffa",
+	"buf.build/anthropics/connect-rust",
 	"buf.build/apple/swift",
 	"buf.build/bufbuild/connect-es",
 	"buf.build/bufbuild/connect-go",
