@@ -4,12 +4,12 @@
 invocations {
   name: "default"
   timeout {
-    seconds: 1200
+    seconds: 3600
   }
   go {
     packages: "./..."
     race: false
     plain_witness: true
-    args: "-test.timeout=15m"
+    args: "-test.timeout=30m"
   }
 }

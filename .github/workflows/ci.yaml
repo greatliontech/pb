@@ -103,6 +103,8 @@ jobs:
           fi
       - name: Install the spec verifier
         run: GOTOOLCHAIN=auto go install github.com/greatliontech/stipulator/cmd/stipulator@v0.78.0
+      - name: Warm Go build cache
+        run: go test -exec=true ./...
       - name: Spec verification
         run: systemd-run --user --scope -q -p Delegate=yes env PB_TEST_REQUIRE_SANDBOX=1 PB_TEST_REQUIRE_CGROUPS=1 PB_TEST_REQUIRE_DOCKER=1 "$(go env GOPATH)/bin/stipulator" check
 
