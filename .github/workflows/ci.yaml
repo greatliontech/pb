@@ -73,9 +73,14 @@ jobs:
       - name: The OS row's arm under a delegated scope
         run: systemd-run --user --scope -q -p Delegate=yes env PB_TEST_REQUIRE_OS_ROW=1 go test ./internal/gen/ -run '^TestRunOnOSRow$' -count=1 -timeout=10m
 
-  spec:
+  # The records tier (matching greatliontech/actions go-gate.yml): the
+  # requirement corpus compiles, records are clean, and every binding
+  # resolves to a current symbol at a consented pin. No witness executes
+  # here (the test and portable jobs execute the suite; local `task check`
+  # runs full `stipulator check`).
+  records:
     runs-on: ubuntu-latest
-    timeout-minutes: 120
+    timeout-minutes: 30
     env:
       GOTOOLCHAIN: local
       GOPRIVATE: github.com/greatliontech/*
@@ -94,19 +99,24 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
-      - name: Allow unprivileged user namespaces
-        run: |
-          if [ -e /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
-            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
-          else
-            echo "no AppArmor user-namespace restriction on this host"
-          fi
       - name: Install the spec verifier
         run: GOTOOLCHAIN=auto go install github.com/greatliontech/stipulator/cmd/stipulator@v0.78.0
       - name: Warm Go build cache
         run: go test -exec=true ./...
-      - name: Spec verification
-        run: systemd-run --user --scope -q -p Delegate=yes env PB_TEST_REQUIRE_SANDBOX=1 PB_TEST_REQUIRE_CGROUPS=1 PB_TEST_REQUIRE_DOCKER=1 "$(go env GOPATH)/bin/stipulator" check
+      - name: Compile corpus and check record hygiene
+        run: |
+          "$(go env GOPATH)/bin/stipulator" compile
+          "$(go env GOPATH)/bin/stipulator" prune --no-test --check
+      - name: Every binding current and resolved
+        run: |
+          "$(go env GOPATH)/bin/stipulator" verify --no-test --view bindings > "$RUNNER_TEMP/bindings.txt"
+          bad=$(grep -E '^REQ-' "$RUNNER_TEMP/bindings.txt" | grep -vE ' current +resolved ' || true)
+          if [ -n "$bad" ]; then
+            echo "bindings not current and resolved:" >&2
+            printf '%s\n' "$bad" >&2
+            exit 1
+          fi
+          grep -cE ' current +resolved ' "$RUNNER_TEMP/bindings.txt"
 
   # The portable half of the suite on macOS and Windows
   # (docs/specs/cli.md REQ-cli-platform-pure-go).

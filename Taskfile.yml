@@ -58,7 +58,7 @@ tasks:
       - PB_TEST_REQUIRE_SANDBOX=1 go test ./internal/gen/ -count=1 -timeout=30m
 
   check:
-    desc: "The canonical verdict: hygiene, vet and the spec gate (stipulator on PATH; CI pins its version and demands the live arms under a delegated scope)"
+    desc: "The canonical verdict: hygiene, vet and the spec gate (stipulator on PATH; CI pins stipulator for the records tier and runs the live suite across test and portable)"
     deps: [fmt-check, tidy-check]
     cmds:
       - task: vet
