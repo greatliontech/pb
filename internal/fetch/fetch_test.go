@@ -3606,6 +3606,29 @@ func TestPrivateGitHTTPSCredentialHelperAndGitCredentialsFallback(t *testing.T) 
 	t.Parallel()
 	ctx := context.Background()
 
+	// Verify `epipeTolerantStdin` absorbs broken-pipe errors deterministically when a
+	// static credential helper closes stdin early, while still surfacing non-pipe errors.
+	{
+		pr, pw, err := os.Pipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = pr.Close()
+		tolerant := epipeTolerantStdin{WriteCloser: pw}
+		payload := []byte("protocol=https\nhost=example.com\n\n")
+		if n, wErr := tolerant.Write(payload); wErr != nil || n != len(payload) {
+			_ = pw.Close()
+			t.Fatalf("epipeTolerantStdin.Write on closed-reader pipe = (%d, %v), want (%d, nil)", n, wErr, len(payload))
+		}
+		if cErr := tolerant.Close(); cErr != nil {
+			t.Fatalf("epipeTolerantStdin.Close = %v, want nil", cErr)
+		}
+		// Writing after the writer end itself was closed returns `os.ErrClosed` (not `EPIPE`) and MUST NOT be masked!
+		if _, wErr := tolerant.Write(payload); wErr == nil {
+			t.Fatal("epipeTolerantStdin.Write on already-closed writer must return error")
+		}
+	}
+
 	repo := newTestGitRepo(t, object.SHA1)
 	tr := repo.buildTree([]repoFile{
 		{path: "pb.yaml", mode: object.ModeRegular, data: []byte("module: priv.example/team/proto\n")},
@@ -3704,7 +3727,7 @@ func TestPrivateGitHTTPSCredentialHelperAndGitCredentialsFallback(t *testing.T) 
 		if err := os.WriteFile(filepath.Join(home2, ".git-credentials"), origCredBytes, 0o600); err != nil {
 			t.Fatal(err)
 		}
-		gitCfg := fmt.Sprintf("[credential]\n\thelper = \"!/bin/sh -c 'echo \\\"$1\\\" >> %s; if [ \\\"$1\\\" = get ]; then printf \\\"username=helper-u\\\\npassword=helper-p\\\\n\\\"; fi' --\"\n",
+		gitCfg := fmt.Sprintf("[credential]\n\thelper = \"!/bin/sh -c 'exec <&-; echo \\\"$1\\\" >> %s; if [ \\\"$1\\\" = get ]; then printf \\\"username=helper-u\\\\npassword=helper-p\\\\n\\\"; fi' --\"\n",
 			filepath.ToSlash(helperLog))
 		if err := os.WriteFile(filepath.Join(home2, ".gitconfig"), []byte(gitCfg), 0o600); err != nil {
 			t.Fatal(err)

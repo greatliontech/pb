@@ -13,6 +13,7 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/greatliontech/git-go/config/profile"
@@ -491,11 +492,8 @@ func buildHTTPSGitCredentialSources(ctx context.Context, netrc *HTTPSNetrc, gete
 
 func newCrossPlatformHelperStreamer() program.ProgramStreamer {
 	base := program.ExecProgramStreamer()
-	if runtime.GOOS != "windows" {
-		return base
-	}
 	return program.ProgramStreamerFunc(func(ctx context.Context, req program.ProgramRequest) (program.RunningProgram, error) {
-		if req.Program == "/bin/sh" {
+		if runtime.GOOS == "windows" && req.Program == "/bin/sh" {
 			if _, err := os.Stat(req.Program); err != nil {
 				if len(req.Args) == 2 && req.Args[0] == "-c" {
 					if prog, args, ok := splitSimpleWindowsHelperCmd(req.Args[1]); ok {
@@ -505,8 +503,62 @@ func newCrossPlatformHelperStreamer() program.ProgramStreamer {
 				}
 			}
 		}
-		return base.StartProgram(ctx, req)
+		rp, err := base.StartProgram(ctx, req)
+		if err != nil {
+			return nil, err
+		}
+		return helperRunningProgram{RunningProgram: rp}, nil
 	})
+}
+
+type helperRunningProgram struct {
+	program.RunningProgram
+}
+
+func (p helperRunningProgram) Stdin() io.WriteCloser {
+	in := p.RunningProgram.Stdin()
+	if in == nil {
+		return nil
+	}
+	return epipeTolerantStdin{WriteCloser: in}
+}
+
+// epipeTolerantStdin ignores broken-pipe errors when writing credential-helper
+// input so static one-liner helpers (e.g., `!printf 'username=...\npassword=...\n'`)
+// that emit credentials and exit without reading stdin do not race with parent
+// stdin writes under CPU contention (matching C Git's `run_credential_helper`
+// and Go stdlib `os/exec` `skipStdinCopyError`). Non-zero helper exits are
+// still enforced by `Wait()`.
+type epipeTolerantStdin struct {
+	io.WriteCloser
+}
+
+func (w epipeTolerantStdin) Write(p []byte) (int, error) {
+	n, err := w.WriteCloser.Write(p)
+	if err != nil && isHelperStdinBrokenPipe(err) {
+		return len(p), nil
+	}
+	return n, err
+}
+
+func (w epipeTolerantStdin) Close() error {
+	err := w.WriteCloser.Close()
+	if err != nil && isHelperStdinBrokenPipe(err) {
+		return nil
+	}
+	return err
+}
+
+func isHelperStdinBrokenPipe(err error) bool {
+	if runtime.GOOS == "windows" {
+		const (
+			winErrBrokenPipe = syscall.Errno(0x6d) // ERROR_BROKEN_PIPE
+			winErrNoData     = syscall.Errno(0xe8) // ERROR_NO_DATA ("The pipe is being closed.")
+		)
+		var errno syscall.Errno
+		return errors.As(err, &errno) && (errno == winErrBrokenPipe || errno == winErrNoData)
+	}
+	return errors.Is(err, syscall.EPIPE)
 }
 
 func splitSimpleWindowsHelperCmd(cmdLine string) (string, []string, bool) {
