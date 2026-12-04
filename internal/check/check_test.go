@@ -3181,7 +3181,7 @@ replace:
 
 	// Working tree now adds uncommitted `pb.yaml` (`root: proto` + `buf-rules` `FILE_NO_DELETE`),
 	// keeps `keep.proto` and `other.proto`, and deletes `gone.proto`!
-	bufRulesDir := filepath.Join(mustTestdataDir(t), "buf")
+	bufRulesDir := filepath.ToSlash(filepath.Join(mustTestdataDir(t), "buf"))
 	if err := os.MkdirAll(filepath.Join(gitRepoDir, "proto", "acme", "v1"), 0o755); err != nil {
 		t.Fatal(err)
 	}
