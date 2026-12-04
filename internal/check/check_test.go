@@ -14,6 +14,7 @@ import (
 
 	"github.com/greatliontech/git-go"
 	"github.com/greatliontech/git-go/gitdir"
+	"github.com/greatliontech/git-go/lib/opt"
 	"github.com/greatliontech/git-go/object"
 	"github.com/greatliontech/git-go/reference"
 	"github.com/greatliontech/git-go/reference/reflog"
@@ -1568,7 +1569,7 @@ func commitTreeHelper(
 		tagObj, tErr := object.NewTag(ctx, fmtAlg, object.TagSpec{
 			Target:  commit,
 			Name:    tagName,
-			Tagger:  &ident,
+			Tagger:  opt.Of(ident),
 			Message: object.NewStringContent("release " + tagName + "\n"),
 		})
 		if tErr != nil {

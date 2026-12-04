@@ -871,8 +871,8 @@ type parsedTreeEntry struct {
 	id   object.ID
 }
 
-var strictTreePolicy = func() objpolicy.Config {
-	pol := objpolicy.FsckDefaultConfig()
+var strictTreePolicy = func() objpolicy.Options {
+	pol := objpolicy.DefaultOptions()
 	pol.Strict = true
 	return pol
 }()

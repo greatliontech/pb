@@ -974,3 +974,62 @@ func TestIsPathInsideOrEqualAndFallbackMachineSettingsTrustedRoot(t *testing.T) 
 		}
 	}
 }
+
+func TestLoadAndFallbackMachineSettingsNilGetenvHonorsAmbientEnv(t *testing.T) {
+	// Not parallel: uses t.Setenv to verify `getenv == nil` defaults to `os.Getenv` in both
+	// `LoadMachineSettingsWithEnv` and `FallbackMachineSettingsPreservingTrustedRoot`.
+	tmp := t.TempDir()
+	xdgDir := filepath.Join(tmp, "xdg")
+	appDataDir := filepath.Join(tmp, "appdata")
+	localAppDataDir := filepath.Join(tmp, "localappdata")
+	customCache := filepath.Join(tmp, "custom-cache")
+	envRoot := filepath.Join(tmp, "env-trusted-root.json")
+
+	t.Setenv("HOME", tmp)
+	t.Setenv("USERPROFILE", tmp)
+	t.Setenv("XDG_CONFIG_HOME", xdgDir)
+	t.Setenv("AppData", appDataDir)
+	t.Setenv("LOCALAPPDATA", localAppDataDir)
+	t.Setenv("PBCACHE", customCache)
+	t.Setenv("PBTRUSTEDROOT", envRoot)
+
+	ms, err := config.LoadMachineSettingsWithEnv(runtime.GOOS, nil)
+	if err != nil {
+		t.Fatalf("LoadMachineSettingsWithEnv(nil): %v", err)
+	}
+	cacheRes, err := ms.Resolve(config.KeyCache, "", false)
+	if err != nil || cacheRes.Value != customCache {
+		t.Fatalf("LoadMachineSettingsWithEnv(nil) KeyCache = %+v (%v), want %q", cacheRes, err, customCache)
+	}
+	trRes, err := ms.Resolve(config.KeyTrustedRoot, "", false)
+	if err != nil || trRes.Value != envRoot {
+		t.Fatalf("LoadMachineSettingsWithEnv(nil) KeyTrustedRoot = %+v (%v), want %q", trRes, err, envRoot)
+	}
+	gotCacheDir, err := config.ResolveCacheDir(runtime.GOOS, nil)
+	if err != nil || gotCacheDir != customCache {
+		t.Fatalf("ResolveCacheDir(nil) = (%q, %v), want %q", gotCacheDir, err, customCache)
+	}
+
+	cfgPath, ok, err := config.DefaultMachineConfigPath(runtime.GOOS, nil)
+	if err != nil || !ok {
+		t.Fatalf("DefaultMachineConfigPath(nil): (%q, %v, %v)", cfgPath, ok, err)
+	}
+	if err := os.MkdirAll(filepath.Dir(cfgPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(cfgPath, []byte("runner: bad\ntrusted_root: certs/file-root.json\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_, loadErr := config.LoadMachineSettingsWithEnv(runtime.GOOS, nil)
+	if loadErr == nil {
+		t.Fatal("expected LoadMachineSettingsWithEnv(nil) to fail on invalid runner")
+	}
+	fb, fbErr := config.FallbackMachineSettingsPreservingTrustedRoot(runtime.GOOS, nil, loadErr)
+	if fbErr != nil {
+		t.Fatalf("FallbackMachineSettingsPreservingTrustedRoot(nil): %v", fbErr)
+	}
+	fbTR, err := fb.Resolve(config.KeyTrustedRoot, "", false)
+	if err != nil || fbTR.Value != envRoot {
+		t.Fatalf("FallbackMachineSettingsPreservingTrustedRoot(nil) KeyTrustedRoot = %+v (%v), want %q", fbTR, err, envRoot)
+	}
+}

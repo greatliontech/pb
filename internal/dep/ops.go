@@ -72,9 +72,6 @@ func InitManifest(ctx context.Context, dir, explicitModule string, getenv func(s
 
 func resolveEnvAndLayout(opts Options) (*fetch.BootstrappedEnv, *config.ProjectLayout, func(string) string, string, error) {
 	getenv := opts.Getenv
-	if getenv == nil {
-		getenv = os.Getenv
-	}
 	workDir := opts.WorkingDir
 	if workDir == "" {
 		wd, err := os.Getwd()

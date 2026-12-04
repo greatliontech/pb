@@ -54,9 +54,6 @@ type TidyOptions struct {
 // and writes canonical `pb.lock` (`REQ-mod-minimal-deps`, `REQ-mig-invocation`).
 func TidyProject(ctx context.Context, opts TidyOptions) (*config.LockFile, error) {
 	getenv := opts.Getenv
-	if getenv == nil {
-		getenv = os.Getenv
-	}
 	workDir := opts.WorkingDir
 	if workDir == "" {
 		wd, err := os.Getwd()

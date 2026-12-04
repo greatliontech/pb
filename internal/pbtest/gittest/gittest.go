@@ -15,6 +15,7 @@ import (
 	git "github.com/greatliontech/git-go"
 	gitconfig "github.com/greatliontech/git-go/config"
 	"github.com/greatliontech/git-go/gitdir"
+	"github.com/greatliontech/git-go/lib/opt"
 	"github.com/greatliontech/git-go/object"
 	"github.com/greatliontech/git-go/reference"
 	objmem "github.com/greatliontech/git-go/stores/object/mem"
@@ -141,9 +142,13 @@ func NewRepo(tb T, format object.Format) *Repo {
 	if format == object.FormatUnset {
 		format = object.SHA1
 	}
+	st, err := objmem.New(format, objmem.DefaultOptions())
+	if err != nil {
+		tb.Fatalf("gittest.NewRepo: objmem.New(%v): %v", format, err)
+	}
 	return &Repo{
 		format: format,
-		store:  objmem.NewStore(format),
+		store:  st,
 		refs:   make(map[string]transport.ServedRef),
 	}
 }
@@ -250,7 +255,7 @@ func (r *Repo) UnsignedTag(tb T, target object.Object, tagName string, when time
 	tg, err := object.NewTag(context.Background(), r.format, object.TagSpec{
 		Target:  target,
 		Name:    tagName,
-		Tagger:  &tagger,
+		Tagger:  opt.Of(tagger),
 		Message: object.NewStringContent(msg),
 	})
 	if err != nil {
@@ -326,7 +331,7 @@ func MustUnsignedTagBytes(targetCommitID object.ID, tagName string, when time.Ti
 	tg, err := object.NewTag(ctx, fmtAlg, object.TagSpec{
 		Target:  targetLazy,
 		Name:    tagName,
-		Tagger:  &tagger,
+		Tagger:  opt.Of(tagger),
 		Message: object.NewStringContent(msg),
 	})
 	if err != nil {

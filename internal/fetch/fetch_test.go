@@ -19,6 +19,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -27,7 +28,11 @@ import (
 	"testing"
 	"time"
 
+	cfgfile "github.com/greatliontech/git-go/config/file"
+	cfgremote "github.com/greatliontech/git-go/config/remote"
 	"github.com/greatliontech/git-go/credential"
+	githost "github.com/greatliontech/git-go/host"
+	"github.com/greatliontech/git-go/lib/opt"
 	"github.com/greatliontech/git-go/object"
 	"github.com/greatliontech/git-go/object/signature"
 	objmem "github.com/greatliontech/git-go/stores/object/mem"
@@ -514,12 +519,12 @@ func TestPrivateTransportNetrcAndSSH(t *testing.T) {
 			go func(c net.Conn) {
 				sopts := tssh.DefaultServerConnOptions()
 				sopts.ServerConfig = sshCfg
-				sopts.Handler = transport.ServiceHandlerFunc(func(sCtx context.Context, req transport.ServiceServerRequest, streams *transport.ServiceStreams) error {
+				sopts.Handler = tssh.GitExecHandler(transport.ServiceHandlerFunc(func(sCtx context.Context, req transport.ServiceServerRequest, streams *transport.ServiceStreams) error {
 					if strings.Trim(req.RepositoryPath, "/") != "private-org/protos" {
 						return errors.New("repository not found")
 					}
 					return sshRepo.serviceHandler().ServeGitService(sCtx, req, streams)
-				})
+				}))
 				_ = tssh.ServeConn(srvCtx, c, sopts)
 			}(tcpConn)
 		}
@@ -2859,7 +2864,7 @@ func TestGitDiscoveryOptionsAndCandidateSignatureFiltering(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ResolveGitDiscoveryOptions: %v", err)
 	}
-	if discOpts.GitDir != "" || discOpts.WorktreeDir != "" || discOpts.NoImplicitWorktree {
+	if discOpts.GitDir.IsSet() || discOpts.WorktreeDir.IsSet() || discOpts.NoImplicitWorktree {
 		t.Fatalf("ambient GIT_DIR/GIT_WORK_TREE must not leak into DiscoverOptions: %+v", discOpts)
 	}
 	if !discOpts.AcrossFilesystem || len(discOpts.CeilingDirs) != 1 || len(discOpts.LiteralCeilingDirs) != 1 || discOpts.LiteralCeilingDirs[0] != filepath.Clean(litSub) {
@@ -3235,16 +3240,8 @@ func TestPrivateGitSSHEndpointOverridesMergedAuthAndHTTPSMetaSkip(t *testing.T) 
 		}
 	}
 
-	// 2. Windows named-pipe validator matrix (`validateWindowsNamedPipePath`).
-	for _, validPipe := range []string{
-		DefaultWindowsOpenSSHAgentPipe,
-		`\\.\pipe\custom\agent_1`,
-		`//./pipe/openssh-ssh-agent`,
-	} {
-		if _, err := validateWindowsNamedPipePath(validPipe); err != nil {
-			t.Fatalf("validateWindowsNamedPipePath(%q) failed: %v", validPipe, err)
-		}
-	}
+	// 2. Upstream `git-go` Windows named-pipe & host SSH agent dialer seam (`cfgremote.WindowsPipeAgentDialer`
+	// and `cfgremote.NewHostSSHAgentDialer`).
 	for _, invalidPipe := range []string{
 		"",
 		`/tmp/agent.sock`,
@@ -3254,9 +3251,51 @@ func TestPrivateGitSSHEndpointOverridesMergedAuthAndHTTPSMetaSkip(t *testing.T) 
 		`\\.\pipe\..\escape`,
 		"\\\\.\\pipe\\bad\x00nul",
 	} {
-		if _, err := validateWindowsNamedPipePath(invalidPipe); err == nil {
-			t.Fatalf("validateWindowsNamedPipePath(%q) succeeded, want error", invalidPipe)
+		if rwc, pErr := cfgremote.WindowsPipeAgentDialer(invalidPipe).OpenAgent(ctx); pErr == nil {
+			_ = rwc.Close()
+			t.Fatalf("WindowsPipeAgentDialer(%q) succeeded, want error", invalidPipe)
 		}
+	}
+	var dialedPipes []string
+	winEnvOpportunistic := githost.NewEnvironment(githost.EnvironmentOptions{
+		GOOS: "windows",
+		OpenWindowsNamedPipe: func(_ context.Context, pipePath string) (io.ReadWriteCloser, error) {
+			dialedPipes = append(dialedPipes, pipePath)
+			return struct {
+				io.Reader
+				io.Writer
+				io.Closer
+			}{Reader: bytes.NewReader(nil), Writer: io.Discard, Closer: io.NopCloser(nil)}, nil
+		},
+	})
+	oppDialer := cfgremote.NewHostSSHAgentDialer(winEnvOpportunistic)
+	if oppDialer == nil {
+		t.Fatal("expected opportunistic Windows SSH agent dialer when SSH_AUTH_SOCK is unset")
+	}
+	oppConn, err := oppDialer.OpenAgent(ctx)
+	if err != nil {
+		t.Fatalf("opportunistic Windows SSH agent OpenAgent: %v", err)
+	}
+	_ = oppConn.Close()
+	if !slices.Equal(dialedPipes, []string{cfgremote.DefaultWindowsOpenSSHAgentPipe}) {
+		t.Fatalf("dialedPipes = %v, want [%s]", dialedPipes, cfgremote.DefaultWindowsOpenSSHAgentPipe)
+	}
+	winEnvDisabled := githost.NewEnvironment(githost.EnvironmentOptions{
+		GOOS: "windows",
+		Env:  map[string]string{"SSH_AUTH_SOCK": ""},
+	})
+	if d := cfgremote.NewHostSSHAgentDialer(winEnvDisabled); d != nil {
+		t.Fatalf("expected nil dialer when SSH_AUTH_SOCK is explicitly empty on Windows, got %v", d)
+	}
+	if resolveHostSystemConfigPath("windows") != os.DevNull || resolveHostSystemConfigPath("linux") != "/etc/gitconfig" {
+		t.Fatalf("resolveHostSystemConfigPath mismatch: win=%q linux=%q", resolveHostSystemConfigPath("windows"), resolveHostSystemConfigPath("linux"))
+	}
+	winDefaultHostEnv := githost.NewEnvironment(githost.EnvironmentOptions{
+		SystemConfigPath: "/etc/gitconfig",
+		HomeDir:          opt.Unset[string](),
+	})
+	if ambientSrcs, aErr := cfgfile.LoadAmbientSources(ctx, winDefaultHostEnv, resolveHostSystemConfigPath("windows")); aErr != nil || len(ambientSrcs) != 0 {
+		t.Fatalf("LoadAmbientSources(windows fallback os.DevNull) = (%v, %v), want empty", ambientSrcs, aErr)
 	}
 
 	// 3. Merged SSH auth (agent with unauthorized Key A + encrypted ~/.ssh/id_rsa + authorized ~/.ssh/id_ed25519 Key B),
@@ -3384,13 +3423,13 @@ func TestPrivateGitSSHEndpointOverridesMergedAuthAndHTTPSMetaSkip(t *testing.T) 
 			go func(c net.Conn) {
 				sopts := tssh.DefaultServerConnOptions()
 				sopts.ServerConfig = sshCfg
-				sopts.Handler = transport.ServiceHandlerFunc(func(sCtx context.Context, req transport.ServiceServerRequest, streams *transport.ServiceStreams) error {
+				sopts.Handler = tssh.GitExecHandler(transport.ServiceHandlerFunc(func(sCtx context.Context, req transport.ServiceServerRequest, streams *transport.ServiceStreams) error {
 					p := strings.TrimSuffix(strings.Trim(req.RepositoryPath, "/"), ".git")
 					if p != "acme/subrepo" {
 						return fmt.Errorf("unexpected repository path %q", req.RepositoryPath)
 					}
 					return sshRepo.serviceHandler().ServeGitService(sCtx, req, streams)
-				})
+				}))
 				_ = tssh.ServeConn(srvCtx, c, sopts)
 			}(tcpConn)
 		}
@@ -3535,33 +3574,6 @@ func TestPrivateGitSSHEndpointOverridesMergedAuthAndHTTPSMetaSkip(t *testing.T) 
 		}
 	}
 
-	// Verify `dialWindowsNamedPipe` retries transient `ERROR_PIPE_BUSY`-class errors until ready,
-	// and respects `ctx` cancellation cleanly.
-	errBusy := errors.New("pipe busy")
-	var pipeAttempts atomic.Int32
-	rwc, err := dialWindowsNamedPipe(ctx, `\\.\pipe\openssh-ssh-agent`, func(string) (io.ReadWriteCloser, error) {
-		if pipeAttempts.Add(1) < 3 {
-			return nil, errBusy
-		}
-		return struct {
-			io.Reader
-			io.Writer
-			io.Closer
-		}{Reader: bytes.NewReader(nil), Writer: io.Discard, Closer: io.NopCloser(nil)}, nil
-	}, func(e error) bool { return errors.Is(e, errBusy) })
-	if err != nil || rwc == nil || pipeAttempts.Load() != 3 {
-		t.Fatalf("dialWindowsNamedPipe transient busy retry = (%v, %v), attempts=%d", rwc, err, pipeAttempts.Load())
-	}
-	_ = rwc.Close()
-
-	cancelCtx, cancelNow := context.WithTimeout(ctx, 15*time.Millisecond)
-	defer cancelNow()
-	if _, err := dialWindowsNamedPipe(cancelCtx, `\\.\pipe\openssh-ssh-agent`, func(string) (io.ReadWriteCloser, error) {
-		return nil, errBusy
-	}, func(e error) bool { return errors.Is(e, errBusy) }); !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("dialWindowsNamedPipe persistent busy expected DeadlineExceeded, got %v", err)
-	}
-
 	// Verify `defaultKnownHostsCandidates` and `lookupProgramData` cover `%ProgramData%\ssh\ssh_known_hosts`
 	// (with `PROGRAMDATA` and `C:\ProgramData` fallbacks) on Windows and `/etc/ssh/ssh_known_hosts` on Unix.
 	winCandidates := defaultKnownHostsCandidates("windows", `C:\Users\alice`, `D:\ProgramData`)
@@ -3605,29 +3617,6 @@ func TestPrivateGitSSHEndpointOverridesMergedAuthAndHTTPSMetaSkip(t *testing.T) 
 func TestPrivateGitHTTPSCredentialHelperAndGitCredentialsFallback(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
-
-	// Verify `epipeTolerantStdin` absorbs broken-pipe errors deterministically when a
-	// static credential helper closes stdin early, while still surfacing non-pipe errors.
-	{
-		pr, pw, err := os.Pipe()
-		if err != nil {
-			t.Fatal(err)
-		}
-		_ = pr.Close()
-		tolerant := epipeTolerantStdin{WriteCloser: pw}
-		payload := []byte("protocol=https\nhost=example.com\n\n")
-		if n, wErr := tolerant.Write(payload); wErr != nil || n != len(payload) {
-			_ = pw.Close()
-			t.Fatalf("epipeTolerantStdin.Write on closed-reader pipe = (%d, %v), want (%d, nil)", n, wErr, len(payload))
-		}
-		if cErr := tolerant.Close(); cErr != nil {
-			t.Fatalf("epipeTolerantStdin.Close = %v, want nil", cErr)
-		}
-		// Writing after the writer end itself was closed returns `os.ErrClosed` (not `EPIPE`) and MUST NOT be masked!
-		if _, wErr := tolerant.Write(payload); wErr == nil {
-			t.Fatal("epipeTolerantStdin.Write on already-closed writer must return error")
-		}
-	}
 
 	repo := newTestGitRepo(t, object.SHA1)
 	tr := repo.buildTree([]repoFile{
@@ -3719,28 +3708,44 @@ func TestPrivateGitHTTPSCredentialHelperAndGitCredentialsFallback(t *testing.T) 
 	if !bytes.Equal(afterReportBytes, origCredBytes) {
 		t.Fatal("ReportOutcome mutated .git-credentials despite read-only wrapper")
 	}
+	// Removing `home1` immediately proves `.git-credentials` OSTree directory handles were closed on `Get` return!
+	if err := os.RemoveAll(home1); err != nil {
+		t.Fatalf("os.RemoveAll(home1) failed (leaked open OSTree directory handle): %v", err)
+	}
 
-	// 2. Precedence (`.netrc` > `credential.helper` > `.git-credentials`) and `get`-only helper execution.
-	if _, shErr := os.Stat("/bin/sh"); shErr == nil {
+	// 2. Precedence (`.netrc` > `credential.helper` > `.git-credentials`), early-close broken-pipe
+	// tolerance (`exec <&-`), and `get`-only helper execution across Unix and Windows (`sh` on PATH).
+	if _, shErr := exec.LookPath("sh"); shErr == nil {
 		home2 := t.TempDir()
 		helperLog := filepath.Join(home2, "helper-actions.log")
 		if err := os.WriteFile(filepath.Join(home2, ".git-credentials"), origCredBytes, 0o600); err != nil {
 			t.Fatal(err)
 		}
-		gitCfg := fmt.Sprintf("[credential]\n\thelper = \"!/bin/sh -c 'exec <&-; echo \\\"$1\\\" >> %s; if [ \\\"$1\\\" = get ]; then printf \\\"username=helper-u\\\\npassword=helper-p\\\\n\\\"; fi' --\"\n",
+		gitCfg := fmt.Sprintf("[credential]\n\thelper = \"!sh -c 'exec <&-; echo \\\"$1\\\" >> %s; if [ \\\"$1\\\" = get ]; then printf \\\"username=helper-u\\\\npassword=helper-p\\\\n\\\"; fi' --\"\n",
 			filepath.ToSlash(helperLog))
 		if err := os.WriteFile(filepath.Join(home2, ".gitconfig"), []byte(gitCfg), 0o600); err != nil {
 			t.Fatal(err)
 		}
+		helperEnvForHome := func(home string) func(string) string {
+			return func(k string) string {
+				switch k {
+				case "HOME":
+					return home
+				case "PATH", "Path":
+					return os.Getenv("PATH")
+				case "PATHEXT", "PathExt":
+					return os.Getenv("PATHEXT")
+				case "SYSTEMROOT", "SystemRoot":
+					return os.Getenv("SystemRoot")
+				default:
+					return ""
+				}
+			}
+		}
 
 		// Without `.netrc`, `credential.helper` wins over `.git-credentials`!
 		lastAuthUser = ""
-		peer2, err := DialRemoteRepo(ctx, tlsSrv.URL+"/team/proto.git", baseOpts, func(k string) string {
-			if k == "HOME" {
-				return home2
-			}
-			return ""
-		})
+		peer2, err := DialRemoteRepo(ctx, tlsSrv.URL+"/team/proto.git", baseOpts, helperEnvForHome(home2))
 		if err != nil {
 			t.Fatalf("DialRemoteRepo(credential.helper): %v", err)
 		}
@@ -3754,6 +3759,7 @@ func TestPrivateGitHTTPSCredentialHelperAndGitCredentialsFallback(t *testing.T) 
 		}
 		actionsRaw, _ := os.ReadFile(helperLog)
 		for _, line := range strings.Split(strings.TrimSpace(string(actionsRaw)), "\n") {
+			line = strings.TrimSuffix(line, "\r")
 			if line != "" && line != "get" {
 				t.Fatalf("credential.helper MUST only be invoked with 'get', got %q", line)
 			}
@@ -3764,12 +3770,7 @@ func TestPrivateGitHTTPSCredentialHelperAndGitCredentialsFallback(t *testing.T) 
 			t.Fatal(err)
 		}
 		lastAuthUser = ""
-		peer3, err := DialRemoteRepo(ctx, tlsSrv.URL+"/team/proto.git", baseOpts, func(k string) string {
-			if k == "HOME" {
-				return home2
-			}
-			return ""
-		})
+		peer3, err := DialRemoteRepo(ctx, tlsSrv.URL+"/team/proto.git", baseOpts, helperEnvForHome(home2))
 		if err != nil {
 			t.Fatalf("DialRemoteRepo(.netrc > helper): %v", err)
 		}
@@ -3788,17 +3789,12 @@ func TestPrivateGitHTTPSCredentialHelperAndGitCredentialsFallback(t *testing.T) 
 		if err := os.WriteFile(filepath.Join(home3, ".git-credentials"), origCredBytes, 0o600); err != nil {
 			t.Fatal(err)
 		}
-		failingHelperCfg := "[credential]\n\thelper = \"!/bin/sh -c 'exit 1' --\"\n\thelper = store\n"
+		failingHelperCfg := "[credential]\n\thelper = \"!sh -c 'exit 1' --\"\n\thelper = store\n"
 		if err := os.WriteFile(filepath.Join(home3, ".gitconfig"), []byte(failingHelperCfg), 0o600); err != nil {
 			t.Fatal(err)
 		}
 		lastAuthUser = ""
-		peer4, err := DialRemoteRepo(ctx, tlsSrv.URL+"/team/proto.git", baseOpts, func(k string) string {
-			if k == "HOME" {
-				return home3
-			}
-			return ""
-		})
+		peer4, err := DialRemoteRepo(ctx, tlsSrv.URL+"/team/proto.git", baseOpts, helperEnvForHome(home3))
 		if err != nil {
 			t.Fatalf("DialRemoteRepo(failing helper -> .git-credentials): %v", err)
 		}
@@ -3809,22 +3805,6 @@ func TestPrivateGitHTTPSCredentialHelperAndGitCredentialsFallback(t *testing.T) 
 		_ = peer4.Close()
 		if lastAuthUser != "cred-u" {
 			t.Fatalf("expected failing helper to fall through to .git-credentials (cred-u), got %q", lastAuthUser)
-		}
-	}
-
-	// 4. Verify `splitSimpleWindowsHelperCmd` allows `--key=value` arguments while rejecting
-	//    command-word `VAR=val` assignments and shell metacharacters.
-	if prog, args, ok := splitSimpleWindowsHelperCmd(`gh auth git-credential --hostname=git.acme.internal get`); !ok ||
-		prog != "gh" || !slices.Equal(args, []string{"auth", "git-credential", "--hostname=git.acme.internal", "get"}) {
-		t.Fatalf("splitSimpleWindowsHelperCmd(--hostname=...) = (%q, %v, %v)", prog, args, ok)
-	}
-	for _, badCmd := range []string{
-		`FOO=bar gh auth git-credential get`,
-		`gh auth git-credential && whoami`,
-		`gh "unterminated`,
-	} {
-		if prog, args, ok := splitSimpleWindowsHelperCmd(badCmd); ok {
-			t.Fatalf("splitSimpleWindowsHelperCmd(%q) unexpectedly succeeded: (%q, %v)", badCmd, prog, args)
 		}
 	}
 }
@@ -3930,5 +3910,25 @@ func TestKnownHostsPostQuantumUnknownAlgorithmsAndSyntaxValidation(t *testing.T)
 		if !strings.Contains(bErr.Error(), badPath+":3:") {
 			t.Fatalf("case %s: expected error to preserve %s:3:, got %v", tc.name, badPath, bErr)
 		}
+	}
+}
+
+func TestLookupSSHAuthSockRealHostVsHermetic(t *testing.T) {
+	// Not parallel: uses t.Setenv to verify real-host `os.LookupEnv` unset vs explicit empty `SSH_AUTH_SOCK=""`.
+	t.Setenv("SSH_AUTH_SOCK", "")
+	emptySet := lookupSSHAuthSock(nil)
+	if val, ok := emptySet.Get(); !ok || val != "" {
+		t.Fatalf("lookupSSHAuthSock(nil) with SSH_AUTH_SOCK=\"\" = (%q, %v), want (\"\", true)", val, ok)
+	}
+
+	t.Setenv("SSH_AUTH_SOCK", "  /tmp/custom-agent.sock  ")
+	trimmed := lookupSSHAuthSock(nil)
+	if val, ok := trimmed.Get(); !ok || val != "/tmp/custom-agent.sock" {
+		t.Fatalf("lookupSSHAuthSock(nil) with socket = (%q, %v), want (/tmp/custom-agent.sock, true)", val, ok)
+	}
+
+	hermeticUnset := lookupSSHAuthSock(func(string) string { return "" })
+	if hermeticUnset.IsSet() {
+		t.Fatalf("lookupSSHAuthSock(hermetic empty) = %v, want unset", hermeticUnset)
 	}
 }

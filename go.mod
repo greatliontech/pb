@@ -6,7 +6,7 @@ require (
 	cel.dev/cel-go v0.32.0
 	github.com/goccy/go-yaml v1.19.2
 	github.com/google/go-containerregistry v0.22.0
-	github.com/greatliontech/git-go v0.2.0
+	github.com/greatliontech/git-go v0.3.1
 	github.com/greatliontech/glob v0.3.0
 	github.com/greatliontech/lsp v0.2.0
 	github.com/greatliontech/ocifs v0.14.0

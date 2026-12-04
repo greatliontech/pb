@@ -670,15 +670,14 @@ func FallbackMachineSettingsPreservingTrustedRoot(goos string, getenv func(strin
 	if !errors.Is(origErr, ErrInvalidSchema) && !errors.Is(origErr, ErrForbiddenYAML) {
 		return nil, origErr
 	}
+	if getenv == nil {
+		getenv = os.Getenv
+	}
 	defPath, hasPath, pErr := DefaultMachineConfigPath(goos, getenv)
 	if pErr != nil || !hasPath {
 		return nil, origErr
 	}
-	envLookup := getenv
-	if envLookup == nil {
-		envLookup = os.Getenv
-	}
-	if envLookup("PBTRUSTEDROOT") != "" {
+	if getenv("PBTRUSTEDROOT") != "" {
 		return EmptyMachineSettingsWithEnv(getenv), nil
 	}
 	raw, rErr := os.ReadFile(defPath)
@@ -727,6 +726,9 @@ func FallbackMachineSettingsPreservingTrustedRoot(goos string, getenv func(strin
 
 // LoadMachineSettingsWithEnv loads machine settings using an explicit GOOS and environment reader.
 func LoadMachineSettingsWithEnv(goos string, getenv func(string) string) (*MachineSettings, error) {
+	if getenv == nil {
+		getenv = os.Getenv
+	}
 	path, hasPath, err := DefaultMachineConfigPath(goos, getenv)
 	if err != nil {
 		return nil, err

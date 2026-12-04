@@ -565,7 +565,7 @@ func ClientOptionsFromMachineSettings(
 	}
 	if !copts.SSHMatchers.IsZero() && copts.SSHCarrier == nil {
 		sc, err := defaultSSHCarrierWithProgramData(
-			envLookup("SSH_AUTH_SOCK"),
+			lookupSSHAuthSock(getenv),
 			envLookup("SSH_KNOWN_HOSTS"),
 			homeDir,
 			lookupProgramData(envLookup),

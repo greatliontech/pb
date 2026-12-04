@@ -596,10 +596,6 @@ func Run(ctx context.Context, opts Options) error {
 		ctx = context.Background()
 	}
 	rawGetenv := opts.Getenv
-	getenv := rawGetenv
-	if getenv == nil {
-		getenv = os.Getenv
-	}
 	outWriter := opts.Out
 	if outWriter == nil {
 		outWriter = io.Discard
@@ -639,7 +635,7 @@ func Run(ctx context.Context, opts Options) error {
 
 	modulePath := opts.ModulePath
 	if modulePath == "" {
-		modulePath, err = fetch.OriginPath(ctx, rootDir, getenv)
+		modulePath, err = fetch.OriginPath(ctx, rootDir, rawGetenv)
 		if err != nil {
 			return err
 		}
@@ -840,7 +836,7 @@ func Run(ctx context.Context, opts Options) error {
 				PluginPullFlag:            opts.PluginPullFlag,
 				PluginPullSet:             opts.PluginPullSet,
 				PruneUnreachableOverrides: true,
-				Getenv:                    getenv,
+				Getenv:                    rawGetenv,
 			})
 			return tErr
 		}

@@ -17,7 +17,6 @@ import (
 	"github.com/greatliontech/git-go"
 	"github.com/greatliontech/git-go/gitdir"
 	"github.com/greatliontech/git-go/object"
-	"github.com/greatliontech/git-go/object/abbrev"
 	"github.com/greatliontech/git-go/revision"
 	"github.com/greatliontech/git-go/syntax/gitdate"
 	"github.com/greatliontech/git-go/syntax/revparse"
@@ -1306,7 +1305,7 @@ func resolveOrFetchRemoteSkeleton(
 	if id, err := object.ParseID(listing.Format, refSpec); err == nil {
 		return id, false, nil
 	}
-	if normPrefix, pErr := object.AdmitResolvePrefix(ctx, listing.Format, abbrev.MinAbbrevLen, refSpec); pErr == nil {
+	if normPrefix, pErr := object.AdmitResolvePrefix(ctx, listing.Format, object.MinAbbrevLen, refSpec); pErr == nil {
 		var tipMatches []object.ID
 		seenTip := make(map[object.ID]bool)
 		for _, r := range listing.Refs {

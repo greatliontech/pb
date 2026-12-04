@@ -5659,3 +5659,32 @@ rules:
 	}
 	cfgSess.cleanShutdown(t)
 }
+
+func TestLSPNewNilGetenvHonorsAmbientCacheAndTrustedRoot(t *testing.T) {
+	// Not parallel: verifies `lsp.New(lsp.Options{})` (`Getenv == nil`, as invoked by `pb lsp`)
+	// honors `PBCACHE` and `PBTRUSTEDROOT` from the ambient OS environment.
+	tmp := t.TempDir()
+	customCache := filepath.Join(tmp, "lsp-env-cache")
+	missingRoot := filepath.Join(tmp, "missing-trusted-root.json")
+
+	t.Setenv("HOME", tmp)
+	t.Setenv("USERPROFILE", tmp)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(tmp, "xdg"))
+	t.Setenv("AppData", filepath.Join(tmp, "appdata"))
+	t.Setenv("LOCALAPPDATA", filepath.Join(tmp, "localappdata"))
+	t.Setenv("PBCACHE", customCache)
+	t.Setenv("PBTRUSTEDROOT", missingRoot)
+
+	if _, err := lsp.New(lsp.Options{}); err == nil {
+		t.Fatal("lsp.New(Getenv: nil) must honor PBTRUSTEDROOT and fail closed when missing")
+	}
+
+	t.Setenv("PBTRUSTEDROOT", "")
+	srv, err := lsp.New(lsp.Options{})
+	if err != nil || srv == nil {
+		t.Fatalf("lsp.New(Getenv: nil) failed: %v", err)
+	}
+	if _, statErr := os.Stat(filepath.Join(customCache, "wkt")); statErr != nil {
+		t.Fatalf("expected lsp.New(Getenv: nil) to honor PBCACHE=%q and materialize wkt: %v", customCache, statErr)
+	}
+}

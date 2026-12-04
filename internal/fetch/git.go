@@ -16,11 +16,13 @@ import (
 	"time"
 
 	"github.com/greatliontech/git-go"
+	cfgfile "github.com/greatliontech/git-go/config/file"
+	cfgremote "github.com/greatliontech/git-go/config/remote"
 	"github.com/greatliontech/git-go/credential"
 	"github.com/greatliontech/git-go/gitdir"
-	gitenv "github.com/greatliontech/git-go/host/env"
+	githost "github.com/greatliontech/git-go/host"
+	"github.com/greatliontech/git-go/lib/opt"
 	"github.com/greatliontech/git-go/object"
-	"github.com/greatliontech/git-go/object/abbrev"
 	"github.com/greatliontech/git-go/object/signature"
 	"github.com/greatliontech/git-go/revision"
 	"github.com/greatliontech/git-go/transport"
@@ -445,7 +447,7 @@ func (s *DirectGitSource) ResolveRevision(ctx context.Context, modulePath string
 			return VersionInfo{}, err
 		}
 	} else {
-		resolvedID, rErr := abbrev.ResolveKind(ctx, quar.UnionView(), strings.ToLower(rev), object.KindCommit)
+		resolvedID, rErr := object.ResolvePrefixKind(ctx, quar.UnionView(), strings.ToLower(rev), object.KindCommit)
 		if rErr != nil {
 			return VersionInfo{}, fmt.Errorf("%w: revision %q not found in %s: %v", ErrVersionNotFound, rev, origin.CanonicalRepoURL, rErr)
 		}
@@ -1085,7 +1087,7 @@ func resolvePseudoCommit(
 		return nil, err
 	}
 
-	resolvedID, err := abbrev.ResolveKind(ctx, quar.UnionView(), hashPrefix12, object.KindCommit)
+	resolvedID, err := object.ResolvePrefixKind(ctx, quar.UnionView(), hashPrefix12, object.KindCommit)
 	if err != nil {
 		return nil, fmt.Errorf("%w: resolving commit prefix %s in %s: %v", ErrVersionNotFound, hashPrefix12, origin.CanonicalRepoURL, err)
 	}
@@ -1183,7 +1185,7 @@ func FetchSkeleton(
 	fopts.UnpromotedDelivery = true
 	fopts.NoProgress = true
 	if shallow {
-		fopts.Depth = transport.DepthSpec{Deepen: 1, HasDeepen: true}
+		fopts.Depth = transport.DepthSpec{Deepen: 1}
 	}
 	_, err := peer.Fetch(ctx, fopts)
 	return err
@@ -1337,7 +1339,7 @@ func DialRemoteRepo(
 		}
 		if !isHTTPSURL && sshCarrier == nil {
 			sc, sErr := defaultSSHCarrierWithProgramData(
-				envLookup("SSH_AUTH_SOCK"),
+				lookupSSHAuthSock(getenv),
 				envLookup("SSH_KNOWN_HOSTS"),
 				homeDir,
 				lookupProgramData(envLookup),
@@ -1393,7 +1395,8 @@ func collectAncestorCommitIDs(ctx context.Context, r object.Reader, tip object.C
 		Starts:  []object.Commit{boundTip},
 		Options: revision.WalkOptions{Order: revision.OrderTopologyOnly},
 	}
-	for entry, err := range revision.WalkSeq(ctx, def, nil) {
+	seq, _ := revision.WalkSeq(ctx, def)
+	for entry, err := range seq {
 		if err != nil {
 			return nil, err
 		}
@@ -1542,7 +1545,7 @@ func hasCompleteTrailingSignatureArmor(tail string) bool {
 
 // ResolveGitDiscoveryOptions translates upward repository-discovery boundary
 // environment variables (`GIT_CEILING_DIRECTORIES` and
-// `GIT_DISCOVERY_ACROSS_FILESYSTEM`) via git-go/host/env into
+// `GIT_DISCOVERY_ACROSS_FILESYSTEM`) via git-go/host into
 // git.DiscoverOptions without inheriting ambient `GIT_DIR` / `GIT_WORK_TREE`
 // hook overrides that would bypass upward worktree discovery.
 func ResolveGitDiscoveryOptions(ctx context.Context, getenv func(string) string) (git.DiscoverOptions, error) {
@@ -1558,13 +1561,13 @@ func ResolveGitDiscoveryOptions(ctx context.Context, getenv func(string) string)
 			envMap[k] = v
 		}
 	}
-	hostEnv := gitenv.NewEnvironment(gitenv.EnvironmentOptions{
+	hostEnv := githost.NewEnvironment(githost.EnvironmentOptions{
 		Env: envMap,
 		EvalSymlinks: func(_ context.Context, p string) (string, error) {
 			return filepath.EvalSymlinks(p)
 		},
 	})
-	de, err := gitenv.ResolveDiscoveryEnv(ctx, hostEnv)
+	de, err := githost.ResolveDiscoveryEnv(ctx, hostEnv)
 	if err != nil {
 		return git.DiscoverOptions{}, err
 	}
@@ -1581,7 +1584,17 @@ func ResolveGitDiscoveryOptions(ctx context.Context, getenv func(string) string)
 // Windows) with readable unencrypted `~/.ssh/{id_ed25519,id_ecdsa,id_rsa}` keys in
 // a single deduplicated `publickey` method and `known_hosts` verification (`REQ-mod-private-transport`).
 func DefaultSSHCarrier(sshAuthSock, sshKnownHostsEnv, homeDir string) (transport.Carrier, error) {
-	return defaultSSHCarrierWithProgramData(sshAuthSock, sshKnownHostsEnv, homeDir, lookupProgramData(os.Getenv))
+	sock := strings.TrimSpace(sshAuthSock)
+	return defaultSSHCarrierWithProgramData(opt.FromCond(sock, sock != ""), sshKnownHostsEnv, homeDir, lookupProgramData(os.Getenv))
+}
+
+func lookupSSHAuthSock(getenv func(string) string) opt.Val[string] {
+	if getenv == nil {
+		raw, isSet := os.LookupEnv("SSH_AUTH_SOCK")
+		return opt.FromCond(strings.TrimSpace(raw), isSet)
+	}
+	sock := strings.TrimSpace(getenv("SSH_AUTH_SOCK"))
+	return opt.FromCond(sock, sock != "")
 }
 
 func lookupProgramData(envLookup func(string) string) string {
@@ -1591,14 +1604,24 @@ func lookupProgramData(envLookup func(string) string) string {
 	return strings.TrimSpace(envLookup("PROGRAMDATA"))
 }
 
-func defaultSSHCarrierWithProgramData(sshAuthSock, sshKnownHostsEnv, homeDir, programData string) (transport.Carrier, error) {
+func defaultSSHCarrierWithProgramData(sshAuthSock opt.Val[string], sshKnownHostsEnv, homeDir, programData string) (transport.Carrier, error) {
 	verifier, err := buildKnownHostsVerifier(sshKnownHostsEnv, homeDir, programData)
 	if err != nil {
 		return nil, err
 	}
-	agentDialer, opportunistic := resolveHostSSHAgentDialer(runtime.GOOS, sshAuthSock)
+	var envMap map[string]string
+	if sock, isSet := sshAuthSock.Get(); isSet {
+		envMap = map[string]string{"SSH_AUTH_SOCK": sock}
+	}
+	hostEnv := githost.NewEnvironment(githost.EnvironmentOptions{
+		Env:                  envMap,
+		HomeDir:              opt.FromCond(homeDir, homeDir != ""),
+		Clock:                githost.DefaultClock(),
+		GOOS:                 runtime.GOOS,
+		OpenWindowsNamedPipe: githost.OpenWindowsNamedPipe,
+	})
 	copts := tssh.DefaultCarrierOptions()
 	copts.HostKeyVerifier = verifier
-	copts.Auth = newMergedSSHAuthProvider(agentDialer, opportunistic, homeDir, defaultSSHAgentIdleTimeout)
+	copts.Auth = cfgremote.NewDefaultSSHAuthProvider(hostEnv, cfgfile.NewHostFileReader(cfgfile.AllowAnyPath()))
 	return tssh.NewCarrier(copts), nil
 }

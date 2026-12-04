@@ -166,9 +166,6 @@ func (cs *contextState) effectiveWorld() *schema.World {
 // New constructs a `Server` from `opts`.
 func New(opts Options) (*Server, error) {
 	getenv := opts.Getenv
-	if getenv == nil {
-		getenv = os.Getenv
-	}
 	logger := opts.Logger
 	if logger == nil {
 		logger = slog.New(slog.DiscardHandler)
