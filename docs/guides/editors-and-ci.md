@@ -63,11 +63,13 @@ pb completion powershell | Out-String | Invoke-Expression
 1. **`pb fmt --check -d`** — Reject unformatted `.proto` or `pb` YAML files with a unified diff.
 2. **`pb dep tidy --locked`** — Verify `pb.yaml` `deps` are minimal and `pb.lock` is 100% synchronized.
 3. **`pb dep download --locked` + `pb dep verify`** — Warm `PBCACHE` and verify every archive digest, Git Merkle tree binding, OCI digest, and provenance signature offline.
-4. **`pb test --locked`** — Run any local `*_test.proto` and `*.test.yaml` rule suites.
+4. **`pb test --locked`** *(when authoring custom `*.rules.yaml` rules)* — Run local `*_test.proto` and `*.test.yaml` rule suites (exits `1` if invoked with zero rule test fixtures).
 5. **`pb check --locked --against origin/main`** (or `--against https://github.com/<org>/<repo>.git#main` in shallow clones) — Run lint and breaking-change checks.
-6. **`pb generate --locked && git diff --exit-code`** — Verify committed generated code is up to date.
+6. **`pb generate --locked && test -z "$(git status --porcelain -uall)"`** — Verify committed generated code is up to date with zero modified or untracked files.
 
-### GitHub Actions Example
+### GitHub Actions (`pb-action`)
+
+Use [`greatliontech/pb-action`](https://github.com/greatliontech/pb-action) to install and SHA-256-verify `pb` across `{linux, darwin, windows} × {amd64, arm64}`, persist `PBCACHE`, run the CI gate with inline PR annotations, and automatically compare pull requests against the target branch over `fetch-depth: 1` shallow clones:
 
 ```yaml title=".github/workflows/proto.yml"
 name: Protobuf CI
@@ -82,32 +84,17 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
-        with:
-          fetch-depth: 0
+      - uses: greatliontech/pb-action@main
+```
 
-      - uses: actions/setup-go@v5
-        with:
-          go-version: stable
+Pass `generate: check` when generated SDK outputs are committed to Git (or `setup-only: true` to install `pb` and configure `PBCACHE` for custom `pb build` / `pb plugin push` steps):
 
-      - name: Install pb
-        run: go install github.com/greatliontech/pb/cmd/pb@latest
-
-      - name: Cache PBCACHE
-        uses: actions/cache@v4
-        with:
-          path: ~/.cache/pb
-          key: pb-${{ runner.os }}-${{ hashFiles('**/pb.lock') }}
-          restore-keys: pb-${{ runner.os }}-
-
-      - name: Verify formatting, lockfile, provenance, checks, and generated code
-        run: |
-          pb fmt --check -d
-          pb dep tidy --locked
-          pb dep download --locked
-          pb dep verify
-          pb check --locked --against origin/main
-          pb generate --locked
-          git diff --exit-code
+```yaml title=".github/workflows/proto-codegen.yml"
+steps:
+  - uses: actions/checkout@v5
+  - uses: greatliontech/pb-action@main
+    with:
+      generate: check
 ```
 
 ### Shallow Clones Without Full Git History
