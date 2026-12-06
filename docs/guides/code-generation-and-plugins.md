@@ -255,7 +255,7 @@ pb generate --job web-sdk   # runs generate.jobs.web-sdk
 
 ### Runner Modes (`--runner` / `PBRUNNER`)
 
-- **`auto` (default)**: Executes native `<os>/<arch>` OCI plugin layers directly inside `pb`'s OS sandbox (`Strong` Linux userns+seccomp, or `OS` tier via Linux Landlock, macOS Seatbelt, or Windows AppContainer + Job Object), falling back to a hardened rootless container (`--network=none --read-only --cap-drop=ALL --security-opt=no-new-privileges`) only when an image publishes `linux/*` layers alone on macOS/Windows or requires a full `/` rootfs where Linux user namespaces are restricted.
+- **`auto` (default)**: Executes native `<os>/<arch>` OCI plugin layers directly inside `pb`'s OS sandbox (`Strong` Linux userns+seccomp, or `OS` tier via Linux Landlock + seccomp, macOS Seatbelt, or Windows AppContainer + Job Object), falling back to a hardened `docker` or `podman` container (`--network=none --read-only --cap-drop=ALL --security-opt=no-new-privileges`) only when an image publishes `linux/*` layers alone on macOS/Windows or requires a full `/` rootfs where Linux user namespaces are restricted.
 - **`native`**: Require native OS sandboxing (never invoke Docker/Podman).
 - **`docker` / `podman`**: Force container execution.
 

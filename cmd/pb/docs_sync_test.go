@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/goccy/go-yaml"
@@ -275,11 +276,357 @@ func verifyManifestOverrides(t *testing.T, sn titledFenceSnippet, m *config.Mani
 	}
 }
 
+var loadTestdataBufRuleset = sync.OnceValues(func() (*check.Ruleset, error) {
+	base := filepath.Join("..", "..", "internal", "check", "testdata", "buf")
+	files := make(map[string][]byte)
+	for _, sub := range []string{"lint", "breaking"} {
+		dir := filepath.Join(base, sub)
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			return nil, err
+		}
+		for _, e := range entries {
+			if e.IsDir() || !config.IsRuleFileName(e.Name()) {
+				continue
+			}
+			b, err := os.ReadFile(filepath.Join(dir, e.Name()))
+			if err != nil {
+				return nil, err
+			}
+			files[sub+"/"+e.Name()] = b
+		}
+	}
+	return check.BuildRulesetFromFiles("testdata:buf-rules", "github.com/greatliontech/buf-rules", files, nil)
+})
+
+func resolvedRuleMatchesSelector(rr *check.ResolvedRule, sel string) bool {
+	alias, bare, hasColon := strings.Cut(sel, ":")
+	if hasColon {
+		return rr.Alias == alias && (rr.ID == bare || slices.Contains(rr.Tags, bare))
+	}
+	return rr.ID == sel || slices.Contains(rr.Tags, sel)
+}
+
+func selectorMatchesSelectedRule(sel string, selected []*check.ResolvedRule) bool {
+	for _, rr := range selected {
+		if resolvedRuleMatchesSelector(rr, sel) {
+			return true
+		}
+	}
+	return false
+}
+
+func selectorMatchesSelectedRuleWithParam(sel string, paramName string, selected []*check.ResolvedRule) bool {
+	for _, rr := range selected {
+		if !resolvedRuleMatchesSelector(rr, sel) {
+			continue
+		}
+		if slices.ContainsFunc(rr.ParamDefs, func(pd check.RuleParamDef) bool { return pd.Name == paramName }) {
+			return true
+		}
+	}
+	return false
+}
+
+func rulesetDefinesRuleOrTag(rs *check.Ruleset, kind check.Kind, bare string) bool {
+	if rs == nil {
+		return false
+	}
+	for _, rd := range rs.Rules {
+		if rd.Kind != kind {
+			continue
+		}
+		if rd.ID == bare || slices.Contains(rd.Tags, bare) {
+			return true
+		}
+	}
+	return false
+}
+
+func verifyManifestRuleSelection(t *testing.T, sn titledFenceSnippet, m *config.Manifest, bufRS *check.Ruleset) {
+	t.Helper()
+	for _, problem := range checkManifestRuleSelection(m, bufRS) {
+		t.Errorf("%s:%d (%s): %s", sn.file, sn.line, sn.title, problem)
+	}
+}
+
+func checkManifestRuleSelection(m *config.Manifest, bufRS *check.Ruleset) []string {
+	if m == nil || bufRS == nil {
+		return nil
+	}
+	var problems []string
+	checkSection := func(
+		kind check.Kind,
+		imports []config.RulesetImport,
+		selCfg check.SelectionConfig,
+		ignores []config.IgnoreEntry,
+	) {
+		var imported []*check.ImportedRuleset
+		bufAliases := make(map[string]bool)
+		hasOtherImports := false
+		for _, imp := range imports {
+			_, hasReplace := m.Replace[imp.Path]
+			if !config.IsLocalOrAbsPath(imp.Path) && imp.Version == "" && m.Module != imp.Path && !hasReplace {
+				problems = append(problems, string(kind)+".rulesets["+strconv.Quote(imp.Path)+"] is missing required version")
+			}
+			if imp.Path == "github.com/greatliontech/buf-rules" {
+				imported = append(imported, &check.ImportedRuleset{
+					Alias:   imp.Alias,
+					Ruleset: bufRS,
+				})
+				bufAliases[imp.Alias] = true
+			} else {
+				hasOtherImports = true
+			}
+		}
+
+		evalCfg := selCfg
+		evalIgnores := ignores
+		if hasOtherImports {
+			if len(imported) == 0 {
+				return
+			}
+			// If `enable` or `exclude` contains unprefixed bare selectors alongside custom rulesets,
+			// skip partial projection; otherwise validate all `<bufAlias>:`-prefixed selectors.
+			for _, sel := range append(slices.Clone(selCfg.Enable), selCfg.Exclude...) {
+				if !strings.Contains(sel, ":") {
+					return
+				}
+			}
+			hasBufSelector := func(sel string) bool {
+				alias, _, ok := strings.Cut(sel, ":")
+				return ok && bufAliases[alias]
+			}
+			evalCfg = check.SelectionConfig{
+				HasEnable: selCfg.HasEnable,
+				Severity:  make(map[string]string),
+				Params:    make(map[string]map[string]config.ParamValue),
+			}
+			for _, sel := range selCfg.Enable {
+				if hasBufSelector(sel) {
+					evalCfg.Enable = append(evalCfg.Enable, sel)
+				}
+			}
+			for _, sel := range selCfg.Exclude {
+				if hasBufSelector(sel) {
+					evalCfg.Exclude = append(evalCfg.Exclude, sel)
+				}
+			}
+			for sel, sev := range selCfg.Severity {
+				if hasBufSelector(sel) {
+					evalCfg.Severity[sel] = sev
+				}
+			}
+			for sel, pm := range selCfg.Params {
+				if hasBufSelector(sel) {
+					evalCfg.Params[sel] = pm
+				}
+			}
+			evalIgnores = make([]config.IgnoreEntry, len(ignores))
+			for i, ig := range ignores {
+				var bufRules []string
+				for _, sel := range ig.Rules {
+					if hasBufSelector(sel) {
+						bufRules = append(bufRules, sel)
+					}
+				}
+				evalIgnores[i] = config.IgnoreEntry{Paths: ig.Paths, Rules: bufRules}
+			}
+		}
+
+		selected, err := check.SelectRules(kind, imported, evalCfg)
+		if err != nil {
+			problems = append(problems, string(kind)+" SelectRules failed: "+err.Error())
+			return
+		}
+		for sel := range evalCfg.Severity {
+			if !selectorMatchesSelectedRule(sel, selected) {
+				problems = append(problems, string(kind)+".severity["+strconv.Quote(sel)+"] is inert (matches zero selected rules; add it to "+string(kind)+".enable)")
+			}
+		}
+		for sel, pm := range evalCfg.Params {
+			for pName := range pm {
+				if !selectorMatchesSelectedRuleWithParam(sel, pName, selected) {
+					problems = append(problems, string(kind)+".params["+strconv.Quote(sel)+"]["+strconv.Quote(pName)+"] is inert (matches zero selected rules declaring "+strconv.Quote(pName)+")")
+				}
+			}
+		}
+		for idx, ig := range evalIgnores {
+			for _, sel := range ig.Rules {
+				if !strings.Contains(sel, ":") {
+					definers := 0
+					for _, imp := range imported {
+						if rulesetDefinesRuleOrTag(imp.Ruleset, kind, sel) {
+							definers++
+						}
+					}
+					if definers > 1 {
+						problems = append(problems, string(kind)+".ignore["+strconv.Itoa(idx)+"] bare rule selector "+strconv.Quote(sel)+" is ambiguous across imported rulesets")
+					}
+				}
+				if !selectorMatchesSelectedRule(sel, selected) {
+					problems = append(problems, string(kind)+".ignore["+strconv.Itoa(idx)+"] rule "+strconv.Quote(sel)+" matches zero selected rules")
+				}
+			}
+		}
+	}
+
+	if m.Lint != nil {
+		checkSection(check.KindLint, m.Lint.Rulesets, check.SelectionConfig{
+			Enable:    m.Lint.Enable,
+			HasEnable: m.Lint.HasEnable,
+			Exclude:   m.Lint.Exclude,
+			Severity:  m.Lint.Severity,
+			Params:    m.Lint.Params,
+		}, m.Lint.Ignore)
+	}
+	if m.Breaking != nil {
+		checkSection(check.KindBreaking, m.Breaking.Rulesets, check.SelectionConfig{
+			Enable:    m.Breaking.Enable,
+			HasEnable: m.Breaking.HasEnable,
+			Exclude:   m.Breaking.Exclude,
+			Severity:  m.Breaking.Severity,
+			Params:    m.Breaking.Params,
+		}, m.Breaking.Ignore)
+	}
+	return problems
+}
+
+func TestCheckManifestRuleSelection(t *testing.T) {
+	t.Parallel()
+	bufRS, err := loadTestdataBufRuleset()
+	if err != nil {
+		t.Fatalf("loadTestdataBufRuleset: %v", err)
+	}
+
+	mustParse := func(t *testing.T, yml string) *config.Manifest {
+		t.Helper()
+		m, pErr := config.ParseManifest([]byte(yml))
+		if pErr != nil {
+			t.Fatalf("ParseManifest failed: %v\n%s", pErr, yml)
+		}
+		return m
+	}
+
+	// 1. Inert severity on unselected rule.
+	if probs := checkManifestRuleSelection(mustParse(t, `
+module: github.com/acme/orders
+lint:
+  rulesets:
+    - path: github.com/greatliontech/buf-rules
+      version: v0.2.2
+      alias: buf
+  enable:
+    - buf:STANDARD
+  severity:
+    buf:COMMENT_SERVICE: warning
+`), bufRS); len(probs) != 1 || !strings.Contains(probs[0], `lint.severity["buf:COMMENT_SERVICE"] is inert`) {
+		t.Fatalf("expected inert severity error, got %v", probs)
+	}
+
+	// 2. Inert tag-keyed params when the only rule owning that param is excluded.
+	if probs := checkManifestRuleSelection(mustParse(t, `
+module: github.com/acme/orders
+lint:
+  rulesets:
+    - path: github.com/greatliontech/buf-rules
+      version: v0.2.2
+      alias: buf
+  enable:
+    - buf:STANDARD
+  exclude:
+    - buf:RPC_REQUEST_RESPONSE_UNIQUE
+  params:
+    buf:STANDARD:
+      allow_same: true
+`), bufRS); len(probs) != 1 || !strings.Contains(probs[0], `lint.params["buf:STANDARD"]["allow_same"] is inert`) {
+		t.Fatalf("expected inert tag-keyed param error, got %v", probs)
+	}
+
+	// 3. Missing `rulesets` while setting `enable`.
+	if probs := checkManifestRuleSelection(mustParse(t, `
+module: github.com/acme/orders
+lint:
+  enable:
+    - buf:STANDARD
+`), bufRS); len(probs) == 0 {
+		t.Fatal("expected SelectRules error when rulesets is omitted with non-empty enable")
+	}
+
+	// 4. Missing `version` on external `buf-rules` import.
+	if probs := checkManifestRuleSelection(mustParse(t, `
+module: github.com/acme/orders
+lint:
+  rulesets:
+    - path: github.com/greatliontech/buf-rules
+      alias: buf
+`), bufRS); len(probs) != 1 || !strings.Contains(probs[0], "missing required version") {
+		t.Fatalf("expected missing version error, got %v", probs)
+	}
+
+	// 5. Ambiguous bare selector in `ignore[].rules` across two imported ruleset aliases.
+	if probs := checkManifestRuleSelection(mustParse(t, `
+module: github.com/acme/orders
+lint:
+  rulesets:
+    - path: github.com/greatliontech/buf-rules
+      version: v0.2.2
+      alias: buf
+    - path: github.com/greatliontech/buf-rules
+      version: v0.2.2
+      alias: buf2
+  enable:
+    - buf:STANDARD
+  ignore:
+    - paths:
+        - legacy/**
+      rules:
+        - FIELD_LOWER_SNAKE_CASE
+`), bufRS); len(probs) == 0 || !strings.Contains(probs[0], "ambiguous") {
+		t.Fatalf("expected ambiguous bare ignore rule error, got %v", probs)
+	}
+
+	// 6. Mixed `buf-rules` + local `./rules` import still catches inert `buf:*` severity and preserves `ignore[<idx>]` indices!
+	if probs := checkManifestRuleSelection(mustParse(t, `
+module: github.com/acme/orders
+lint:
+  rulesets:
+    - path: ./rules
+      alias: acme
+    - path: github.com/greatliontech/buf-rules
+      version: v0.2.2
+      alias: buf
+  enable:
+    - acme:SERVICE_DOC_REQUIRED
+    - buf:STANDARD
+  severity:
+    buf:COMMENT_SERVICE: warning
+  ignore:
+    - paths:
+        - first/**
+      rules:
+        - acme:SERVICE_DOC_REQUIRED
+    - paths:
+        - second/**
+      rules:
+        - buf:COMMENT_SERVICE
+`), bufRS); len(probs) != 2 || !strings.Contains(probs[0], `lint.severity["buf:COMMENT_SERVICE"] is inert`) || !strings.Contains(probs[1], `lint.ignore[1]`) {
+		t.Fatalf("expected mixed-ruleset inert buf severity and lint.ignore[1] errors, got %v", probs)
+	}
+}
+
 func verifyMarkdownTitledSnippets(t *testing.T, mdPath string, raw string, requireTitleOnConfigAndProto bool) []titledFenceSnippet {
 	t.Helper()
 	snippets := extractFenceSnippets(t, mdPath, raw, requireTitleOnConfigAndProto)
+	bufRS, err := loadTestdataBufRuleset()
+	if err != nil {
+		t.Fatalf("loadTestdataBufRuleset: %v", err)
+	}
 	stubScopes := make(map[string]*check.RulesetScope)
 	resolveStubImport := func(imp config.RulesetImport, _ string) (*check.RulesetScope, error) {
+		if imp.Path == "github.com/greatliontech/buf-rules" {
+			return bufRS.Scope, nil
+		}
 		key := imp.Path + "@" + imp.Version
 		if s, ok := stubScopes[key]; ok {
 			return s, nil
@@ -330,6 +677,7 @@ func verifyMarkdownTitledSnippets(t *testing.T, mdPath string, raw string, requi
 					continue
 				}
 				verifyManifestOverrides(t, sn, m)
+				verifyManifestRuleSelection(t, sn, m, bufRS)
 			}
 			if config.IsRuleFileName(sn.title) {
 				if _, err := config.ParseRuleFile(src); err != nil {

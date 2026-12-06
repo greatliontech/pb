@@ -167,7 +167,7 @@ pb dep tidy
 pb generate
 ```
 
-Every OCI plugin runs inside `pb`'s native OS sandbox (user namespaces + seccomp or Landlock on Linux, Seatbelt on macOS, AppContainer + Job Object on Windows) with network access denied, ambient environment variables scrubbed, and generated files committed atomically only after all plugins succeed.
+Every OCI plugin runs inside `pb`'s native OS sandbox (user namespaces + seccomp or Landlock + seccomp on Linux, Seatbelt on macOS, AppContainer + Job Object on Windows) with network access denied, ambient environment variables scrubbed, and generated files committed atomically only after all plugins succeed.
 
 ---
 

@@ -17,6 +17,7 @@ lint:
       version: v0.2.2
       alias: buf
   enable:
+    - buf:COMMENT_SERVICE
     - buf:STANDARD
   exclude:
     - buf:PACKAGE_DIRECTORY_MATCH
@@ -118,7 +119,9 @@ Set `lint.disallow_comment_ignores: true` in `pb.yaml` when organization policy 
 
 ## 3. Authoring Custom `*.rules.yaml` Rules
 
-Any `*.rules.yaml` file inside your module (or in a local ruleset directory imported via `path: ./rules`) is compiled and evaluated in `celEnv: 1`. Note that when `root: proto` is set on a schema-owning module, local rulesets outside `proto/` are imported explicitly via `path: ./rules`.
+Custom `*.rules.yaml` files are authored in `celEnv: 1`:
+- **`pb lint` and `pb breaking`** evaluate only rulesets explicitly imported in `pb.yaml` under `lint.rulesets` / `breaking.rulesets` (for example `path: ./rules` with `alias: acme` — note that `path: .` on a `root: proto` module resolves inside `proto/`, so rules in `./rules` outside `proto/` use `path: ./rules`).
+- **`pb test`** discovers `*.rules.yaml` files directly from the target directory tree without requiring `pb.yaml` `rulesets` imports.
 
 Each rule's `cel` expression returns `true` when the declaration conforms and `false` to emit a diagnostic:
 

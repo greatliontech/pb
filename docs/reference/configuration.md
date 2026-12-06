@@ -52,6 +52,7 @@ lint:
       version: v0.2.2
       alias: buf
   enable:
+    - buf:COMMENT_MESSAGE
     - buf:STANDARD
   exclude:
     - buf:PACKAGE_DIRECTORY_MATCH
@@ -216,7 +217,7 @@ Overrides mutate `google.protobuf.FileOptions` — scalar/enum fields (`go_packa
 | :--- | :--- | :--- | :--- |
 | `posture` | `"allow-unsigned" \| "require-provenance"` | `"allow-unsigned"` | Default provenance posture when no prefix rule matches. |
 | `allow_local` | `bool` | `false` | Permit `local` host plugin commands in `generate.plugins`. |
-| `min_tier` | `"OS" \| "Strong"` | `"OS"` | Minimum native `sandbox` isolation tier (`Strong` requires Linux user namespaces + seccomp; `OS` admits Linux Landlock, macOS Seatbelt, or Windows AppContainer + Job Object). |
+| `min_tier` | `"OS" \| "Strong"` | `"OS"` | Minimum native `sandbox` isolation tier (`Strong` requires Linux user namespaces + seccomp; `OS` admits Linux Landlock + seccomp, macOS Seatbelt, or Windows AppContainer + Job Object). |
 | `modules` | `ModuleTrustRule[]` | `[]` | Longest-prefix trust rules governing both `.proto` `modules` and external `rulesets`. |
 | `plugins` | `PluginTrustRule[]` | `[]` | Longest-prefix trust rules governing `oci` `plugins`. |
 
