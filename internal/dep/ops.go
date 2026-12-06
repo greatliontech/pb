@@ -364,6 +364,21 @@ func Get(ctx context.Context, opts Options, args []string) error {
 	return err
 }
 
+// shouldAdvanceVersion reports whether an untargeted or tagless `pb dep update`
+// should replace `cur` with `candidate`. It only advances under SemVer ordering
+// so a newer untagged pseudo-version or prerelease is never silently downgraded
+// to an older release tag (`REQ-mod-minimal-deps`).
+func shouldAdvanceVersion(cur string, candidate mod.Version) bool {
+	if cur == "" {
+		return true
+	}
+	curV, err := mod.ParseVersion(cur)
+	if err != nil {
+		return candidate.String() != cur
+	}
+	return mod.Compare(candidate, curV) > 0
+}
+
 // Update advances named or all direct modules/rulesets to their highest SemVer
 // release or explicitly re-resolves a named `<path>@<version>` or OCI plugin
 // `<ref>`, updating manifests and `pb.lock` (`REQ-mod-minimal-deps`).
@@ -471,7 +486,7 @@ func Update(ctx context.Context, opts Options, args []string) error {
 				if lErr != nil {
 					return lErr
 				}
-				if vi.Version.String() != curVer {
+				if shouldAdvanceVersion(curVer, vi.Version) {
 					u.manifest.Deps[depPath] = vi.Version.String()
 					changed = true
 				}
@@ -489,7 +504,7 @@ func Update(ctx context.Context, opts Options, args []string) error {
 					if lErr != nil {
 						return lErr
 					}
-					if vi.Version.String() != imps[i].Version {
+					if shouldAdvanceVersion(imps[i].Version, vi.Version) {
 						imps[i].Version = vi.Version.String()
 						changed = true
 					}
@@ -533,6 +548,9 @@ func Update(ctx context.Context, opts Options, args []string) error {
 			modPath, query, hasAt := strings.Cut(arg, "@")
 			if err := config.ValidateModulePath(modPath); err != nil {
 				return err
+			}
+			if ownedModules[modPath] {
+				return fmt.Errorf("cannot update %q: owned workspace module", modPath)
 			}
 			if rr, isRep := replacements[modPath]; isRep {
 				if rr.IsDir() {
@@ -592,7 +610,8 @@ func Update(ctx context.Context, opts Options, args []string) error {
 				return fmt.Errorf("target %q is not a declared module or ruleset dependency", modPath)
 			}
 
-			if !hasAt || query == "" {
+			explicitQuery := hasAt && query != ""
+			if !explicitQuery {
 				query = "latest"
 			}
 			vi, rErr := client.ResolveQuery(ctx, modPath, query)
@@ -601,10 +620,17 @@ func Update(ctx context.Context, opts Options, args []string) error {
 			}
 			refreshMods[modPath] = true
 
+			shouldSet := func(cur string) bool {
+				if explicitQuery {
+					return cur != vi.Version.String()
+				}
+				return shouldAdvanceVersion(cur, vi.Version)
+			}
+
 			for _, u := range units {
 				changed := false
-				if _, ok := u.manifest.Deps[modPath]; ok {
-					if u.manifest.Deps[modPath] != vi.Version.String() {
+				if curVer, ok := u.manifest.Deps[modPath]; ok {
+					if shouldSet(curVer) {
 						u.manifest.Deps[modPath] = vi.Version.String()
 						changed = true
 					}
@@ -612,7 +638,7 @@ func Update(ctx context.Context, opts Options, args []string) error {
 				updateRS := func(imps []config.RulesetImport) {
 					for i := range imps {
 						if imps[i].Path == modPath {
-							if imps[i].Version != vi.Version.String() {
+							if shouldSet(imps[i].Version) {
 								imps[i].Version = vi.Version.String()
 								changed = true
 							}

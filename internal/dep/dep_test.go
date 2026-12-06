@@ -1522,3 +1522,152 @@ deps:
 		t.Fatalf("expected error to attribute both missing deps, got %v", multiErr)
 	}
 }
+
+func TestUpdateDoesNotDowngradeNewerPseudoVersionOrPrerelease(t *testing.T) {
+	ctx := t.Context()
+	const (
+		pseudoVer = "v1.0.1-0.20261206120000-abcdef012345"
+		preVer    = "v0.3.0-rc.1"
+	)
+	proxy := pbtest.NewProxyServer(t,
+		pbtest.ModuleSpec{
+			Path:    "example.com/m/api",
+			Version: "v1.0.0",
+			Files: map[string]string{
+				"api/v1/api.proto": "syntax = \"proto3\";\npackage api.v1;\nmessage Api { string id = 1; }\n",
+			},
+		},
+		pbtest.ModuleSpec{
+			Path:    "example.com/m/api",
+			Version: pseudoVer,
+			Files: map[string]string{
+				"api/v1/api.proto": "syntax = \"proto3\";\npackage api.v1;\nmessage Api { string id = 1; string tag = 2; }\n",
+			},
+		},
+		pbtest.ModuleSpec{
+			Path:    "example.com/m/old",
+			Version: "v1.0.0",
+			Files: map[string]string{
+				"old/v1/old.proto": "syntax = \"proto3\";\npackage old.v1;\nmessage Old { string id = 1; }\n",
+			},
+		},
+		pbtest.ModuleSpec{
+			Path:    "example.com/m/old",
+			Version: "v1.2.0",
+			Files: map[string]string{
+				"old/v1/old.proto": "syntax = \"proto3\";\npackage old.v1;\nmessage Old { string id = 1; int32 rev = 2; }\n",
+			},
+		},
+		pbtest.ModuleSpec{
+			Path:    "example.com/r/rules",
+			Version: "v0.2.0",
+			Files: map[string]string{
+				"lint.rules.yaml": "celEnv: 1\nrules:\n  - id: OK\n    kind: lint\n    target: file\n    severity: error\n    cel: \"true\"\n    message: ok\n",
+			},
+		},
+		pbtest.ModuleSpec{
+			Path:    "example.com/r/rules",
+			Version: preVer,
+			Files: map[string]string{
+				"lint.rules.yaml": "celEnv: 1\nrules:\n  - id: OK\n    kind: lint\n    target: file\n    severity: error\n    cel: \"true\"\n    message: ok\n",
+			},
+		},
+	)
+	clientOpts := pbtest.NewProxyChain(t, true, proxy)
+
+	sb := pbtest.NewSandbox(t)
+	sb.WriteFiles(t, map[string]string{
+		"pb.yaml": fmt.Sprintf(`module: example.com/acme/app
+deps:
+  example.com/m/api: %s
+  example.com/m/old: v1.0.0
+lint:
+  rulesets:
+    - path: example.com/r/rules
+      version: %s
+      alias: r
+`, pseudoVer, preVer),
+		"app/v1/app.proto": `syntax = "proto3";
+package app.v1;
+import "api/v1/api.proto";
+import "old/v1/old.proto";
+message App {
+  api.v1.Api a = 1;
+  old.v1.Old o = 2;
+}
+`,
+	})
+	opts := Options{
+		WorkingDir:    sb.WorkDir,
+		CacheDir:      sb.CacheDir,
+		Cache:         sb.Cache,
+		ClientOptions: clientOpts,
+		Getenv:        sb.Getenv,
+	}
+
+	// 1. No-arg Update advances `old` (v1.0.0 -> v1.2.0) without downgrading newer pseudo-version `api` or prerelease `rules`.
+	if err := Update(ctx, opts, nil); err != nil {
+		t.Fatalf("Update(nil): %v", err)
+	}
+	m, _ := sb.ReadManifest(t, ".")
+	if got := m.Deps["example.com/m/old"]; got != "v1.2.0" {
+		t.Fatalf("old dep = %q, want v1.2.0", got)
+	}
+	if got := m.Deps["example.com/m/api"]; got != pseudoVer {
+		t.Fatalf("api dep downgraded to %q, want %q", got, pseudoVer)
+	}
+	if got := m.Lint.Rulesets[0].Version; got != preVer {
+		t.Fatalf("rules version downgraded to %q, want %q", got, preVer)
+	}
+
+	// 2. Tagless targeted Update also refuses to downgrade newer pseudo-version or prerelease.
+	if err := Update(ctx, opts, []string{"example.com/m/api", "example.com/r/rules"}); err != nil {
+		t.Fatalf("Update(tagless targets): %v", err)
+	}
+	m, _ = sb.ReadManifest(t, ".")
+	if got := m.Deps["example.com/m/api"]; got != pseudoVer {
+		t.Fatalf("tagless Update downgraded api to %q, want %q", got, pseudoVer)
+	}
+	if got := m.Lint.Rulesets[0].Version; got != preVer {
+		t.Fatalf("tagless Update downgraded rules to %q, want %q", got, preVer)
+	}
+
+	// 3. Explicit `@version` targeted Update still allows pinning/re-resolving to the requested release.
+	if err := Update(ctx, opts, []string{"example.com/m/api@v1.0.0", "example.com/r/rules@v0.2.0"}); err != nil {
+		t.Fatalf("Update(explicit versions): %v", err)
+	}
+	m, _ = sb.ReadManifest(t, ".")
+	if got := m.Deps["example.com/m/api"]; got != "v1.0.0" {
+		t.Fatalf("explicit Update api = %q, want v1.0.0", got)
+	}
+	if got := m.Lint.Rulesets[0].Version; got != "v0.2.0" {
+		t.Fatalf("explicit Update rules = %q, want v0.2.0", got)
+	}
+
+	// 4. Targeted Update on an owned workspace module fails closed (does not query upstream).
+	wsSB := pbtest.NewSandbox(t)
+	wsSB.WriteFiles(t, map[string]string{
+		"pb.work":               "use:\n  - rules\n  - app\n",
+		"rules/pb.yaml":         "module: example.com/r/rules\n",
+		"rules/lint.rules.yaml": "celEnv: 1\nrules:\n  - id: OK\n    kind: lint\n    target: file\n    severity: error\n    cel: \"true\"\n    message: ok\n",
+		"app/pb.yaml": `module: example.com/ws/app
+deps:
+  example.com/r/rules: v0.1.0
+lint:
+  rulesets:
+    - path: example.com/r/rules
+      alias: r
+`,
+		"app/app/v1/a.proto": "syntax = \"proto3\";\npackage app.v1;\nmessage A {}\n",
+	})
+	wsOpts := Options{
+		WorkingDir:    wsSB.WorkDir,
+		CacheDir:      wsSB.CacheDir,
+		Cache:         wsSB.Cache,
+		ClientOptions: clientOpts,
+		Getenv:        wsSB.Getenv,
+	}
+	if err := Update(ctx, wsOpts, []string{"example.com/r/rules"}); err == nil || !strings.Contains(err.Error(), "owned workspace module") {
+		t.Fatalf("expected owned workspace module error on targeted Update, got %v", err)
+	}
+}
