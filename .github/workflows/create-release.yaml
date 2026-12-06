@@ -132,7 +132,7 @@ jobs:
         with:
           go-version-file: go.mod
 
-      - uses: sigstore/cosign-installer@v4
+      - uses: sigstore/cosign-installer@v4.1.4
         if: steps.assets.outputs.needed == 'true'
 
       - name: Build, checksum, and sign binaries
