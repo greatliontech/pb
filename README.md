@@ -1,47 +1,68 @@
 # `pb`
 
-`pb` is a single static pure-Go (`CGO_ENABLED=0`) Protocol Buffers toolchain across `{linux, darwin, windows} × {amd64, arm64}` — combining decentralized Git module management, offline supply-chain provenance verification, parameterized CEL linting and breaking-change detection, sandboxed OCI code generation, zero-configuration formatting, one-shot Buf migration, and an LSP 3.18 language server in one binary with zero C++ `protoc`, host `git`, or container daemon requirements.
+`pb` is a self-contained Protocol Buffers toolchain in a single static binary — replacing `protoc`, `buf`, central schema registries, Docker plugin containers, and separate editor daemons.
+
+Point `pb` at `.proto` modules in any public or private Git repository: it resolves versions with **Minimal Version Selection (MVS)**, verifies **Sigstore / SSH / PGP provenance 100% offline**, runs **parameterized CEL lint & breaking checks** (with `--fix` and `pb test`), executes **OCI codegen plugins inside native OS sandboxes**, formats `.proto` and YAML files with zero configuration, and powers your IDE via an embedded **LSP 3.18** server.
 
 ---
 
-## Highlights
+## Why `pb`?
 
-- **Pure-Go Compiler (`protoc-go`)**: Compiles `proto2`, `proto3`, and Protobuf Editions `2023`..`2026` (including `import option`) with embedded Google Well-Known Types and isolated descriptor registries.
-- **Decentralized Git Modules & Pure MVS**: Resolves `.proto` modules directly from public or private Git repositories (or stateless HTTPS proxies) via Minimal Version Selection, pinning `h1:` archive digests in `pb.lock`.
-- **100% Offline Supply-Chain Provenance**: Verifies Sigstore keyless OIDC bundles (embedded Rekor proof + Fulcio leaf) and pinned SSH/OpenPGP/PKIX keys offline, with end-to-end Git Merkle tree-skeleton binding and lockfile no-downgrade enforcement.
-- **Parameterized CEL Rules (`celEnv: 1`)**: Zero hardcoded rules — import version-pinned rulesets (`github.com/greatliontech/buf-rules`) or author custom `*.rules.yaml` lint/breaking rules with typed `params`, deterministic `--fix` quick-fixes, and `pb test` suites.
-- **Sandboxed OCI Code Generation**: Pulls and verifies multi-platform OCI plugin images via `ocifs`, executes plugins inside native OS sandboxes (`Strong` Linux userns+seccomp, macOS Seatbelt, Windows AppContainer + Job Object) with network denied, applies declarative/CEL `FileOptions` overrides, and builds/pushes plugin images daemonlessly (`pb plugin`).
-- **First-Class Private Repo & Registry Auth**: Native `.netrc`, Git `credential.helper`, `~/.git-credentials`, `PBSSH` (`<glob>[=[<user>@]<host>[:<port>]]` + merged Unix/Windows SSH agent and `~/.ssh/id_*` auth), and Docker/Podman/OCI credential-helper support.
-- **Built-In LSP 3.18 (`pb lsp`) & JSON Schemas**: Live diagnostics, navigation, cross-file rename, quick-fixes, CodeLens rule tests, completions, and formatting across `.proto`, `pb.yaml`, `pb.work`, `*.rules.yaml`, `*.test.yaml`, and `pb/config.yaml`.
+| Capability | `protoc` + scripts | `buf` + BSR | `pb` |
+| :--- | :--- | :--- | :--- |
+| **Runtime footprint** | C++ `protoc` + host plugins + shell glue | CLI + BSR account / remote calls (or Docker) | **One static binary** (`linux`, `darwin`, `windows` × `amd64`, `arm64`); no `protoc`, `git`, or container daemon |
+| **Dependencies** | Manual `-I` paths or vendored `.proto` copies | Central Buf Schema Registry (`buf.build`) | **Decentralized Git repos** (plus optional stateless HTTPS proxies) with Go-style **Pure MVS** |
+| **Supply-chain security** | None | Registry-trusted | **100% offline provenance** (Sigstore keyless OIDC, SSH, OpenPGP, PKIX) + Git Merkle tree binding in `pb.lock` |
+| **Lint & breaking rules** | External plugins | Hardcoded Go rule set + limited global toggles | **Parameterized CEL (`celEnv: 1`)** — import [`buf-rules`](https://github.com/greatliontech/buf-rules) or write custom `*.rules.yaml` with `--fix` & `pb test` |
+| **File-option overrides** | Manual edits in `.proto` files | Implicit "managed mode" heuristics | **Explicit `generate.overrides`** (`value`, `cel`, `preserve: true`) — zero hidden magic |
+| **Codegen plugins** | Unsandboxed host binaries | Remote BSR execution or Docker containers | **Digest-pinned multi-platform OCI images** ([`pb-plugins`](https://github.com/greatliontech/pb-plugins)) run locally in **native OS sandboxes** with network denied |
+| **Migration** | Manual | Proprietary `buf.*` config family | **One-shot `pb migrate`** converts `buf.yaml`, `buf.work.yaml`, `buf.lock`, and `buf.gen*.yaml` into `pb.yaml` + `pb.lock` |
 
 ---
 
 ## Install
 
-Download a static binary (`pb-<os>-<arch>`) from [GitHub Releases](https://github.com/greatliontech/pb/releases), install with Go:
+### Pre-built Binary or Go Toolchain
+
+Download a static binary (`pb-<os>-<arch>`) and verify `checksums.txt` from [GitHub Releases](https://github.com/greatliontech/pb/releases), or install with Go:
 
 ```sh
 go install github.com/greatliontech/pb/cmd/pb@latest
 ```
 
-or build locally into `~/.local/bin/pb` with zsh completions via `task install`.
+From a local checkout, `task install` builds `~/.local/bin/pb` and installs `zsh` completions.
+
+### GitHub Actions
+
+Run formatting, lockfile verification, offline provenance checks, rule tests, and PR-aware lint/breaking checks in CI with [`greatliontech/pb-action`](https://github.com/greatliontech/pb-action):
+
+```yaml title=".github/workflows/proto.yml"
+name: Protobuf CI
+on: [push, pull_request]
+jobs:
+  proto:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: greatliontech/pb-action@main
+```
 
 ---
 
 ## Quickstart
 
-Most repositories need only two files at the repository root — `pb.yaml` and `pb.lock` (plus `pb.work` only for multi-module workspaces):
+Most repositories need only **`pb.yaml`** and **`pb.lock`** at the repository root (with `pb.work` reserved for multi-module monorepos):
 
 ```yaml title="pb.yaml"
 # yaml-language-server: $schema=https://greatliontech.github.io/pb/schemas/pb.schema.json
 module: github.com/acme/weather
 root: proto
 deps:
-  github.com/googleapis/googleapis: v0.0.0-20260101000000-abcdef123456
+  github.com/googleapis/googleapis: v0.0.0-20260115120000-0123456789ab
 lint:
   rulesets:
     - path: github.com/greatliontech/buf-rules
-      version: v0.3.0
+      version: v0.2.2
       alias: buf
   enable:
     - buf:STANDARD
@@ -49,7 +70,7 @@ breaking:
   against: main
   rulesets:
     - path: github.com/greatliontech/buf-rules
-      version: v0.3.0
+      version: v0.2.2
       alias: buf
   enable:
     - buf:FILE
@@ -59,7 +80,10 @@ breaking:
 generate:
   clean: true
   plugins:
-    - ref: ghcr.io/greatliontech/pb-plugins/protocolbuffers/go:v1.36.11
+    - ref: ghcr.io/greatliontech/pb-plugins/protocolbuffers/go:v1.36.12
+      out: gen/go
+      opt: paths=source_relative
+    - ref: ghcr.io/greatliontech/pb-plugins/connectrpc/go:v1.21.0
       out: gen/go
       opt: paths=source_relative
   overrides:
@@ -72,17 +96,28 @@ generate:
 ```
 
 ```sh
-pb dep tidy               # reconcile minimal MVS deps and pin digests + provenance in pb.lock
+pb dep tidy               # resolve minimal MVS deps and pin digests + provenance in pb.lock
 pb fmt -w                 # format .proto and pb YAML files canonically
 pb check --against main   # run CEL lint + breaking-change checks
 pb generate               # run verified OCI plugins inside the native OS sandbox
 ```
 
-Migrating an existing Buf repository (`v1`, `v1beta1`, or `v2`):
+### Switching from Buf?
+
+Convert an existing Buf `v1`, `v1beta1`, or `v2` repository (`buf.yaml`, `buf.work.yaml`, `buf.lock`, `buf.gen*.yaml`, and `// buf:lint:ignore` comments) in one command:
 
 ```sh
 pb migrate --remove-buf
 ```
+
+---
+
+## Ecosystem
+
+- **[`pb-plugins`](https://github.com/greatliontech/pb-plugins)** — 73 reproducible, keyless-signed multi-platform OCI codegen plugins (`ghcr.io/greatliontech/pb-plugins/<owner>/<plugin>:<tag>`) across Go, Connect, gRPC, TypeScript/ES, Python, Rust, Swift, Dart, JVM, C++, C#, OpenAPI, and JSON Schema.
+- **[`buf-rules`](https://github.com/greatliontech/buf-rules)** — Buf's 113 `lint` and `breaking` rules implemented as a parameterized `celEnv: 1` ruleset (`MINIMAL`, `BASIC`, `STANDARD`, `COMMENTS`, `UNARY_RPC`, `FILE`, `PACKAGE`, `WIRE_JSON`, `WIRE`).
+- **[`pb-action`](https://github.com/greatliontech/pb-action)** — Official GitHub Action for cross-platform installation, `PBCACHE` persistence, shallow-clone PR breaking checks, and inline PR annotations.
+- **Editor Extensions (`pb lsp`)** — [`vscode-pb`](https://github.com/greatliontech/vscode-pb) (VS Code / Cursor), [`pb.nvim`](https://github.com/greatliontech/pb.nvim) (Neovim `0.11+`), and [`intellij-pb`](https://github.com/greatliontech/intellij-pb) (JetBrains IDEs).
 
 ---
 
@@ -107,7 +142,14 @@ pb migrate --remove-buf
 
 Full documentation lives in **[`docs/`](docs/README.md)**:
 
-- **Guides**: [Getting Started](docs/guides/getting-started.md) · [Migrating from Buf](docs/guides/migrating-from-buf.md) · [Modules & Workspaces](docs/guides/modules-and-workspaces.md) · [Private Origins & Registries](docs/guides/private-origins-and-registries.md) · [Provenance & Trust](docs/guides/provenance-and-trust.md) · [Lint, Breaking & Rules](docs/guides/lint-breaking-and-rules.md) · [Code Generation & Plugins](docs/guides/code-generation-and-plugins.md) · [Editors & CI](docs/guides/editors-and-ci.md)
+- **Start & Migrate**: [Getting Started](docs/guides/getting-started.md) · [How `pb` Works (Concepts)](docs/guides/concepts.md) · [Migrating from Buf](docs/guides/migrating-from-buf.md)
+- **Workflows & Recipes**: [Modules & Workspaces](docs/guides/modules-and-workspaces.md) · [Code Generation & Plugins](docs/guides/code-generation-and-plugins.md) · [Lint, Breaking & Custom Rules](docs/guides/lint-breaking-and-rules.md) · [Compiling, Exporting & Payloads](docs/guides/compiling-and-payloads.md)
+- **Security, Infra & Tooling**: [Provenance & Trust](docs/guides/provenance-and-trust.md) · [Private Origins & Registries](docs/guides/private-origins-and-registries.md) · [Editors & CI](docs/guides/editors-and-ci.md)
 - **Reference**: [CLI Reference](docs/reference/cli.md) · [Configuration & File Formats](docs/reference/configuration.md) · [`celEnv: 1` Reference](docs/reference/cel-env-1.md)
-- **JSON Schemas**: [`schemas/*.schema.json`](schemas)
-- **Specifications**: [`docs/specs/`](docs/specs)
+- **Schemas & Specs**: [`schemas/*.schema.json`](schemas) · [`docs/specs/`](docs/specs)
+
+---
+
+## License
+
+Apache License 2.0 — see [LICENSE](LICENSE).

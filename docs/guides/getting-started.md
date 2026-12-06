@@ -1,6 +1,6 @@
 # Getting Started with `pb`
 
-This guide walks through installing `pb`, initializing a Protocol Buffers module, adding external dependencies, formatting and linting `.proto` schemas, checking for breaking changes, and generating code inside `pb`'s OS sandbox.
+This guide walks through installing `pb`, initializing a Protocol Buffers module, adding external Git dependencies, formatting and linting `.proto` schemas, checking for breaking changes, and generating Go + Connect RPC code inside `pb`'s OS sandbox.
 
 ---
 
@@ -27,7 +27,7 @@ git init -b main
 pb init github.com/acme/orders
 ```
 
-To keep `.proto` sources inside a `proto/` subdirectory without creating a nested `pb.yaml`, set `root: proto` in your root `pb.yaml`:
+To keep `.proto` sources inside a `proto/` subdirectory while keeping `pb.yaml` at the repository root, set `root: proto`:
 
 ```yaml title="pb.yaml"
 module: github.com/acme/orders
@@ -63,7 +63,7 @@ service OrderService {
 ```
 
 > [!NOTE]
-> The 20 standard `google/protobuf/*.proto` Well-Known Types (`timestamp.proto`, `duration.proto`, `any.proto`, `descriptor.proto`, etc.) are embedded directly in the `pb` binary and resolve automatically with zero dependencies in `pb.yaml`.
+> All 20 standard `google/protobuf/*.proto` Well-Known Types (`timestamp.proto`, `duration.proto`, `any.proto`, `descriptor.proto`, etc.) are embedded directly inside `pb` and resolve automatically with zero `deps` in `pb.yaml`.
 
 ---
 
@@ -77,7 +77,7 @@ pb ls-files
 pb build -o orders.binpb
 ```
 
-Check formatting without modifying files (suitable for pre-commit hooks and CI):
+Verify formatting without modifying files (ideal for pre-commit hooks and CI):
 
 ```sh
 pb fmt --check -d
@@ -87,14 +87,14 @@ pb fmt --check -d
 
 ## 4. Add External Dependencies (`pb dep`)
 
-Add an external `.proto` module with `pb dep get` and verify cached digests and provenance offline with `pb dep verify`:
+Add an external `.proto` module directly from its Git repository path with `pb dep get` and verify cached archive digests and provenance offline with `pb dep verify`:
 
 ```sh
 pb dep get github.com/bufbuild/protovalidate/proto/protovalidate@latest
 pb dep verify
 ```
 
-Once your `.proto` files import declarations from that dependency (for example `import "buf/validate/validate.proto";`), run `pb dep tidy` to reconcile `pb.yaml` `deps` to the minimal set of imported modules under pure Minimal Version Selection (MVS) and prune any unused pins from `pb.lock`:
+Once your `.proto` files import declarations from that dependency (for example `import "buf/validate/validate.proto";`), run `pb dep tidy` to reconcile `pb.yaml` `deps` to the minimal set of imported modules under Minimal Version Selection (MVS) and prune unused pins from `pb.lock`:
 
 ```sh
 pb dep tidy
@@ -104,7 +104,7 @@ pb dep tidy
 
 ## 5. Lint and Check Breaking Changes (`pb lint`, `pb breaking`, `pb check`)
 
-`pb` ships zero hardcoded rules; instead, you import version-pinned `celEnv: 1` rulesets (such as `github.com/greatliontech/buf-rules`) or write local `*.rules.yaml` files:
+`pb` embeds zero hardcoded rules; instead, you import version-pinned `celEnv: 1` rulesets such as [`github.com/greatliontech/buf-rules`](https://github.com/greatliontech/buf-rules) or author local `*.rules.yaml` files:
 
 ```yaml title="pb.yaml"
 module: github.com/acme/orders
@@ -112,7 +112,7 @@ root: proto
 lint:
   rulesets:
     - path: github.com/greatliontech/buf-rules
-      version: v0.3.0
+      version: v0.2.2
       alias: buf
   enable:
     - buf:STANDARD
@@ -120,13 +120,13 @@ breaking:
   against: main
   rulesets:
     - path: github.com/greatliontech/buf-rules
-      version: v0.3.0
+      version: v0.2.2
       alias: buf
   enable:
     - buf:FILE
 ```
 
-Pin the ruleset in `pb.lock`, run `pb lint`, commit your initial baseline on `main`, and run `pb check` (which evaluates `lint` plus `breaking` against `breaking.against` whenever a baseline is configured):
+Pin the ruleset in `pb.lock`, run `pb lint`, commit your initial baseline on `main`, and run `pb check` (which runs both `lint` and `breaking` against `breaking.against`):
 
 ```sh
 pb dep tidy
@@ -139,7 +139,7 @@ pb check
 
 ## 6. Generate Code Inside `pb`'s Sandbox (`pb generate`)
 
-Add an OCI plugin under `generate.plugins` and derive language options declaratively via `generate.overrides` so `.proto` files stay free of language-specific boilerplate:
+Configure OCI plugins from [`pb-plugins`](https://github.com/greatliontech/pb-plugins) under `generate.plugins` and derive language options declaratively via `generate.overrides` so `.proto` files stay free of language-specific boilerplate:
 
 ```yaml title="pb.yaml"
 module: github.com/acme/orders
@@ -147,7 +147,10 @@ root: proto
 generate:
   clean: true
   plugins:
-    - ref: ghcr.io/greatliontech/pb-plugins/protocolbuffers/go:v1.36.11
+    - ref: ghcr.io/greatliontech/pb-plugins/protocolbuffers/go:v1.36.12
+      out: gen/go
+      opt: paths=source_relative
+    - ref: ghcr.io/greatliontech/pb-plugins/connectrpc/go:v1.21.0
       out: gen/go
       opt: paths=source_relative
   overrides:
@@ -157,19 +160,20 @@ generate:
       cel: "\"github.com/acme/orders/gen/go/\" + dir(file)"
 ```
 
-Pin the OCI plugin manifest-list digest in `pb.lock` and run code generation:
+Pin the OCI plugin manifest-list digests in `pb.lock` and generate code:
 
 ```sh
 pb dep tidy
 pb generate
 ```
 
-Every OCI plugin runs inside `pb`'s native OS sandbox (`Strong` userns+seccomp on Linux, Seatbelt on macOS, AppContainer + Job Object on Windows) with network access denied, ambient environment variables scrubbed, and outputs committed atomically only after all plugins succeed.
+Every OCI plugin runs inside `pb`'s native OS sandbox (user namespaces + seccomp or Landlock on Linux, Seatbelt on macOS, AppContainer + Job Object on Windows) with network access denied, ambient environment variables scrubbed, and generated files committed atomically only after all plugins succeed.
 
 ---
 
 ## Next Steps
 
-- Coming from Buf? Run a one-shot conversion with [Migrating from Buf](migrating-from-buf.md).
-- Working across multiple modules or private repos? Read [Modules & Workspaces](modules-and-workspaces.md) and [Private Origins & Registries](private-origins-and-registries.md).
-- Writing custom rules or testing quick-fixes? Read [Lint, Breaking & Custom Rules](lint-breaking-and-rules.md) and the [`celEnv: 1` Reference](../reference/cel-env-1.md).
+- Understand how `pb` separates project manifests, workspaces, lockfiles, and host settings in [How `pb` Works](concepts.md).
+- Coming from Buf? Convert your repository in one command with [Migrating from Buf](migrating-from-buf.md).
+- Explore Go, TypeScript, Python, Rust, and JVM generation stacks in [Code Generation & Plugins](code-generation-and-plugins.md).
+- Set up your IDE (`pb lsp`) and CI checks (`pb-action`) in [Editors & CI](editors-and-ci.md).

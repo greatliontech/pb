@@ -2,11 +2,11 @@
 
 `pb migrate` performs a deterministic, zero-heuristic, one-shot conversion of Buf `v1`, `v1beta1`, and `v2` repositories (`buf.yaml`, `buf.work.yaml`, `buf.lock`, `buf.gen.yaml`, and `buf.gen.*.yaml`) into `pb.yaml` and `pb.lock` (creating `pb.work` only when migrating multi-module workspaces).
 
-`pb` carries zero runtime compatibility shims for `buf.*` files: once `pb migrate` finishes cleanly, `pb.yaml` and `pb.lock` are the sole configuration files.
+`pb` carries zero runtime compatibility shims for `buf.*` files: once `pb migrate` finishes cleanly, `pb.yaml` and `pb.lock` are your sole configuration files.
 
 ---
 
-## Quick Migration
+## 1. Quick Migration
 
 From your repository root:
 
@@ -20,7 +20,7 @@ When `buf.yaml` lives inside a subdirectory (for example `proto/buf.yaml`):
 pb migrate --dir proto
 ```
 
-Once every line reports `->` with zero unmapped `!!` facts, re-run with `--remove-buf` (or delete `buf.*` in Git) and verify the migrated build:
+`pb migrate` prints every translated fact (`<buf key> -> <pb form>`) and flags anything requiring an explicit mapping (`<buf key> !! <reason>`). Once every line reports `->`, re-run with `--remove-buf` (or `git rm` your `buf.*` files) and verify the migrated build:
 
 ```sh
 pb migrate --remove-buf
@@ -31,25 +31,25 @@ pb generate --locked
 
 ---
 
-## What `pb migrate` Translates
+## 2. What `pb migrate` Translates
 
 | Buf Concept | `pb` Output |
 | :--- | :--- |
 | Single-module `buf.yaml` (including v2 `modules: [{path: proto}]`) | Single root `pb.yaml` with `module: <git-origin-path>` and `root: proto` (no `pb.work` created) |
 | Multi-module v2 `buf.yaml` or v1 `buf.work.yaml` | Root `pb.work` (`use: [...]`), per-module `pb.yaml`, and one shared root `pb.lock` |
 | Implicit cross-sibling `.proto` imports (including `import option`) | Explicit `deps` entries added to each importing sibling's `pb.yaml` |
-| `lint` / `breaking` categories & IDs (`DEFAULT`, `STANDARD`, `FILE`, `WIRE_JSON`, etc.) | `github.com/greatliontech/buf-rules` imported as `buf` (`DEFAULT` -> `buf:STANDARD`, `except` -> `exclude`, `ignore` / `ignore_only` -> `ignore`) |
-| Buf rule options (`enum_zero_value_suffix`, `service_suffix`, `ignore_unstable_packages`, `rpc_allow_*`) | Typed `lint.params` / `breaking.params` on `buf-rules` (no wrapper `.rules.yaml` boilerplate) |
+| `lint` / `breaking` categories & IDs (`DEFAULT`, `STANDARD`, `FILE`, `WIRE_JSON`, etc.) | [`github.com/greatliontech/buf-rules`](https://github.com/greatliontech/buf-rules) imported as `buf` (`DEFAULT` -> `buf:STANDARD`, `except` -> `exclude`, `ignore` / `ignore_only` -> `ignore`) |
+| Buf rule options (`enum_zero_value_suffix`, `service_suffix`, `ignore_unstable_packages`, `rpc_allow_*`) | Typed `lint.params` / `breaking.params` on `buf-rules` (zero wrapper `.rules.yaml` boilerplate) |
 | `// buf:lint:ignore <ID>` leading comments | Rewritten in place to `// pb:ignore buf:<ID>` (disable with `--no-rewrite-comments`) |
-| Known BSR `deps` (`buf.build/googleapis/googleapis`, `buf.build/bufbuild/protovalidate`, Envoy, xDS, gRPC, OpenTelemetry, etc.) | Mapped to canonical Git module paths and resolved to SemVer releases or pseudo-versions (`wellknowntypes`, `gofeatures`, and `csharpfeatures` drop cleanly because `pb` embeds WKTs) |
+| Known BSR `deps` (`buf.build/googleapis/googleapis`, `buf.build/bufbuild/protovalidate`, Envoy, xDS, gRPC, OpenTelemetry, etc.) | Mapped to canonical Git module paths and pinned in `pb.lock` (`wellknowntypes`, `gofeatures`, and `csharpfeatures` drop cleanly because `pb` embeds WKTs) |
 | `buf.gen.yaml` & `buf.gen.<name>.yaml` | Default `generate` section in `pb.yaml` plus `generate.jobs.<name>` for named templates |
-| Remote BSR plugins (`buf.build/protocolbuffers/go`, `buf.build/bufbuild/es`, `buf.build/connectrpc/go`, etc.) | Mapped to `ghcr.io/greatliontech/pb-plugins/<owner>/<plugin>:<tag>` OCI plugin refs and pinned in `pb.lock` |
+| Remote BSR plugins (73 catalogued plugins: `protocolbuffers/*`, `connectrpc/*`, `grpc/*`, `bufbuild/*`, `grpc-ecosystem/*`, `anthropics/*`, `apple/*`, `community/*`) | Mapped to `ghcr.io/greatliontech/pb-plugins/<owner>/<plugin>:<tag>` OCI plugin refs and digest-pinned in `pb.lock` |
 | Local plugins (`local:` / `path:`) | Mapped to `generate.plugins[].local` with `trust.allow_local: true` |
 | Managed mode (`enabled: true`, prefixes, suffixes, `override`, `disable`, `except`) | Translated to explicit `value`, `cel`, and `preserve: true` entries in `generate.overrides` |
 
 ---
 
-## Before & After Example
+## 3. Before & After Example
 
 ### Buf v2 Input (`buf.yaml` + `buf.gen.yaml`)
 
@@ -82,12 +82,17 @@ managed:
     - file_option: go_package_prefix
       value: github.com/acme/orders/gen/go
 plugins:
-  - remote: buf.build/protocolbuffers/go:v1.36.11
+  - remote: buf.build/protocolbuffers/go:v1.36.12
+    out: gen/go
+    opt: paths=source_relative
+  - remote: buf.build/connectrpc/go:v1.21.0
     out: gen/go
     opt: paths=source_relative
 ```
 
-### Migrated `pb.yaml`
+### Clean Go + Connect `pb.yaml`
+
+After running `pb migrate --remove-buf`, pruning unused non-Go managed-mode overrides, and setting `breaking.against: main`, the entire repository is governed by a single concise `pb.yaml` (plus `pb.lock`):
 
 ```yaml title="pb.yaml"
 module: github.com/acme/orders
@@ -98,7 +103,7 @@ deps:
 lint:
   rulesets:
     - path: github.com/greatliontech/buf-rules
-      version: v0.3.0
+      version: v0.2.2
       alias: buf
   enable:
     - buf:STANDARD
@@ -106,9 +111,10 @@ lint:
     buf:ENUM_ZERO_VALUE_SUFFIX:
       suffix: _UNKNOWN
 breaking:
+  against: main
   rulesets:
     - path: github.com/greatliontech/buf-rules
-      version: v0.3.0
+      version: v0.2.2
       alias: buf
   enable:
     - buf:FILE
@@ -118,7 +124,60 @@ breaking:
 generate:
   clean: true
   plugins:
-    - ref: ghcr.io/greatliontech/pb-plugins/protocolbuffers/go:v1.36.11
+    - ref: ghcr.io/greatliontech/pb-plugins/protocolbuffers/go:v1.36.12
+      out: gen/go
+      opt: paths=source_relative
+    - ref: ghcr.io/greatliontech/pb-plugins/connectrpc/go:v1.21.0
+      out: gen/go
+      opt: paths=source_relative
+  overrides:
+    - files:
+        - "**"
+      except:
+        - github.com/googleapis/googleapis
+      option: go_package
+      cel: "\"github.com/acme/orders/gen/go/\" + dir(file)"
+```
+
+> [!TIP]
+> Because Buf's `managed.enabled: true` implicitly activates default `FileOptions` rules across C++, C#, Java, Objective-C, PHP, and Ruby simultaneously, `pb migrate` materializes all 10 language rules explicitly in `generate.overrides` so descriptor output matches Buf bit-for-bit out of the box. In a single-language repository, delete the unused language entries from `generate.overrides` as shown above.
+
+<details>
+<summary>View exact unpruned <code>pb migrate</code> output for <code>managed.enabled: true</code></summary>
+
+```yaml title="migrated/pb.yaml"
+module: github.com/acme/orders
+root: proto
+deps:
+  github.com/bufbuild/protovalidate/proto/protovalidate: v0.10.0
+  github.com/googleapis/googleapis: v0.0.0-20260115120000-0123456789ab
+lint:
+  rulesets:
+    - path: github.com/greatliontech/buf-rules
+      version: v0.2.2
+      alias: buf
+  enable:
+    - buf:STANDARD
+  params:
+    buf:ENUM_ZERO_VALUE_SUFFIX:
+      suffix: _UNKNOWN
+breaking:
+  rulesets:
+    - path: github.com/greatliontech/buf-rules
+      version: v0.2.2
+      alias: buf
+  enable:
+    - buf:FILE
+  params:
+    buf:FILE:
+      ignore_unstable_packages: true
+generate:
+  clean: true
+  plugins:
+    - ref: ghcr.io/greatliontech/pb-plugins/protocolbuffers/go:v1.36.12
+      out: gen/go
+      opt: paths=source_relative
+    - ref: ghcr.io/greatliontech/pb-plugins/connectrpc/go:v1.21.0
       out: gen/go
       opt: paths=source_relative
   overrides:
@@ -184,14 +243,13 @@ generate:
       cel: "cel.bind(base, dir(file) == \"\" ? \"github.com/acme/orders/gen/go\" : \"github.com/acme/orders/gen/go/\" + dir(file), cel.bind(parts, file.package == \"\" ? [] : file.package.split(\".\"), size(parts) >= 2 && parts[size(parts) - 1].matches(\"^v(0*[1-9][0-9]{0,8})(test.*|(p(0*[1-9][0-9]{0,8}))?(alpha|beta)(0*[1-9][0-9]{0,8})?)?$\") ? base + \";\" + parts[size(parts) - 2] + parts[size(parts) - 1] : base))"
 ```
 
-> [!TIP]
-> Because Buf's `managed.enabled: true` implicitly synthesizes file options across C++, C#, Java, Objective-C, PHP, and Ruby, `pb migrate` materializes every active managed-mode rule explicitly in `generate.overrides` so `pb generate` produces identical descriptors with zero hidden magic. In a single-language repository (such as Go-only), you can prune the unused language entries from `generate.overrides` and set a default `breaking.against` ref (for example `against: main`).
+</details>
 
 ---
 
-## Resolving Unmapped (`!!`) Dependencies and Plugins
+## 4. Resolving Unmapped (`!!`) Dependencies and Plugins
 
-`pb migrate` never guesses origins for private or uncatalogued `buf.build/<owner>/<name>` modules or plugins. When an unmapped `!!` line is printed, supply explicit `--dep` and `--plugin` mappings (and `--module` if the checkout has no Git `origin` remote):
+`pb migrate` never guesses Git origins or OCI registries for private or uncatalogued `buf.build/<owner>/<name>` modules or plugins. When an unmapped `!!` line is printed, pass repeatable `--dep` and `--plugin` flags (and `--module` if the checkout has no Git `origin` remote):
 
 ```sh
 pb migrate \
@@ -201,4 +259,21 @@ pb migrate \
   --remove-buf
 ```
 
-If your private Git origins or OCI plugin registries require authentication during `pb migrate`'s automatic `pb dep tidy` step, configure `PBSSH` / `.netrc` / Git credential helpers and Docker/OCI registry credentials first — see [Private Origins & Registries](private-origins-and-registries.md).
+If private Git origins or OCI plugin registries require authentication during `pb migrate`'s automatic `pb dep tidy` step, configure `PBSSH`, `.netrc`, Git credential helpers, or OCI registry credentials first — see [Private Origins & Registries](private-origins-and-registries.md).
+
+---
+
+## 5. Replacing Buf GitHub Actions in CI
+
+Replace `bufbuild/buf-setup-action`, `bufbuild/buf-lint-action`, and `bufbuild/buf-breaking-action` with a single [`greatliontech/pb-action`](https://github.com/greatliontech/pb-action) step (see [Editors & CI](editors-and-ci.md) for private auth and `generate: check` options):
+
+```yaml title=".github/workflows/proto.yml"
+name: Protobuf CI
+on: [push, pull_request]
+jobs:
+  proto:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: greatliontech/pb-action@main
+```

@@ -132,6 +132,8 @@ func TestGuidesAndReadmeSnippetsLinksAndRuleSuites(t *testing.T) {
 	slices.Sort(guideFiles)
 	wantGuides := []string{
 		"code-generation-and-plugins.md",
+		"compiling-and-payloads.md",
+		"concepts.md",
 		"editors-and-ci.md",
 		"getting-started.md",
 		"lint-breaking-and-rules.md",
@@ -198,13 +200,13 @@ func TestGuidesAndReadmeSnippetsLinksAndRuleSuites(t *testing.T) {
 func TestDocumentedEndToEndWorkflows(t *testing.T) {
 	t.Parallel()
 
-	// Pre-populate a hermetic module proxy serving `github.com/greatliontech/buf-rules@v0.3.0`,
+	// Pre-populate a hermetic module proxy serving `github.com/greatliontech/buf-rules@v0.2.2`,
 	// `github.com/bufbuild/protovalidate/proto/protovalidate@v0.10.0`,
 	// `github.com/googleapis/googleapis@v0.0.0-20260115120000-0123456789ab`, and
 	// `github.com/acme/common@v1.3.0` so documented workflows execute with zero external network I/O.
 	_, clientOpts := startTestModuleProxy(t, map[string][]pbtest.ModuleSpec{
 		"github.com/greatliontech/buf-rules": {
-			buildProxyModuleVer(t, "github.com/greatliontech/buf-rules", "v0.3.0", map[string]string{
+			buildProxyModuleVer(t, "github.com/greatliontech/buf-rules", "v0.2.2", map[string]string{
 				"pb.yaml": "module: github.com/greatliontech/buf-rules\n",
 				"buf.rules.yaml": `celEnv: 1
 rules:
@@ -380,11 +382,11 @@ message Money {
 		}
 	})
 
-	// 2. Exact `migrating-from-buf.md` Before & After parity + `--dir proto --remove-buf` comment rewrite!
+	// 2. Exact `migrating-from-buf.md` Before & After parity (both raw `migrated/pb.yaml` and pruned `pb.yaml`) + `--dir proto --remove-buf` comment rewrite!
 	t.Run("buf_migrate_exact_guide_example_and_subdir", func(t *testing.T) {
 		_, migRaw := readRepoDoc(t, "docs/guides/migrating-from-buf.md")
 		migSnips := extractFenceSnippets(t, "migrating-from-buf.md", migRaw, false)
-		var guideBufYAML, guideBufGenYAML, wantMigratedPBYAML string
+		var guideBufYAML, guideBufGenYAML, wantPrunedPBYAML, wantMigratedPBYAML string
 		for _, sn := range migSnips {
 			switch sn.title {
 			case "buf.yaml":
@@ -392,17 +394,24 @@ message Money {
 			case "buf.gen.yaml":
 				guideBufGenYAML = sn.body
 			case "pb.yaml":
+				wantPrunedPBYAML = sn.body
+			case "migrated/pb.yaml":
 				wantMigratedPBYAML = sn.body
 			}
 		}
-		if guideBufYAML == "" || guideBufGenYAML == "" || wantMigratedPBYAML == "" {
-			t.Fatal("missing buf.yaml, buf.gen.yaml, or pb.yaml snippet in migrating-from-buf.md")
+		if guideBufYAML == "" || guideBufGenYAML == "" || wantPrunedPBYAML == "" || wantMigratedPBYAML == "" {
+			t.Fatal("missing buf.yaml, buf.gen.yaml, pb.yaml, or migrated/pb.yaml snippet in migrating-from-buf.md")
 		}
 
-		reg := ocitest.NewRegistry(t, "ghcr.io/greatliontech/pb-plugins/protocolbuffers/go:v1.36.11")
+		reg := ocitest.NewRegistry(
+			t,
+			"ghcr.io/greatliontech/pb-plugins/protocolbuffers/go:v1.36.12",
+			"ghcr.io/greatliontech/pb-plugins/connectrpc/go:v1.21.0",
+		)
 
 		exDir := t.TempDir()
 		envMap := isolatedCLIEnvMap(t)
+		initEmptyGitRepo(t, exDir)
 		if err := os.MkdirAll(filepath.Join(exDir, "proto", "acme", "orders", "v1"), 0o755); err != nil {
 			t.Fatal(err)
 		}
@@ -444,7 +453,7 @@ message Order {
 			t.Fatal(err)
 		}
 		if string(gotPBYAMLBytes) != wantMigratedPBYAML {
-			t.Fatalf("migrating-from-buf.md Migrated pb.yaml drifted from actual pb migrate output:\ngot:\n%s\nwant:\n%s",
+			t.Fatalf("migrating-from-buf.md migrated/pb.yaml drifted from actual pb migrate output:\ngot:\n%s\nwant:\n%s",
 				string(gotPBYAMLBytes), wantMigratedPBYAML)
 		}
 		rewritten, err := os.ReadFile(protoPath)
@@ -453,6 +462,26 @@ message Order {
 		}
 		if !strings.Contains(string(rewritten), "// pb:ignore buf:FIELD_LOWER_SNAKE_CASE") {
 			t.Fatalf("expected // pb:ignore rewrite in order.proto, got:\n%s", rewritten)
+		}
+
+		// Verify the pruned Go + Connect `pb.yaml` showcase in `migrating-from-buf.md` reconciles and checks cleanly!
+		if err := os.WriteFile(filepath.Join(exDir, "pb.yaml"), []byte(wantPrunedPBYAML), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if r := execCLI(t, exDir, envMap, "", clientOpts, reg.RewriteTransport(), "dep", "tidy"); r.code != 0 {
+			t.Fatalf("pb dep tidy on pruned migrating-from-buf.md pb.yaml failed: %+v", r)
+		}
+		lockBytes, err := os.ReadFile(filepath.Join(exDir, "pb.lock"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		commitMainBranch(t, exDir, map[string]string{
+			"pb.yaml":                          wantPrunedPBYAML,
+			"pb.lock":                          string(lockBytes),
+			"proto/acme/orders/v1/order.proto": string(rewritten),
+		})
+		if r := execCLI(t, exDir, envMap, "", clientOpts, reg.RewriteTransport(), "check", "--locked"); r.code != 0 {
+			t.Fatalf("pb check --locked on pruned migrating-from-buf.md pb.yaml failed: %+v", r)
 		}
 
 		// Also verify `pb migrate --dir subdir` when buf.yaml lives in a subdirectory.
@@ -530,6 +559,140 @@ lint:
 		}
 		if r := execCLI(t, checkoutDir, envMap, "", clientOpts, nil, "check", "--locked"); r.code != 0 {
 			t.Fatalf("consumer pb check --locked failed: %+v", r)
+		}
+	})
+
+	// 4. `compiling-and-payloads.md` workflows: `pb build` flags, `.binpb` `descriptor_set` consumer manifest,
+	//    `pb convert` (`json` -> `bin` -> `textproto` + `--allow-unknown`), `pb export --all --exclude`, and `-I` mode.
+	t.Run("compiling_and_payloads_workflows", func(t *testing.T) {
+		_, cpRaw := readRepoDoc(t, "docs/guides/compiling-and-payloads.md")
+		cpSnips := extractFenceSnippets(t, "compiling-and-payloads.md", cpRaw, false)
+		var consumerBinpbYAML string
+		for _, sn := range cpSnips {
+			if sn.title == "pb.yaml" {
+				consumerBinpbYAML = sn.body
+			}
+		}
+		if consumerBinpbYAML == "" {
+			t.Fatal("expected descriptor_set consumer pb.yaml snippet in compiling-and-payloads.md")
+		}
+
+		srcDir := t.TempDir()
+		envMap := isolatedCLIEnvMap(t)
+		protoDir := filepath.Join(srcDir, "proto", "acme", "orders", "v1")
+		if err := os.MkdirAll(protoDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(srcDir, "pb.yaml"), []byte(`module: github.com/acme/orders
+root: proto
+deps:
+  github.com/googleapis/googleapis: v0.0.0-20260115120000-0123456789ab
+`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(protoDir, "order.proto"), []byte(`syntax = "proto3";
+
+package acme.orders.v1;
+
+import "google/type/money.proto";
+
+message Order {
+  string order_id = 1;
+  int64 total_cents = 2;
+  google.type.Money total = 3;
+}
+`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if r := execCLI(t, srcDir, envMap, "", clientOpts, nil, "dep", "tidy"); r.code != 0 {
+			t.Fatalf("pb dep tidy failed: %+v", r)
+		}
+
+		// `pb build` requires the output parent directory (`mkdir -p build` in `compiling-and-payloads.md`) to exist first.
+		fullBinpb := filepath.Join(srcDir, "build", "orders.binpb")
+		if r := execCLI(t, srcDir, envMap, "", clientOpts, nil, "build", "-o", fullBinpb); r.code == 0 {
+			t.Fatal("expected pb build -o build/orders.binpb to fail before mkdir -p build")
+		}
+		if err := os.MkdirAll(filepath.Dir(fullBinpb), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		for _, args := range [][]string{
+			{"build", "-o", fullBinpb},
+			{"build", "--exclude-source-info", "-o", filepath.Join(srcDir, "build", "orders-runtime.binpb")},
+			{"build", "--exclude-imports", "-o", filepath.Join(srcDir, "build", "orders-owned.binpb")},
+			{"build", "--retain-options", "-o", filepath.Join(srcDir, "build", "orders-full.binpb")},
+		} {
+			if r := execCLI(t, srcDir, envMap, "", clientOpts, nil, args...); r.code != 0 {
+				t.Fatalf("pb %v failed: %+v", args, r)
+			}
+		}
+
+		// `pb convert` `json -> bin -> textproto` + `--allow-unknown`.
+		reqBin := filepath.Join(srcDir, "request.bin")
+		if r := execCLI(t, srcDir, envMap, `{"orderId":"ord_42","totalCents":"9900"}`, clientOpts, nil,
+			"convert", "--type", "acme.orders.v1.Order", "--from", "json", "--to", "bin", "-o", reqBin); r.code != 0 {
+			t.Fatalf("pb convert json->bin failed: %+v", r)
+		}
+		txtRes := execCLI(t, srcDir, envMap, "", clientOpts, nil,
+			"convert", "--descriptor-set", fullBinpb, "--type", "acme.orders.v1.Order",
+			"--from", "bin", "--to", "textproto", "--allow-unknown", "--input", reqBin)
+		if txtRes.code != 0 || !strings.Contains(txtRes.stdout, "ord_42") {
+			t.Fatalf("pb convert bin->textproto failed: %+v", txtRes)
+		}
+
+		// `pb export --all --exclude github.com/googleapis/googleapis`.
+		expDir := filepath.Join(t.TempDir(), "proto-bundle")
+		if r := execCLI(t, srcDir, envMap, "", clientOpts, nil,
+			"export", "--all", "--exclude", "github.com/googleapis/googleapis", expDir); r.code != 0 {
+			t.Fatalf("pb export --all --exclude failed: %+v", r)
+		}
+		if _, err := os.Stat(filepath.Join(expDir, "acme", "orders", "v1", "order.proto")); err != nil {
+			t.Fatalf("expected exported order.proto: %v", err)
+		}
+		if _, err := os.Stat(filepath.Join(expDir, "google", "type", "money.proto")); !os.IsNotExist(err) {
+			t.Fatalf("expected googleapis excluded from export, stat err=%v", err)
+		}
+
+		// Consumer project loading `./vendor/upstream-api.binpb` from `compiling-and-payloads.md`.
+		consumerDir := t.TempDir()
+		vendorBinpb := filepath.Join(consumerDir, "vendor", "upstream-api.binpb")
+		if err := os.MkdirAll(filepath.Dir(vendorBinpb), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		binpbBytes, err := os.ReadFile(fullBinpb)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(vendorBinpb, binpbBytes, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(consumerDir, "pb.yaml"), []byte(consumerBinpbYAML), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		reg := ocitest.NewRegistry(t, "ghcr.io/greatliontech/pb-plugins/protocolbuffers/go:v1.36.12")
+		if r := execCLI(t, consumerDir, envMap, "", clientOpts, reg.RewriteTransport(), "dep", "tidy"); r.code != 0 {
+			t.Fatalf("pb dep tidy on descriptor_set consumer failed: %+v", r)
+		}
+		if r := execCLI(t, consumerDir, envMap, "", clientOpts, reg.RewriteTransport(), "build", "-o", filepath.Join(consumerDir, "out.binpb")); r.code != 0 {
+			t.Fatalf("pb build on descriptor_set consumer failed: %+v", r)
+		}
+
+		// Manifest-free `-I` mode `ls-files` + `convert`.
+		adhocDir := t.TempDir()
+		if err := os.MkdirAll(filepath.Join(adhocDir, "proto", "acme", "v1"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(adhocDir, "proto", "acme", "v1", "service.proto"), []byte(`syntax = "proto3";
+
+package acme.v1;
+
+message Ping {}
+`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if r := execCLI(t, adhocDir, envMap, `{}`, nil, nil,
+			"convert", "-I", "./proto", "--type", "acme.v1.Ping", "--from", "json", "--to", "bin"); r.code != 0 {
+			t.Fatalf("manifest-free -I pb convert failed: %+v", r)
 		}
 	})
 }

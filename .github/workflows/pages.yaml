@@ -1,0 +1,92 @@
+# Publishes schemas/*.schema.json to https://greatliontech.github.io/pb/schemas/
+# once the repository is public and GitHub Pages (Source: GitHub Actions) is
+# enabled in repository settings. Skipped while the repository is private so
+# private Actions quota is untouched, exits cleanly on 404 or non-workflow Pages
+# configuration, and fails closed on transient 5xx/429/auth/network errors.
+name: Pages
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - "schemas/**"
+      - ".github/workflows/pages.yaml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  stage:
+    if: ${{ !github.event.repository.private }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      enabled: ${{ steps.pages-check.outputs.enabled }}
+    steps:
+      - name: Check whether GitHub Pages is enabled
+        id: pages-check
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          status=$(curl -sS -o "$RUNNER_TEMP/pages.json" -w '%{http_code}' \
+            -H "Accept: application/vnd.github+json" \
+            -H "Authorization: Bearer ${GH_TOKEN}" \
+            -H "X-GitHub-Api-Version: 2022-11-28" \
+            "${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}/pages")
+          if [ "$status" = "404" ]; then
+            echo "::notice::GitHub Pages is not enabled yet for ${GITHUB_REPOSITORY}; skipping schema deployment."
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [ "$status" != "200" ]; then
+            echo "error: unexpected HTTP ${status} querying GitHub Pages configuration:" >&2
+            cat "$RUNNER_TEMP/pages.json" >&2
+            exit 1
+          fi
+          build_type=$(jq -r '.build_type // ""' "$RUNNER_TEMP/pages.json")
+          if [ "$build_type" != "workflow" ]; then
+            echo "::notice::GitHub Pages build_type is '${build_type}' (expected 'workflow'); skipping schema deployment."
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "enabled=true" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@v5
+        if: steps.pages-check.outputs.enabled == 'true'
+        with:
+          persist-credentials: false
+
+      - name: Stage schemas artifact
+        if: steps.pages-check.outputs.enabled == 'true'
+        run: |
+          mkdir -p _site/schemas
+          cp schemas/*.schema.json _site/schemas/
+
+      - uses: actions/configure-pages@v6
+        if: steps.pages-check.outputs.enabled == 'true'
+
+      - uses: actions/upload-pages-artifact@v5
+        if: steps.pages-check.outputs.enabled == 'true'
+        with:
+          path: _site
+
+  deploy:
+    needs: stage
+    if: needs.stage.outputs.enabled == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v5

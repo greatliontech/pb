@@ -2,7 +2,15 @@
 
 `pb` evaluates all lint rules, breaking-change rules, dynamic diagnostic messages, deterministic quick-fixes (`*.rules.yaml`), and dynamic file-option overrides (`pb.yaml` `generate.overrides[].cel`) inside a pure, hermetic, cost-bounded Common Expression Language environment versioned as **`celEnv: 1`**.
 
-`pb` embeds **zero hardcoded rules**: every lint or breaking rule is authored in `celEnv: 1` (either in external version-pinned rulesets such as `github.com/greatliontech/buf-rules` or in project-local `*.rules.yaml` files).
+`pb` embeds **zero hardcoded rules**: every lint or breaking rule is authored in `celEnv: 1` (either in external version-pinned rulesets such as [`github.com/greatliontech/buf-rules`](https://github.com/greatliontech/buf-rules) or in project-local `*.rules.yaml` files).
+
+## Contents
+
+- [Environment Properties & Cost Bounds](#environment-properties--cost-bounds)
+- [Types & Standard CEL Extensions](#types--standard-cel-extensions)
+- [Rule Targets & Bound Variables](#rule-targets--bound-variables) ([`kind: lint`](#kind-lint-bound-variables) · [`kind: breaking`](#kind-breaking-bound-variables--semantic-alignment) · [`generate.overrides`](#generateoverridescel-bound-variables) · [Reserved Names](#reserved-binding-names))
+- [Built-In `pb` Helper Functions](#built-in-pb-helper-functions)
+- [Reusable Functions, Dynamic Messages, and Deterministic Quick-Fixes](#reusable-functions-dynamic-messages-and-deterministic-quick-fixes)
 
 ---
 
@@ -99,7 +107,7 @@ In `pb.yaml` `generate.overrides[].cel`:
 module: github.com/acme/orders
 generate:
   plugins:
-    - ref: ghcr.io/greatliontech/protoc-gen-go:v1.36.5
+    - ref: ghcr.io/greatliontech/pb-plugins/protocolbuffers/go:v1.36.12
       out: gen/go
       opt: paths=source_relative
   overrides:

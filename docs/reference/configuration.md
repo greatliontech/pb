@@ -2,12 +2,14 @@
 
 `pb` governs projects through a minimal, strict set of YAML files:
 
-- **`pb.yaml`** — Standalone module or consumer project manifest.
-- **`pb.lock`** — Cryptographic digest and provenance lockfile beside the resolution root (`pb.work` if in a workspace, else `pb.yaml`).
-- **`pb.work`** — Optional multi-project workspace file (never needed for single-module repositories).
-- **`*.rules.yaml`** — Declarative `celEnv: 1` lint and breaking ruleset files.
-- **`*.test.yaml`** (and `*_test.proto`) — Declarative rule test suites executed by `pb test`.
-- **`pb/config.yaml`** — Host-scoped machine configuration under the OS user config directory.
+- **`pb.yaml`** — Standalone module or consumer project manifest ([Project Manifest](#project-manifest-pbyaml)).
+- **`pb.lock`** — Cryptographic digest and provenance lockfile beside the resolution root ([Cryptographic Lockfile](#cryptographic-lockfile-pblock)).
+- **`pb.work`** — Optional multi-project workspace file ([Multi-Module Workspace](#multi-module-workspace-pbwork)).
+- **`*.rules.yaml`** — Declarative `celEnv: 1` lint and breaking ruleset files ([CEL Ruleset Files](#cel-ruleset-files-rulesyaml)).
+- **`*.test.yaml`** (and `*_test.proto`) — Declarative rule test suites executed by `pb test` ([Declarative Rule Test Suites](#declarative-rule-test-suites-testyaml--_testproto)).
+- **`pb/config.yaml`** — Host-scoped machine configuration under the OS user config directory ([Machine Configuration](#machine-configuration-pbconfigyaml)).
+
+Jump to: [Strict YAML Grammar](#strict-yaml-grammar--canonical-emission) · [Project Discovery](#project-discovery) · [Editor JSON Schema Setup](#editor-json-schema-setup)
 
 ---
 
@@ -47,7 +49,7 @@ replace:
 lint:
   rulesets:
     - path: github.com/greatliontech/buf-rules
-      version: v0.2.0
+      version: v0.2.2
       alias: buf
   enable:
     - buf:STANDARD
@@ -69,14 +71,14 @@ breaking:
   against: pinned
   rulesets:
     - path: github.com/greatliontech/buf-rules
-      version: v0.2.0
+      version: v0.2.2
       alias: buf
   enable:
     - buf:FILE
 generate:
   clean: true
   plugins:
-    - ref: ghcr.io/greatliontech/protoc-gen-go:v1.36.5
+    - ref: ghcr.io/greatliontech/pb-plugins/protocolbuffers/go:v1.36.12
       out: gen/go
       opt: paths=source_relative
   overrides:
@@ -94,7 +96,7 @@ generate:
             - acme/orders/v1/*.proto
       clean: true
       plugins:
-        - ref: ghcr.io/greatliontech/protoc-gen-go:v1.36.5
+        - ref: ghcr.io/greatliontech/pb-plugins/protocolbuffers/go:v1.36.12
           out: sdk/go
           opt: paths=source_relative
 trust:
@@ -106,10 +108,10 @@ trust:
       issuer: https://token.actions.githubusercontent.com
       san: https://github.com/acme/**
   plugins:
-    - prefix: ghcr.io/greatliontech/
+    - prefix: ghcr.io/greatliontech/pb-plugins/
       posture: require-provenance
       issuer: https://token.actions.githubusercontent.com
-      san: https://github.com/greatliontech/**
+      san: https://github.com/greatliontech/pb-plugins/.github/workflows/publish.yaml@refs/heads/main
 ```
 
 ### Top-Level `pb.yaml` Fields
@@ -285,12 +287,12 @@ modules:
         san: https://github.com/acme/common/.github/workflows/release.yml@refs/tags/v1.2.0
 rulesets:
   - path: github.com/greatliontech/buf-rules
-    version: v0.2.0
+    version: v0.2.2
     digest: h1:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=
     modfile: sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
     provenance: none
 plugins:
-  - ref: ghcr.io/greatliontech/protoc-gen-go:v1.36.5
+  - ref: ghcr.io/acme/protoc-gen-acme:v1.0.0
     scheme: oci
     digest: sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
     provenance:

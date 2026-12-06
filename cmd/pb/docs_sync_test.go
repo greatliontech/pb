@@ -7,9 +7,11 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 
+	"github.com/goccy/go-yaml"
 	"github.com/spf13/cobra"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/reflect/protodesc"
@@ -162,7 +164,7 @@ func collectHeadingSlugs(raw string) map[string]bool {
 		if n == 0 {
 			slugs[base] = true
 		} else {
-			slugs[base+"-"+string(rune('0'+n))] = true
+			slugs[base+"-"+strconv.Itoa(n)] = true
 		}
 	}
 	return slugs
@@ -359,9 +361,11 @@ func verifyMarkdownTitledSnippets(t *testing.T, mdPath string, raw string, requi
 			}
 
 		case isAllowedExternalYAMLTitle(sn.title):
-			// Explicit non-pb YAML examples in guides (Buf migration inputs and GitHub Actions workflows):
+			// Explicit non-pb YAML examples in guides (Buf migration inputs and CI workflows):
 			// verify valid strict UTF-8 YAML mapping without allowing mistitled pb YAML files to bypass pb fmt.
-			if _, err := config.Doc(src); err != nil {
+			if isGitHubWorkflowTitle(sn.title) {
+				verifyGitHubWorkflowYAML(t, sn.file+":"+strconv.Itoa(sn.line)+" ("+sn.title+")", src)
+			} else if _, err := config.Doc(src); err != nil {
 				t.Errorf("%s:%d (%s): invalid YAML snippet: %v", sn.file, sn.line, sn.title, err)
 			}
 
@@ -372,18 +376,152 @@ func verifyMarkdownTitledSnippets(t *testing.T, mdPath string, raw string, requi
 	return snippets
 }
 
+var pbActionAllowedInputs = map[string]bool{
+	"against":           true,
+	"cache":             true,
+	"check":             true,
+	"config":            true,
+	"fmt":               true,
+	"generate":          true,
+	"include":           true,
+	"job":               true,
+	"locked":            true,
+	"pb-path":           true,
+	"runner":            true,
+	"setup-only":        true,
+	"targets":           true,
+	"test":              true,
+	"token":             true,
+	"verify-deps":       true,
+	"version":           true,
+	"working-directory": true,
+}
+
+func isGitHubWorkflowTitle(title string) bool {
+	slash := filepath.ToSlash(title)
+	return strings.HasPrefix(slash, ".github/workflows/") &&
+		(strings.HasSuffix(slash, ".yml") || strings.HasSuffix(slash, ".yaml"))
+}
+
+func verifyGitHubWorkflowYAML(t *testing.T, label string, src []byte) {
+	t.Helper()
+	for _, problem := range checkGitHubWorkflowYAML(src) {
+		t.Errorf("%s: %s", label, problem)
+	}
+}
+
+func checkGitHubWorkflowYAML(src []byte) []string {
+	if _, err := config.DocWithOptions(src, true); err != nil {
+		return []string{"invalid GitHub workflow YAML: " + err.Error()}
+	}
+	var wf map[string]any
+	if err := yaml.Unmarshal(src, &wf); err != nil {
+		return []string{"yaml.Unmarshal failed: " + err.Error()}
+	}
+	var problems []string
+	if _, hasOn := wf["on"]; !hasOn {
+		problems = append(problems, "GitHub workflow is missing top-level 'on' trigger")
+	}
+	jobs, ok := wf["jobs"].(map[string]any)
+	if !ok || len(jobs) == 0 {
+		problems = append(problems, "GitHub workflow is missing non-empty top-level 'jobs' map")
+		return problems
+	}
+	for jobName, rawJob := range jobs {
+		jobMap, ok := rawJob.(map[string]any)
+		if !ok {
+			problems = append(problems, "job "+strconv.Quote(jobName)+" is not a mapping")
+			continue
+		}
+		if rawSteps, hasSteps := jobMap["steps"]; hasSteps {
+			steps, ok := rawSteps.([]any)
+			if !ok {
+				problems = append(problems, "job "+strconv.Quote(jobName)+" steps is not a sequence")
+				continue
+			}
+			for idx, rawStep := range steps {
+				stepMap, ok := rawStep.(map[string]any)
+				if !ok {
+					problems = append(problems, "job "+strconv.Quote(jobName)+" step "+strconv.Itoa(idx)+" is not a mapping")
+					continue
+				}
+				uses, _ := stepMap["uses"].(string)
+				if !strings.HasPrefix(uses, "greatliontech/pb-action@") && !strings.HasPrefix(uses, "greatliontech/pb-action/") {
+					continue
+				}
+				rawWith, hasWith := stepMap["with"]
+				if !hasWith {
+					continue
+				}
+				withMap, ok := rawWith.(map[string]any)
+				if !ok {
+					problems = append(problems, "job "+strconv.Quote(jobName)+" step "+strconv.Itoa(idx)+" 'with' is not a mapping")
+					continue
+				}
+				for k := range withMap {
+					if !pbActionAllowedInputs[k] {
+						problems = append(problems, "job "+strconv.Quote(jobName)+" step "+strconv.Itoa(idx)+" ("+uses+") specifies unknown pb-action input "+strconv.Quote(k))
+					}
+				}
+			}
+		}
+	}
+	return problems
+}
+
+func TestCheckGitHubWorkflowYAML(t *testing.T) {
+	t.Parallel()
+
+	valid := []byte(`name: CI
+on: [push, pull_request]
+jobs:
+  proto:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: greatliontech/pb-action@main
+        with:
+          generate: check
+          token: ${{ secrets.ORG_TOKEN }}
+`)
+	if probs := checkGitHubWorkflowYAML(valid); len(probs) != 0 {
+		t.Fatalf("expected valid workflow to pass, got %v", probs)
+	}
+
+	fragmentMissingTopKeys := []byte(`steps:
+  - uses: greatliontech/pb-action@main
+`)
+	if probs := checkGitHubWorkflowYAML(fragmentMissingTopKeys); len(probs) < 2 {
+		t.Fatalf("expected missing 'on' and 'jobs' errors on fragment, got %v", probs)
+	}
+
+	badPBActionInput := []byte(`on: [push]
+jobs:
+  proto:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: greatliontech/pb-action@main
+        with:
+          github-token: ${{ secrets.GH_TOKEN }}
+          noproxy: github.com/acme/*
+`)
+	probs := checkGitHubWorkflowYAML(badPBActionInput)
+	if len(probs) != 2 {
+		t.Fatalf("expected 2 unknown pb-action input errors, got %v", probs)
+	}
+}
+
 func isAllowedExternalYAMLTitle(title string) bool {
 	slash := filepath.ToSlash(title)
 	base := filepath.Base(slash)
 	switch base {
-	case "buf.yaml", "buf.work.yaml", "buf.lock", "buf.gen.yaml":
+	case "buf.yaml", "buf.work.yaml", "buf.lock", "buf.gen.yaml", ".gitlab-ci.yml":
 		return true
 	}
 	if strings.HasPrefix(base, "buf.gen.") && strings.HasSuffix(base, ".yaml") {
 		return true
 	}
-	return strings.HasPrefix(slash, ".github/workflows/") &&
-		(strings.HasSuffix(slash, ".yml") || strings.HasSuffix(slash, ".yaml"))
+	return isGitHubWorkflowTitle(title)
 }
 
 func readRepoDoc(t *testing.T, relFromRepoRoot string) (string, string) {
@@ -516,6 +654,24 @@ func TestReferenceDocsSurfaceSyncAndFormattedSnippets(t *testing.T) {
 	}
 	if totalSnippets < 8 {
 		t.Fatalf("expected at least 8 verified titled config/.proto snippets across docs/reference/*.md, got %d", totalSnippets)
+	}
+
+	// Verify repository `.github/workflows/*.{yml,yaml}` files as well.
+	wfDir := filepath.Join("..", "..", ".github", "workflows")
+	wfEntries, err := os.ReadDir(wfDir)
+	if err != nil {
+		t.Fatalf("reading %s: %v", wfDir, err)
+	}
+	for _, e := range wfEntries {
+		if e.IsDir() || (!strings.HasSuffix(e.Name(), ".yml") && !strings.HasSuffix(e.Name(), ".yaml")) {
+			continue
+		}
+		wfPath := filepath.Join(wfDir, e.Name())
+		wfBytes, rErr := os.ReadFile(wfPath)
+		if rErr != nil {
+			t.Fatalf("reading %s: %v", wfPath, rErr)
+		}
+		verifyGitHubWorkflowYAML(t, wfPath, wfBytes)
 	}
 
 	// Execute `acme.rules.yaml` + `acme.test.yaml` + `status_test.proto` from `docs/reference/configuration.md`

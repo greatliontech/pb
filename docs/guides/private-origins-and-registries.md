@@ -1,6 +1,6 @@
 # Private Origins, Proxies & OCI Registries
 
-`pb` supports private Git repositories (over both HTTPS and SSH), private corporate module proxies, internal PKI / Sigstore instances, and private OCI plugin registries out of the box — while keeping repository `pb.yaml` and `pb.lock` files 100% portable and free of host credentials or transport URLs.
+`pb` supports private Git repositories (over both HTTPS and SSH), corporate module proxies, internal PKI / Sigstore instances, and private OCI plugin registries out of the box — while keeping repository `pb.yaml` and `pb.lock` files 100% portable and free of host credentials or transport URLs (see [How `pb` Works](concepts.md)).
 
 All transport and credential settings live in host-scoped `PB*` environment variables or `<UserConfigDir>/pb/config.yaml` (`$XDG_CONFIG_HOME/pb/config.yaml` on Linux, `~/Library/Application Support/pb/config.yaml` on macOS, `%AppData%\pb\config.yaml` on Windows).
 
@@ -36,6 +36,8 @@ export PBNOPROXY="github.com/acme/*,gitlab.corp.internal/*"
 pb dep tidy --locked
 ```
 
+In GitHub Actions, [`greatliontech/pb-action`](https://github.com/greatliontech/pb-action) provisions an isolated `0600` `.netrc` for the GitHub host automatically via its `token:` input (and honors `PBNETRC` when you supply a custom multi-host `.netrc`) — see [Editors & CI](editors-and-ci.md).
+
 ---
 
 ## 2. Private Git Repositories over SSH (`PBSSH` / `ssh:`)
@@ -48,8 +50,8 @@ Route private module prefixes over SSH (`git-upload-pack`) by setting `PBSSH` or
 
 ### Key Behaviors
 
-- **Skips `?pb-get=1` HTTPS discovery**: When `PBSSH` matches `<module-path>`, `pb` skips unauthenticated `GET https://<module-path>?pb-get=1` meta-tag probing and probes/fetches the Git repository directly over SSH.
-- **Canonical `pb.lock` identity**: Even when fetched over a custom SSH host/port override, `pb.lock` records the canonical `https://<origin-host>/<repo>` URL so lockfiles stay identical across teammates using HTTPS in CI and SSH on laptops.
+- **Skips `?pb-get=1` HTTPS discovery**: When `PBSSH` matches `<module-path>`, `pb` skips unauthenticated `GET https://<module-path>?pb-get=1` meta-tag probing and fetches the Git repository directly over SSH.
+- **Canonical `pb.lock` identity**: Even when fetched over a custom SSH host/port override, `pb.lock` records the canonical `https://<origin-host>/<repo>` URL so lockfiles remain identical across teammates using SSH on laptops and HTTPS in CI.
 - **Specificity**: When multiple comma-separated rules match a module path, the rule with more `/` segments wins (then longer literal prefix, then last-rule-wins).
 - **`pb breaking --against` rewrites**: `PBSSH` endpoint overrides apply equally to `pb breaking --against https://github.com/acme/orders.git#main` and `ssh://alice@github.com/acme/orders.git#main` (preserving `alice` when the rule omits `<user>@`).
 
@@ -62,7 +64,7 @@ noproxy: github.com/acme/*,git.corp.internal/*
 ssh: github.com/acme/*=ssh.github.com:443,git.corp.internal/*=deploy@git.corp.internal:2222
 ```
 
-Equivalent environment variable:
+Equivalent environment variables:
 
 ```sh
 export PBNOPROXY="github.com/acme/*,git.corp.internal/*"
@@ -81,7 +83,7 @@ export PBSSH="github.com/acme/*=ssh.github.com:443,git.corp.internal/*=deploy@gi
 
 ---
 
-## 3. Private Stateless Module Proxies (`PBPROXY` & `PBNOPROXY`)
+## 3. Private Stateless Module Proxies & Air-Gapped CI
 
 Configure an internal module proxy mirror with fallback to direct Git origins on `404` / `410`, while bypassing the proxy for internal modules:
 
@@ -90,7 +92,7 @@ proxy: https://pb-proxy.corp.internal,direct
 noproxy: github.com/acme-internal/*,git.corp.internal/*
 ```
 
-For completely air-gapped CI stages (after warming `PBCACHE` via `pb dep download --locked`), forbid all module and plugin network traffic:
+For completely air-gapped CI stages (after pre-warming `PBCACHE` via `pb dep download --locked`), forbid all module and plugin network traffic:
 
 ```sh
 PBPROXY=off PBPLUGINPULL=never pb check --locked
@@ -101,7 +103,7 @@ PBPROXY=off PBPLUGINPULL=never pb generate --locked
 
 ## 4. Private OCI Plugin Registries
 
-`pb generate`, `pb dep {tidy, update, download}`, `pb plugin {build, push}`, and `pb migrate` authenticate to private OCI registries (`ghcr.io`, AWS ECR, GCP Artifact Registry, Azure ACR, Harbor, Artifactory, or internal `registry.corp.internal:5000`) via `ocifs`'s environment-aware keychain:
+`pb generate`, `pb dep {tidy, update, download}`, `pb plugin {build, push}`, and `pb migrate` authenticate to private OCI registries (`ghcr.io`, AWS ECR, GCP Artifact Registry, Azure ACR, Harbor, Artifactory, or internal `registry.corp.internal:5000`) via an environment-aware keychain:
 
 1. `DOCKER_AUTH_CONFIG` (inline Docker `config.json` JSON string — ideal for CI secrets)
 2. `$DOCKER_CONFIG/config.json` (default `~/.docker/config.json`), including `credsStore` and registry-scoped `credHelpers` (`docker-credential-ecr-login`, `docker-credential-gcloud`, `docker-credential-acr-env`, `docker-credential-osxkeychain`, etc.)

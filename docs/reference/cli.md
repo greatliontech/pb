@@ -2,6 +2,16 @@
 
 `pb` ships as a single static `CGO_ENABLED=0` binary across `linux/amd64`, `linux/arm64`, `darwin/amd64`, `darwin/arm64`, `windows/amd64`, and `windows/arm64` with zero runtime daemon, C++ `protoc`, or host `git` binary requirements.
 
+## Contents
+
+- [Synopsis](#synopsis) · [Target Resolution, Streams, and Exit Codes](#target-resolution-streams-and-exit-codes) · [Machine Settings & Environment Variables](#machine-settings--environment-variables)
+- **Project & Migration**: [`pb init`](#pb-init) · [`pb migrate`](#pb-migrate) · [`pb fmt`](#pb-fmt)
+- **Schema & Payloads**: [`pb build`](#pb-build) · [`pb export`](#pb-export) · [`pb convert`](#pb-convert) · [`pb ls-files`](#pb-ls-files)
+- **Checks & Rule Testing**: [`pb lint`](#pb-lint) · [`pb breaking`](#pb-breaking) · [`pb check`](#pb-check) · [`pb test`](#pb-test)
+- **Generation & Plugins**: [`pb generate`](#pb-generate) · [`pb plugin build`](#pb-plugin-build) · [`pb plugin push`](#pb-plugin-push)
+- **Dependencies**: [`pb dep get`](#pb-dep-get) · [`pb dep update`](#pb-dep-update) · [`pb dep tidy`](#pb-dep-tidy) · [`pb dep download`](#pb-dep-download) · [`pb dep verify`](#pb-dep-verify) · [`pb dep graph`](#pb-dep-graph) · [`pb dep why`](#pb-dep-why)
+- **Editor & Maintenance**: [`pb lsp`](#pb-lsp) · [`pb clean`](#pb-clean) · [`pb version`](#pb-version) · [`pb completion`](#pb-completion)
+
 ## Synopsis
 
 ```text
@@ -99,7 +109,7 @@ Compile target `.proto` schemas (`proto2`, `proto3`, and Editions `2023`..`2026`
 
 | Flag | Short | Type | Default | Description |
 | :--- | :--- | :--- | :--- | :--- |
-| `--output <path>` | `-o` | `string` | `"-"` | Output `FileDescriptorSet` path (`-` writes raw binary bytes to `stdout`). |
+| `--output <path>` | `-o` | `string` | `"-"` | Output `FileDescriptorSet` path (`-` writes raw binary bytes to `stdout`; the parent directory must exist). |
 | `--exclude-imports` | — | `bool` | `false` | Omit transitive import descriptors outside the target entries. |
 | `--exclude-source-info` | — | `bool` | `false` | Omit `SourceCodeInfo` spans and comments from output descriptors. |
 | `--retain-options` | — | `bool` | `false` | Retain `RETENTION_SOURCE` options in output descriptors. |
