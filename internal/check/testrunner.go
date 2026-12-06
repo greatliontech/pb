@@ -137,6 +137,7 @@ func RunTests(ctx context.Context, opts TestOptions) (*TestSummary, error) {
 
 	summary := &TestSummary{}
 	totalFixtures := 0
+	impMemo := make(map[string]*RulesetScope)
 
 	for _, root := range roots {
 		if len(root.ruleFiles) == 0 {
@@ -146,6 +147,12 @@ func RunTests(ctx context.Context, opts TestOptions) (*TestSummary, error) {
 			baseDir := root.moduleDir
 			if root.perFileBaseDir && fromFile != "" {
 				baseDir = filepath.Dir(filepath.Join(root.includeDir, filepath.FromSlash(fromFile)))
+			}
+			// Memoize per (baseDir, path, version) so repeated identical imports across
+			// sibling `*.rules.yaml` files reuse one loaded scope instead of re-fetching.
+			memoKey := baseDir + "\x00" + imp.Path + "\x00" + imp.Version
+			if cached, ok := impMemo[memoKey]; ok {
+				return cached, nil
 			}
 			loaded, _, lErr := LoadRulesets(ctx, RulesetLoadOptions{
 				World:                world,
@@ -164,6 +171,7 @@ func RunTests(ctx context.Context, opts TestOptions) (*TestSummary, error) {
 			if lErr != nil {
 				return nil, lErr
 			}
+			impMemo[memoKey] = loaded[0].Ruleset.Scope
 			return loaded[0].Ruleset.Scope, nil
 		})
 		if rErr != nil {

@@ -4894,3 +4894,143 @@ rules:
 		t.Fatalf("unexpected multiTargetRep findings (want [p:NO_FIELD_DELETE]): %+v", multiTargetRep.Findings)
 	}
 }
+
+func TestBuildRulesetAndRunTestsRepeatedSameAliasImport(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+
+	// 1. BuildRulesetFromFiles accepts distinct *RulesetScope pointers with identical non-empty Identity and specKey.
+	coreFiles := map[string][]byte{
+		"core.rules.yaml": []byte("celEnv: 1\nfunctions:\n  - name: ok\n    returns: bool\n    cel: \"true\"\nrules: []\n"),
+	}
+	multiFiles := map[string][]byte{
+		"a.rules.yaml": []byte("celEnv: 1\nimports:\n  - path: github.com/acme/core\n    version: v0.1.0\n    alias: core\nrules:\n  - id: RULE_A\n    kind: lint\n    target: file\n    severity: error\n    cel: core.ok()\n    message: a\n"),
+		"b.rules.yaml": []byte("celEnv: 1\nimports:\n  - path: github.com/acme/core\n    version: v0.1.0\n    alias: core\nrules:\n  - id: RULE_B\n    kind: lint\n    target: file\n    severity: error\n    cel: core.ok()\n    message: b\n"),
+	}
+	rs, err := BuildRulesetFromFiles("test:multi", "multi", multiFiles, func(imp config.RulesetImport, _ string) (*RulesetScope, error) {
+		sub, sErr := BuildRulesetFromFiles("mod:github.com/acme/core@v0.1.0", imp.Path, coreFiles, nil)
+		if sErr != nil {
+			return nil, sErr
+		}
+		return sub.Scope, nil
+	})
+	if err != nil {
+		t.Fatalf("BuildRulesetFromFiles(same Identity, distinct pointers): %v", err)
+	}
+	if len(rs.Rules) != 2 {
+		t.Fatalf("expected 2 rules, got %d", len(rs.Rules))
+	}
+
+	// 2. Same specKey with distinct Identity fails closed with distinguishing identities in the error.
+	callNum := 0
+	_, err = BuildRulesetFromFiles("test:conflict-id", "conflict", multiFiles, func(imp config.RulesetImport, from string) (*RulesetScope, error) {
+		callNum++
+		id := fmt.Sprintf("dir:/tmp/shared-%d", callNum)
+		sub, sErr := BuildRulesetFromFiles(id, imp.Path, coreFiles, nil)
+		if sErr != nil {
+			return nil, sErr
+		}
+		return sub.Scope, nil
+	})
+	if !errors.Is(err, ErrRuleset) || !strings.Contains(err.Error(), "[dir:/tmp/shared-1]") || !strings.Contains(err.Error(), "[dir:/tmp/shared-2]") {
+		t.Fatalf("expected ErrRuleset distinguishing both identities, got %v", err)
+	}
+
+	// 3. Different specKey sharing the same alias fails closed even when Identity matches.
+	diffSpecFiles := map[string][]byte{
+		"a.rules.yaml": multiFiles["a.rules.yaml"],
+		"b.rules.yaml": []byte("celEnv: 1\nimports:\n  - path: github.com/acme/other\n    version: v0.1.0\n    alias: core\nrules:\n  - id: RULE_B\n    kind: lint\n    target: file\n    severity: error\n    cel: core.ok()\n    message: b\n"),
+	}
+	sharedSub, err := BuildRulesetFromFiles("dir:/tmp/same", "same", coreFiles, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := BuildRulesetFromFiles("test:conflict-spec", "conflict", diffSpecFiles, func(config.RulesetImport, string) (*RulesetScope, error) {
+		return sharedSub.Scope, nil
+	}); !errors.Is(err, ErrRuleset) || !strings.Contains(err.Error(), "conflicting imports share alias") {
+		t.Fatalf("expected alias-conflict ErrRuleset for different specKey sharing alias, got %v", err)
+	}
+
+	// 4. Empty-Identity / nil scopes: distinct pointers, nil vs non-nil, and empty vs non-empty fail closed
+	// with distinct bracketed descriptions, while identical empty-Identity pointer passes.
+	if _, err := BuildRulesetFromFiles("test:empty-id", "empty", multiFiles, func(config.RulesetImport, string) (*RulesetScope, error) {
+		return &RulesetScope{Label: "anon"}, nil
+	}); !errors.Is(err, ErrRuleset) || !strings.Contains(err.Error(), "conflicting imports share alias") || !strings.Contains(err.Error(), "[anonymous 0x") {
+		t.Fatalf("expected anonymous-pointer conflict ErrRuleset for distinct empty-Identity scopes, got %v", err)
+	}
+	sharedAnon := &RulesetScope{Label: "anon"}
+	if _, err := BuildRulesetFromFiles("test:same-anon", "anon", multiFiles, func(config.RulesetImport, string) (*RulesetScope, error) {
+		return sharedAnon, nil
+	}); err != nil {
+		t.Fatalf("BuildRulesetFromFiles(same empty-Identity pointer): %v", err)
+	}
+	nilFlip := 0
+	if _, err := BuildRulesetFromFiles("test:nil-vs-nonnil", "nil", multiFiles, func(config.RulesetImport, string) (*RulesetScope, error) {
+		nilFlip++
+		if nilFlip == 1 {
+			return nil, nil
+		}
+		return sharedSub.Scope, nil
+	}); !errors.Is(err, ErrRuleset) || !strings.Contains(err.Error(), "conflicting imports share alias") || !strings.Contains(err.Error(), "[nil]") || !strings.Contains(err.Error(), "[dir:/tmp/same]") {
+		t.Fatalf("expected nil-vs-identity conflict ErrRuleset, got %v", err)
+	}
+	emptyFlip := 0
+	if _, err := BuildRulesetFromFiles("test:empty-vs-nonempty", "empty", multiFiles, func(config.RulesetImport, string) (*RulesetScope, error) {
+		emptyFlip++
+		if emptyFlip == 1 {
+			return sharedAnon, nil
+		}
+		return sharedSub.Scope, nil
+	}); !errors.Is(err, ErrRuleset) || !strings.Contains(err.Error(), "conflicting imports share alias") || !strings.Contains(err.Error(), "[anonymous 0x") || !strings.Contains(err.Error(), "[dir:/tmp/same]") {
+		t.Fatalf("expected empty-vs-identity conflict ErrRuleset, got %v", err)
+	}
+
+	// 5. RunTests (`pb test`) succeeds when sibling `*.rules.yaml` files import the same ruleset under one alias.
+	tmp := t.TempDir()
+	pbtest.WriteFilesIn(t, tmp, map[string]string{
+		"shared/pb.yaml":         "module: github.com/acme/shared\n",
+		"shared/core.rules.yaml": "celEnv: 1\nfunctions:\n  - name: isGood\n    params:\n      - name: s\n        type: string\n    returns: bool\n    cel: s == 'Good'\nrules: []\n",
+		"consumer/pb.yaml":       "module: github.com/acme/consumer\nreplace:\n  github.com/acme/shared: ../shared\n",
+		"consumer/a.rules.yaml":  "celEnv: 1\nimports:\n  - path: github.com/acme/shared\n    version: v0.1.0\n    alias: core\nrules:\n  - id: MSG_GOOD\n    kind: lint\n    target: message\n    severity: error\n    cel: core.isGood(message.name)\n    message: must be Good\n",
+		"consumer/b.rules.yaml":  "celEnv: 1\nimports:\n  - path: github.com/acme/shared\n    version: v0.1.0\n    alias: core\nrules:\n  - id: ENUM_GOOD\n    kind: lint\n    target: enum\n    severity: error\n    cel: core.isGood(enum.name)\n    message: must be Good\n",
+		"consumer/a.test.yaml":   "cases:\n  - name: ok\n    files:\n      acme/v1/a.proto: |\n        syntax = \"proto3\";\n        package acme.v1;\n        message Good {}\n",
+		"consumer/b.test.yaml":   "cases:\n  - name: fail\n    files:\n      acme/v1/b.proto: |\n        syntax = \"proto3\";\n        package acme.v1;\n        enum Bad { BAD_UNSPECIFIED = 0; }\n    want:\n      - rule: ENUM_GOOD\n        path: acme/v1/b.proto\n        line: 3\n        message: must be Good\n",
+	})
+	sum, err := RunTests(ctx, TestOptions{WorkingDir: filepath.Join(tmp, "consumer")})
+	if err != nil {
+		t.Fatalf("RunTests(repeated same-alias import): %v", err)
+	}
+	if sum.Passed != 2 || sum.Failed != 0 {
+		t.Fatalf("RunTests summary = %+v, want 2 passed / 0 failed", sum)
+	}
+
+	// 6. Explicit target directory outside IncludeDirs triggers perFileBaseDir=true and rejects
+	// two distinct `./shared` dirs sharing the same alias (must fail on alias conflict, not ENOENT).
+	emptyDir := t.TempDir()
+	mfDir := t.TempDir()
+	pbtest.WriteFilesIn(t, mfDir, map[string]string{
+		"dir1/shared/pb.yaml":         "module: github.com/acme/shared1\n",
+		"dir1/shared/core.rules.yaml": "celEnv: 1\nfunctions:\n  - name: ok\n    returns: bool\n    cel: \"true\"\nrules: []\n",
+		"dir2/shared/pb.yaml":         "module: github.com/acme/shared2\n",
+		"dir2/shared/core.rules.yaml": "celEnv: 1\nfunctions:\n  - name: ok\n    returns: bool\n    cel: \"false\"\nrules: []\n",
+		"dir1/a.rules.yaml":           "celEnv: 1\nimports:\n  - path: ./shared\n    alias: core\nrules:\n  - id: R1\n    kind: lint\n    target: file\n    severity: error\n    cel: core.ok()\n    message: r1\n",
+		"dir2/b.rules.yaml":           "celEnv: 1\nimports:\n  - path: ./shared\n    alias: core\nrules:\n  - id: R2\n    kind: lint\n    target: file\n    severity: error\n    cel: core.ok()\n    message: r2\n",
+		"dir1/a.test.yaml":            "cases:\n  - name: ok\n    files:\n      x.proto: 'syntax = \"proto3\";'\n",
+	})
+	evalMF, err := config.EvalExistingPath(mfDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want1 := "[dir:" + filepath.Join(evalMF, "dir1", "shared") + "]"
+	want2 := "[dir:" + filepath.Join(evalMF, "dir2", "shared") + "]"
+	_, err = RunTests(ctx, TestOptions{
+		WorkingDir:        emptyDir,
+		IncludeDirs:       []string{emptyDir},
+		Targets:           []string{mfDir},
+		ForceManifestFree: true,
+	})
+	if !errors.Is(err, ErrRuleset) || !strings.Contains(err.Error(), "conflicting imports share alias") ||
+		!strings.Contains(err.Error(), want1) || !strings.Contains(err.Error(), want2) {
+		t.Fatalf("expected alias-conflict ErrRuleset mentioning %q and %q, got %v", want1, want2, err)
+	}
+}

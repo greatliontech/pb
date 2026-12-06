@@ -42,9 +42,30 @@ type RuleParamDef struct {
 
 // RulesetScope holds all helper functions and imported ruleset scopes shared across one ruleset's `*.rules.yaml` files.
 type RulesetScope struct {
+	Identity  string
 	Label     string
 	Functions []ScopeFunction
 	Imported  map[string]*RulesetScope // alias -> imported scope
+}
+
+func sameRulesetScope(a, b *RulesetScope) bool {
+	if a == b {
+		return true
+	}
+	if a == nil || b == nil {
+		return false
+	}
+	return a.Identity != "" && b.Identity != "" && a.Identity == b.Identity
+}
+
+func describeRulesetScope(sc *RulesetScope) string {
+	if sc == nil {
+		return "[nil]"
+	}
+	if sc.Identity != "" {
+		return "[" + sc.Identity + "]"
+	}
+	return fmt.Sprintf("[anonymous %p]", sc)
 }
 
 // RuleDefinition is a parsed, ruleset-scoped rule before manifest selection and parameter overrides.
@@ -103,6 +124,7 @@ func BuildRulesetFromFiles(
 	paths := slices.Sorted(maps.Keys(ruleFiles))
 
 	scope := &RulesetScope{
+		Identity: identity,
 		Label:    label,
 		Imported: make(map[string]*RulesetScope),
 	}
@@ -136,9 +158,15 @@ func BuildRulesetFromFiles(
 			}
 			specKey := imp.Path + "@" + imp.Version
 			if prevKey, exists := impOrigins[imp.Alias]; exists {
-				if prevKey != specKey || scope.Imported[imp.Alias] != impScope {
+				prevScope := scope.Imported[imp.Alias]
+				if prevKey != specKey || !sameRulesetScope(prevScope, impScope) {
+					prevDesc, nextDesc := prevKey, specKey
+					if prevKey == specKey {
+						prevDesc += " " + describeRulesetScope(prevScope)
+						nextDesc += " " + describeRulesetScope(impScope)
+					}
 					return nil, fmt.Errorf("%w: %s (%s): conflicting imports share alias %q (%s vs %s)",
-						ErrRuleset, label, relPath, imp.Alias, prevKey, specKey)
+						ErrRuleset, label, relPath, imp.Alias, prevDesc, nextDesc)
 				}
 			} else {
 				impOrigins[imp.Alias] = specKey
