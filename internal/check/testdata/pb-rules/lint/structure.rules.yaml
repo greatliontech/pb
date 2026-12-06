@@ -1,0 +1,229 @@
+celEnv: 1
+functions:
+  - name: versionedPackage
+    params:
+      - name: pkg
+        type: string
+    returns: bool
+    cel: pkg.matches('\\.v0*[1-9][0-9]*(test[^.]*|(p0*[1-9][0-9]*)?(alpha|beta)(0*[1-9][0-9]*)?)?$')
+  - name: stablePackage
+    params:
+      - name: pkg
+        type: string
+    returns: bool
+    cel: pkg.matches('\\.v0*[1-9][0-9]*$')
+  - name: unstablePackage
+    params:
+      - name: pkg
+        type: string
+    returns: bool
+    cel: pkg.matches('\\.v0*[1-9][0-9]*(test[^.]*|(p0*[1-9][0-9]*)?(alpha|beta)(0*[1-9][0-9]*)?)$')
+  - name: packageSameOption
+    params:
+      - name: files
+        type: list(google.protobuf.FileDescriptorProto)
+      - name: key
+        type: string
+    returns: bool
+    cel: files.size() <= 1 || cel.bind(o0, options(files[0]), files.all(f, sameOption(o0, options(f), key)))
+  - name: publicExportStep
+    params:
+      - name: names
+        type: list(string)
+    returns: list(string)
+    cel: "names.size() == 0 ? [] : unique(names.map(n, cel.bind(f, fileByName(n), f == null ? [] : f.public_dependency.map(p, f.dependency[p]))).flatten(1)).map(x, string(x))"
+  - name: publicExportNames
+    params:
+      - name: imp
+        type: google.protobuf.FileDescriptorProto
+    returns: list(string)
+    cel: "imp == null ? [] : cel.bind(l1, imp.public_dependency.map(p, imp.dependency[p]), l1.size() == 0 ? [imp.name] : cel.bind(l2, publicExportStep(l1), cel.bind(l3, publicExportStep(l2), cel.bind(l4, publicExportStep(l3), cel.bind(l5, publicExportStep(l4), cel.bind(l6, publicExportStep(l5), cel.bind(l7, publicExportStep(l6), cel.bind(l8, publicExportStep(l7), unique([imp.name] + l1 + l2 + l3 + l4 + l5 + l6 + l7 + l8).map(x, string(x))))))))))"
+  - name: importIsUsed
+    params:
+      - name: f
+        type: google.protobuf.FileDescriptorProto
+      - name: imp
+        type: google.protobuf.FileDescriptorProto
+    returns: bool
+    cel: f != null && imp != null && (f.public_dependency.exists(p, f.dependency[p] == imp.name) || cel.bind(exp, publicExportNames(imp), references(f).exists(r, cel.bind(d, resolve(r), d != null && file(d).name in exp))))
+  - name: rpcRequestStandardName
+    params:
+      - name: method
+        type: google.protobuf.MethodDescriptorProto
+      - name: allowEmpty
+        type: bool
+    returns: bool
+    cel: method == null || (allowEmpty && method.input_type == '.google.protobuf.Empty') || method.input_type.substring(method.input_type.lastIndexOf('.') + 1) == method.name + 'Request' || method.input_type.substring(method.input_type.lastIndexOf('.') + 1) == parent(method).name + method.name + 'Request'
+  - name: rpcResponseStandardName
+    params:
+      - name: method
+        type: google.protobuf.MethodDescriptorProto
+      - name: allowEmpty
+        type: bool
+    returns: bool
+    cel: method == null || (allowEmpty && method.output_type == '.google.protobuf.Empty') || method.output_type.substring(method.output_type.lastIndexOf('.') + 1) == method.name + 'Response' || method.output_type.substring(method.output_type.lastIndexOf('.') + 1) == parent(method).name + method.name + 'Response'
+  - name: rpcRequestResponseUnique
+    params:
+      - name: files
+        type: list(google.protobuf.FileDescriptorProto)
+      - name: allowSame
+        type: bool
+      - name: allowEmptyRequests
+        type: bool
+      - name: allowEmptyResponses
+        type: bool
+    returns: bool
+    cel: cel.bind(ms, files.map(f, services(f).map(s, s.method)).flatten(2), (allowSame || ms.all(m, m.input_type != m.output_type || (m.input_type == '.google.protobuf.Empty' && allowEmptyRequests && allowEmptyResponses))) && unique(ms.map(m, [m.input_type, m.output_type]).flatten(1)).all(t, ms.filter(m, m.input_type == t || m.output_type == t).size() == 1 || (t == '.google.protobuf.Empty' && (allowEmptyRequests || allowEmptyResponses) && ((allowEmptyRequests && allowEmptyResponses) || ((allowEmptyRequests || ms.filter(m, m.input_type == t).size() <= 1) && (allowEmptyResponses || ms.filter(m, m.output_type == t).size() <= 1))))))
+rules:
+  - id: PACKAGE_DEFINED
+    kind: lint
+    target: file
+    severity: error
+    tags:
+      - STRUCTURE
+    cel: file.package != ''
+    message:
+      cel: "'file ' + file.name + ' must declare a package'"
+  - id: PACKAGE_DIRECTORY_MATCH
+    kind: lint
+    target: file
+    severity: error
+    tags:
+      - STRUCTURE
+    cel: file.package == '' || dir(file) == file.package.replace('.', '/')
+    message:
+      cel: "'file ' + file.name + ' in directory ' + (dir(file) == '' ? '(root)' : dir(file)) + ' must match package ' + file.package"
+  - id: DIRECTORY_SAME_PACKAGE
+    kind: lint
+    target: set
+    severity: error
+    tags:
+      - STRUCTURE
+    cel: unique(files.map(f, dir(f))).size() == unique(files.map(f, dir(f) + '\n' + f.package)).size()
+    message: files in the same directory must declare the same package
+  - id: PACKAGE_SAME_DIRECTORY
+    kind: lint
+    target: package
+    severity: error
+    tags:
+      - STRUCTURE
+    cel: files.all(f, dir(f) == dir(files[0]))
+    message:
+      cel: "'all files in package ' + (pkg == '' ? '(unnamed)' : pkg) + ' must live in one directory'"
+  - id: PACKAGE_NO_IMPORT_CYCLE
+    kind: lint
+    target: set
+    severity: error
+    tags:
+      - STRUCTURE
+    cel: packageCycles(files).size() == 0
+    message:
+      cel: "'package import cycle detected: ' + packageCycles(files).map(c, '[' + c.join(', ') + ']').join(', ')"
+  - id: PACKAGE_VERSION_SUFFIX
+    kind: lint
+    target: file
+    severity: error
+    tags:
+      - STRUCTURE
+    cel: file.package == '' || versionedPackage(file.package)
+    message:
+      cel: "'package ' + file.package + ' must end with a version segment such as .v1 or .v1beta1'"
+  - id: STABLE_PACKAGE_NO_IMPORT_UNSTABLE
+    kind: lint
+    target: file
+    severity: error
+    tags:
+      - STRUCTURE
+    cel: "!stablePackage(file.package) || imports(file).all(i, !unstablePackage(i.package))"
+    message:
+      cel: "'stable package ' + file.package + ' must not import unstable package(s): ' + unique(imports(file).filter(i, unstablePackage(i.package)).map(i, i.package)).join(', ')"
+  - id: IMPORT_USED
+    kind: lint
+    target: file
+    severity: error
+    tags:
+      - STRUCTURE
+    cel: imports(file).all(i, importIsUsed(file, i))
+    message:
+      cel: "'unused import(s) in ' + file.name + ': ' + imports(file).filter(i, !importIsUsed(file, i)).map(i, i.name).join(', ')"
+  - id: IMPORT_NO_PUBLIC
+    kind: lint
+    target: file
+    severity: error
+    tags:
+      - STRUCTURE
+    cel: file.public_dependency.size() == 0
+    message:
+      cel: "'file ' + file.name + ' must not use import public'"
+  - id: IMPORT_NO_WEAK
+    kind: lint
+    target: file
+    severity: error
+    tags:
+      - STRUCTURE
+    cel: file.weak_dependency.size() == 0
+    message:
+      cel: "'file ' + file.name + ' must not use import weak'"
+  - id: ENUM_FIRST_VALUE_ZERO
+    kind: lint
+    target: enum
+    severity: error
+    tags:
+      - STRUCTURE
+    cel: enum.value.size() == 0 || enum.value[0].number == 0
+    message:
+      cel: "'first value of enum ' + enum.name + ' must have number 0'"
+  - id: ENUM_NO_ALLOW_ALIAS
+    kind: lint
+    target: enum
+    severity: error
+    tags:
+      - STRUCTURE
+    cel: "!('allow_alias' in options(enum)) || !options(enum)['allow_alias']"
+    message:
+      cel: "'enum ' + enum.name + ' must not set option allow_alias = true'"
+  - id: RPC_REQUEST_STANDARD_NAME
+    kind: lint
+    target: method
+    severity: error
+    tags:
+      - STRUCTURE
+    params:
+      - name: allow_empty
+        type: bool
+        default: false
+    cel: rpcRequestStandardName(method, params.allow_empty)
+    message:
+      cel: "'rpc ' + method.name + ' request type must be ' + method.name + 'Request or ' + parent(method).name + method.name + 'Request' + (params.allow_empty ? ' (or google.protobuf.Empty)' : '')"
+  - id: RPC_RESPONSE_STANDARD_NAME
+    kind: lint
+    target: method
+    severity: error
+    tags:
+      - STRUCTURE
+    params:
+      - name: allow_empty
+        type: bool
+        default: false
+    cel: rpcResponseStandardName(method, params.allow_empty)
+    message:
+      cel: "'rpc ' + method.name + ' response type must be ' + method.name + 'Response or ' + parent(method).name + method.name + 'Response' + (params.allow_empty ? ' (or google.protobuf.Empty)' : '')"
+  - id: RPC_REQUEST_RESPONSE_UNIQUE
+    kind: lint
+    target: set
+    severity: error
+    tags:
+      - STRUCTURE
+    params:
+      - name: allow_same
+        type: bool
+        default: false
+      - name: allow_empty_requests
+        type: bool
+        default: false
+      - name: allow_empty_responses
+        type: bool
+        default: false
+    cel: rpcRequestResponseUnique(files, params.allow_same, params.allow_empty_requests, params.allow_empty_responses)
+    message:
+      cel: "'every RPC request and response message must be unique across methods' + (params.allow_same ? ' (same message allowed on one RPC)' : '')"

@@ -1,4 +1,8 @@
 celEnv: 1
+imports:
+  - path: github.com/greatliontech/pb-rules
+    version: v0.1.1
+    alias: core
 functions:
   - name: fieldSameName
     params:
@@ -7,7 +11,7 @@ functions:
       - name: new
         type: google.protobuf.FieldDescriptorProto
     returns: bool
-    cel: old == null || new == null || old.name == new.name
+    cel: core.fieldSameName(old, new)
   - name: fieldSameJsonName
     params:
       - name: old
@@ -15,7 +19,49 @@ functions:
       - name: new
         type: google.protobuf.FieldDescriptorProto
     returns: bool
-    cel: old == null || new == null || old.json_name == new.json_name
+    cel: core.fieldSameJsonName(old, new)
+  - name: fieldIsMap
+    params:
+      - name: f
+        type: google.protobuf.FieldDescriptorProto
+    returns: bool
+    cel: core.fieldIsMap(f)
+  - name: fieldMapEntryField
+    params:
+      - name: f
+        type: google.protobuf.FieldDescriptorProto
+      - name: num
+        type: int
+    returns: google.protobuf.FieldDescriptorProto
+    cel: core.fieldMapEntryField(f, num)
+  - name: fieldEffectiveMessageEncoding
+    params:
+      - name: f
+        type: google.protobuf.FieldDescriptorProto
+    returns: int
+    cel: core.fieldEffectiveMessageEncoding(f)
+  - name: fieldEffectiveCardinality
+    params:
+      - name: f
+        type: google.protobuf.FieldDescriptorProto
+    returns: string
+    cel: core.fieldEffectiveCardinality(f)
+  - name: fieldSameMessageOrGroupType
+    params:
+      - name: old
+        type: google.protobuf.FieldDescriptorProto
+      - name: new
+        type: google.protobuf.FieldDescriptorProto
+    returns: bool
+    cel: core.fieldSameMessageOrGroupType(old, new)
+  - name: fieldSameNonMapType
+    params:
+      - name: old
+        type: google.protobuf.FieldDescriptorProto
+      - name: new
+        type: google.protobuf.FieldDescriptorProto
+    returns: bool
+    cel: core.fieldSameNonMapType(old, new)
   - name: fieldSameType
     params:
       - name: old
@@ -23,7 +69,7 @@ functions:
       - name: new
         type: google.protobuf.FieldDescriptorProto
     returns: bool
-    cel: old == null || new == null || (old.type == new.type && old.type_name == new.type_name)
+    cel: core.fieldSameType(old, new)
   - name: fieldSameLabel
     params:
       - name: old
@@ -31,7 +77,7 @@ functions:
       - name: new
         type: google.protobuf.FieldDescriptorProto
     returns: bool
-    cel: old == null || new == null || old.label == new.label
+    cel: core.fieldSameLabel(old, new)
   - name: fieldSameCardinality
     params:
       - name: old
@@ -39,7 +85,7 @@ functions:
       - name: new
         type: google.protobuf.FieldDescriptorProto
     returns: bool
-    cel: "old == null || new == null || (old.label == new.label\n    && features(old).field_presence == features(new).field_presence\n    && parent(old).nested_type.exists(n, has(n.options) && n.options.map_entry && old.type_name == '.' + fullName(parent(old)) + '.' + n.name)\n       == parent(new).nested_type.exists(n, has(n.options) && n.options.map_entry && new.type_name == '.' + fullName(parent(new)) + '.' + n.name))"
+    cel: core.fieldSameCardinality(old, new)
   - name: fieldWireCompatibleCardinality
     params:
       - name: old
@@ -47,7 +93,7 @@ functions:
       - name: new
         type: google.protobuf.FieldDescriptorProto
     returns: bool
-    cel: "old == null || new == null || (old.label == new.label\n    && (features(old).field_presence == google.protobuf.FeatureSet.FieldPresence.LEGACY_REQUIRED)\n       == (features(new).field_presence == google.protobuf.FeatureSet.FieldPresence.LEGACY_REQUIRED))"
+    cel: core.fieldWireCompatibleCardinality(old, new)
   - name: fieldWireJsonCompatibleCardinality
     params:
       - name: old
@@ -55,7 +101,25 @@ functions:
       - name: new
         type: google.protobuf.FieldDescriptorProto
     returns: bool
-    cel: "old == null || new == null || (old.label == new.label\n    && (features(old).field_presence == google.protobuf.FeatureSet.FieldPresence.LEGACY_REQUIRED)\n       == (features(new).field_presence == google.protobuf.FeatureSet.FieldPresence.LEGACY_REQUIRED)\n    && parent(old).nested_type.exists(n, has(n.options) && n.options.map_entry && old.type_name == '.' + fullName(parent(old)) + '.' + n.name)\n       == parent(new).nested_type.exists(n, has(n.options) && n.options.map_entry && new.type_name == '.' + fullName(parent(new)) + '.' + n.name))"
+    cel: core.fieldWireJsonCompatibleCardinality(old, new)
+  - name: fieldWireCompatibleNonMapType
+    params:
+      - name: old
+        type: google.protobuf.FieldDescriptorProto
+      - name: new
+        type: google.protobuf.FieldDescriptorProto
+    returns: bool
+    cel: core.fieldWireCompatibleNonMapType(old, new)
+  - name: fieldWireCompatibleMapAndMessage
+    params:
+      - name: mapField
+        type: google.protobuf.FieldDescriptorProto
+      - name: msgField
+        type: google.protobuf.FieldDescriptorProto
+      - name: mapIsOld
+        type: bool
+    returns: bool
+    cel: core.fieldWireCompatibleMapAndMessage(mapField, msgField, mapIsOld)
   - name: fieldWireCompatibleType
     params:
       - name: old
@@ -63,7 +127,15 @@ functions:
       - name: new
         type: google.protobuf.FieldDescriptorProto
     returns: bool
-    cel: "old == null || new == null || (old.type == new.type && old.type_name == new.type_name) || [[google.protobuf.FieldDescriptorProto.Type.TYPE_INT32, google.protobuf.FieldDescriptorProto.Type.TYPE_UINT32, google.protobuf.FieldDescriptorProto.Type.TYPE_INT64, google.protobuf.FieldDescriptorProto.Type.TYPE_UINT64, google.protobuf.FieldDescriptorProto.Type.TYPE_BOOL],\n    [google.protobuf.FieldDescriptorProto.Type.TYPE_SINT32, google.protobuf.FieldDescriptorProto.Type.TYPE_SINT64],\n    [google.protobuf.FieldDescriptorProto.Type.TYPE_FIXED32, google.protobuf.FieldDescriptorProto.Type.TYPE_SFIXED32],\n    [google.protobuf.FieldDescriptorProto.Type.TYPE_FIXED64, google.protobuf.FieldDescriptorProto.Type.TYPE_SFIXED64]]\n   .exists(g, old.type in g && new.type in g)\n|| (old.type == google.protobuf.FieldDescriptorProto.Type.TYPE_STRING && new.type == google.protobuf.FieldDescriptorProto.Type.TYPE_BYTES) || (old.type == google.protobuf.FieldDescriptorProto.Type.TYPE_ENUM && new.type == google.protobuf.FieldDescriptorProto.Type.TYPE_ENUM\n    && resolve(new.type_name) != null\n    && enums(visible(file(old))).exists(e, '.' + fullName(e) == old.type_name\n         && e.name == resolve(new.type_name).name\n         && e.value.all(v, resolve(new.type_name).value.exists(w, w.name == v.name && w.number == v.number))))"
+    cel: core.fieldWireCompatibleType(old, new)
+  - name: fieldWireJsonCompatibleNonMapType
+    params:
+      - name: old
+        type: google.protobuf.FieldDescriptorProto
+      - name: new
+        type: google.protobuf.FieldDescriptorProto
+    returns: bool
+    cel: core.fieldWireJsonCompatibleNonMapType(old, new)
   - name: fieldWireJsonCompatibleType
     params:
       - name: old
@@ -71,7 +143,7 @@ functions:
       - name: new
         type: google.protobuf.FieldDescriptorProto
     returns: bool
-    cel: "old == null || new == null || (old.type == new.type && old.type_name == new.type_name) || [[google.protobuf.FieldDescriptorProto.Type.TYPE_INT32, google.protobuf.FieldDescriptorProto.Type.TYPE_UINT32],\n    [google.protobuf.FieldDescriptorProto.Type.TYPE_INT64, google.protobuf.FieldDescriptorProto.Type.TYPE_UINT64],\n    [google.protobuf.FieldDescriptorProto.Type.TYPE_FIXED32, google.protobuf.FieldDescriptorProto.Type.TYPE_SFIXED32],\n    [google.protobuf.FieldDescriptorProto.Type.TYPE_FIXED64, google.protobuf.FieldDescriptorProto.Type.TYPE_SFIXED64]]\n   .exists(g, old.type in g && new.type in g)\n|| (old.type == google.protobuf.FieldDescriptorProto.Type.TYPE_ENUM && new.type == google.protobuf.FieldDescriptorProto.Type.TYPE_ENUM\n    && resolve(new.type_name) != null\n    && enums(visible(file(old))).exists(e, '.' + fullName(e) == old.type_name\n         && e.name == resolve(new.type_name).name\n         && e.value.all(v, resolve(new.type_name).value.exists(w, w.name == v.name && w.number == v.number))))"
+    cel: core.fieldWireJsonCompatibleType(old, new)
   - name: fieldSameOneof
     params:
       - name: old
@@ -79,7 +151,7 @@ functions:
       - name: new
         type: google.protobuf.FieldDescriptorProto
     returns: bool
-    cel: "old == null || new == null || ((has(old.oneof_index) && !old.proto3_optional) == (has(new.oneof_index) && !new.proto3_optional)\n    && (!(has(old.oneof_index) && !old.proto3_optional)\n        || parent(old).oneof_decl[old.oneof_index].name == parent(new).oneof_decl[new.oneof_index].name))"
+    cel: core.fieldSameOneof(old, new)
   - name: fieldSameDefault
     params:
       - name: old
@@ -87,7 +159,7 @@ functions:
       - name: new
         type: google.protobuf.FieldDescriptorProto
     returns: bool
-    cel: old == null || new == null || old.default_value == new.default_value
+    cel: core.fieldSameDefault(old, new)
   - name: fieldSameJstype
     params:
       - name: old
@@ -95,7 +167,7 @@ functions:
       - name: new
         type: google.protobuf.FieldDescriptorProto
     returns: bool
-    cel: old == null || new == null || (has(options(old).jstype) == has(options(new).jstype) && (!has(options(old).jstype) || options(old).jstype == options(new).jstype))
+    cel: core.fieldSameOption(old, new, 'jstype')
   - name: fieldSameCtype
     params:
       - name: old
@@ -103,7 +175,7 @@ functions:
       - name: new
         type: google.protobuf.FieldDescriptorProto
     returns: bool
-    cel: old == null || new == null || (has(options(old).ctype) == has(options(new).ctype) && (!has(options(old).ctype) || options(old).ctype == options(new).ctype))
+    cel: core.fieldSameOption(old, new, 'ctype')
   - name: fieldSameCppStringType
     params:
       - name: old
@@ -111,7 +183,15 @@ functions:
       - name: new
         type: google.protobuf.FieldDescriptorProto
     returns: bool
-    cel: "old == null || new == null || !(old.type in [google.protobuf.FieldDescriptorProto.Type.TYPE_STRING, google.protobuf.FieldDescriptorProto.Type.TYPE_BYTES]) || !(new.type in [google.protobuf.FieldDescriptorProto.Type.TYPE_STRING, google.protobuf.FieldDescriptorProto.Type.TYPE_BYTES]) || cel.bind(o, has(options(old).ctype) && options(old).ctype == 'CORD' ? pb.CppFeatures.StringType.CORD : proto.getExt(features(old), pb.cpp).string_type,\n   cel.bind(n, has(options(new).ctype) && options(new).ctype == 'CORD' ? pb.CppFeatures.StringType.CORD : proto.getExt(features(new), pb.cpp).string_type,\n   o == n))"
+    cel: core.fieldSameCppStringType(old, new)
+  - name: fieldSameNonMapUtf8Validation
+    params:
+      - name: old
+        type: google.protobuf.FieldDescriptorProto
+      - name: new
+        type: google.protobuf.FieldDescriptorProto
+    returns: bool
+    cel: core.fieldSameNonMapUtf8Validation(old, new)
   - name: fieldSameUtf8Validation
     params:
       - name: old
@@ -119,7 +199,15 @@ functions:
       - name: new
         type: google.protobuf.FieldDescriptorProto
     returns: bool
-    cel: old == null || new == null || old.type != google.protobuf.FieldDescriptorProto.Type.TYPE_STRING || new.type != google.protobuf.FieldDescriptorProto.Type.TYPE_STRING || features(old).utf8_validation == features(new).utf8_validation
+    cel: core.fieldSameUtf8Validation(old, new)
+  - name: fieldSameNonMapJavaUtf8Validation
+    params:
+      - name: old
+        type: google.protobuf.FieldDescriptorProto
+      - name: new
+        type: google.protobuf.FieldDescriptorProto
+    returns: bool
+    cel: core.fieldSameNonMapJavaUtf8Validation(old, new)
   - name: fieldSameJavaUtf8Validation
     params:
       - name: old
@@ -127,7 +215,7 @@ functions:
       - name: new
         type: google.protobuf.FieldDescriptorProto
     returns: bool
-    cel: "old == null || new == null || old.type != google.protobuf.FieldDescriptorProto.Type.TYPE_STRING || new.type != google.protobuf.FieldDescriptorProto.Type.TYPE_STRING || cel.bind(o, has(options(file(old)).java_string_check_utf8) && options(file(old)).java_string_check_utf8\n              ? pb.JavaFeatures.Utf8Validation.VERIFY : proto.getExt(features(old), pb.java).utf8_validation,\n   cel.bind(n, has(options(file(new)).java_string_check_utf8) && options(file(new)).java_string_check_utf8\n              ? pb.JavaFeatures.Utf8Validation.VERIFY : proto.getExt(features(new), pb.java).utf8_validation,\n   o == n))"
+    cel: core.fieldSameJavaUtf8Validation(old, new)
   - name: fileSameJavaStringCheckUtf8
     params:
       - name: old
@@ -135,7 +223,7 @@ functions:
       - name: new
         type: google.protobuf.FileDescriptorProto
     returns: bool
-    cel: old == null || new == null || (has(options(old).java_string_check_utf8) == has(options(new).java_string_check_utf8) && (!has(options(old).java_string_check_utf8) || options(old).java_string_check_utf8 == options(new).java_string_check_utf8))
+    cel: core.fileSameOption(old, new, 'java_string_check_utf8')
 rules:
   - id: FIELD_SAME_NAME
     kind: breaking

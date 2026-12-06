@@ -1,4 +1,8 @@
 celEnv: 1
+imports:
+  - path: github.com/greatliontech/pb-rules
+    version: v0.1.1
+    alias: core
 functions:
   - name: enumValueSameName
     params:
@@ -7,7 +11,7 @@ functions:
       - name: new
         type: google.protobuf.EnumValueDescriptorProto
     returns: bool
-    cel: old == null || new == null || old.name == new.name
+    cel: core.enumValueSameName(old, new)
   - name: enumSameType
     params:
       - name: old
@@ -15,7 +19,7 @@ functions:
       - name: new
         type: google.protobuf.EnumDescriptorProto
     returns: bool
-    cel: old == null || new == null || features(old).enum_type == features(new).enum_type
+    cel: core.enumSameType(old, new)
   - name: enumSameJsonFormat
     params:
       - name: old
@@ -23,7 +27,7 @@ functions:
       - name: new
         type: google.protobuf.EnumDescriptorProto
     returns: bool
-    cel: old == null || new == null || features(old).json_format == features(new).json_format
+    cel: core.enumSameJsonFormat(old, new)
   - name: messageSameJsonFormat
     params:
       - name: old
@@ -31,7 +35,7 @@ functions:
       - name: new
         type: google.protobuf.DescriptorProto
     returns: bool
-    cel: old == null || new == null || features(old).json_format == features(new).json_format
+    cel: core.messageSameJsonFormat(old, new)
   - name: messageSameMessageSetWireFormat
     params:
       - name: old
@@ -39,7 +43,7 @@ functions:
       - name: new
         type: google.protobuf.DescriptorProto
     returns: bool
-    cel: old == null || new == null || (has(options(old).message_set_wire_format) == has(options(new).message_set_wire_format) && (!has(options(old).message_set_wire_format) || options(old).message_set_wire_format == options(new).message_set_wire_format))
+    cel: core.messageSameMessageSetWireFormat(old, new)
   - name: messageNoRemoveStandardDescriptorAccessor
     params:
       - name: old
@@ -47,7 +51,7 @@ functions:
       - name: new
         type: google.protobuf.DescriptorProto
     returns: bool
-    cel: old == null || new == null || !(has(options(new).no_standard_descriptor_accessor) && options(new).no_standard_descriptor_accessor) || (has(options(old).no_standard_descriptor_accessor) && options(old).no_standard_descriptor_accessor)
+    cel: core.messageNoRemoveStandardDescriptorAccessor(old, new)
   - name: messageSameRequiredFields
     params:
       - name: old
@@ -55,7 +59,7 @@ functions:
       - name: new
         type: google.protobuf.DescriptorProto
     returns: bool
-    cel: "old == null || new == null || old.field.filter(f, features(f).field_presence == google.protobuf.FeatureSet.FieldPresence.LEGACY_REQUIRED).map(f, f.number).sort()\n   == new.field.filter(f, features(f).field_presence == google.protobuf.FeatureSet.FieldPresence.LEGACY_REQUIRED).map(f, f.number).sort()"
+    cel: core.messageSameRequiredFields(old, new)
   - name: rpcSameRequestType
     params:
       - name: old
@@ -63,7 +67,7 @@ functions:
       - name: new
         type: google.protobuf.MethodDescriptorProto
     returns: bool
-    cel: old == null || new == null || old.input_type == new.input_type
+    cel: core.rpcSameRequestType(old, new)
   - name: rpcSameResponseType
     params:
       - name: old
@@ -71,7 +75,7 @@ functions:
       - name: new
         type: google.protobuf.MethodDescriptorProto
     returns: bool
-    cel: old == null || new == null || old.output_type == new.output_type
+    cel: core.rpcSameResponseType(old, new)
   - name: rpcSameClientStreaming
     params:
       - name: old
@@ -79,7 +83,7 @@ functions:
       - name: new
         type: google.protobuf.MethodDescriptorProto
     returns: bool
-    cel: old == null || new == null || old.client_streaming == new.client_streaming
+    cel: core.rpcSameClientStreaming(old, new)
   - name: rpcSameServerStreaming
     params:
       - name: old
@@ -87,7 +91,7 @@ functions:
       - name: new
         type: google.protobuf.MethodDescriptorProto
     returns: bool
-    cel: old == null || new == null || old.server_streaming == new.server_streaming
+    cel: core.rpcSameServerStreaming(old, new)
   - name: rpcSameIdempotencyLevel
     params:
       - name: old
@@ -95,7 +99,7 @@ functions:
       - name: new
         type: google.protobuf.MethodDescriptorProto
     returns: bool
-    cel: old == null || new == null || (has(options(old).idempotency_level) == has(options(new).idempotency_level) && (!has(options(old).idempotency_level) || options(old).idempotency_level == options(new).idempotency_level))
+    cel: core.rpcSameIdempotencyLevel(old, new)
 rules:
   - id: ENUM_VALUE_SAME_NAME
     kind: breaking

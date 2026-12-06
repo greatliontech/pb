@@ -53,12 +53,12 @@ func startMockModuleProxy(t *testing.T, modules ...mockProxyModule) (*pbtest.Pro
 	return srv, srv.ClientOptions(t)
 }
 
-func loadBufRulesProxyModule(t *testing.T, version string) mockProxyModule {
+func loadRulesetProxyModule(t *testing.T, modPath, subDir, version string) mockProxyModule {
 	t.Helper()
 	files := map[string]string{
-		"pb.yaml": "module: " + Ruleset + "\n",
+		"pb.yaml": "module: " + modPath + "\n",
 	}
-	baseDir := filepath.Join("..", "check", "testdata", "buf")
+	baseDir := filepath.Join("..", "check", "testdata", subDir)
 	for _, sub := range []string{"lint", "breaking"} {
 		dir := filepath.Join(baseDir, sub)
 		ents, err := os.ReadDir(dir)
@@ -77,10 +77,20 @@ func loadBufRulesProxyModule(t *testing.T, version string) mockProxyModule {
 		}
 	}
 	return mockProxyModule{
-		modPath: Ruleset,
+		modPath: modPath,
 		version: version,
 		files:   files,
 	}
+}
+
+func loadBufRulesProxyModule(t *testing.T, version string) mockProxyModule {
+	t.Helper()
+	return loadRulesetProxyModule(t, Ruleset, "buf", version)
+}
+
+func loadPBRulesProxyModule(t *testing.T, version string) mockProxyModule {
+	t.Helper()
+	return loadRulesetProxyModule(t, "github.com/greatliontech/pb-rules", "pb-rules", version)
 }
 
 func startMockOCIRegistry(t *testing.T, refs ...string) http.RoundTripper {
@@ -318,7 +328,7 @@ plugins:
 // Witnesses: REQ-mig-invocation
 func TestSingleModuleTopologiesOriginAndRemoveBuf(t *testing.T) {
 	ctx := context.Background()
-	_, clientOpts := startMockModuleProxy(t, loadBufRulesProxyModule(t, "v0.2.0"))
+	_, clientOpts := startMockModuleProxy(t, loadBufRulesProxyModule(t, "v0.2.0"), loadPBRulesProxyModule(t, "v0.1.1"))
 	cacheDir := t.TempDir()
 
 	// 1. Pre-write refusal when no Buf configuration exists.
@@ -465,13 +475,15 @@ func TestSingleModuleTopologiesOriginAndRemoveBuf(t *testing.T) {
 				t.Fatalf("unexpected root pb.yaml: module=%q root=%q", parsedM.Module, parsedM.Root)
 			}
 
-			// Verify `pb.lock` was written and pins `buf-rules@v0.2.0`.
+			// Verify `pb.lock` was written and pins `buf-rules@v0.2.0` plus transitive `pb-rules@v0.1.1`.
 			lb, err := os.ReadFile(filepath.Join(repoDir, "pb.lock"))
 			if err != nil {
 				t.Fatal(err)
 			}
 			lf, err := config.ParseLock(lb)
-			if err != nil || len(lf.Rulesets) != 1 || lf.Rulesets[0].Path != Ruleset {
+			if err != nil || len(lf.Rulesets) != 2 ||
+				lf.Rulesets[0].Path != Ruleset || lf.Rulesets[0].Version != "v0.2.0" ||
+				lf.Rulesets[1].Path != "github.com/greatliontech/pb-rules" || lf.Rulesets[1].Version != "v0.1.1" {
 				t.Fatalf("unexpected pb.lock: %v %+v", err, lf)
 			}
 
@@ -545,6 +557,7 @@ func TestMultiModuleWorkspaceDepsImportsAndLiveTidy(t *testing.T) {
 	_, clientOpts := startMockModuleProxy(
 		t,
 		loadBufRulesProxyModule(t, "v0.2.0"),
+		loadPBRulesProxyModule(t, "v0.1.1"),
 		mockProxyModule{
 			modPath: "github.com/googleapis/googleapis",
 			version: "v0.0.0-20260101000000-111111111111",
@@ -792,7 +805,7 @@ export message Order {
 // Witnesses: REQ-mig-rules-and-comments
 func TestRulesParamsAndCommentRewritesEndToEnd(t *testing.T) {
 	ctx := context.Background()
-	_, clientOpts := startMockModuleProxy(t, loadBufRulesProxyModule(t, "v0.2.0"))
+	_, clientOpts := startMockModuleProxy(t, loadBufRulesProxyModule(t, "v0.2.0"), loadPBRulesProxyModule(t, "v0.1.1"))
 	cacheDir := t.TempDir()
 	modCache, err := fetch.NewCache(cacheDir)
 	if err != nil {
@@ -1116,7 +1129,7 @@ lint:
 // Witnesses: REQ-mig-generation
 func TestGenerationJobsCatalogLocalTrustAndManagedMode(t *testing.T) {
 	ctx := context.Background()
-	_, clientOpts := startMockModuleProxy(t, loadBufRulesProxyModule(t, "v0.2.0"))
+	_, clientOpts := startMockModuleProxy(t, loadBufRulesProxyModule(t, "v0.2.0"), loadPBRulesProxyModule(t, "v0.1.1"))
 
 	// Start in-process OCI registry hosting catalog plugins (including multi-tag versionless resolution!).
 	ociRT := startMockOCIRegistry(
@@ -1551,7 +1564,7 @@ func TestFilePathsSDKInputsPrunedOverridesV1Beta1AndPreWriteGuards(t *testing.T)
 			"google/type/date.proto":  "syntax = \"proto3\";\npackage google.type;\nmessage Date { int32 year = 1; }\n",
 		},
 	}
-	_, clientOpts := startMockModuleProxy(t, loadBufRulesProxyModule(t, "v0.2.0"), googleapisMod)
+	_, clientOpts := startMockModuleProxy(t, loadBufRulesProxyModule(t, "v0.2.0"), loadPBRulesProxyModule(t, "v0.1.1"), googleapisMod)
 	ociRT := startMockOCIRegistry(t, "ghcr.io/greatliontech/pb-plugins/protocolbuffers/go:v1.36.5")
 	cacheDir := t.TempDir()
 	modCache, err := fetch.NewCache(cacheDir)

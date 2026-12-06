@@ -1,4 +1,8 @@
 celEnv: 1
+imports:
+  - path: github.com/greatliontech/pb-rules
+    version: v0.1.1
+    alias: core
 rules:
   - id: PACKAGE_DEFINED
     kind: lint
@@ -65,13 +69,13 @@ rules:
     severity: error
     tags:
       - STANDARD
-    cel: file.package.matches('\\.v0*[1-9][0-9]*(test[^.]*|(p0*[1-9][0-9]*)?(alpha|beta)(0*[1-9][0-9]*)?)?$')
+    cel: core.versionedPackage(file.package)
     message: the package's last component is a version suffix
   - id: STABLE_PACKAGE_NO_IMPORT_UNSTABLE
     kind: lint
     target: file
     severity: error
-    cel: "!file.package.matches('\\\\.v0*[1-9][0-9]*$') || imports(file).all(i, !i.package.matches('\\\\.v0*[1-9][0-9]*(test[^.]*|(p0*[1-9][0-9]*)?(alpha|beta)(0*[1-9][0-9]*)?)$'))"
+    cel: "!core.stablePackage(file.package) || imports(file).all(i, !core.unstablePackage(i.package))"
     message: a stable package imports no unstable package
   - id: PACKAGE_SAME_CSHARP_NAMESPACE
     kind: lint
@@ -80,7 +84,7 @@ rules:
     tags:
       - BASIC
       - STANDARD
-    cel: files.all(f, has(options(f).csharp_namespace) == has(options(files[0]).csharp_namespace) && (!has(options(f).csharp_namespace) || options(f).csharp_namespace == options(files[0]).csharp_namespace))
+    cel: core.packageSameOption(files, 'csharp_namespace')
     message: a package's files agree on csharp_namespace
   - id: PACKAGE_SAME_GO_PACKAGE
     kind: lint
@@ -89,7 +93,7 @@ rules:
     tags:
       - BASIC
       - STANDARD
-    cel: files.all(f, has(options(f).go_package) == has(options(files[0]).go_package) && (!has(options(f).go_package) || options(f).go_package == options(files[0]).go_package))
+    cel: core.packageSameOption(files, 'go_package')
     message: a package's files agree on go_package
   - id: PACKAGE_SAME_JAVA_MULTIPLE_FILES
     kind: lint
@@ -98,7 +102,7 @@ rules:
     tags:
       - BASIC
       - STANDARD
-    cel: files.all(f, has(options(f).java_multiple_files) == has(options(files[0]).java_multiple_files) && (!has(options(f).java_multiple_files) || options(f).java_multiple_files == options(files[0]).java_multiple_files))
+    cel: core.packageSameOption(files, 'java_multiple_files')
     message: a package's files agree on java_multiple_files
   - id: PACKAGE_SAME_JAVA_PACKAGE
     kind: lint
@@ -107,7 +111,7 @@ rules:
     tags:
       - BASIC
       - STANDARD
-    cel: files.all(f, has(options(f).java_package) == has(options(files[0]).java_package) && (!has(options(f).java_package) || options(f).java_package == options(files[0]).java_package))
+    cel: core.packageSameOption(files, 'java_package')
     message: a package's files agree on java_package
   - id: PACKAGE_SAME_PHP_NAMESPACE
     kind: lint
@@ -116,7 +120,7 @@ rules:
     tags:
       - BASIC
       - STANDARD
-    cel: files.all(f, has(options(f).php_namespace) == has(options(files[0]).php_namespace) && (!has(options(f).php_namespace) || options(f).php_namespace == options(files[0]).php_namespace))
+    cel: core.packageSameOption(files, 'php_namespace')
     message: a package's files agree on php_namespace
   - id: PACKAGE_SAME_RUBY_PACKAGE
     kind: lint
@@ -125,7 +129,7 @@ rules:
     tags:
       - BASIC
       - STANDARD
-    cel: files.all(f, has(options(f).ruby_package) == has(options(files[0]).ruby_package) && (!has(options(f).ruby_package) || options(f).ruby_package == options(files[0]).ruby_package))
+    cel: core.packageSameOption(files, 'ruby_package')
     message: a package's files agree on ruby_package
   - id: PACKAGE_SAME_SWIFT_PREFIX
     kind: lint
@@ -134,5 +138,5 @@ rules:
     tags:
       - BASIC
       - STANDARD
-    cel: files.all(f, has(options(f).swift_prefix) == has(options(files[0]).swift_prefix) && (!has(options(f).swift_prefix) || options(f).swift_prefix == options(files[0]).swift_prefix))
+    cel: core.packageSameOption(files, 'swift_prefix')
     message: a package's files agree on swift_prefix

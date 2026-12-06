@@ -1,0 +1,74 @@
+celEnv: 1
+rules:
+  - id: COMMENT_MESSAGE
+    kind: lint
+    target: message
+    severity: error
+    tags:
+      - DOCS
+    cel: comments(message).leading.trim() != ''
+    message:
+      cel: "'message ' + message.name + ' must have a non-empty leading comment'"
+  - id: COMMENT_FIELD
+    kind: lint
+    target: field
+    severity: error
+    tags:
+      - DOCS
+    cel: comments(field).leading.trim() != ''
+    message:
+      cel: "'field ' + field.name + ' must have a non-empty leading comment'"
+  - id: COMMENT_ONEOF
+    kind: lint
+    target: oneof
+    severity: error
+    tags:
+      - DOCS
+    cel: comments(oneof).leading.trim() != ''
+    message:
+      cel: "'oneof ' + oneof.name + ' must have a non-empty leading comment'"
+  - id: COMMENT_EXTENSION
+    kind: lint
+    target: extension
+    severity: error
+    tags:
+      - DOCS
+    cel: comments(extension).leading.trim() != ''
+    message:
+      cel: "'extension ' + extension.name + ' must have a non-empty leading comment'"
+  - id: COMMENT_ENUM
+    kind: lint
+    target: enum
+    severity: error
+    tags:
+      - DOCS
+    cel: comments(enum).leading.trim() != ''
+    message:
+      cel: "'enum ' + enum.name + ' must have a non-empty leading comment'"
+  - id: COMMENT_ENUM_VALUE
+    kind: lint
+    target: enum-value
+    severity: error
+    tags:
+      - DOCS
+    cel: comments(enumValue).leading.trim() != ''
+    message:
+      cel: "'enum value ' + enumValue.name + ' must have a non-empty leading comment'"
+  - id: COMMENT_SERVICE
+    kind: lint
+    target: service
+    severity: error
+    tags:
+      - DOCS
+    cel: comments(service).leading.trim() != ''
+    message:
+      cel: "'service ' + service.name + ' must have a non-empty leading comment'"
+  - id: COMMENT_RPC
+    kind: lint
+    target: method
+    severity: error
+    tags:
+      - DOCS
+    cel: comments(method).leading.trim() != ''
+    message:
+      cel: "'rpc ' + method.name + ' must have a non-empty leading comment'"

@@ -1,0 +1,129 @@
+celEnv: 1
+functions:
+  - name: editionNumber
+    params:
+      - name: name
+        type: string
+    returns: int
+    cel: "name == '2023' ? google.protobuf.Edition.EDITION_2023 : name == '2024' ? google.protobuf.Edition.EDITION_2024 : name == '2026' ? google.protobuf.Edition.EDITION_2026 : -1"
+  - name: fileIsEditions
+    params:
+      - name: f
+        type: google.protobuf.FileDescriptorProto
+    returns: bool
+    cel: syntax(f) == 'editions'
+  - name: fileEditionAtLeast
+    params:
+      - name: f
+        type: google.protobuf.FileDescriptorProto
+      - name: minEdition
+        type: string
+    returns: bool
+    cel: cel.bind(minNum, editionNumber(minEdition), minNum > 0 && syntax(f) == 'editions' && f.edition >= minNum)
+  - name: fieldIsLegacyRequired
+    params:
+      - name: f
+        type: google.protobuf.FieldDescriptorProto
+    returns: bool
+    cel: f != null && features(f).field_presence == google.protobuf.FeatureSet.FieldPresence.LEGACY_REQUIRED
+  - name: fieldIsDelimitedEncoding
+    params:
+      - name: f
+        type: google.protobuf.FieldDescriptorProto
+    returns: bool
+    cel: f != null && !fieldIsMap(f) && f.type in [google.protobuf.FieldDescriptorProto.Type.TYPE_MESSAGE, google.protobuf.FieldDescriptorProto.Type.TYPE_GROUP] && fieldEffectiveMessageEncoding(f) == google.protobuf.FeatureSet.MessageEncoding.DELIMITED
+  - name: enumIsOpen
+    params:
+      - name: e
+        type: google.protobuf.EnumDescriptorProto
+    returns: bool
+    cel: e != null && features(e).enum_type == google.protobuf.FeatureSet.EnumType.OPEN
+  - name: nonMapStringUsesUtf8Verify
+    params:
+      - name: f
+        type: google.protobuf.FieldDescriptorProto
+    returns: bool
+    cel: f == null || f.type != google.protobuf.FieldDescriptorProto.Type.TYPE_STRING || features(f).utf8_validation == google.protobuf.FeatureSet.Utf8Validation.VERIFY
+  - name: stringUsesUtf8Verify
+    params:
+      - name: f
+        type: google.protobuf.FieldDescriptorProto
+    returns: bool
+    cel: "f == null || (fieldIsMap(f) ? (nonMapStringUsesUtf8Verify(fieldMapEntryField(f, 1)) && nonMapStringUsesUtf8Verify(fieldMapEntryField(f, 2))) : nonMapStringUsesUtf8Verify(f))"
+rules:
+  - id: SYNTAX_SPECIFIED
+    kind: lint
+    target: file
+    severity: error
+    tags:
+      - EDITIONS
+    cel: syntax(file) != ''
+    message:
+      cel: "'file ' + file.name + ' must explicitly declare an edition or syntax'"
+  - id: EDITION_REQUIRED
+    kind: lint
+    target: file
+    severity: error
+    tags:
+      - EDITIONS
+    params:
+      - name: min_edition
+        type: string
+        default: "2023"
+    cel: fileEditionAtLeast(file, params.min_edition)
+    message:
+      cel: "editionNumber(params.min_edition) < 0 ? 'invalid min_edition parameter ' + params.min_edition + ' (expected 2023, 2024, or 2026)' : 'file ' + file.name + ' must use Protobuf edition ' + params.min_edition + ' or newer'"
+  - id: FIELD_NO_LEGACY_REQUIRED
+    kind: lint
+    target: field
+    severity: error
+    tags:
+      - EDITIONS
+    cel: "!fieldIsLegacyRequired(field)"
+    message:
+      cel: "'field ' + field.name + ' must not use LEGACY_REQUIRED field presence'"
+  - id: FIELD_NO_DELIMITED_ENCODING
+    kind: lint
+    target: field
+    severity: error
+    tags:
+      - EDITIONS
+    cel: "!fieldIsDelimitedEncoding(field)"
+    message:
+      cel: "'field ' + field.name + ' must not use DELIMITED message encoding (groups)'"
+  - id: ENUM_OPEN
+    kind: lint
+    target: enum
+    severity: error
+    tags:
+      - EDITIONS
+    cel: enumIsOpen(enum)
+    message:
+      cel: "'enum ' + enum.name + ' must use OPEN enum_type for forward compatibility'"
+  - id: STRING_UTF8_VERIFY
+    kind: lint
+    target: field
+    severity: error
+    tags:
+      - EDITIONS
+    cel: stringUsesUtf8Verify(field)
+    message:
+      cel: "'string field ' + field.name + ' must use VERIFY utf8_validation'"
+  - id: MESSAGE_JSON_FORMAT_ALLOW
+    kind: lint
+    target: message
+    severity: error
+    tags:
+      - EDITIONS
+    cel: features(message).json_format == google.protobuf.FeatureSet.JsonFormat.ALLOW
+    message:
+      cel: "'message ' + message.name + ' must use ALLOW json_format'"
+  - id: ENUM_JSON_FORMAT_ALLOW
+    kind: lint
+    target: enum
+    severity: error
+    tags:
+      - EDITIONS
+    cel: features(enum).json_format == google.protobuf.FeatureSet.JsonFormat.ALLOW
+    message:
+      cel: "'enum ' + enum.name + ' must use ALLOW json_format'"

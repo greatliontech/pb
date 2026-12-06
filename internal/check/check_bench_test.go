@@ -117,7 +117,7 @@ func mustLoadDirRulesetHelper(b *testing.B, alias, dir string) *ImportedRuleset 
 	if err != nil {
 		b.Fatalf("ReadLocalDir(%s): %v", dir, err)
 	}
-	rs, err := BuildRulesetFromFiles("dir:"+dir, alias, res.Tree.RuleFiles, nil)
+	rs, err := BuildRulesetFromFiles("dir:"+dir, alias, res.Tree.RuleFiles, resolveTestdataRulesetImport)
 	if err != nil {
 		b.Fatalf("BuildRulesetFromFiles(%s): %v", dir, err)
 	}

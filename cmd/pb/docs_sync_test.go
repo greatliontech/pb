@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -276,8 +277,8 @@ func verifyManifestOverrides(t *testing.T, sn titledFenceSnippet, m *config.Mani
 	}
 }
 
-var loadTestdataBufRuleset = sync.OnceValues(func() (*check.Ruleset, error) {
-	base := filepath.Join("..", "..", "internal", "check", "testdata", "buf")
+func readTestdataRulesetFiles(subDir string) (map[string][]byte, error) {
+	base := filepath.Join("..", "..", "internal", "check", "testdata", subDir)
 	files := make(map[string][]byte)
 	for _, sub := range []string{"lint", "breaking"} {
 		dir := filepath.Join(base, sub)
@@ -296,7 +297,32 @@ var loadTestdataBufRuleset = sync.OnceValues(func() (*check.Ruleset, error) {
 			files[sub+"/"+e.Name()] = b
 		}
 	}
-	return check.BuildRulesetFromFiles("testdata:buf-rules", "github.com/greatliontech/buf-rules", files, nil)
+	return files, nil
+}
+
+var loadTestdataPBRuleset = sync.OnceValues(func() (*check.Ruleset, error) {
+	files, err := readTestdataRulesetFiles("pb-rules")
+	if err != nil {
+		return nil, err
+	}
+	return check.BuildRulesetFromFiles("testdata:pb-rules", "github.com/greatliontech/pb-rules", files, nil)
+})
+
+var loadTestdataBufRuleset = sync.OnceValues(func() (*check.Ruleset, error) {
+	pbRS, err := loadTestdataPBRuleset()
+	if err != nil {
+		return nil, err
+	}
+	files, err := readTestdataRulesetFiles("buf")
+	if err != nil {
+		return nil, err
+	}
+	return check.BuildRulesetFromFiles("testdata:buf-rules", "github.com/greatliontech/buf-rules", files, func(imp config.RulesetImport, _ string) (*check.RulesetScope, error) {
+		if imp.Path == "github.com/greatliontech/pb-rules" {
+			return pbRS.Scope, nil
+		}
+		return nil, fmt.Errorf("unexpected testdata buf-rules import %q", imp.Path)
+	})
 })
 
 func resolvedRuleMatchesSelector(rr *check.ResolvedRule, sel string) bool {
@@ -618,12 +644,19 @@ lint:
 func verifyMarkdownTitledSnippets(t *testing.T, mdPath string, raw string, requireTitleOnConfigAndProto bool) []titledFenceSnippet {
 	t.Helper()
 	snippets := extractFenceSnippets(t, mdPath, raw, requireTitleOnConfigAndProto)
+	pbRS, err := loadTestdataPBRuleset()
+	if err != nil {
+		t.Fatalf("loadTestdataPBRuleset: %v", err)
+	}
 	bufRS, err := loadTestdataBufRuleset()
 	if err != nil {
 		t.Fatalf("loadTestdataBufRuleset: %v", err)
 	}
 	stubScopes := make(map[string]*check.RulesetScope)
 	resolveStubImport := func(imp config.RulesetImport, _ string) (*check.RulesetScope, error) {
+		if imp.Path == "github.com/greatliontech/pb-rules" {
+			return pbRS.Scope, nil
+		}
 		if imp.Path == "github.com/greatliontech/buf-rules" {
 			return bufRS.Scope, nil
 		}

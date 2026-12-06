@@ -1,7 +1,9 @@
 # The fixture corpus
 
-Published as the ruleset `github.com/greatliontech/buf-rules`, whose
-files are copied from here at each of its tagged releases.
+`buf/{lint,breaking}` mirrors `github.com/greatliontech/buf-rules` (a
+thin compatibility adapter importing `github.com/greatliontech/pb-rules`),
+and `pb-rules/{lint,breaking}` mirrors `github.com/greatliontech/pb-rules`,
+copied verbatim from those standalone repositories at synced releases.
 
 buf's lint and breaking catalogs rewritten as pb rule files under
 `buf/lint` and `buf/breaking`, tagged with buf's categories and
@@ -34,7 +36,7 @@ new declaration; the PACKAGE variants hold it to the package alone.
 `extensions 4 to max` ends at a different number with
 `message_set_wire_format` than without, so removing that option
 shrinks the range and `EXTENSION_MESSAGE_NO_DELETE` fires beside
-`MESSAGE_SAME_MESSAGE_SET_WIRE_FORMAT`. The `RESERVED_*_NO_DELETE`
-and `EXTENSION_MESSAGE_NO_DELETE` rules hold each old range to one
-new range containing it, so a range split in two fires, as buf's
-comparison of range spellings fires.
+`MESSAGE_SAME_MESSAGE_SET_WIRE_FORMAT`. The `RESERVED_*_NO_DELETE` and `EXTENSION_MESSAGE_NO_DELETE` rules check
+interval-union coverage (half-open for message/extension ranges,
+inclusive for enum ranges), allowing lossless contiguous range splits
+while rejecting any uncovered range number or dropped reserved name.

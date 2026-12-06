@@ -1,4 +1,8 @@
 celEnv: 1
+imports:
+  - path: github.com/greatliontech/pb-rules
+    version: v0.1.1
+    alias: core
 functions:
   - name: serviceSuffix
     params:
@@ -7,7 +11,7 @@ functions:
       - name: suffix
         type: string
     returns: bool
-    cel: service.name.endsWith(suffix)
+    cel: core.serviceSuffix(service, suffix)
   - name: enumZeroValueSuffix
     params:
       - name: enumValue
@@ -15,7 +19,7 @@ functions:
       - name: suffix
         type: string
     returns: bool
-    cel: enumValue.number != 0 || enumValue.name.endsWith(suffix)
+    cel: core.enumZeroValueSuffix(enumValue, suffix)
 rules:
   - id: ENUM_PASCAL_CASE
     kind: lint
@@ -41,7 +45,7 @@ rules:
     severity: error
     tags:
       - STANDARD
-    cel: enumValue.name.startsWith(case(parent(enumValue).name, 'upper-snake') + '_')
+    cel: enumValue.name.startsWith(core.enumValuePrefix(enumValue))
     message: enum value names are prefixed with the enum name in UPPER_SNAKE_CASE
   - id: ENUM_ZERO_VALUE_SUFFIX
     kind: lint
@@ -71,7 +75,7 @@ rules:
     severity: error
     tags:
       - STANDARD
-    cel: "case(file.name.substring(file.name.lastIndexOf('/') + 1, file.name.size() - 6), 'snake')\n  == file.name.substring(file.name.lastIndexOf('/') + 1, file.name.size() - 6)"
+    cel: cel.bind(base, core.fileBaseName(file), case(base, 'snake') == base)
     message: file names are lower_snake_case.proto
   - id: MESSAGE_PASCAL_CASE
     kind: lint

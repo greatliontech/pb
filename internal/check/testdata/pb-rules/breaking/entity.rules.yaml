@@ -1,0 +1,259 @@
+celEnv: 1
+functions:
+  - name: enumValueSameName
+    params:
+      - name: old
+        type: google.protobuf.EnumValueDescriptorProto
+      - name: new
+        type: google.protobuf.EnumValueDescriptorProto
+    returns: bool
+    cel: old == null || new == null || old.name == new.name
+  - name: enumSameType
+    params:
+      - name: old
+        type: google.protobuf.EnumDescriptorProto
+      - name: new
+        type: google.protobuf.EnumDescriptorProto
+    returns: bool
+    cel: old == null || new == null || features(old).enum_type == features(new).enum_type
+  - name: enumSameJsonFormat
+    params:
+      - name: old
+        type: google.protobuf.EnumDescriptorProto
+      - name: new
+        type: google.protobuf.EnumDescriptorProto
+    returns: bool
+    cel: old == null || new == null || features(old).json_format == features(new).json_format
+  - name: messageSameJsonFormat
+    params:
+      - name: old
+        type: google.protobuf.DescriptorProto
+      - name: new
+        type: google.protobuf.DescriptorProto
+    returns: bool
+    cel: old == null || new == null || features(old).json_format == features(new).json_format
+  - name: messageNoRemoveStandardDescriptorAccessor
+    params:
+      - name: old
+        type: google.protobuf.DescriptorProto
+      - name: new
+        type: google.protobuf.DescriptorProto
+    returns: bool
+    cel: old == null || new == null || !(has(options(new).no_standard_descriptor_accessor) && options(new).no_standard_descriptor_accessor) || (has(options(old).no_standard_descriptor_accessor) && options(old).no_standard_descriptor_accessor)
+  - name: messageSameRequiredFields
+    params:
+      - name: old
+        type: google.protobuf.DescriptorProto
+      - name: new
+        type: google.protobuf.DescriptorProto
+    returns: bool
+    cel: "old == null || new == null\n|| old.field.filter(f, features(f).field_presence == google.protobuf.FeatureSet.FieldPresence.LEGACY_REQUIRED).map(f, f.number).sort()\n   == new.field.filter(f, features(f).field_presence == google.protobuf.FeatureSet.FieldPresence.LEGACY_REQUIRED).map(f, f.number).sort()"
+  - name: rpcSameRequestType
+    params:
+      - name: old
+        type: google.protobuf.MethodDescriptorProto
+      - name: new
+        type: google.protobuf.MethodDescriptorProto
+    returns: bool
+    cel: old == null || new == null || old.input_type == new.input_type
+  - name: rpcSameResponseType
+    params:
+      - name: old
+        type: google.protobuf.MethodDescriptorProto
+      - name: new
+        type: google.protobuf.MethodDescriptorProto
+    returns: bool
+    cel: old == null || new == null || old.output_type == new.output_type
+  - name: rpcSameClientStreaming
+    params:
+      - name: old
+        type: google.protobuf.MethodDescriptorProto
+      - name: new
+        type: google.protobuf.MethodDescriptorProto
+    returns: bool
+    cel: old == null || new == null || old.client_streaming == new.client_streaming
+  - name: messageSameMessageSetWireFormat
+    params:
+      - name: old
+        type: google.protobuf.DescriptorProto
+      - name: new
+        type: google.protobuf.DescriptorProto
+    returns: bool
+    cel: "old == null || new == null || ('message_set_wire_format' in options(old) ? options(old)['message_set_wire_format'] : false) == ('message_set_wire_format' in options(new) ? options(new)['message_set_wire_format'] : false)"
+  - name: rpcSameServerStreaming
+    params:
+      - name: old
+        type: google.protobuf.MethodDescriptorProto
+      - name: new
+        type: google.protobuf.MethodDescriptorProto
+    returns: bool
+    cel: old == null || new == null || old.server_streaming == new.server_streaming
+  - name: rpcSameIdempotencyLevel
+    params:
+      - name: old
+        type: google.protobuf.MethodDescriptorProto
+      - name: new
+        type: google.protobuf.MethodDescriptorProto
+    returns: bool
+    cel: "old == null || new == null || ('idempotency_level' in options(old) ? options(old)['idempotency_level'] : 'IDEMPOTENCY_UNKNOWN') == ('idempotency_level' in options(new) ? options(new)['idempotency_level'] : 'IDEMPOTENCY_UNKNOWN')"
+rules:
+  - id: ENUM_VALUE_SAME_NAME
+    kind: breaking
+    target: enum-value
+    severity: error
+    tags:
+      - SOURCE
+      - WIRE_JSON
+    params:
+      - name: ignore_unstable_packages
+        type: bool
+        default: false
+    cel: skipUnstableFile(params.ignore_unstable_packages, oldFile, newFile) || enumValueSameName(old, new)
+    message:
+      cel: "'enum value ' + fullName(parent(old)) + '.' + old.name + ' (=' + string(old.number) + ') changed name to ' + new.name"
+  - id: ENUM_SAME_TYPE
+    kind: breaking
+    target: enum
+    severity: error
+    tags:
+      - SOURCE
+    params:
+      - name: ignore_unstable_packages
+        type: bool
+        default: false
+    cel: skipUnstableFile(params.ignore_unstable_packages, oldFile, newFile) || enumSameType(old, new)
+    message:
+      cel: "'enum ' + fullName(new) + ' changed enum_type between OPEN and CLOSED'"
+  - id: ENUM_SAME_JSON_FORMAT
+    kind: breaking
+    target: enum
+    severity: error
+    tags:
+      - SOURCE
+      - WIRE_JSON
+    params:
+      - name: ignore_unstable_packages
+        type: bool
+        default: false
+    cel: skipUnstableFile(params.ignore_unstable_packages, oldFile, newFile) || enumSameJsonFormat(old, new)
+    message:
+      cel: "'enum ' + fullName(new) + ' changed json_format feature'"
+  - id: MESSAGE_SAME_JSON_FORMAT
+    kind: breaking
+    target: message
+    severity: error
+    tags:
+      - SOURCE
+      - WIRE_JSON
+    params:
+      - name: ignore_unstable_packages
+        type: bool
+        default: false
+    cel: skipUnstableFile(params.ignore_unstable_packages, oldFile, newFile) || messageSameJsonFormat(old, new)
+    message:
+      cel: "'message ' + fullName(new) + ' changed json_format feature'"
+  - id: MESSAGE_SAME_MESSAGE_SET_WIRE_FORMAT
+    kind: breaking
+    target: message
+    severity: error
+    tags:
+      - SOURCE
+      - WIRE_JSON
+      - WIRE
+    params:
+      - name: ignore_unstable_packages
+        type: bool
+        default: false
+    cel: skipUnstableFile(params.ignore_unstable_packages, oldFile, newFile) || messageSameMessageSetWireFormat(old, new)
+    message:
+      cel: "'message ' + fullName(new) + ' changed message_set_wire_format option'"
+  - id: MESSAGE_SAME_REQUIRED_FIELDS
+    kind: breaking
+    target: message
+    severity: error
+    tags:
+      - SOURCE
+      - WIRE_JSON
+      - WIRE
+    params:
+      - name: ignore_unstable_packages
+        type: bool
+        default: false
+    cel: skipUnstableFile(params.ignore_unstable_packages, oldFile, newFile) || messageSameRequiredFields(old, new)
+    message:
+      cel: "'message ' + fullName(new) + ' changed LEGACY_REQUIRED fields'"
+  - id: RPC_SAME_REQUEST_TYPE
+    kind: breaking
+    target: method
+    severity: error
+    tags:
+      - SOURCE
+      - WIRE_JSON
+      - WIRE
+    params:
+      - name: ignore_unstable_packages
+        type: bool
+        default: false
+    cel: skipUnstableFile(params.ignore_unstable_packages, oldFile, newFile) || rpcSameRequestType(old, new)
+    message:
+      cel: "'rpc ' + fullName(new) + ' changed request type from ' + old.input_type + ' to ' + new.input_type"
+  - id: RPC_SAME_RESPONSE_TYPE
+    kind: breaking
+    target: method
+    severity: error
+    tags:
+      - SOURCE
+      - WIRE_JSON
+      - WIRE
+    params:
+      - name: ignore_unstable_packages
+        type: bool
+        default: false
+    cel: skipUnstableFile(params.ignore_unstable_packages, oldFile, newFile) || rpcSameResponseType(old, new)
+    message:
+      cel: "'rpc ' + fullName(new) + ' changed response type from ' + old.output_type + ' to ' + new.output_type"
+  - id: RPC_SAME_CLIENT_STREAMING
+    kind: breaking
+    target: method
+    severity: error
+    tags:
+      - SOURCE
+      - WIRE_JSON
+      - WIRE
+    params:
+      - name: ignore_unstable_packages
+        type: bool
+        default: false
+    cel: skipUnstableFile(params.ignore_unstable_packages, oldFile, newFile) || rpcSameClientStreaming(old, new)
+    message:
+      cel: "'rpc ' + fullName(new) + ' changed client streaming'"
+  - id: RPC_SAME_SERVER_STREAMING
+    kind: breaking
+    target: method
+    severity: error
+    tags:
+      - SOURCE
+      - WIRE_JSON
+      - WIRE
+    params:
+      - name: ignore_unstable_packages
+        type: bool
+        default: false
+    cel: skipUnstableFile(params.ignore_unstable_packages, oldFile, newFile) || rpcSameServerStreaming(old, new)
+    message:
+      cel: "'rpc ' + fullName(new) + ' changed server streaming'"
+  - id: RPC_SAME_IDEMPOTENCY_LEVEL
+    kind: breaking
+    target: method
+    severity: error
+    tags:
+      - SOURCE
+      - WIRE_JSON
+      - WIRE
+    params:
+      - name: ignore_unstable_packages
+        type: bool
+        default: false
+    cel: skipUnstableFile(params.ignore_unstable_packages, oldFile, newFile) || rpcSameIdempotencyLevel(old, new)
+    message:
+      cel: "'rpc ' + fullName(new) + ' changed idempotency_level option'"

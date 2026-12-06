@@ -1,0 +1,110 @@
+celEnv: 1
+functions:
+  - name: singleLine
+    params:
+      - name: s
+        type: string
+    returns: string
+    cel: s.replace('\r', '\\r').replace('\n', '\\n')
+  - name: sameOption
+    params:
+      - name: oldOpts
+        type: map(string, dyn)
+      - name: newOpts
+        type: map(string, dyn)
+      - name: key
+        type: string
+    returns: bool
+    cel: (key in oldOpts) == (key in newOpts) && (!(key in oldOpts) || oldOpts[key] == newOpts[key])
+  - name: fileSameOption
+    params:
+      - name: old
+        type: google.protobuf.FileDescriptorProto
+      - name: new
+        type: google.protobuf.FileDescriptorProto
+      - name: key
+        type: string
+    returns: bool
+    cel: old == null || new == null || sameOption(options(old), options(new), key)
+  - name: fieldSameOption
+    params:
+      - name: old
+        type: google.protobuf.FieldDescriptorProto
+      - name: new
+        type: google.protobuf.FieldDescriptorProto
+      - name: key
+        type: string
+    returns: bool
+    cel: old == null || new == null || sameOption(options(old), options(new), key)
+  - name: messageSameOption
+    params:
+      - name: old
+        type: google.protobuf.DescriptorProto
+      - name: new
+        type: google.protobuf.DescriptorProto
+      - name: key
+        type: string
+    returns: bool
+    cel: old == null || new == null || sameOption(options(old), options(new), key)
+  - name: methodSameOption
+    params:
+      - name: old
+        type: google.protobuf.MethodDescriptorProto
+      - name: new
+        type: google.protobuf.MethodDescriptorProto
+      - name: key
+        type: string
+    returns: bool
+    cel: old == null || new == null || sameOption(options(old), options(new), key)
+  - name: skipUnstableFile
+    params:
+      - name: ignore
+        type: bool
+      - name: old
+        type: google.protobuf.FileDescriptorProto
+      - name: new
+        type: google.protobuf.FileDescriptorProto
+    returns: bool
+    cel: "ignore && (old == null ? (new != null && unstablePackage(new.package)) : unstablePackage(old.package))"
+  - name: skipUnstablePackage
+    params:
+      - name: ignore
+        type: bool
+      - name: oldPackage
+        type: dyn
+      - name: newPackage
+        type: dyn
+    returns: bool
+    cel: "ignore && (oldPackage == null ? (newPackage != null && unstablePackage(string(newPackage))) : unstablePackage(string(oldPackage)))"
+  - name: fileSamePackage
+    params:
+      - name: old
+        type: google.protobuf.FileDescriptorProto
+      - name: new
+        type: google.protobuf.FileDescriptorProto
+    returns: bool
+    cel: old == null || new == null || old.package == new.package
+  - name: fileSameSyntax
+    params:
+      - name: old
+        type: google.protobuf.FileDescriptorProto
+      - name: new
+        type: google.protobuf.FileDescriptorProto
+    returns: bool
+    cel: "old == null || new == null || ((old.syntax == '' ? 'proto2' : old.syntax) == (new.syntax == '' ? 'proto2' : new.syntax) && old.edition == new.edition)"
+rules:
+  - id: FILE_SAME_PACKAGE
+    kind: breaking
+    target: file
+    severity: error
+    tags:
+      - SOURCE
+      - WIRE_JSON
+      - WIRE
+    params:
+      - name: ignore_unstable_packages
+        type: bool
+        default: false
+    cel: skipUnstableFile(params.ignore_unstable_packages, old, new) || fileSamePackage(old, new)
+    message:
+      cel: "'file ' + old.name + ' changed package from ' + (old.package == '' ? '(unnamed)' : old.package) + ' to ' + (new.package == '' ? '(unnamed)' : new.package)"

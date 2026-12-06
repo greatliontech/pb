@@ -1,4 +1,8 @@
 celEnv: 1
+imports:
+  - path: github.com/greatliontech/pb-rules
+    version: v0.1.1
+    alias: core
 functions:
   - name: rpcRequestStandardName
     params:
@@ -7,7 +11,7 @@ functions:
       - name: allowEmpty
         type: bool
     returns: bool
-    cel: (allowEmpty && method.input_type == '.google.protobuf.Empty') || method.input_type.substring(method.input_type.lastIndexOf('.') + 1) == method.name + 'Request' || method.input_type.substring(method.input_type.lastIndexOf('.') + 1) == parent(method).name + method.name + 'Request'
+    cel: core.rpcRequestStandardName(method, allowEmpty)
   - name: rpcResponseStandardName
     params:
       - name: method
@@ -15,7 +19,7 @@ functions:
       - name: allowEmpty
         type: bool
     returns: bool
-    cel: (allowEmpty && method.output_type == '.google.protobuf.Empty') || method.output_type.substring(method.output_type.lastIndexOf('.') + 1) == method.name + 'Response' || method.output_type.substring(method.output_type.lastIndexOf('.') + 1) == parent(method).name + method.name + 'Response'
+    cel: core.rpcResponseStandardName(method, allowEmpty)
   - name: rpcRequestResponseUnique
     params:
       - name: files
@@ -27,7 +31,7 @@ functions:
       - name: allowEmptyResponses
         type: bool
     returns: bool
-    cel: cel.bind(ms, files.map(f, services(f).map(s, s.method)).flatten(2), (allowSame || ms.all(m, m.input_type != m.output_type || (m.input_type == '.google.protobuf.Empty' && allowEmptyRequests && allowEmptyResponses))) && unique(ms.map(m, [m.input_type, m.output_type]).flatten(1)).all(t, ms.filter(m, m.input_type == t || m.output_type == t).size() == 1 || (t == '.google.protobuf.Empty' && (allowEmptyRequests || allowEmptyResponses) && ((allowEmptyRequests && allowEmptyResponses) || ((allowEmptyRequests || ms.filter(m, m.input_type == t).size() <= 1) && (allowEmptyResponses || ms.filter(m, m.output_type == t).size() <= 1))))))
+    cel: core.rpcRequestResponseUnique(files, allowSame, allowEmptyRequests, allowEmptyResponses)
 rules:
   - id: ENUM_FIRST_VALUE_ZERO
     kind: lint
@@ -54,7 +58,7 @@ rules:
     tags:
       - BASIC
       - STANDARD
-    cel: features(field).field_presence != google.protobuf.FeatureSet.FieldPresence.LEGACY_REQUIRED
+    cel: "!core.fieldIsLegacyRequired(field)"
     message: fields are not required
   - id: IMPORT_NO_PUBLIC
     kind: lint
@@ -78,7 +82,7 @@ rules:
     tags:
       - BASIC
       - STANDARD
-    cel: "imports(file).all(i,\n  file.public_dependency.exists(p, file.dependency[p] == i.name)\n  || references(file).exists(r, resolve(r) != null && visible(i).exists(v, v.name == file(resolve(r)).name)))"
+    cel: imports(file).all(i, core.importIsUsed(file, i))
     message: every import is used
   - id: RPC_NO_CLIENT_STREAMING
     kind: lint

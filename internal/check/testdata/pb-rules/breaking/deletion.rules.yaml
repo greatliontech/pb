@@ -1,0 +1,373 @@
+celEnv: 1
+functions:
+  - name: fileNoDelete
+    params:
+      - name: new
+        type: google.protobuf.FileDescriptorProto
+    returns: bool
+    cel: new != null
+  - name: packageNoDelete
+    params:
+      - name: newPackage
+        type: dyn
+    returns: bool
+    cel: newPackage != null
+  - name: messageNoDelete
+    params:
+      - name: old
+        type: google.protobuf.DescriptorProto
+      - name: new
+        type: google.protobuf.DescriptorProto
+    returns: bool
+    cel: old == null || (new != null && file(old).name == file(new).name)
+  - name: packageMessageNoDelete
+    params:
+      - name: new
+        type: google.protobuf.DescriptorProto
+    returns: bool
+    cel: new != null
+  - name: enumNoDelete
+    params:
+      - name: old
+        type: google.protobuf.EnumDescriptorProto
+      - name: new
+        type: google.protobuf.EnumDescriptorProto
+    returns: bool
+    cel: old == null || (new != null && file(old).name == file(new).name)
+  - name: packageEnumNoDelete
+    params:
+      - name: new
+        type: google.protobuf.EnumDescriptorProto
+    returns: bool
+    cel: new != null
+  - name: serviceNoDelete
+    params:
+      - name: old
+        type: google.protobuf.ServiceDescriptorProto
+      - name: new
+        type: google.protobuf.ServiceDescriptorProto
+    returns: bool
+    cel: old == null || (new != null && file(old).name == file(new).name)
+  - name: packageServiceNoDelete
+    params:
+      - name: new
+        type: google.protobuf.ServiceDescriptorProto
+    returns: bool
+    cel: new != null
+  - name: extensionNoDelete
+    params:
+      - name: old
+        type: google.protobuf.FieldDescriptorProto
+      - name: new
+        type: google.protobuf.FieldDescriptorProto
+    returns: bool
+    cel: old == null || (new != null && file(old).name == file(new).name)
+  - name: packageExtensionNoDelete
+    params:
+      - name: new
+        type: google.protobuf.FieldDescriptorProto
+    returns: bool
+    cel: new != null
+  - name: rpcNoDelete
+    params:
+      - name: old
+        type: google.protobuf.MethodDescriptorProto
+      - name: new
+        type: google.protobuf.MethodDescriptorProto
+    returns: bool
+    cel: new != null || old == null || cel.bind(p, resolve(fullName(parent(old))), p == null || type(p) != google.protobuf.ServiceDescriptorProto)
+  - name: oneofNoDelete
+    params:
+      - name: old
+        type: google.protobuf.OneofDescriptorProto
+      - name: new
+        type: google.protobuf.OneofDescriptorProto
+    returns: bool
+    cel: new != null || old == null || cel.bind(p, resolve(fullName(parent(old))), p == null || type(p) != google.protobuf.DescriptorProto)
+  - name: enumValueNoDelete
+    params:
+      - name: old
+        type: google.protobuf.EnumValueDescriptorProto
+      - name: new
+        type: google.protobuf.EnumValueDescriptorProto
+    returns: bool
+    cel: new != null || old == null || cel.bind(p, resolve(fullName(parent(old))), p == null || type(p) != google.protobuf.EnumDescriptorProto)
+  - name: enumValueNoDeleteUnlessNumberReserved
+    params:
+      - name: old
+        type: google.protobuf.EnumValueDescriptorProto
+      - name: new
+        type: google.protobuf.EnumValueDescriptorProto
+    returns: bool
+    cel: new != null || old == null || cel.bind(p, resolve(fullName(parent(old))), p == null || type(p) != google.protobuf.EnumDescriptorProto || p.reserved_range.exists(r, r.start <= old.number && old.number <= r.end))
+  - name: enumValueNoDeleteUnlessNameReserved
+    params:
+      - name: old
+        type: google.protobuf.EnumValueDescriptorProto
+      - name: new
+        type: google.protobuf.EnumValueDescriptorProto
+    returns: bool
+    cel: new != null || old == null || cel.bind(p, resolve(fullName(parent(old))), p == null || type(p) != google.protobuf.EnumDescriptorProto || (p.reserved_range.exists(r, r.start <= old.number && old.number <= r.end) && old.name in p.reserved_name))
+  - name: fieldNoDelete
+    params:
+      - name: old
+        type: google.protobuf.FieldDescriptorProto
+      - name: new
+        type: google.protobuf.FieldDescriptorProto
+    returns: bool
+    cel: new != null || old == null || cel.bind(p, resolve(fullName(parent(old))), p == null || type(p) != google.protobuf.DescriptorProto)
+  - name: fieldNoDeleteUnlessNumberReserved
+    params:
+      - name: old
+        type: google.protobuf.FieldDescriptorProto
+      - name: new
+        type: google.protobuf.FieldDescriptorProto
+    returns: bool
+    cel: new != null || old == null || cel.bind(p, resolve(fullName(parent(old))), p == null || type(p) != google.protobuf.DescriptorProto || p.reserved_range.exists(r, r.start <= old.number && old.number < r.end))
+  - name: fieldNoDeleteUnlessNameReserved
+    params:
+      - name: old
+        type: google.protobuf.FieldDescriptorProto
+      - name: new
+        type: google.protobuf.FieldDescriptorProto
+    returns: bool
+    cel: new != null || old == null || cel.bind(p, resolve(fullName(parent(old))), p == null || type(p) != google.protobuf.DescriptorProto || (p.reserved_range.exists(r, r.start <= old.number && old.number < r.end) && old.name in p.reserved_name))
+  - name: reservedMessageNoDelete
+    params:
+      - name: old
+        type: google.protobuf.DescriptorProto
+      - name: new
+        type: google.protobuf.DescriptorProto
+    returns: bool
+    cel: old == null || new == null || (old.reserved_range.all(r, r.start >= r.end || (new.reserved_range.exists(n, n.start <= r.start && r.start < n.end) && new.reserved_range.all(n, !(r.start < n.end && n.end < r.end) || new.reserved_range.exists(m, m.start <= n.end && n.end < m.end)))) && old.reserved_name.all(n, n in new.reserved_name))
+  - name: reservedEnumNoDelete
+    params:
+      - name: old
+        type: google.protobuf.EnumDescriptorProto
+      - name: new
+        type: google.protobuf.EnumDescriptorProto
+    returns: bool
+    cel: old == null || new == null || (old.reserved_range.all(r, r.start > r.end || (new.reserved_range.exists(n, n.start <= r.start && r.start <= n.end) && new.reserved_range.all(n, !(r.start <= n.end && n.end < r.end) || new.reserved_range.exists(m, m.start <= n.end + 1 && n.end + 1 <= m.end)))) && old.reserved_name.all(n, n in new.reserved_name))
+  - name: extensionMessageNoDelete
+    params:
+      - name: old
+        type: google.protobuf.DescriptorProto
+      - name: new
+        type: google.protobuf.DescriptorProto
+    returns: bool
+    cel: old == null || new == null || old.extension_range.all(r, r.start >= r.end || (new.extension_range.exists(n, n.start <= r.start && r.start < n.end) && new.extension_range.all(n, !(r.start < n.end && n.end < r.end) || new.extension_range.exists(m, m.start <= n.end && n.end < m.end))))
+rules:
+  - id: PACKAGE_NO_DELETE
+    kind: breaking
+    target: package
+    severity: error
+    tags:
+      - SOURCE
+    params:
+      - name: ignore_unstable_packages
+        type: bool
+        default: false
+    cel: skipUnstablePackage(params.ignore_unstable_packages, oldPackage, newPackage) || packageNoDelete(newPackage)
+    message:
+      cel: "'package ' + (string(oldPackage) == '' ? '(unnamed)' : string(oldPackage)) + ' was deleted'"
+  - id: MESSAGE_NO_DELETE
+    kind: breaking
+    target: message
+    severity: error
+    tags:
+      - SOURCE
+    params:
+      - name: ignore_unstable_packages
+        type: bool
+        default: false
+    cel: skipUnstableFile(params.ignore_unstable_packages, oldFile, newFile) || packageMessageNoDelete(new)
+    message:
+      cel: "'message ' + fullName(old) + ' was deleted from its package'"
+  - id: ENUM_NO_DELETE
+    kind: breaking
+    target: enum
+    severity: error
+    tags:
+      - SOURCE
+    params:
+      - name: ignore_unstable_packages
+        type: bool
+        default: false
+    cel: skipUnstableFile(params.ignore_unstable_packages, oldFile, newFile) || packageEnumNoDelete(new)
+    message:
+      cel: "'enum ' + fullName(old) + ' was deleted from its package'"
+  - id: SERVICE_NO_DELETE
+    kind: breaking
+    target: service
+    severity: error
+    tags:
+      - SOURCE
+    params:
+      - name: ignore_unstable_packages
+        type: bool
+        default: false
+    cel: skipUnstableFile(params.ignore_unstable_packages, oldFile, newFile) || packageServiceNoDelete(new)
+    message:
+      cel: "'service ' + fullName(old) + ' was deleted from its package'"
+  - id: EXTENSION_NO_DELETE
+    kind: breaking
+    target: extension
+    severity: error
+    tags:
+      - SOURCE
+    params:
+      - name: ignore_unstable_packages
+        type: bool
+        default: false
+    cel: skipUnstableFile(params.ignore_unstable_packages, oldFile, newFile) || packageExtensionNoDelete(new)
+    message:
+      cel: "'extension ' + fullName(old) + ' was deleted from its package'"
+  - id: RPC_NO_DELETE
+    kind: breaking
+    target: method
+    severity: error
+    tags:
+      - SOURCE
+    params:
+      - name: ignore_unstable_packages
+        type: bool
+        default: false
+    cel: skipUnstableFile(params.ignore_unstable_packages, oldFile, newFile) || rpcNoDelete(old, new)
+    message:
+      cel: "'rpc ' + fullName(old) + ' was deleted'"
+  - id: ONEOF_NO_DELETE
+    kind: breaking
+    target: oneof
+    severity: error
+    tags:
+      - SOURCE
+    params:
+      - name: ignore_unstable_packages
+        type: bool
+        default: false
+    cel: skipUnstableFile(params.ignore_unstable_packages, oldFile, newFile) || oneofNoDelete(old, new)
+    message:
+      cel: "'oneof ' + fullName(old) + ' was deleted'"
+  - id: ENUM_VALUE_NO_DELETE
+    kind: breaking
+    target: enum-value
+    severity: error
+    tags:
+      - SOURCE
+    params:
+      - name: ignore_unstable_packages
+        type: bool
+        default: false
+    cel: skipUnstableFile(params.ignore_unstable_packages, oldFile, newFile) || enumValueNoDelete(old, new)
+    message:
+      cel: "'enum value ' + fullName(parent(old)) + '.' + old.name + ' (=' + string(old.number) + ') was deleted'"
+  - id: ENUM_VALUE_NO_DELETE_UNLESS_NUMBER_RESERVED
+    kind: breaking
+    target: enum-value
+    severity: error
+    tags:
+      - WIRE
+      - WIRE_JSON
+    params:
+      - name: ignore_unstable_packages
+        type: bool
+        default: false
+    cel: skipUnstableFile(params.ignore_unstable_packages, oldFile, newFile) || enumValueNoDeleteUnlessNumberReserved(old, new)
+    message:
+      cel: "'enum value ' + fullName(parent(old)) + '.' + old.name + ' (=' + string(old.number) + ') was deleted without reserving its number'"
+  - id: ENUM_VALUE_NO_DELETE_UNLESS_NAME_RESERVED
+    kind: breaking
+    target: enum-value
+    severity: error
+    tags:
+      - WIRE_JSON
+    params:
+      - name: ignore_unstable_packages
+        type: bool
+        default: false
+    cel: skipUnstableFile(params.ignore_unstable_packages, oldFile, newFile) || enumValueNoDeleteUnlessNameReserved(old, new)
+    message:
+      cel: "'enum value ' + fullName(parent(old)) + '.' + old.name + ' (=' + string(old.number) + ') was deleted without reserving both its name and number'"
+  - id: FIELD_NO_DELETE
+    kind: breaking
+    target: field
+    severity: error
+    tags:
+      - SOURCE
+    params:
+      - name: ignore_unstable_packages
+        type: bool
+        default: false
+    cel: skipUnstableFile(params.ignore_unstable_packages, oldFile, newFile) || fieldNoDelete(old, new)
+    message:
+      cel: "'field ' + fullName(old) + ' (#' + string(old.number) + ') was deleted'"
+  - id: FIELD_NO_DELETE_UNLESS_NUMBER_RESERVED
+    kind: breaking
+    target: field
+    severity: error
+    tags:
+      - WIRE
+      - WIRE_JSON
+    params:
+      - name: ignore_unstable_packages
+        type: bool
+        default: false
+    cel: skipUnstableFile(params.ignore_unstable_packages, oldFile, newFile) || fieldNoDeleteUnlessNumberReserved(old, new)
+    message:
+      cel: "'field ' + fullName(old) + ' (#' + string(old.number) + ') was deleted without reserving its number'"
+  - id: FIELD_NO_DELETE_UNLESS_NAME_RESERVED
+    kind: breaking
+    target: field
+    severity: error
+    tags:
+      - WIRE_JSON
+    params:
+      - name: ignore_unstable_packages
+        type: bool
+        default: false
+    cel: skipUnstableFile(params.ignore_unstable_packages, oldFile, newFile) || fieldNoDeleteUnlessNameReserved(old, new)
+    message:
+      cel: "'field ' + fullName(old) + ' (#' + string(old.number) + ') was deleted without reserving both its name and number'"
+  - id: RESERVED_MESSAGE_NO_DELETE
+    kind: breaking
+    target: message
+    severity: error
+    tags:
+      - SOURCE
+      - WIRE_JSON
+      - WIRE
+    params:
+      - name: ignore_unstable_packages
+        type: bool
+        default: false
+    cel: skipUnstableFile(params.ignore_unstable_packages, oldFile, newFile) || reservedMessageNoDelete(old, new)
+    message:
+      cel: "'message ' + fullName(new) + ' deleted a reserved range or name'"
+  - id: RESERVED_ENUM_NO_DELETE
+    kind: breaking
+    target: enum
+    severity: error
+    tags:
+      - SOURCE
+      - WIRE_JSON
+      - WIRE
+    params:
+      - name: ignore_unstable_packages
+        type: bool
+        default: false
+    cel: skipUnstableFile(params.ignore_unstable_packages, oldFile, newFile) || reservedEnumNoDelete(old, new)
+    message:
+      cel: "'enum ' + fullName(new) + ' deleted a reserved range or name'"
+  - id: EXTENSION_MESSAGE_NO_DELETE
+    kind: breaking
+    target: message
+    severity: error
+    tags:
+      - SOURCE
+    params:
+      - name: ignore_unstable_packages
+        type: bool
+        default: false
+    cel: skipUnstableFile(params.ignore_unstable_packages, oldFile, newFile) || extensionMessageNoDelete(old, new)
+    message:
+      cel: "'message ' + fullName(new) + ' deleted an extension range'"

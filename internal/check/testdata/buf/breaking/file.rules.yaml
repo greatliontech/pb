@@ -1,11 +1,15 @@
 celEnv: 1
+imports:
+  - path: github.com/greatliontech/pb-rules
+    version: v0.1.1
+    alias: core
 functions:
   - name: unstablePackage
     params:
       - name: pkg
         type: string
     returns: bool
-    cel: pkg.matches('\\.v0*[1-9][0-9]*(test[^.]*|(p0*[1-9][0-9]*)?(alpha|beta)(0*[1-9][0-9]*)?)$')
+    cel: core.unstablePackage(pkg)
   - name: skipUnstableFile
     params:
       - name: ignore
@@ -15,7 +19,7 @@ functions:
       - name: new
         type: google.protobuf.FileDescriptorProto
     returns: bool
-    cel: 'ignore && (old == null ? (new != null && unstablePackage(new.package)) : unstablePackage(old.package))'
+    cel: core.skipUnstableFile(ignore, old, new)
   - name: skipUnstablePackage
     params:
       - name: ignore
@@ -25,7 +29,7 @@ functions:
       - name: newPackage
         type: dyn
     returns: bool
-    cel: 'ignore && (oldPackage == null ? (newPackage != null && unstablePackage(newPackage)) : unstablePackage(oldPackage))'
+    cel: core.skipUnstablePackage(ignore, oldPackage, newPackage)
   - name: fileSamePackage
     params:
       - name: old
@@ -33,7 +37,7 @@ functions:
       - name: new
         type: google.protobuf.FileDescriptorProto
     returns: bool
-    cel: old == null || new == null || old.package == new.package
+    cel: core.fileSamePackage(old, new)
   - name: fileSameSyntax
     params:
       - name: old
@@ -41,7 +45,7 @@ functions:
       - name: new
         type: google.protobuf.FileDescriptorProto
     returns: bool
-    cel: "old == null || new == null || ((old.syntax == '' ? 'proto2' : old.syntax) == (new.syntax == '' ? 'proto2' : new.syntax) && old.edition == new.edition)"
+    cel: core.fileSameSyntax(old, new)
   - name: fileSameCcEnableArenas
     params:
       - name: old
@@ -49,7 +53,7 @@ functions:
       - name: new
         type: google.protobuf.FileDescriptorProto
     returns: bool
-    cel: old == null || new == null || (has(options(old).cc_enable_arenas) == has(options(new).cc_enable_arenas) && (!has(options(old).cc_enable_arenas) || options(old).cc_enable_arenas == options(new).cc_enable_arenas))
+    cel: core.fileSameOption(old, new, 'cc_enable_arenas')
   - name: fileSameCcGenericServices
     params:
       - name: old
@@ -57,7 +61,7 @@ functions:
       - name: new
         type: google.protobuf.FileDescriptorProto
     returns: bool
-    cel: old == null || new == null || (has(options(old).cc_generic_services) == has(options(new).cc_generic_services) && (!has(options(old).cc_generic_services) || options(old).cc_generic_services == options(new).cc_generic_services))
+    cel: core.fileSameOption(old, new, 'cc_generic_services')
   - name: fileSameCsharpNamespace
     params:
       - name: old
@@ -65,7 +69,7 @@ functions:
       - name: new
         type: google.protobuf.FileDescriptorProto
     returns: bool
-    cel: old == null || new == null || (has(options(old).csharp_namespace) == has(options(new).csharp_namespace) && (!has(options(old).csharp_namespace) || options(old).csharp_namespace == options(new).csharp_namespace))
+    cel: core.fileSameOption(old, new, 'csharp_namespace')
   - name: fileSameGoPackage
     params:
       - name: old
@@ -73,7 +77,7 @@ functions:
       - name: new
         type: google.protobuf.FileDescriptorProto
     returns: bool
-    cel: old == null || new == null || (has(options(old).go_package) == has(options(new).go_package) && (!has(options(old).go_package) || options(old).go_package == options(new).go_package))
+    cel: core.fileSameOption(old, new, 'go_package')
   - name: fileSameJavaGenericServices
     params:
       - name: old
@@ -81,7 +85,7 @@ functions:
       - name: new
         type: google.protobuf.FileDescriptorProto
     returns: bool
-    cel: old == null || new == null || (has(options(old).java_generic_services) == has(options(new).java_generic_services) && (!has(options(old).java_generic_services) || options(old).java_generic_services == options(new).java_generic_services))
+    cel: core.fileSameOption(old, new, 'java_generic_services')
   - name: fileSameJavaMultipleFiles
     params:
       - name: old
@@ -89,7 +93,7 @@ functions:
       - name: new
         type: google.protobuf.FileDescriptorProto
     returns: bool
-    cel: old == null || new == null || (has(options(old).java_multiple_files) == has(options(new).java_multiple_files) && (!has(options(old).java_multiple_files) || options(old).java_multiple_files == options(new).java_multiple_files))
+    cel: core.fileSameOption(old, new, 'java_multiple_files')
   - name: fileSameJavaOuterClassname
     params:
       - name: old
@@ -97,7 +101,7 @@ functions:
       - name: new
         type: google.protobuf.FileDescriptorProto
     returns: bool
-    cel: old == null || new == null || (has(options(old).java_outer_classname) == has(options(new).java_outer_classname) && (!has(options(old).java_outer_classname) || options(old).java_outer_classname == options(new).java_outer_classname))
+    cel: core.fileSameOption(old, new, 'java_outer_classname')
   - name: fileSameJavaPackage
     params:
       - name: old
@@ -105,7 +109,7 @@ functions:
       - name: new
         type: google.protobuf.FileDescriptorProto
     returns: bool
-    cel: old == null || new == null || (has(options(old).java_package) == has(options(new).java_package) && (!has(options(old).java_package) || options(old).java_package == options(new).java_package))
+    cel: core.fileSameOption(old, new, 'java_package')
   - name: fileSameObjcClassPrefix
     params:
       - name: old
@@ -113,7 +117,7 @@ functions:
       - name: new
         type: google.protobuf.FileDescriptorProto
     returns: bool
-    cel: old == null || new == null || (has(options(old).objc_class_prefix) == has(options(new).objc_class_prefix) && (!has(options(old).objc_class_prefix) || options(old).objc_class_prefix == options(new).objc_class_prefix))
+    cel: core.fileSameOption(old, new, 'objc_class_prefix')
   - name: fileSameOptimizeFor
     params:
       - name: old
@@ -121,7 +125,7 @@ functions:
       - name: new
         type: google.protobuf.FileDescriptorProto
     returns: bool
-    cel: old == null || new == null || (has(options(old).optimize_for) == has(options(new).optimize_for) && (!has(options(old).optimize_for) || options(old).optimize_for == options(new).optimize_for))
+    cel: core.fileSameOption(old, new, 'optimize_for')
   - name: fileSamePhpClassPrefix
     params:
       - name: old
@@ -129,7 +133,7 @@ functions:
       - name: new
         type: google.protobuf.FileDescriptorProto
     returns: bool
-    cel: old == null || new == null || (has(options(old).php_class_prefix) == has(options(new).php_class_prefix) && (!has(options(old).php_class_prefix) || options(old).php_class_prefix == options(new).php_class_prefix))
+    cel: core.fileSameOption(old, new, 'php_class_prefix')
   - name: fileSamePhpMetadataNamespace
     params:
       - name: old
@@ -137,7 +141,7 @@ functions:
       - name: new
         type: google.protobuf.FileDescriptorProto
     returns: bool
-    cel: old == null || new == null || (has(options(old).php_metadata_namespace) == has(options(new).php_metadata_namespace) && (!has(options(old).php_metadata_namespace) || options(old).php_metadata_namespace == options(new).php_metadata_namespace))
+    cel: core.fileSameOption(old, new, 'php_metadata_namespace')
   - name: fileSamePhpNamespace
     params:
       - name: old
@@ -145,7 +149,7 @@ functions:
       - name: new
         type: google.protobuf.FileDescriptorProto
     returns: bool
-    cel: old == null || new == null || (has(options(old).php_namespace) == has(options(new).php_namespace) && (!has(options(old).php_namespace) || options(old).php_namespace == options(new).php_namespace))
+    cel: core.fileSameOption(old, new, 'php_namespace')
   - name: fileSamePyGenericServices
     params:
       - name: old
@@ -153,7 +157,7 @@ functions:
       - name: new
         type: google.protobuf.FileDescriptorProto
     returns: bool
-    cel: old == null || new == null || (has(options(old).py_generic_services) == has(options(new).py_generic_services) && (!has(options(old).py_generic_services) || options(old).py_generic_services == options(new).py_generic_services))
+    cel: core.fileSameOption(old, new, 'py_generic_services')
   - name: fileSameRubyPackage
     params:
       - name: old
@@ -161,7 +165,7 @@ functions:
       - name: new
         type: google.protobuf.FileDescriptorProto
     returns: bool
-    cel: old == null || new == null || (has(options(old).ruby_package) == has(options(new).ruby_package) && (!has(options(old).ruby_package) || options(old).ruby_package == options(new).ruby_package))
+    cel: core.fileSameOption(old, new, 'ruby_package')
   - name: fileSameSwiftPrefix
     params:
       - name: old
@@ -169,7 +173,7 @@ functions:
       - name: new
         type: google.protobuf.FileDescriptorProto
     returns: bool
-    cel: old == null || new == null || (has(options(old).swift_prefix) == has(options(new).swift_prefix) && (!has(options(old).swift_prefix) || options(old).swift_prefix == options(new).swift_prefix))
+    cel: core.fileSameOption(old, new, 'swift_prefix')
 rules:
   - id: FILE_SAME_PACKAGE
     kind: breaking

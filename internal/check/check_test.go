@@ -41,6 +41,39 @@ func TestMain(m *testing.M) {
 	pbtest.InitMain(m)
 }
 
+var loadTestdataPBRulesScope = sync.OnceValues(func() (*RulesetScope, error) {
+	base := filepath.Join("testdata", "pb-rules")
+	files := make(map[string][]byte)
+	for _, sub := range []string{"lint", "breaking"} {
+		dir := filepath.Join(base, sub)
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			return nil, fmt.Errorf("ReadDir(%s): %w", dir, err)
+		}
+		for _, e := range entries {
+			if !e.IsDir() && config.IsRuleFileName(e.Name()) {
+				raw, rErr := os.ReadFile(filepath.Join(dir, e.Name()))
+				if rErr != nil {
+					return nil, fmt.Errorf("ReadFile(%s/%s): %w", sub, e.Name(), rErr)
+				}
+				files[sub+"/"+e.Name()] = raw
+			}
+		}
+	}
+	rs, err := BuildRulesetFromFiles("testdata:pb-rules", "github.com/greatliontech/pb-rules", files, nil)
+	if err != nil {
+		return nil, fmt.Errorf("BuildRulesetFromFiles(pb-rules): %w", err)
+	}
+	return rs.Scope, nil
+})
+
+func resolveTestdataRulesetImport(imp config.RulesetImport, _ string) (*RulesetScope, error) {
+	if imp.Path == "github.com/greatliontech/pb-rules" {
+		return loadTestdataPBRulesScope()
+	}
+	return nil, fmt.Errorf("unexpected testdata ruleset import %q", imp.Path)
+}
+
 func mustLoadDirRuleset(t *testing.T, alias, dir string) *ImportedRuleset {
 	t.Helper()
 	entries, err := os.ReadDir(dir)
@@ -49,7 +82,7 @@ func mustLoadDirRuleset(t *testing.T, alias, dir string) *ImportedRuleset {
 	}
 	files := make(map[string][]byte)
 	for _, e := range entries {
-		if !e.IsDir() && strings.HasSuffix(e.Name(), ".rules.yaml") {
+		if !e.IsDir() && config.IsRuleFileName(e.Name()) {
 			raw, rErr := os.ReadFile(filepath.Join(dir, e.Name()))
 			if rErr != nil {
 				t.Fatalf("ReadFile(%s): %v", e.Name(), rErr)
@@ -57,7 +90,7 @@ func mustLoadDirRuleset(t *testing.T, alias, dir string) *ImportedRuleset {
 			files[e.Name()] = raw
 		}
 	}
-	rs, err := BuildRulesetFromFiles("dir:"+dir, alias, files, nil)
+	rs, err := BuildRulesetFromFiles("dir:"+dir, alias, files, resolveTestdataRulesetImport)
 	if err != nil {
 		t.Fatalf("BuildRulesetFromFiles(%s): %v", dir, err)
 	}
@@ -3182,11 +3215,14 @@ replace:
 	// Working tree now adds uncommitted `pb.yaml` (`root: proto` + `buf-rules` `FILE_NO_DELETE`),
 	// keeps `keep.proto` and `other.proto`, and deletes `gone.proto`!
 	bufRulesDir := filepath.ToSlash(filepath.Join(mustTestdataDir(t), "buf"))
+	pbRulesDir := filepath.ToSlash(filepath.Join(mustTestdataDir(t), "pb-rules"))
 	if err := os.MkdirAll(filepath.Join(gitRepoDir, "proto", "acme", "v1"), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(gitRepoDir, "pb.yaml"), fmt.Appendf(nil, `module: example.com/acme/api
 root: proto
+replace:
+  github.com/greatliontech/pb-rules: %s
 breaking:
   against: HEAD
   rulesets:
@@ -3194,7 +3230,7 @@ breaking:
       alias: buf
   enable:
     - buf:FILE_NO_DELETE
-`, bufRulesDir), 0o644); err != nil {
+`, pbRulesDir, bufRulesDir), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(gitRepoDir, "proto", "acme", "v1", "keep.proto"), []byte("syntax = \"proto3\";\npackage acme.v1;\nmessage Keep { string id = 1; }\n"), 0o644); err != nil {
@@ -3248,6 +3284,8 @@ breaking:
 
 	wsRootManifest := fmt.Sprintf(`module: example.com/ws/root
 root: rootpkg
+replace:
+  github.com/greatliontech/pb-rules: %s
 breaking:
   against: HEAD
   rulesets:
@@ -3255,9 +3293,11 @@ breaking:
       alias: buf
   enable:
     - buf:FILE_NO_DELETE
-`, bufRulesDir)
+`, pbRulesDir, bufRulesDir)
 	wsSubManifest := fmt.Sprintf(`module: example.com/ws/sub
 root: subpkg
+replace:
+  github.com/greatliontech/pb-rules: %s
 breaking:
   against: HEAD
   rulesets:
@@ -3265,7 +3305,7 @@ breaking:
       alias: buf
   enable:
     - buf:FILE_NO_DELETE
-`, bufRulesDir)
+`, pbRulesDir, bufRulesDir)
 
 	_ = commitTreeHelper(t, ctx, wsGitDir, nil, "main", "", 1_700_001_000, map[string]string{
 		"pb.work":                 "use:\n  - .\n  - sub\n",
@@ -3641,10 +3681,13 @@ rules:
 func TestBufRulesParameterizedOptionsEndToEnd(t *testing.T) {
 	ctx := context.Background()
 	bufCorpusDir := filepath.Join(mustTestdataDir(t), "buf")
+	pbCorpusDir := filepath.Join(mustTestdataDir(t), "pb-rules")
 
 	projDir := t.TempDir()
 	oldDir := t.TempDir()
 	pbYAML := `module: github.com/acme/paramcheck
+replace:
+  github.com/greatliontech/pb-rules: ` + filepath.ToSlash(pbCorpusDir) + `
 lint:
   rulesets:
     - path: ` + filepath.ToSlash(bufCorpusDir) + `

@@ -1,17 +1,21 @@
 celEnv: 1
+imports:
+  - path: github.com/greatliontech/pb-rules
+    version: v0.1.1
+    alias: core
 functions:
   - name: fileNoDelete
     params:
       - name: new
         type: google.protobuf.FileDescriptorProto
     returns: bool
-    cel: new != null
+    cel: core.fileNoDelete(new)
   - name: packageNoDelete
     params:
       - name: newPackage
         type: dyn
     returns: bool
-    cel: newPackage != null
+    cel: core.packageNoDelete(newPackage)
   - name: messageNoDelete
     params:
       - name: old
@@ -19,13 +23,13 @@ functions:
       - name: new
         type: google.protobuf.DescriptorProto
     returns: bool
-    cel: old == null || (new != null && file(old).name == file(new).name)
+    cel: core.messageNoDelete(old, new)
   - name: packageMessageNoDelete
     params:
       - name: new
         type: google.protobuf.DescriptorProto
     returns: bool
-    cel: new != null
+    cel: core.packageMessageNoDelete(new)
   - name: enumNoDelete
     params:
       - name: old
@@ -33,13 +37,13 @@ functions:
       - name: new
         type: google.protobuf.EnumDescriptorProto
     returns: bool
-    cel: old == null || (new != null && file(old).name == file(new).name)
+    cel: core.enumNoDelete(old, new)
   - name: packageEnumNoDelete
     params:
       - name: new
         type: google.protobuf.EnumDescriptorProto
     returns: bool
-    cel: new != null
+    cel: core.packageEnumNoDelete(new)
   - name: serviceNoDelete
     params:
       - name: old
@@ -47,13 +51,13 @@ functions:
       - name: new
         type: google.protobuf.ServiceDescriptorProto
     returns: bool
-    cel: old == null || (new != null && file(old).name == file(new).name)
+    cel: core.serviceNoDelete(old, new)
   - name: packageServiceNoDelete
     params:
       - name: new
         type: google.protobuf.ServiceDescriptorProto
     returns: bool
-    cel: new != null
+    cel: core.packageServiceNoDelete(new)
   - name: extensionNoDelete
     params:
       - name: old
@@ -61,13 +65,13 @@ functions:
       - name: new
         type: google.protobuf.FieldDescriptorProto
     returns: bool
-    cel: old == null || (new != null && file(old).name == file(new).name)
+    cel: core.extensionNoDelete(old, new)
   - name: packageExtensionNoDelete
     params:
       - name: new
         type: google.protobuf.FieldDescriptorProto
     returns: bool
-    cel: new != null
+    cel: core.packageExtensionNoDelete(new)
   - name: rpcNoDelete
     params:
       - name: old
@@ -75,7 +79,7 @@ functions:
       - name: new
         type: google.protobuf.MethodDescriptorProto
     returns: bool
-    cel: new != null || resolve(fullName(parent(old))) == null
+    cel: core.rpcNoDelete(old, new)
   - name: oneofNoDelete
     params:
       - name: old
@@ -83,7 +87,7 @@ functions:
       - name: new
         type: google.protobuf.OneofDescriptorProto
     returns: bool
-    cel: new != null || resolve(fullName(parent(old))) == null
+    cel: core.oneofNoDelete(old, new)
   - name: enumValueNoDelete
     params:
       - name: old
@@ -91,7 +95,7 @@ functions:
       - name: new
         type: google.protobuf.EnumValueDescriptorProto
     returns: bool
-    cel: new != null || resolve(fullName(parent(old))) == null
+    cel: core.enumValueNoDelete(old, new)
   - name: enumValueNoDeleteUnlessNumberReserved
     params:
       - name: old
@@ -99,7 +103,7 @@ functions:
       - name: new
         type: google.protobuf.EnumValueDescriptorProto
     returns: bool
-    cel: new != null || resolve(fullName(parent(old))) == null || resolve(fullName(parent(old))).reserved_range.exists(r, r.start <= old.number && old.number <= r.end)
+    cel: core.enumValueNoDeleteUnlessNumberReserved(old, new)
   - name: enumValueNoDeleteUnlessNameReserved
     params:
       - name: old
@@ -107,7 +111,7 @@ functions:
       - name: new
         type: google.protobuf.EnumValueDescriptorProto
     returns: bool
-    cel: "new != null || resolve(fullName(parent(old))) == null || (resolve(fullName(parent(old))).reserved_range.exists(r, r.start <= old.number && old.number <= r.end)\n    && old.name in resolve(fullName(parent(old))).reserved_name)"
+    cel: core.enumValueNoDeleteUnlessNameReserved(old, new)
   - name: fieldNoDelete
     params:
       - name: old
@@ -115,7 +119,7 @@ functions:
       - name: new
         type: google.protobuf.FieldDescriptorProto
     returns: bool
-    cel: new != null || resolve(fullName(parent(old))) == null
+    cel: core.fieldNoDelete(old, new)
   - name: fieldNoDeleteUnlessNumberReserved
     params:
       - name: old
@@ -123,7 +127,7 @@ functions:
       - name: new
         type: google.protobuf.FieldDescriptorProto
     returns: bool
-    cel: new != null || resolve(fullName(parent(old))) == null || resolve(fullName(parent(old))).reserved_range.exists(r, r.start <= old.number && old.number < r.end)
+    cel: core.fieldNoDeleteUnlessNumberReserved(old, new)
   - name: fieldNoDeleteUnlessNameReserved
     params:
       - name: old
@@ -131,7 +135,7 @@ functions:
       - name: new
         type: google.protobuf.FieldDescriptorProto
     returns: bool
-    cel: "new != null || resolve(fullName(parent(old))) == null || (resolve(fullName(parent(old))).reserved_range.exists(r, r.start <= old.number && old.number < r.end)\n    && old.name in resolve(fullName(parent(old))).reserved_name)"
+    cel: core.fieldNoDeleteUnlessNameReserved(old, new)
   - name: reservedMessageNoDelete
     params:
       - name: old
@@ -139,7 +143,7 @@ functions:
       - name: new
         type: google.protobuf.DescriptorProto
     returns: bool
-    cel: "old == null || new == null || (old.reserved_range.all(r, new.reserved_range.exists(n, n.start <= r.start && r.end <= n.end))\n    && old.reserved_name.all(n, n in new.reserved_name))"
+    cel: core.reservedMessageNoDelete(old, new)
   - name: reservedEnumNoDelete
     params:
       - name: old
@@ -147,7 +151,7 @@ functions:
       - name: new
         type: google.protobuf.EnumDescriptorProto
     returns: bool
-    cel: "old == null || new == null || (old.reserved_range.all(r, new.reserved_range.exists(n, n.start <= r.start && r.end <= n.end))\n    && old.reserved_name.all(n, n in new.reserved_name))"
+    cel: core.reservedEnumNoDelete(old, new)
   - name: extensionMessageNoDelete
     params:
       - name: old
@@ -155,7 +159,7 @@ functions:
       - name: new
         type: google.protobuf.DescriptorProto
     returns: bool
-    cel: old == null || new == null || old.extension_range.all(r, new.extension_range.exists(n, n.start <= r.start && r.end <= n.end))
+    cel: core.extensionMessageNoDelete(old, new)
 rules:
   - id: FILE_NO_DELETE
     kind: breaking
