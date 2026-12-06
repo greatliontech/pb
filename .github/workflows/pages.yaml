@@ -59,7 +59,7 @@ jobs:
           fi
           echo "enabled=true" >> "$GITHUB_OUTPUT"
 
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
         if: steps.pages-check.outputs.enabled == 'true'
         with:
           persist-credentials: false

@@ -2,9 +2,10 @@
 # over conventional commits, the tag spelled v<version>), after CI
 # passed on main: the binaries for every platform pb builds for,
 # cross-compiled with no C toolchain (docs/specs/cli.md REQ-cli-platform-pure-go),
-# attached to the release. A release whose assets a failed run left
-# incomplete gets them on the next run: the assets are the step's own
-# question, not the version's.
+# plus checksums.txt and a keyless Sigstore cosign bundle attached to the
+# release. If a failed run left the tagged commit's release missing assets,
+# re-running on that exact commit completes the upload without touching
+# older tags.
 name: Create Release
 
 on:
@@ -15,6 +16,7 @@ on:
 
 permissions:
   contents: write
+  id-token: write
 
 concurrency:
   group: release
@@ -22,86 +24,147 @@ concurrency:
 
 jobs:
   release:
-    if: (github.event.workflow_run.event == 'push' || github.event.workflow_run.event == 'workflow_dispatch') && github.event.workflow_run.conclusion == 'success'
+    if: >-
+      (github.event.workflow_run.event == 'push' || github.event.workflow_run.event == 'workflow_dispatch') &&
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.head_branch == 'main' &&
+      github.event.workflow_run.head_repository.full_name == github.repository
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
       GOTOOLCHAIN: local
       GOPRIVATE: github.com/greatliontech/*
     steps:
-      - uses: actions/checkout@v5
+      # semrel tags the branch's tip: the commit that passed must still be
+      # main's tip, else a later push rides a release its own CI never ran.
+      - name: Verify passed commit is still main tip
+        id: tip
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          set -euo pipefail
+          tip=$(gh api "repos/${REPO}/git/ref/heads/main" --jq '.object.sha')
+          if [ "$tip" != "$HEAD_SHA" ]; then
+            echo "main moved to $tip since $HEAD_SHA passed; that push's own run releases"
+            exit 0
+          fi
+          echo "at-tip=true" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@v7
+        if: steps.tip.outputs.at-tip == 'true'
         with:
           ref: ${{ github.event.workflow_run.head_sha }}
           fetch-depth: 0
           fetch-tags: true
           persist-credentials: false
-      - uses: actions/create-github-app-token@v2
+
+      - uses: greatliontech/semrel-action@v0
+        if: steps.tip.outputs.at-tip == 'true'
+        id: semrel
+        with:
+          release: true
+          target: ${{ github.event.workflow_run.head_sha }}
+          release-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Check whether release assets must be built and uploaded
+        if: steps.tip.outputs.at-tip == 'true'
+        id: assets
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASED: ${{ steps.semrel.outputs.released }}
+          NEXT_VER: ${{ steps.semrel.outputs.next-version }}
+          CUR_VER: ${{ steps.semrel.outputs.current-version }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          if [ "$RELEASED" = "true" ]; then
+            echo "tag=$NEXT_VER" >> "$GITHUB_OUTPUT"
+            echo "needed=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [ -z "$CUR_VER" ]; then
+            echo "needed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          tag_sha=$(git rev-list -n 1 "refs/tags/${CUR_VER}" 2>/dev/null || true)
+          if [ "$tag_sha" != "$HEAD_SHA" ]; then
+            echo "latest tag ${CUR_VER} points to ${tag_sha:-unknown}, not ${HEAD_SHA}; nothing to upload"
+            echo "needed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          existing=$(gh release view "$CUR_VER" --repo "$REPO" --json assets --jq '.assets[].name')
+          missing=false
+          for want in \
+            pb-linux-amd64 \
+            pb-linux-arm64 \
+            pb-darwin-amd64 \
+            pb-darwin-arm64 \
+            pb-windows-amd64.exe \
+            pb-windows-arm64.exe \
+            checksums.txt \
+            checksums.txt.sigstore.json; do
+            if ! printf '%s\n' "$existing" | grep -qxF "$want"; then
+              echo "missing release asset on ${CUR_VER}: ${want}"
+              missing=true
+            fi
+          done
+          echo "tag=$CUR_VER" >> "$GITHUB_OUTPUT"
+          echo "needed=$missing" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/create-github-app-token@v3
+        if: steps.assets.outputs.needed == 'true'
         id: app-token
         with:
           app-id: ${{ vars.GLT_RELEASER_APP_ID }}
           private-key: ${{ secrets.GLT_RELEASER_APP_KEY }}
           owner: greatliontech
+          permission-contents: read
+
       - name: Configure private GitHub module access
+        if: steps.assets.outputs.needed == 'true'
         run: git config --global url."https://x-access-token:${{ steps.app-token.outputs.token }}@github.com/".insteadOf "https://github.com/"
-      # semrel tags the branch's tip: the commit that passed must be
-      # it, else a later push rides a release its own CI never ran.
-      - name: The commit that passed is main's tip
-        run: |
-          git fetch origin main:refs/remotes/origin/main
-          tip=$(git rev-parse refs/remotes/origin/main)
-          if [ "$tip" != "${{ github.event.workflow_run.head_sha }}" ]; then
-            echo "main moved to $tip since ${{ github.event.workflow_run.head_sha }} passed; that push's own run releases"
-            exit 0
-          fi
-          echo "at-tip=true" >> "$GITHUB_OUTPUT"
-        id: tip
-      - uses: actions/setup-go@v5
-        if: steps.tip.outputs.at-tip == 'true'
+
+      - uses: actions/setup-go@v7
+        if: steps.assets.outputs.needed == 'true'
         with:
           go-version-file: go.mod
-      - uses: greatliontech/semrel@main
-        if: steps.tip.outputs.at-tip == 'true'
-        id: semrel
-      # The tag names the commit that passed and is built below, not
-      # the branch's tip at the API call.
-      - name: Release
-        if: steps.tip.outputs.at-tip == 'true' && steps.semrel.outputs.next-version != steps.semrel.outputs.current-version
-        run: semrel release
+
+      - uses: sigstore/cosign-installer@v4
+        if: steps.assets.outputs.needed == 'true'
+
+      - name: Build, checksum, and sign binaries
+        if: steps.assets.outputs.needed == 'true'
         env:
-          SEMREL_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          SEMREL_PROJECT: ${{ github.repository }}
-          SEMREL_BRANCH: ${{ github.event.workflow_run.head_sha }}
-      - name: The release's tag
-        if: steps.tip.outputs.at-tip == 'true'
-        id: tag
+          TAG: ${{ steps.assets.outputs.tag }}
+          REPO: ${{ github.repository }}
         run: |
-          if [ "${{ steps.semrel.outputs.next-version }}" != "${{ steps.semrel.outputs.current-version }}" ]; then
-            echo "tag=${{ steps.semrel.outputs.next-version }}" >> "$GITHUB_OUTPUT"
-          else
-            echo "tag=${{ steps.semrel.outputs.current-version }}" >> "$GITHUB_OUTPUT"
-          fi
-      - name: Does the release hold its assets
-        if: steps.tip.outputs.at-tip == 'true' && steps.tag.outputs.tag != ''
-        id: assets
-        run: |
-          n=$(gh release view "${{ steps.tag.outputs.tag }}" --json assets --jq '.assets | length' 2>/dev/null || echo 0)
-          echo "count=$n" >> "$GITHUB_OUTPUT"
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-      - name: Build every platform's binary
-        if: steps.tip.outputs.at-tip == 'true' && steps.tag.outputs.tag != '' && steps.assets.outputs.count != '7'
-        run: |
+          set -euo pipefail
           mkdir -p dist
           for platform in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64 windows/amd64 windows/arm64; do
             os=${platform%/*}; arch=${platform#*/}
-            out=dist/pb-$os-$arch
-            [ "$os" = windows ] && out=$out.exe
-            CGO_ENABLED=0 GOOS=$os GOARCH=$arch go build -trimpath -ldflags="-s -w -X main.version=${{ steps.tag.outputs.tag }}" -o "$out" ./cmd/pb
+            out="dist/pb-${os}-${arch}"
+            [ "$os" = windows ] && out="${out}.exe"
+            CGO_ENABLED=0 GOOS="$os" GOARCH="$arch" go build -trimpath -ldflags="-s -w -X main.version=${TAG}" -o "$out" ./cmd/pb
           done
-          (cd dist && sha256sum pb-* > checksums.txt)
+          (cd dist && export LC_ALL=C && sha256sum pb-* > checksums.txt)
+          cosign sign-blob --yes \
+            --bundle dist/checksums.txt.sigstore.json \
+            dist/checksums.txt
+          cosign verify-blob \
+            --bundle dist/checksums.txt.sigstore.json \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+            --certificate-identity "https://github.com/${REPO}/.github/workflows/create-release.yaml@refs/heads/main" \
+            dist/checksums.txt
           ls -l dist
-      - name: Attach the binaries
-        if: steps.tip.outputs.at-tip == 'true' && steps.tag.outputs.tag != '' && steps.assets.outputs.count != '7'
-        run: gh release upload "${{ steps.tag.outputs.tag }}" dist/* --clobber
+
+      - name: Upload release assets
+        if: steps.assets.outputs.needed == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.assets.outputs.tag }}
+        run: |
+          set -euo pipefail
+          gh release upload "$TAG" dist/pb-* dist/checksums.txt dist/checksums.txt.sigstore.json --clobber
