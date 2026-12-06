@@ -1355,3 +1355,43 @@ func TestCLIStatelessFmtConvertAndResilientLSPMachineConfig(t *testing.T) {
 		t.Fatalf("pb lsp exited with %d, want 0", code)
 	}
 }
+
+func TestGenerateCLIMultiJobFlags(t *testing.T) {
+	sb := pbtest.NewSandbox(t)
+	sb.WriteFiles(t, map[string]string{
+		"pb.yaml": `module: example.com/acme/clijobs
+generate:
+  jobs:
+    alpha:
+      plugins:
+        - local: protoc-gen-missing
+          out: out_a
+    beta:
+      plugins:
+        - local: protoc-gen-missing
+          out: out_b
+`,
+		"acme/v1/a.proto": "edition = \"2023\";\npackage acme.v1;\nmessage A {}\n",
+	})
+	envMap := sb.EnvMap()
+
+	for _, tc := range []struct {
+		name    string
+		args    []string
+		wantSub string
+	}{
+		{name: "mutually-exclusive", args: []string{"generate", "--job", "alpha", "--all-jobs"}, wantSub: "mutually exclusive"},
+		{name: "empty-job", args: []string{"generate", "--job", ""}, wantSub: "must not be empty"},
+		{name: "duplicate-job", args: []string{"generate", "--job", "alpha", "--job", "alpha"}, wantSub: "duplicate --job"},
+		{name: "missing-job", args: []string{"generate", "--job", "alpha", "--job", "nope"}, wantSub: "generate.jobs.nope"},
+		{name: "no-comma-split", args: []string{"generate", "--job", "alpha,beta"}, wantSub: "generate.jobs.alpha,beta"},
+		// Repeatable --job and --all-jobs both pass flag/unit validation and reach the trust.allow_local gate.
+		{name: "repeatable-valid", args: []string{"generate", "--job", "alpha", "--job", "beta"}, wantSub: "trust.allow_local"},
+		{name: "all-jobs-valid", args: []string{"generate", "--all-jobs"}, wantSub: "trust.allow_local"},
+	} {
+		res := execCLI(t, sb.WorkDir, envMap, "", nil, nil, tc.args...)
+		if res.code == 0 || !strings.Contains(res.stderr, tc.wantSub) {
+			t.Fatalf("%s (%v): want non-zero with %q in stderr, got code=%d stderr=%q", tc.name, tc.args, tc.wantSub, res.code, res.stderr)
+		}
+	}
+}

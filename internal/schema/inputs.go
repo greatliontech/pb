@@ -506,6 +506,11 @@ func isHostInsideOrEqual(child, parent string) bool {
 }
 
 // NarrowInputTargets narrows `targets` against explicit CLI arguments (`REQ-schema-worlds`, `REQ-codegen-inputs`).
+// When `allowEmptyMatch` is true, unmatched targets are recorded in the returned slice instead of
+// returning an error (allowing multi-unit callers to validate aggregate matches).
+// When `disambiguateHostPaths` is true (multiple distinct workspace-member base directories),
+// CLI targets that exist on disk match solely by host path so sibling members with distinct roots
+// are not pulled in via colliding logical import prefixes.
 func NarrowInputTargets(
 	targets []string,
 	hostByImport map[string]string,
@@ -513,7 +518,8 @@ func NarrowInputTargets(
 	workDir string,
 	overlay *Overlay,
 	cliTargets []string,
-	multiUnitWorkspace bool,
+	allowEmptyMatch bool,
+	disambiguateHostPaths bool,
 	configErr error,
 ) ([]string, []bool, error) {
 	var out []string
@@ -544,7 +550,7 @@ func NarrowInputTargets(
 		matched := false
 		for _, imp := range targets {
 			hp := hostByImport[imp]
-			if multiUnitWorkspace && existsOnHost {
+			if disambiguateHostPaths && existsOnHost {
 				if selectAllInUnit || (hp != "" && isHostInsideOrEqual(hp, tClean)) {
 					matched = true
 					if !seen[imp] {
@@ -564,7 +570,7 @@ func NarrowInputTargets(
 			}
 		}
 		matchedCLI[k] = matched
-		if !matched && !multiUnitWorkspace {
+		if !matched && !allowEmptyMatch {
 			return nil, nil, wrapCombinedConfigErr(configErr, "target %q matched zero files in configured inputs", rawT)
 		}
 	}

@@ -67,10 +67,11 @@ func lintCmd(env *cliEnv) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "lint [targets...]",
 		Short: "Run parameterized CEL lint rules over .proto schemas",
-		Long: `Evaluate local *.rules.yaml and imported external CEL lint rulesets over the
-target .proto schemas. Text findings are written to stderr (or NDJSON to stdout
-with --format json), exiting 1 when any error-severity finding is reported.
-Pass --fix to apply deterministic rule quick-fixes atomically in place.`,
+		Long: `Evaluate configured lint.rulesets (local directories or external modules) over
+the target .proto schemas. Zero rules run when no rulesets are imported. Text
+findings are written to stderr (or NDJSON to stdout with --format json), exiting
+1 when any error-severity finding is reported. Pass --fix to apply deterministic
+rule quick-fixes atomically in place.`,
 		Example: `  # Lint the enclosing module or workspace
   pb lint
 
@@ -288,9 +289,9 @@ local *.rules.yaml files.`,
 }
 
 func generateCmd(env *cliEnv) *cobra.Command {
-	var job, runnerFlag, pullFlag, configPath string
-	var overrides, includeDirs []string
-	var locked bool
+	var runnerFlag, pullFlag, configPath string
+	var jobs, overrides, includeDirs []string
+	var allJobs, locked bool
 
 	cmd := &cobra.Command{
 		Use:   "generate [targets...]",
@@ -298,12 +299,19 @@ func generateCmd(env *cliEnv) *cobra.Command {
 		Long: `Compile configured generation inputs, apply declarative and CEL file-option
 overrides, verify OCI plugin digests and provenance against pb.lock and trust
 policy, execute plugins inside an isolated networkless OS sandbox (or container
-fallback), splice insertion points, and commit generated files atomically.`,
+fallback), splice insertion points, and commit generated files atomically.
+Pass --job <name> (repeatable) to run specific generate.jobs.<name> recipes in
+flag order, or --all-jobs (mutually exclusive with --job) to run the default
+generate recipe (when plugins is non-empty) followed by all generate.jobs.* in
+lexical order.`,
 		Example: `  # Run the default generate recipe in pb.yaml
   pb generate
 
-  # Run a named job under strict CI lockfile and offline cache enforcement
-  pb generate --job sdk --locked --plugin-pull never
+  # Run one or more named jobs under strict CI lockfile and offline cache enforcement
+  pb generate --job go --job ts --locked --plugin-pull never
+
+  # Run default generate (if plugins is non-empty) and every named job in lexical order
+  pb generate --all-jobs --locked
 
   # Test a local plugin build without modifying pb.lock
   pb generate --plugin-override ghcr.io/acme/protoc-gen-go:v1.0.0=./bin/protoc-gen-go`,
@@ -334,7 +342,8 @@ fallback), splice insertion points, and commit generated files atomically.`,
 				WorkingDir:      mc.workDir,
 				IncludeDirs:     includeDirs,
 				Targets:         args,
-				Job:             job,
+				Jobs:            jobs,
+				AllJobs:         allJobs,
 				ConfigOverride:  cfgOverride,
 				ConfigDir:       cfgDir,
 				PluginOverrides: overrideMap,
@@ -355,7 +364,8 @@ fallback), splice insertion points, and commit generated files atomically.`,
 			return err
 		},
 	}
-	cmd.Flags().StringVar(&job, "job", "", "named job from generate.jobs.<name>")
+	cmd.Flags().StringArrayVar(&jobs, "job", nil, "named job from generate.jobs.<name> (repeatable; mutually exclusive with --all-jobs)")
+	cmd.Flags().BoolVar(&allJobs, "all-jobs", false, "run default generate (when plugins non-empty) and all generate.jobs.* in lexical order (mutually exclusive with --job)")
 	cmd.Flags().StringArrayVar(&overrides, "plugin-override", nil, "<ref>=<executable-or-oci-layout> development override (repeatable)")
 	cmd.Flags().StringVar(&runnerFlag, "runner", "", "execution runner: auto | native | docker | podman")
 	cmd.Flags().StringVar(&pullFlag, "plugin-pull", "", "OCI plugin pull policy: if-not-present | always | never")

@@ -245,8 +245,10 @@ generate:
 ```
 
 ```sh
-pb generate                 # runs top-level generate.plugins
-pb generate --job web-sdk   # runs generate.jobs.web-sdk
+pb generate                              # runs top-level generate.plugins
+pb generate --job web-sdk                # runs generate.jobs.web-sdk
+pb generate --job go-sdk --job web-sdk   # runs named jobs in flag order
+pb generate --all-jobs                   # runs default generate (if any) + all generate.jobs.*
 ```
 
 ---

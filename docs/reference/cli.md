@@ -130,11 +130,12 @@ pb build -I proto --retain-options -o api.binpb
 pb generate [flags] [targets...]
 ```
 
-Compile `generate.inputs` (or `--job <name>` under `generate.jobs.<name>`), apply declarative and `celEnv: 1` file-option `overrides` in declaration order, verify OCI plugin manifest-list digests and cryptographic provenance against `pb.lock` and `trust` policy, run each plugin inside a networkless OS sandbox (or container fallback), splice `@@protoc_insertion_point` patches, validate output paths and case-folding collisions, and commit generated files atomically inside `os.Root`.
+Compile `generate.inputs` (or repeatable `--job <name>` under `generate.jobs.<name>`, or `--all-jobs` to run default `generate` when `plugins` is non-empty followed by `generate.jobs.*` in lexical order), apply declarative and `celEnv: 1` file-option `overrides` in declaration order, verify OCI plugin manifest-list digests and cryptographic provenance against `pb.lock` and `trust` policy, run each plugin inside a networkless OS sandbox (or container fallback), splice `@@protoc_insertion_point` patches, validate output paths and case-folding collisions, and commit generated files atomically inside `os.Root`.
 
 | Flag | Short | Type | Default | Description |
 | :--- | :--- | :--- | :--- | :--- |
-| `--job <name>` | — | `string` | `""` | Execute named generation job `generate.jobs.<name>` instead of top-level `generate`. |
+| `--job <name>` | — | `string[]` | `[]` | Execute named generation job `generate.jobs.<name>` in flag order instead of top-level `generate` (repeatable; mutually exclusive with `--all-jobs`; rejects empty, duplicate, or undefined names). |
+| `--all-jobs` | — | `bool` | `false` | Run top-level `generate` (when `plugins` is non-empty) followed by all `generate.jobs.*` in lexical order (mutually exclusive with `--job`). |
 | `--plugin-override <ref>=<target>` | — | `string[]` | `[]` | Substitute local executable or OCI Image Layout directory for `<ref>` in this invocation without modifying `pb.lock` (repeatable). |
 | `--runner <mode>` | — | `string` | `""` | Execution backend override: `auto`, `native`, `docker`, or `podman` (overrides `PBRUNNER` and `pb/config.yaml` `runner`). |
 | `--plugin-pull <policy>` | — | `string` | `""` | OCI image pull policy override: `if-not-present`, `always`, or `never` (overrides `PBPLUGINPULL` and `pb/config.yaml` `plugin_pull`). |
@@ -144,7 +145,8 @@ Compile `generate.inputs` (or `--job <name>` under `generate.jobs.<name>`), appl
 
 ```sh
 pb generate
-pb generate --job sdk --locked --plugin-pull never
+pb generate --job go --job ts --locked --plugin-pull never
+pb generate --all-jobs --locked
 pb generate --plugin-override ghcr.io/acme/protoc-gen-go:v1.0.0=./bin/protoc-gen-go
 ```
 
@@ -156,7 +158,7 @@ pb generate --plugin-override ghcr.io/acme/protoc-gen-go:v1.0.0=./bin/protoc-gen
 pb lint [flags] [targets...]
 ```
 
-Evaluate local `*.rules.yaml` files and external `lint.rulesets` over target `.proto` schemas. Emits sorted single-line diagnostics (`path:line:col: severity RULE: message`) to `stderr` under `--format text`, or newline-delimited JSON objects (`{rule, severity, message, path, line, column, end_line, end_column}`) to `stdout` under `--format json`.
+Evaluate configured `lint.rulesets` (local directories or external modules) over target `.proto` schemas (zero rules run when no rulesets are imported). Emits sorted single-line diagnostics (`path:line:col: severity RULE: message`) to `stderr` under `--format text`, or newline-delimited JSON objects (`{rule, severity, message, path, line, column, end_line, end_column}`) to `stdout` under `--format json`.
 
 | Flag | Short | Type | Default | Description |
 | :--- | :--- | :--- | :--- | :--- |

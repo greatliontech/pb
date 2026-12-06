@@ -170,7 +170,7 @@ Unless `lint.disallow_comment_ignores: true` is set, a line comment `// pb:ignor
 
 ### `generate` Section
 
-`generate` requires at least one of `plugins` (default recipe) or `jobs` (named recipes invoked via `pb generate --job <name>`):
+`generate` requires at least one of `plugins` (default recipe) or `jobs` (named recipes invoked via repeatable `pb generate --job <name>` or `pb generate --all-jobs`):
 
 | Key | Type | Description |
 | :--- | :--- | :--- |

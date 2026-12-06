@@ -80,15 +80,16 @@ type CompiledInputs struct {
 
 // InputOptions configures `ResolveInputs`.
 type InputOptions struct {
-	World              *schema.World
-	BaseDir            string
-	Manifest           *config.Manifest
-	Inputs             []config.InputSpec
-	Targets            []string
-	Overlay            *schema.Overlay
-	OwnedRelDir        string
-	HasOwnedRelDir     bool
-	MultiUnitWorkspace bool
+	World                 *schema.World
+	BaseDir               string
+	Manifest              *config.Manifest
+	Inputs                []config.InputSpec
+	Targets               []string
+	Overlay               *schema.Overlay
+	OwnedRelDir           string
+	HasOwnedRelDir        bool
+	MultiUnitWorkspace    bool // true when multiple distinct workspace-member base directories are targeted
+	AllowEmptyTargetMatch bool // true when multiple units (including multi-job runs) defer unmatched targets to aggregate checking
 }
 
 // ResolveInputs resolves and compiles a generation job's `inputs` (or the
@@ -180,10 +181,11 @@ func resolveDefaultModuleInputs(
 			cleanBase = eval
 		}
 
+		allowEmpty := opts.AllowEmptyTargetMatch || opts.MultiUnitWorkspace
 		for k, rawT := range opts.Targets {
 			singlePaths, sErr := opts.World.SelectOwnedHostPaths([]string{rawT})
 			if sErr != nil {
-				if !opts.MultiUnitWorkspace {
+				if !allowEmpty {
 					return nil, fmt.Errorf("%w: %v", ErrConfig, sErr)
 				}
 				continue
@@ -211,12 +213,12 @@ func resolveDefaultModuleInputs(
 					matchedCLI[k] = true
 				}
 			}
-			if !matchedCLI[k] && !opts.MultiUnitWorkspace {
+			if !matchedCLI[k] && !allowEmpty {
 				return nil, fmt.Errorf("%w: target %q matched zero files in generation inputs", ErrConfig, rawT)
 			}
 		}
 
-		if opts.MultiUnitWorkspace && len(hostSet) == 0 {
+		if allowEmpty && len(hostSet) == 0 {
 			return &CompiledInputs{
 				ConfiguredTargets: configuredTargets,
 				CLITargeted:       true,
@@ -312,6 +314,7 @@ func resolveExplicitInputs(
 	configuredTargets := slices.Clone(allTargets)
 	var matchedCLI []bool
 	if len(opts.Targets) > 0 {
+		allowEmpty := opts.AllowEmptyTargetMatch || opts.MultiUnitWorkspace
 		allTargets, matchedCLI, err = schema.NarrowInputTargets(
 			allTargets,
 			resolved.UnitHostByImport,
@@ -319,13 +322,14 @@ func resolveExplicitInputs(
 			opts.World.WorkingDir,
 			opts.Overlay,
 			opts.Targets,
+			allowEmpty,
 			opts.MultiUnitWorkspace,
 			ErrConfig,
 		)
 		if err != nil {
 			return nil, err
 		}
-		if opts.MultiUnitWorkspace && len(allTargets) == 0 {
+		if allowEmpty && len(allTargets) == 0 {
 			return &CompiledInputs{
 				ConfiguredTargets: configuredTargets,
 				CLITargeted:       true,

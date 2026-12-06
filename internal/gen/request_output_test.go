@@ -537,7 +537,7 @@ generate:
 	// Running `--job custom_sdk` runs the named job cleanly!
 	jobRep, err := Generate(ctx, GenerateOptions{
 		WorkingDir: wsDir,
-		Job:        "custom_sdk",
+		Jobs:       []string{"custom_sdk"},
 		CacheDir:   t.TempDir(),
 	})
 	if err != nil {
@@ -2550,4 +2550,521 @@ message EmptyInter {
 	}
 	checkSeed("seed/v1/override_me.proto", "API_OPAQUE", "new_ns")
 	checkSeed("seed/v1/preserve_me.proto", "API_HYBRID", "old_ns")
+}
+
+func TestGenerateMultiJobAndAllJobs(t *testing.T) {
+	ctx := t.Context()
+	pluginBin := buildStaticTestPluginBinary(t)
+
+	sb := pbtest.NewSandbox(t)
+	sb.WriteFiles(t, map[string]string{
+		"pb.yaml": fmt.Sprintf(`module: github.com/acme/multijob
+trust:
+  allow_local: true
+generate:
+  plugins:
+    - local: %q
+      out: out_default
+      opt: out_file=default.json
+  jobs:
+    zeta:
+      plugins:
+        - local: %q
+          out: out_zeta
+          opt: out_file=zeta.json
+    alpha:
+      plugins:
+        - local: %q
+          out: out_alpha
+          opt: out_file=alpha.json
+    beta:
+      plugins:
+        - local: %q
+          out: out_shared
+          opt: out_file=beta.json
+    gamma:
+      plugins:
+        - local: %q
+          out: out_shared
+          opt: out_file=gamma.json
+`, pluginBin, pluginBin, pluginBin, pluginBin, pluginBin),
+		"acme/v1/a.proto": "edition = \"2023\";\npackage acme.v1;\nmessage A { string id = 1; }\n",
+	})
+
+	world, err := schema.LoadWorld(ctx, schema.WorldOptions{
+		WorkingDir: sb.WorkDir,
+		Cache:      sb.Cache,
+		Getenv:     sb.Getenv,
+	})
+	if err != nil {
+		t.Fatalf("LoadWorld: %v", err)
+	}
+
+	// 1. Unit order verification: repeatable --job preserves flag order; --all-jobs puts default first then lexical.
+	orderedUnits, err := resolveGenerateUnits(world, nil, "", []string{"zeta", "alpha"}, false, nil)
+	if err != nil {
+		t.Fatalf("resolveGenerateUnits(zeta, alpha): %v", err)
+	}
+	var gotOrder []string
+	for _, u := range orderedUnits {
+		gotOrder = append(gotOrder, u.jobName)
+	}
+	if !slices.Equal(gotOrder, []string{"zeta", "alpha"}) {
+		t.Fatalf("flag job order = %v, want [zeta alpha]", gotOrder)
+	}
+
+	allUnits, err := resolveGenerateUnits(world, nil, "", nil, true, nil)
+	if err != nil {
+		t.Fatalf("resolveGenerateUnits(allJobs): %v", err)
+	}
+	gotOrder = nil
+	for _, u := range allUnits {
+		gotOrder = append(gotOrder, u.jobName)
+	}
+	if !slices.Equal(gotOrder, []string{"", "alpha", "beta", "gamma", "zeta"}) {
+		t.Fatalf("all-jobs order = %v, want [\"\" alpha beta gamma zeta]", gotOrder)
+	}
+
+	// 2. Invalid flag combinations fail closed with ErrConfig before running any plugin.
+	for _, tc := range []struct {
+		name    string
+		jobs    []string
+		allJobs bool
+		wantSub string
+	}{
+		{name: "mutual-exclusion", jobs: []string{"alpha"}, allJobs: true, wantSub: "mutually exclusive"},
+		{name: "empty-job", jobs: []string{""}, wantSub: "must not be empty"},
+		{name: "whitespace-job", jobs: []string{"   "}, wantSub: "must not be empty"},
+		{name: "duplicate-job", jobs: []string{"alpha", "alpha"}, wantSub: "duplicate --job"},
+		{name: "duplicate-trimmed", jobs: []string{"alpha", " alpha "}, wantSub: "duplicate --job"},
+		{name: "missing-second", jobs: []string{"alpha", "missing"}, wantSub: "generate.jobs.missing"},
+	} {
+		_, err := Generate(ctx, GenerateOptions{
+			WorkingDir: sb.WorkDir,
+			CacheDir:   sb.CacheDir,
+			Cache:      sb.Cache,
+			Getenv:     sb.Getenv,
+			Jobs:       tc.jobs,
+			AllJobs:    tc.allJobs,
+		})
+		if !errors.Is(err, ErrConfig) || !strings.Contains(err.Error(), tc.wantSub) {
+			t.Fatalf("%s: expected ErrConfig containing %q, got %v", tc.name, tc.wantSub, err)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(sb.WorkDir, "out_alpha", "alpha.json")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected failed multi-job run not to write out_alpha/alpha.json, stat err=%v", err)
+	}
+
+	// 3. Repeatable --job runs only the requested jobs (including distinct files in shared non-clean out dir).
+	rep, err := Generate(ctx, GenerateOptions{
+		WorkingDir: sb.WorkDir,
+		CacheDir:   sb.CacheDir,
+		Cache:      sb.Cache,
+		Getenv:     sb.Getenv,
+		Jobs:       []string{"zeta", "beta", "gamma"},
+	})
+	if err != nil {
+		t.Fatalf("Generate(zeta, beta, gamma): %v", err)
+	}
+	if rep.PluginRuns != 3 {
+		t.Fatalf("PluginRuns = %d, want 3", rep.PluginRuns)
+	}
+	wantWritten := []string{"out_shared/beta.json", "out_shared/gamma.json", "out_zeta/zeta.json"}
+	if !slices.Equal(rep.WrittenFiles, wantWritten) {
+		t.Fatalf("WrittenFiles = %v, want %v", rep.WrittenFiles, wantWritten)
+	}
+	if _, err := os.Stat(filepath.Join(sb.WorkDir, "out_default", "default.json")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("default job should not have run on --job zeta --job beta --job gamma")
+	}
+
+	// 4. --all-jobs runs default generate + every named job.
+	allRep, err := Generate(ctx, GenerateOptions{
+		WorkingDir: sb.WorkDir,
+		CacheDir:   sb.CacheDir,
+		Cache:      sb.Cache,
+		Getenv:     sb.Getenv,
+		AllJobs:    true,
+	})
+	if err != nil {
+		t.Fatalf("Generate(AllJobs): %v", err)
+	}
+	if allRep.PluginRuns != 5 {
+		t.Fatalf("AllJobs PluginRuns = %d, want 5", allRep.PluginRuns)
+	}
+	wantAll := []string{
+		"out_alpha/alpha.json",
+		"out_default/default.json",
+		"out_shared/beta.json",
+		"out_shared/gamma.json",
+		"out_zeta/zeta.json",
+	}
+	if !slices.Equal(allRep.WrittenFiles, wantAll) {
+		t.Fatalf("AllJobs WrittenFiles = %v, want %v", allRep.WrittenFiles, wantAll)
+	}
+
+	// 5. Jobs-only manifest (no top-level plugins): bare Generate fails, --all-jobs succeeds in lexical order.
+	jobsOnlySB := pbtest.NewSandbox(t)
+	jobsOnlySB.WriteFiles(t, map[string]string{
+		"pb.yaml": fmt.Sprintf(`module: github.com/acme/jobsonly
+trust:
+  allow_local: true
+generate:
+  jobs:
+    two:
+      plugins:
+        - local: %q
+          out: out_two
+          opt: out_file=two.json
+    one:
+      plugins:
+        - local: %q
+          out: out_one
+          opt: out_file=one.json
+`, pluginBin, pluginBin),
+		"acme/v1/a.proto": "edition = \"2023\";\npackage acme.v1;\nmessage A {}\n",
+	})
+	if _, err := Generate(ctx, GenerateOptions{WorkingDir: jobsOnlySB.WorkDir, CacheDir: jobsOnlySB.CacheDir, Cache: jobsOnlySB.Cache, Getenv: jobsOnlySB.Getenv}); !errors.Is(err, ErrConfig) {
+		t.Fatalf("expected ErrConfig for bare Generate on jobs-only manifest, got %v", err)
+	}
+	joRep, err := Generate(ctx, GenerateOptions{WorkingDir: jobsOnlySB.WorkDir, CacheDir: jobsOnlySB.CacheDir, Cache: jobsOnlySB.Cache, Getenv: jobsOnlySB.Getenv, AllJobs: true})
+	if err != nil {
+		t.Fatalf("AllJobs on jobs-only manifest failed: %v", err)
+	}
+	if !slices.Equal(joRep.WrittenFiles, []string{"out_one/one.json", "out_two/two.json"}) {
+		t.Fatalf("jobs-only WrittenFiles = %v, want [out_one/one.json out_two/two.json]", joRep.WrittenFiles)
+	}
+
+	// 6. Overlapping clean: true and duplicate output file across jobs fail closed with ErrOutput naming job labels.
+	clashSB := pbtest.NewSandbox(t)
+	clashSB.WriteFiles(t, map[string]string{
+		"pb.yaml": fmt.Sprintf(`module: github.com/acme/clash
+trust:
+  allow_local: true
+generate:
+  jobs:
+    clean_a:
+      clean: true
+      plugins:
+        - local: %q
+          out: gen
+          opt: out_file=a.json
+    other_b:
+      plugins:
+        - local: %q
+          out: gen
+          opt: out_file=b.json
+    dup_a:
+      plugins:
+        - local: %q
+          out: dup
+          opt: out_file=same.json
+    dup_b:
+      plugins:
+        - local: %q
+          out: dup
+          opt: out_file=same.json
+    fold_a:
+      plugins:
+        - local: %q
+          out: fold
+          opt: out_file=Foo.json
+    fold_b:
+      plugins:
+        - local: %q
+          out: fold
+          opt: out_file=foo.json
+`, pluginBin, pluginBin, pluginBin, pluginBin, pluginBin, pluginBin),
+		"acme/v1/a.proto": "edition = \"2023\";\npackage acme.v1;\nmessage A {}\n",
+		"gen/keep.txt":    "keep",
+	})
+	_, cleanErr := Generate(ctx, GenerateOptions{WorkingDir: clashSB.WorkDir, CacheDir: clashSB.CacheDir, Cache: clashSB.Cache, Getenv: clashSB.Getenv, Jobs: []string{"clean_a", "other_b"}})
+	if !errors.Is(cleanErr, ErrOutput) || !strings.Contains(cleanErr.Error(), "job clean_a") || !strings.Contains(cleanErr.Error(), "job other_b") {
+		t.Fatalf("expected ErrOutput naming job clean_a and job other_b, got %v", cleanErr)
+	}
+	if raw, rErr := os.ReadFile(filepath.Join(clashSB.WorkDir, "gen", "keep.txt")); rErr != nil || string(raw) != "keep" {
+		t.Fatalf("clean overlap must not modify gen/keep.txt: raw=%q err=%v", raw, rErr)
+	}
+	_, dupErr := Generate(ctx, GenerateOptions{WorkingDir: clashSB.WorkDir, CacheDir: clashSB.CacheDir, Cache: clashSB.Cache, Getenv: clashSB.Getenv, Jobs: []string{"dup_a", "dup_b"}})
+	if !errors.Is(dupErr, ErrOutput) || !strings.Contains(dupErr.Error(), "job dup_a") || !strings.Contains(dupErr.Error(), "job dup_b") {
+		t.Fatalf("expected ErrOutput naming job dup_a and job dup_b, got %v", dupErr)
+	}
+	if _, statErr := os.Stat(filepath.Join(clashSB.WorkDir, "dup", "same.json")); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("duplicate output collision must not commit dup/same.json: err=%v", statErr)
+	}
+	_, foldErr := Generate(ctx, GenerateOptions{WorkingDir: clashSB.WorkDir, CacheDir: clashSB.CacheDir, Cache: clashSB.Cache, Getenv: clashSB.Getenv, Jobs: []string{"fold_a", "fold_b"}})
+	if !errors.Is(foldErr, ErrOutput) || !strings.Contains(foldErr.Error(), "cross-unit") || !strings.Contains(foldErr.Error(), "job fold_a") || !strings.Contains(foldErr.Error(), "job fold_b") {
+		t.Fatalf("expected cross-unit case-folding ErrOutput naming job fold_a and job fold_b, got %v", foldErr)
+	}
+	for _, rel := range []string{"fold/Foo.json", "fold/foo.json"} {
+		if _, statErr := os.Stat(filepath.Join(clashSB.WorkDir, filepath.FromSlash(rel))); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("case-folding collision must not commit %s: err=%v", rel, statErr)
+		}
+	}
+
+	// 7. Manifest with no generate section fails --all-jobs with ErrConfig.
+	emptySB := pbtest.NewSandbox(t)
+	emptySB.WriteFiles(t, map[string]string{
+		"pb.yaml":         "module: github.com/acme/empty\n",
+		"acme/v1/a.proto": "edition = \"2023\";\npackage acme.v1;\nmessage A {}\n",
+	})
+	if _, err := Generate(ctx, GenerateOptions{WorkingDir: emptySB.WorkDir, CacheDir: emptySB.CacheDir, Cache: emptySB.Cache, Getenv: emptySB.Getenv, AllJobs: true}); !errors.Is(err, ErrConfig) {
+		t.Fatalf("expected ErrConfig for AllJobs on empty manifest, got %v", err)
+	}
+
+	// 8. --config override with AllJobs keeps WrittenFiles relative to overrideDir (distinct from world.RootDir).
+	cfgDir := filepath.Join(emptySB.BaseDir, "altcfg")
+	if err := os.MkdirAll(filepath.Join(cfgDir, "protos"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(cfgDir, "protos", "p.proto"), []byte("edition = \"2023\";\npackage p.v1;\nmessage P {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cfgManifest, err := config.ParseManifest([]byte(fmt.Sprintf(`trust:
+  allow_local: true
+generate:
+  jobs:
+    first:
+      inputs:
+        - path: protos
+      plugins:
+        - local: %q
+          out: out1
+          opt: out_file=1.json
+    second:
+      inputs:
+        - path: protos
+      plugins:
+        - local: %q
+          out: out2
+          opt: out_file=2.json
+`, pluginBin, pluginBin)))
+	if err != nil {
+		t.Fatalf("ParseManifest(override): %v", err)
+	}
+	cfgRep, err := Generate(ctx, GenerateOptions{
+		WorkingDir:     emptySB.WorkDir,
+		ConfigOverride: cfgManifest,
+		ConfigDir:      cfgDir,
+		CacheDir:       emptySB.CacheDir,
+		Cache:          emptySB.Cache,
+		Getenv:         emptySB.Getenv,
+		AllJobs:        true,
+	})
+	if err != nil {
+		t.Fatalf("Generate(override, AllJobs): %v", err)
+	}
+	if !slices.Equal(cfgRep.WrittenFiles, []string{"out1/1.json", "out2/2.json"}) {
+		t.Fatalf("override AllJobs WrittenFiles = %v, want [out1/1.json out2/2.json]", cfgRep.WrittenFiles)
+	}
+
+	// 9. Workspace multi-job relativization: member subdir stays member-relative (single baseDir),
+	// while workspace root spanning distinct member baseDirs relativizes to workspace root.
+	wsSB := pbtest.NewSandbox(t)
+	wsSB.WriteFiles(t, map[string]string{
+		"pb.work": "use:\n  - svc\n  - web\n",
+		"svc/pb.yaml": fmt.Sprintf(`module: github.com/acme/svc
+trust:
+  allow_local: true
+generate:
+  jobs:
+    first:
+      plugins:
+        - local: %q
+          out: out1
+          opt: out_file=1.json
+    second:
+      plugins:
+        - local: %q
+          out: out2
+          opt: out_file=2.json
+`, pluginBin, pluginBin),
+		"svc/svc/v1/s.proto": "edition = \"2023\";\npackage svc.v1;\nmessage S {}\n",
+		"web/pb.yaml": fmt.Sprintf(`module: github.com/acme/web
+trust:
+  allow_local: true
+generate:
+  jobs:
+    web_only:
+      plugins:
+        - local: %q
+          out: outw
+          opt: out_file=w.json
+`, pluginBin),
+		"web/web/v1/w.proto": "edition = \"2023\";\npackage web.v1;\nmessage W {}\n",
+	})
+	memberRep, err := Generate(ctx, GenerateOptions{
+		WorkingDir: filepath.Join(wsSB.WorkDir, "svc"),
+		CacheDir:   wsSB.CacheDir,
+		Cache:      wsSB.Cache,
+		Getenv:     wsSB.Getenv,
+		AllJobs:    true,
+	})
+	if err != nil {
+		t.Fatalf("Generate(workspace member, AllJobs): %v", err)
+	}
+	if !slices.Equal(memberRep.WrittenFiles, []string{"out1/1.json", "out2/2.json"}) {
+		t.Fatalf("workspace member AllJobs WrittenFiles = %v, want [out1/1.json out2/2.json]", memberRep.WrittenFiles)
+	}
+	rootRep, err := Generate(ctx, GenerateOptions{
+		WorkingDir: wsSB.WorkDir,
+		CacheDir:   wsSB.CacheDir,
+		Cache:      wsSB.Cache,
+		Getenv:     wsSB.Getenv,
+		Jobs:       []string{"first", "web_only"},
+	})
+	if err != nil {
+		t.Fatalf("Generate(workspace root, Jobs): %v", err)
+	}
+	if !slices.Equal(rootRep.WrittenFiles, []string{"svc/out1/1.json", "web/outw/w.json"}) {
+		t.Fatalf("workspace root Jobs WrittenFiles = %v, want [svc/out1/1.json web/outw/w.json]", rootRep.WrittenFiles)
+	}
+
+	// 10. Single-baseDir multi-job CLI target narrowing still matches logical import prefixes
+	// (e.g., .binpb inputs) even when a matching directory already exists on disk, while skipping
+	// disjoint sibling jobs that match zero files.
+	dsBytes, mErr := proto.Marshal(&descriptorpb.FileDescriptorSet{
+		File: []*descriptorpb.FileDescriptorProto{{
+			Name:        proto.String("acme/v1/order.proto"),
+			Package:     proto.String("acme.v1"),
+			Syntax:      proto.String("proto3"),
+			MessageType: []*descriptorpb.DescriptorProto{{Name: proto.String("Order")}},
+		}},
+	})
+	if mErr != nil {
+		t.Fatalf("proto.Marshal(FDS): %v", mErr)
+	}
+	dsSB := pbtest.NewSandbox(t)
+	dsSB.WriteFiles(t, map[string]string{
+		"pb.yaml": fmt.Sprintf(`trust:
+  allow_local: true
+generate:
+  jobs:
+    first:
+      inputs:
+        - descriptor_set: prebuilt/order.binpb
+      plugins:
+        - local: %q
+          out: out_first
+          opt: out_file=first.json
+    second:
+      inputs:
+        - descriptor_set: prebuilt/order.binpb
+      plugins:
+        - local: %q
+          out: out_second
+          opt: out_file=second.json
+    disjoint:
+      inputs:
+        - path: vendor
+      plugins:
+        - local: %q
+          out: out_vendor
+          opt: out_file=vendor.json
+`, pluginBin, pluginBin, pluginBin),
+		"acme/v1/stub.go":         "package v1\n",
+		"vendor/other/v1/x.proto": "edition = \"2023\";\npackage other.v1;\nmessage X {}\n",
+	})
+	if err := os.MkdirAll(filepath.Join(dsSB.WorkDir, "prebuilt"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dsSB.WorkDir, "prebuilt", "order.binpb"), dsBytes, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	dsRep, err := Generate(ctx, GenerateOptions{
+		WorkingDir: dsSB.WorkDir,
+		CacheDir:   dsSB.CacheDir,
+		Cache:      dsSB.Cache,
+		Getenv:     dsSB.Getenv,
+		AllJobs:    true,
+		Targets:    []string{"acme/v1"},
+	})
+	if err != nil {
+		t.Fatalf("Generate(single-baseDir .binpb AllJobs with existing host dir): %v", err)
+	}
+	if dsRep.PluginRuns != 2 || !slices.Equal(dsRep.WrittenFiles, []string{"out_first/first.json", "out_second/second.json"}) {
+		t.Fatalf("single-baseDir .binpb AllJobs got runs=%d written=%v, want runs=2 [out_first/first.json out_second/second.json]", dsRep.PluginRuns, dsRep.WrittenFiles)
+	}
+
+	// 11. Cross-job clean: true protects sibling jobs' descriptor_set files and path subtrees
+	// (for multi-job, single-job, and --config override runs).
+	protSB := pbtest.NewSandbox(t)
+	protManifestYAML := fmt.Sprintf(`trust:
+  allow_local: true
+generate:
+  jobs:
+    reader:
+      inputs:
+        - descriptor_set: prebuilt/order.binpb
+        - path: vendor
+      plugins:
+        - local: %q
+          out: out_reader
+          opt: out_file=r.json
+    clean_ds:
+      clean: true
+      inputs:
+        - path: vendor
+      plugins:
+        - local: %q
+          out: prebuilt
+          opt: out_file=c.json
+    clean_vendor_sub:
+      clean: true
+      inputs:
+        - descriptor_set: prebuilt/order.binpb
+      plugins:
+        - local: %q
+          out: vendor/sub
+          opt: out_file=s.json
+`, pluginBin, pluginBin, pluginBin)
+	protSB.WriteFiles(t, map[string]string{
+		"pb.yaml":                 protManifestYAML,
+		"vendor/other/v1/x.proto": "edition = \"2023\";\npackage other.v1;\nmessage X {}\n",
+		"vendor/sub/keep.txt":     "keep-sub",
+	})
+	if err := os.MkdirAll(filepath.Join(protSB.WorkDir, "prebuilt"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(protSB.WorkDir, "prebuilt", "order.binpb"), dsBytes, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name string
+		jobs []string
+	}{
+		{name: "multi-job-clean-ds", jobs: []string{"reader", "clean_ds"}},
+		{name: "single-job-clean-ds", jobs: []string{"clean_ds"}},
+		{name: "multi-job-clean-vendor-sub", jobs: []string{"reader", "clean_vendor_sub"}},
+	} {
+		if _, err := Generate(ctx, GenerateOptions{
+			WorkingDir: protSB.WorkDir,
+			CacheDir:   protSB.CacheDir,
+			Cache:      protSB.Cache,
+			Getenv:     protSB.Getenv,
+			Jobs:       tc.jobs,
+		}); !errors.Is(err, ErrOutput) {
+			t.Fatalf("%s: expected ErrOutput protecting sibling input, got %v", tc.name, err)
+		}
+	}
+	protOverride, err := config.ParseManifest([]byte(protManifestYAML))
+	if err != nil {
+		t.Fatalf("ParseManifest(protOverride): %v", err)
+	}
+	if _, err := Generate(ctx, GenerateOptions{
+		WorkingDir:     emptySB.WorkDir,
+		ConfigOverride: protOverride,
+		ConfigDir:      protSB.WorkDir,
+		CacheDir:       protSB.CacheDir,
+		Cache:          protSB.Cache,
+		Getenv:         protSB.Getenv,
+		Jobs:           []string{"reader", "clean_ds"},
+	}); !errors.Is(err, ErrOutput) {
+		t.Fatalf("override-clean-ds: expected ErrOutput protecting sibling descriptor_set, got %v", err)
+	}
+	if raw, rErr := os.ReadFile(filepath.Join(protSB.WorkDir, "prebuilt", "order.binpb")); rErr != nil || !bytes.Equal(raw, dsBytes) {
+		t.Fatalf("prebuilt/order.binpb must remain intact: err=%v len=%d", rErr, len(raw))
+	}
+	if raw, rErr := os.ReadFile(filepath.Join(protSB.WorkDir, "vendor", "sub", "keep.txt")); rErr != nil || string(raw) != "keep-sub" {
+		t.Fatalf("vendor/sub/keep.txt must remain intact: raw=%q err=%v", raw, rErr)
+	}
 }

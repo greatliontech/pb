@@ -25,13 +25,14 @@ import (
 	"github.com/greatliontech/pb/internal/schema"
 )
 
-// GenerateOptions configures `Generate` (`pb generate [--job <name>]`).
+// GenerateOptions configures `Generate` (`pb generate [--job <name>...] [--all-jobs]`).
 type GenerateOptions struct {
 	World           *schema.World
 	WorkingDir      string
 	IncludeDirs     []string
 	Targets         []string
-	Job             string            // optional `--job <name>`
+	Jobs            []string          // optional repeatable `--job <name>` (mutually exclusive with AllJobs)
+	AllJobs         bool              // run default `generate` (when plugins non-empty) + all `generate.jobs.*` in lexical order
 	ConfigOverride  *config.Manifest  // optional `--config <path>`
 	ConfigDir       string            // base directory for `ConfigOverride`
 	PluginOverrides map[string]string // `--plugin-override <ref>=<executable-or-oci-layout>`
@@ -68,11 +69,19 @@ type GenerateReport struct {
 
 type generateUnit struct {
 	baseDir        string
+	jobName        string // "" for default `generate`, otherwise `<name>` from `generate.jobs.<name>`
 	manifest       *config.Manifest
 	job            config.GenerateJob
 	targets        []string
 	ownedRelDir    string
 	hasOwnedRelDir bool
+}
+
+func (u generateUnit) displayLabel() string {
+	if u.jobName != "" {
+		return fmt.Sprintf("%s (job %s)", u.baseDir, u.jobName)
+	}
+	return u.baseDir
 }
 
 type preparedPluginTask struct {
@@ -92,7 +101,7 @@ type preparedUnitPlan struct {
 	tasks   []preparedPluginTask
 }
 
-// Generate executes `pb generate [--job <name>]` end-to-end (`REQ-codegen-inputs`,
+// Generate executes `pb generate [--job <name>...] [--all-jobs]` end-to-end (`REQ-codegen-inputs`,
 // `REQ-codegen-overrides`, `REQ-codegen-request`, `REQ-codegen-oci-verify`,
 // `REQ-codegen-sandbox-runner`, `REQ-codegen-container-and-local`,
 // `REQ-codegen-atomic-output`, `REQ-trust-oci-evidence`).
@@ -164,7 +173,7 @@ func Generate(ctx context.Context, opts GenerateOptions) (*GenerateReport, error
 		return nil, err
 	}
 
-	units, err := resolveGenerateUnits(world, opts.ConfigOverride, opts.ConfigDir, opts.Job, opts.Targets)
+	units, err := resolveGenerateUnits(world, opts.ConfigOverride, opts.ConfigDir, opts.Jobs, opts.AllJobs, opts.Targets)
 	if err != nil {
 		return nil, err
 	}
@@ -188,8 +197,25 @@ func Generate(ctx context.Context, opts GenerateOptions) (*GenerateReport, error
 		loadedOverrides[ref] = lo
 	}
 
-	// Build OutputSafetyGuards shared facts from `world`.
+	// Build OutputSafetyGuards shared facts from `world` (including declared `path` and
+	// `descriptor_set` inputs across owned manifests and any `--config` override so one
+	// unit's `clean: true` cannot delete a sibling unit's or job's inputs).
 	worldResRoots, worldSubtreeRoots, worldProtectedFiles := collectWorldSafetyGuards(world)
+	if opts.ConfigOverride != nil {
+		overrideBase := opts.ConfigDir
+		if overrideBase == "" {
+			overrideBase = world.WorkingDir
+		}
+		appendManifestInputGuards(overrideBase, opts.ConfigOverride, &worldResRoots, &worldSubtreeRoots, &worldProtectedFiles)
+	}
+
+	multipleBaseDirs := false
+	for i := 1; i < len(units); i++ {
+		if units[i].baseDir != units[0].baseDir {
+			multipleBaseDirs = true
+			break
+		}
+	}
 
 	plans := make([]preparedUnitPlan, 0, len(units))
 	var neededOCIRefs []string
@@ -215,15 +241,16 @@ func Generate(ctx context.Context, opts GenerateOptions) (*GenerateReport, error
 		}
 
 		inputs, iErr := ResolveInputs(ctx, InputOptions{
-			World:              world,
-			BaseDir:            u.baseDir,
-			Manifest:           u.manifest,
-			Inputs:             u.job.Inputs,
-			Targets:            u.targets,
-			Overlay:            opts.Overlay,
-			OwnedRelDir:        u.ownedRelDir,
-			HasOwnedRelDir:     u.hasOwnedRelDir,
-			MultiUnitWorkspace: multiUnitCLI,
+			World:                 world,
+			BaseDir:               u.baseDir,
+			Manifest:              u.manifest,
+			Inputs:                u.job.Inputs,
+			Targets:               u.targets,
+			Overlay:               opts.Overlay,
+			OwnedRelDir:           u.ownedRelDir,
+			HasOwnedRelDir:        u.hasOwnedRelDir,
+			MultiUnitWorkspace:    multipleBaseDirs && len(opts.Targets) > 0,
+			AllowEmptyTargetMatch: multiUnitCLI,
 		})
 		if iErr != nil {
 			return nil, iErr
@@ -262,6 +289,7 @@ func Generate(ctx context.Context, opts GenerateOptions) (*GenerateReport, error
 		if sErr != nil {
 			return nil, sErr
 		}
+		staging.label = u.displayLabel()
 
 		var tasks []preparedPluginTask
 		var activeSpecs []config.PluginSpec
@@ -311,6 +339,7 @@ func Generate(ctx context.Context, opts GenerateOptions) (*GenerateReport, error
 				if sErr != nil {
 					return nil, sErr
 				}
+				staging.label = u.displayLabel()
 			}
 		}
 
@@ -456,7 +485,7 @@ func Generate(ctx context.Context, opts GenerateOptions) (*GenerateReport, error
 		}
 	}
 
-	// Validate cross-workspace output uniqueness & case-folding BEFORE committing any unit (`REQ-codegen-atomic-output`).
+	// Validate cross-unit output uniqueness & case-folding BEFORE committing any unit (`REQ-codegen-atomic-output`).
 	if err := validateCrossUnitOutputs(unitStagings); err != nil {
 		return nil, err
 	}
@@ -469,7 +498,7 @@ func Generate(ctx context.Context, opts GenerateOptions) (*GenerateReport, error
 	var allWritten []string
 	for pi, written := range writtenPerUnit {
 		for _, w := range written {
-			if len(units) > 1 {
+			if multipleBaseDirs && world.RootDir != "" {
 				abs := filepath.Join(plans[pi].unit.baseDir, filepath.FromSlash(w))
 				if rel, rErr := filepath.Rel(world.RootDir, abs); rErr == nil {
 					allWritten = append(allWritten, filepath.ToSlash(rel))
@@ -663,34 +692,41 @@ func resolveGenerateUnits(
 	world *schema.World,
 	override *config.Manifest,
 	overrideDir string,
-	jobName string,
+	rawJobs []string,
+	allJobs bool,
 	cliTargets []string,
 ) ([]generateUnit, error) {
-	selectJob := func(m *config.Manifest) (config.GenerateJob, bool) {
-		if m == nil || m.Generate == nil {
-			return config.GenerateJob{}, false
-		}
-		if jobName == "" {
-			if len(m.Generate.Plugins) == 0 {
-				return config.GenerateJob{}, false
+	if allJobs && len(rawJobs) > 0 {
+		return nil, fmt.Errorf("%w: --job and --all-jobs are mutually exclusive", ErrConfig)
+	}
+	var jobs []string
+	if len(rawJobs) > 0 {
+		jobs = make([]string, 0, len(rawJobs))
+		seenJob := make(map[string]bool, len(rawJobs))
+		for _, raw := range rawJobs {
+			name := strings.TrimSpace(raw)
+			if name == "" {
+				return nil, fmt.Errorf("%w: --job name must not be empty", ErrConfig)
 			}
-			return m.Generate.GenerateJob, true
+			if seenJob[name] {
+				return nil, fmt.Errorf("%w: duplicate --job %q", ErrConfig, name)
+			}
+			seenJob[name] = true
+			jobs = append(jobs, name)
 		}
-		j, ok := m.Generate.Jobs[jobName]
-		if !ok || len(j.Plugins) == 0 {
-			return config.GenerateJob{}, false
-		}
-		return j, true
 	}
 
+	type candidateManifest struct {
+		baseDir        string
+		manifest       *config.Manifest
+		ownedRelDir    string
+		hasOwnedRelDir bool
+	}
+
+	var candidates []candidateManifest
+	scopeLabel := "active project"
 	if override != nil {
-		job, ok := selectJob(override)
-		if !ok {
-			if jobName != "" {
-				return nil, fmt.Errorf("%w: generate.jobs.%s is not defined in config override", ErrConfig, jobName)
-			}
-			return nil, fmt.Errorf("%w: no generate.plugins configured in config override", ErrConfig)
-		}
+		scopeLabel = "config override"
 		dir := overrideDir
 		if dir == "" {
 			dir = world.WorkingDir
@@ -712,51 +748,94 @@ func resolveGenerateUnits(
 				break
 			}
 		}
-		return []generateUnit{{
+		candidates = []candidateManifest{{
 			baseDir:        dirClean,
 			manifest:       override,
-			job:            job,
-			targets:        cliTargets,
 			ownedRelDir:    ownedRel,
 			hasOwnedRelDir: hasRel,
-		}}, nil
+		}}
+	} else {
+		if world.Mode == schema.ModeManifestFree {
+			return nil, fmt.Errorf("%w: pb generate requires pb.yaml or --config <path>", ErrConfig)
+		}
+		for _, s := range world.Sources {
+			if !s.IsOwned() {
+				continue
+			}
+			if world.Mode == schema.ModeWorkspace && len(cliTargets) == 0 && world.ActiveMember != "." && s.RelDir != world.ActiveMember {
+				continue
+			}
+			candidates = append(candidates, candidateManifest{
+				baseDir:        s.ModuleDir,
+				manifest:       s.Manifest,
+				ownedRelDir:    s.RelDir,
+				hasOwnedRelDir: true,
+			})
+		}
 	}
 
-	if world.Mode == schema.ModeManifestFree {
-		return nil, fmt.Errorf("%w: pb generate requires pb.yaml or --config <path>", ErrConfig)
-	}
-
-	var owned []schema.ModuleSource
-	for _, s := range world.Sources {
-		if !s.IsOwned() {
-			continue
+	makeUnit := func(c candidateManifest, jobName string, job config.GenerateJob) generateUnit {
+		return generateUnit{
+			baseDir:        c.baseDir,
+			jobName:        jobName,
+			manifest:       c.manifest,
+			job:            job,
+			targets:        cliTargets,
+			ownedRelDir:    c.ownedRelDir,
+			hasOwnedRelDir: c.hasOwnedRelDir,
 		}
-		if world.Mode == schema.ModeWorkspace && len(cliTargets) == 0 && world.ActiveMember != "." && s.RelDir != world.ActiveMember {
-			continue
-		}
-		owned = append(owned, s)
 	}
 
 	var units []generateUnit
-	for _, s := range owned {
-		job, ok := selectJob(s.Manifest)
-		if !ok {
-			continue
+	switch {
+	case allJobs:
+		for _, c := range candidates {
+			if c.manifest == nil || c.manifest.Generate == nil {
+				continue
+			}
+			if len(c.manifest.Generate.Plugins) > 0 {
+				units = append(units, makeUnit(c, "", c.manifest.Generate.GenerateJob))
+			}
+			for _, name := range slices.Sorted(maps.Keys(c.manifest.Generate.Jobs)) {
+				j := c.manifest.Generate.Jobs[name]
+				if len(j.Plugins) > 0 {
+					units = append(units, makeUnit(c, name, j))
+				}
+			}
 		}
-		units = append(units, generateUnit{
-			baseDir:        s.ModuleDir,
-			manifest:       s.Manifest,
-			job:            job,
-			targets:        cliTargets,
-			ownedRelDir:    s.RelDir,
-			hasOwnedRelDir: true,
-		})
-	}
-	if len(units) == 0 {
-		if jobName != "" {
-			return nil, fmt.Errorf("%w: generate.jobs.%s is not defined in active project", ErrConfig, jobName)
+		if len(units) == 0 {
+			return nil, fmt.Errorf("%w: no generate plugins or jobs configured in %s", ErrConfig, scopeLabel)
 		}
-		return nil, fmt.Errorf("%w: no generate.plugins configured in active project", ErrConfig)
+
+	case len(jobs) > 0:
+		for _, jobName := range jobs {
+			matched := false
+			for _, c := range candidates {
+				if c.manifest == nil || c.manifest.Generate == nil {
+					continue
+				}
+				j, ok := c.manifest.Generate.Jobs[jobName]
+				if !ok || len(j.Plugins) == 0 {
+					continue
+				}
+				units = append(units, makeUnit(c, jobName, j))
+				matched = true
+			}
+			if !matched {
+				return nil, fmt.Errorf("%w: generate.jobs.%s is not defined in %s", ErrConfig, jobName, scopeLabel)
+			}
+		}
+
+	default:
+		for _, c := range candidates {
+			if c.manifest == nil || c.manifest.Generate == nil || len(c.manifest.Generate.Plugins) == 0 {
+				continue
+			}
+			units = append(units, makeUnit(c, "", c.manifest.Generate.GenerateJob))
+		}
+		if len(units) == 0 {
+			return nil, fmt.Errorf("%w: no generate.plugins configured in %s", ErrConfig, scopeLabel)
+		}
 	}
 	return units, nil
 }
@@ -797,8 +876,50 @@ func collectWorldSafetyGuards(world *schema.World) (resRoots, subtreeRoots, prot
 				protectedFiles = append(protectedFiles, hp)
 			}
 		}
+		if s.IsOwned() && s.ModuleDir != "" && s.Manifest != nil {
+			appendManifestInputGuards(s.ModuleDir, s.Manifest, &resRoots, &subtreeRoots, &protectedFiles)
+		}
 	}
 	return resRoots, subtreeRoots, protectedFiles
+}
+
+func appendManifestInputGuards(baseDir string, m *config.Manifest, resRoots, subtreeRoots, protectedFiles *[]string) {
+	if m == nil || baseDir == "" {
+		return
+	}
+	cleanBase := filepath.Clean(baseDir)
+	evalBase := cleanBase
+	if e, err := config.EvalExistingPath(cleanBase); err == nil {
+		evalBase = e
+	}
+	m.ForEachInputSpec(func(in config.InputSpec) {
+		switch {
+		case in.DescriptorSet != "":
+			p := in.DescriptorSet
+			if !filepath.IsAbs(p) {
+				p = filepath.Join(cleanBase, filepath.FromSlash(p))
+			}
+			*protectedFiles = append(*protectedFiles, filepath.Clean(p))
+		case in.Path != "":
+			p := in.Path
+			if !filepath.IsAbs(p) {
+				p = filepath.Join(cleanBase, filepath.FromSlash(p))
+			}
+			cleanP := filepath.Clean(p)
+			evalP := cleanP
+			if e, err := config.EvalExistingPath(cleanP); err == nil {
+				evalP = e
+			}
+			if cleanP == cleanBase || evalP == evalBase {
+				*resRoots = append(*resRoots, cleanP)
+				return
+			}
+			*protectedFiles = append(*protectedFiles, cleanP)
+			if st, sErr := os.Stat(cleanP); sErr == nil && st.IsDir() {
+				*subtreeRoots = append(*subtreeRoots, cleanP)
+			}
+		}
+	})
 }
 
 func readProjectLock(world *schema.World, overlay *schema.Overlay, locked bool) (*config.LockFile, []byte, bool, error) {

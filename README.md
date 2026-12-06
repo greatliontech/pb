@@ -129,7 +129,7 @@ pb migrate --remove-buf
 | `pb migrate [--dir <dir>]` | One-shot conversion of `buf.yaml`, `buf.work.yaml`, `buf.lock`, and `buf.gen*.yaml` into `pb.yaml` + `pb.lock` |
 | `pb build`, `pb export`, `pb ls-files`, `pb convert` | Compile `FileDescriptorSet`s, export `.proto` closures, list files, and transcode `bin` / `json` / `textproto` payloads |
 | `pb lint`, `pb breaking`, `pb check`, `pb test` | Run parameterized `celEnv: 1` lint/breaking checks (`--fix`, `--against`) and declarative rule test suites |
-| `pb generate [--job <name>]` | Execute sandboxed OCI or `local` plugins with declarative and CEL `FileOptions` overrides |
+| `pb generate [--job <name>...] [--all-jobs]` | Execute sandboxed OCI or `local` plugins with declarative and CEL `FileOptions` overrides |
 | `pb dep {get,update,tidy,download,verify,graph,why}` | Manage `.proto` module requirements, external rulesets, OCI plugin pins, and offline `pb.lock` verification |
 | `pb plugin {build,push}` | Build and publish reproducible multi-platform OCI plugin image indexes without a container daemon |
 | `pb fmt [-w] [-d] [--check]` | Zero-configuration comment-preserving `.proto` and `pb` YAML formatter |

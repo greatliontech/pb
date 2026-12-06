@@ -183,6 +183,7 @@ func resolveInputPopulationScoped(
 			overlay,
 			cliTargets,
 			false,
+			false,
 			nil,
 		)
 		if err != nil {
