@@ -8,6 +8,7 @@ import (
 	"io/fs"
 	"maps"
 	"os"
+	"path"
 	"path/filepath"
 	"slices"
 	"sort"
@@ -165,7 +166,7 @@ func resolveInputPopulationScoped(
 		return nil, err
 	}
 
-	set, err := compileCombinedInputs(ctx, resolved.SourceBytes, resolved.ProtoTargets, resolved.DescSets, resolved.AllTargets)
+	set, err := compileCombinedInputs(ctx, resolved.SourceBytes, resolved.ProtoTargets, resolved.DescSets, resolved.AllTargets, resolved.FileModule)
 	if err != nil {
 		return nil, err
 	}
@@ -286,8 +287,9 @@ func compileCombinedInputs(
 	protoEntries []string,
 	descSets []*descriptorpb.FileDescriptorSet,
 	allTargets []string,
+	fileModule map[string]string,
 ) (*Set, error) {
-	linked, err := schema.LinkCombinedInputs(ctx, sourceBytes, protoEntries, descSets, allTargets, ErrConfig)
+	linked, err := schema.LinkCombinedInputs(ctx, sourceBytes, protoEntries, descSets, allTargets, fileModule, ErrConfig)
 	if err != nil {
 		return nil, err
 	}
@@ -1383,6 +1385,448 @@ func isHistoricalSchemaFilename(name string) bool {
 		(strings.HasSuffix(name, ".binpb") && len(name) > len(".binpb"))
 }
 
+func hasASCIIDrivePrefix(s string) bool {
+	return len(s) >= 2 && ((s[0] >= 'A' && s[0] <= 'Z') || (s[0] >= 'a' && s[0] <= 'z')) && s[1] == ':'
+}
+
+func joinHistoricalRepoRel(baseDir, raw string) (string, bool) {
+	if raw == "" || strings.HasPrefix(raw, "/") || strings.HasPrefix(raw, "\\") || hasASCIIDrivePrefix(raw) || filepath.IsAbs(raw) {
+		return "", false
+	}
+	base := path.Clean(baseDir)
+	if base == "" {
+		base = "."
+	}
+	cleaned := path.Clean(path.Join(base, strings.ReplaceAll(raw, "\\", "/")))
+	if cleaned == ".." || strings.HasPrefix(cleaned, "../") {
+		return "", false
+	}
+	if cleaned == "" {
+		cleaned = "."
+	}
+	return cleaned, true
+}
+
+func resolveHistoricalWorkRef(wtRoot string, opts BaselineOptions) string {
+	if wtRoot != "" {
+		return wtRoot
+	}
+	if opts.World != nil && opts.World.WorkingDir != "" {
+		if eval, err := config.EvalExistingPath(opts.World.WorkingDir); err == nil {
+			return eval
+		}
+		return filepath.Clean(opts.World.WorkingDir)
+	}
+	return ""
+}
+
+func mapHistoricalHostToRepo(hostPath, start, wtRoot, workRef string, opts BaselineOptions) (repoRel string, absHost string, inRepo bool) {
+	abs := hostPath
+	if !filepath.IsAbs(abs) && opts.World != nil && opts.World.WorkingDir != "" {
+		abs = filepath.Join(opts.World.WorkingDir, abs)
+	}
+	if eval, err := config.EvalExistingPath(abs); err == nil {
+		abs = eval
+	} else {
+		abs = filepath.Clean(abs)
+	}
+	if wtRoot != "" {
+		if rel, err := filepath.Rel(wtRoot, abs); err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			return path.Clean(filepath.ToSlash(rel)), abs, true
+		}
+		return "", abs, false
+	}
+	if workRef != "" {
+		if rel, err := filepath.Rel(workRef, abs); err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			if joined, ok := joinHistoricalRepoRel(start, rel); ok {
+				return joined, abs, true
+			}
+		}
+	}
+	return "", abs, false
+}
+
+func collapseHistoricalRoots(in []string) []string {
+	if len(in) == 0 {
+		return nil
+	}
+	dedup := make([]string, 0, len(in))
+	seen := make(map[string]bool, len(in))
+	for _, r := range in {
+		c := path.Clean(r)
+		if c == "" {
+			c = "."
+		}
+		if !seen[c] {
+			seen[c] = true
+			dedup = append(dedup, c)
+		}
+	}
+	if seen["."] {
+		return []string{"."}
+	}
+	sort.Slice(dedup, func(i, j int) bool {
+		if len(dedup[i]) != len(dedup[j]) {
+			return len(dedup[i]) < len(dedup[j])
+		}
+		return dedup[i] < dedup[j]
+	})
+	var kept []string
+	for _, cand := range dedup {
+		covered := false
+		for _, prev := range kept {
+			if cand == prev || strings.HasPrefix(cand, prev+"/") {
+				covered = true
+				break
+			}
+		}
+		if !covered {
+			kept = append(kept, cand)
+		}
+	}
+	sort.Strings(kept)
+	return kept
+}
+
+func collectHistoricalScope(
+	treeFS *object.TreeFS,
+	relSubdir, wtRoot, workRef string,
+	isManifestFreeDefault bool,
+	opts BaselineOptions,
+) ([]string, []string, map[string][]byte, error) {
+	start := path.Clean(filepath.ToSlash(relSubdir))
+	if start == "" {
+		start = "."
+	}
+
+	dirCache := make(map[string][]fs.DirEntry)
+	readDirCached := func(dir string) ([]fs.DirEntry, error) {
+		if ents, ok := dirCache[dir]; ok {
+			return ents, nil
+		}
+		ents, err := fs.ReadDir(treeFS, dir)
+		if err != nil {
+			return nil, err
+		}
+		dirCache[dir] = ents
+		return ents, nil
+	}
+	cachedRaw := make(map[string][]byte)
+	readFileCached := func(p string) ([]byte, error) {
+		if raw, ok := cachedRaw[p]; ok {
+			return raw, nil
+		}
+		raw, err := treeFS.ReadFile(p)
+		if err != nil {
+			return nil, err
+		}
+		cachedRaw[p] = raw
+		return raw, nil
+	}
+	lookupEntry := func(p string) (fs.DirEntry, bool, error) {
+		p = path.Clean(p)
+		if p == "." {
+			return nil, true, nil
+		}
+		parts := strings.Split(p, "/")
+		cur := "."
+		for idx, part := range parts {
+			ents, err := readDirCached(cur)
+			if err != nil {
+				return nil, false, err
+			}
+			var found fs.DirEntry
+			for _, e := range ents {
+				if e.Name() == part {
+					found = e
+					break
+				}
+			}
+			if found == nil {
+				return nil, false, nil
+			}
+			if idx == len(parts)-1 {
+				return found, true, nil
+			}
+			if !found.IsDir() {
+				return nil, false, nil
+			}
+			if cur == "." {
+				cur = part
+			} else {
+				cur = cur + "/" + part
+			}
+		}
+		return nil, false, nil
+	}
+
+	var explicitFiles []string
+	explicitSeen := make(map[string]bool)
+	addFile := func(p string) {
+		p = path.Clean(p)
+		if !explicitSeen[p] {
+			explicitSeen[p] = true
+			explicitFiles = append(explicitFiles, p)
+		}
+	}
+
+	var roots []string
+	addTarget := func(p string) error {
+		p = path.Clean(p)
+		if p == "." {
+			roots = append(roots, ".")
+			return nil
+		}
+		ent, ok, err := lookupEntry(p)
+		if err != nil || !ok {
+			return err
+		}
+		if ent.IsDir() {
+			roots = append(roots, p)
+			return nil
+		}
+		if ent.Type()&fs.ModeSymlink != 0 {
+			if config.IsConfigFileName(ent.Name()) {
+				return fmt.Errorf("historical %s at %s must not be a symbolic link", ent.Name(), p)
+			}
+			return nil
+		}
+		if ent.Type().IsRegular() && isHistoricalSchemaFilename(ent.Name()) {
+			addFile(p)
+		}
+		return nil
+	}
+
+	addInputSpec := func(baseDir string, in config.InputSpec) error {
+		if in.Path != "" {
+			if p, ok := joinHistoricalRepoRel(baseDir, in.Path); ok {
+				if err := addTarget(p); err != nil {
+					return err
+				}
+			}
+		}
+		if in.DescriptorSet != "" {
+			if p, ok := joinHistoricalRepoRel(baseDir, in.DescriptorSet); ok {
+				if err := addTarget(p); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	}
+
+	// Explicit `-I` flags force `ModeManifestFree` over `histIncludeDirs`, so materialize
+	// strictly the mapped in-repo include roots (plus active local breaking inputs, if any).
+	if len(opts.IncludeDirs) > 0 {
+		for _, inc := range opts.IncludeDirs {
+			if p, _, ok := mapHistoricalHostToRepo(inc, start, wtRoot, workRef, opts); ok {
+				if err := addTarget(p); err != nil {
+					return nil, nil, nil, err
+				}
+			}
+		}
+		if opts.Manifest != nil && opts.Manifest.Breaking != nil {
+			for _, in := range opts.Manifest.Breaking.Inputs {
+				if err := addInputSpec(start, in); err != nil {
+					return nil, nil, nil, err
+				}
+			}
+		}
+		sort.Strings(explicitFiles)
+		return explicitFiles, collapseHistoricalRoots(roots), cachedRaw, nil
+	}
+
+	// Record ancestor control manifests (`pb.work`, `pb.yaml`, `pb.lock`) up to repo root
+	// using directory listings only (zero unrelated sibling blob reads).
+	nearestWork := ""
+	nearestManifest := ""
+	for cur := start; ; {
+		ents, err := readDirCached(cur)
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		for _, e := range ents {
+			name := e.Name()
+			if !config.IsConfigFileName(name) {
+				continue
+			}
+			fp := name
+			if cur != "." {
+				fp = cur + "/" + name
+			}
+			if e.Type()&fs.ModeSymlink != 0 {
+				return nil, nil, nil, fmt.Errorf("historical %s at %s must not be a symbolic link", name, fp)
+			}
+			if !e.Type().IsRegular() {
+				continue
+			}
+			addFile(fp)
+			if name == config.WorkFileName && nearestWork == "" {
+				nearestWork = cur
+			}
+			if name == config.ManifestFileName && nearestManifest == "" {
+				nearestManifest = cur
+			}
+		}
+		if cur == "." {
+			break
+		}
+		cur = path.Dir(cur)
+	}
+
+	inspectManifest := func(modDir string, workReplace map[string]config.ReplaceTarget) error {
+		modDir = path.Clean(modDir)
+		if modDir != "." {
+			ent, ok, err := lookupEntry(modDir)
+			if err != nil || !ok || !ent.IsDir() {
+				return err
+			}
+		}
+		ents, err := readDirCached(modDir)
+		if err != nil {
+			return err
+		}
+		manifestPath := ""
+		for _, e := range ents {
+			name := e.Name()
+			if !config.IsConfigFileName(name) {
+				continue
+			}
+			fp := name
+			if modDir != "." {
+				fp = modDir + "/" + name
+			}
+			if e.Type()&fs.ModeSymlink != 0 {
+				return fmt.Errorf("historical %s at %s must not be a symbolic link", name, fp)
+			}
+			if !e.Type().IsRegular() {
+				continue
+			}
+			addFile(fp)
+			if name == config.ManifestFileName {
+				manifestPath = fp
+			}
+		}
+		if manifestPath == "" {
+			return nil
+		}
+		raw, rErr := readFileCached(manifestPath)
+		if rErr != nil {
+			return rErr
+		}
+		m, pErr := config.ParseManifest(raw)
+		if pErr != nil {
+			// Leave malformed manifest materialized in `explicitFiles` so schema.LoadWorld reports its canonical error.
+			return nil
+		}
+		if m.Module != "" {
+			protoRoot := modDir
+			if m.Root != "" && m.Root != "." {
+				if p, ok := joinHistoricalRepoRel(modDir, m.Root); ok {
+					protoRoot = p
+				}
+			}
+			if err := addTarget(protoRoot); err != nil {
+				return err
+			}
+		}
+		for modPath, rt := range m.Replace {
+			if _, overridden := workReplace[modPath]; overridden {
+				continue
+			}
+			if rt.IsDir() {
+				if p, ok := joinHistoricalRepoRel(modDir, rt.Dir); ok {
+					if err := addTarget(p); err != nil {
+						return err
+					}
+				}
+			}
+		}
+		var inputErr error
+		m.ForEachInputSpec(func(in config.InputSpec) {
+			if inputErr != nil {
+				return
+			}
+			inputErr = addInputSpec(modDir, in)
+		})
+		return inputErr
+	}
+
+	switch {
+	case nearestWork != "":
+		wp := config.WorkFileName
+		if nearestWork != "." {
+			wp = nearestWork + "/" + config.WorkFileName
+		}
+		raw, rErr := readFileCached(wp)
+		if rErr != nil {
+			return nil, nil, nil, rErr
+		}
+		if wf, pErr := config.ParseWork(raw); pErr == nil {
+			for _, rt := range wf.Replace {
+				if rt.IsDir() {
+					if p, ok := joinHistoricalRepoRel(nearestWork, rt.Dir); ok {
+						if err := addTarget(p); err != nil {
+							return nil, nil, nil, err
+						}
+					}
+				}
+			}
+			for _, u := range wf.Use {
+				if p, ok := joinHistoricalRepoRel(nearestWork, u); ok {
+					if err := inspectManifest(p, wf.Replace); err != nil {
+						return nil, nil, nil, err
+					}
+				}
+			}
+		}
+
+	case nearestManifest != "":
+		if err := inspectManifest(nearestManifest, nil); err != nil {
+			return nil, nil, nil, err
+		}
+
+	default:
+		// Manifest-free at the historical revision.
+		if isManifestFreeDefault && wtRoot != "" && opts.World != nil && len(opts.World.Sources) > 1 {
+			for _, src := range opts.World.Sources {
+				if !src.IsOwned() || src.ModuleDir == "" {
+					continue
+				}
+				if p, _, ok := mapHistoricalHostToRepo(src.ModuleDir, start, wtRoot, workRef, opts); ok {
+					if err := addTarget(p); err != nil {
+						return nil, nil, nil, err
+					}
+				}
+			}
+		} else {
+			walkStart := start
+			if opts.Manifest != nil && opts.Manifest.Root != "" && opts.Manifest.Root != "." {
+				if cand, ok := joinHistoricalRepoRel(start, opts.Manifest.Root); ok {
+					if ent, exists, err := lookupEntry(cand); err != nil {
+						return nil, nil, nil, err
+					} else if exists && (cand == "." || ent.IsDir()) {
+						walkStart = cand
+					}
+				}
+			}
+			if err := addTarget(walkStart); err != nil {
+				return nil, nil, nil, err
+			}
+		}
+		if opts.Manifest != nil && opts.Manifest.Breaking != nil {
+			for _, in := range opts.Manifest.Breaking.Inputs {
+				if err := addInputSpec(start, in); err != nil {
+					return nil, nil, nil, err
+				}
+			}
+		}
+	}
+
+	sort.Strings(explicitFiles)
+	return explicitFiles, collapseHistoricalRoots(roots), cachedRaw, nil
+}
+
 func materializeTreeFSBaseline(ctx context.Context, treeFS *object.TreeFS, relSubdir, wtRoot, label string, opts BaselineOptions) (*Population, error) {
 	isManifestFreeDefault := !(opts.Manifest != nil && opts.Manifest.Breaking != nil && len(opts.Manifest.Breaking.Inputs) > 0) &&
 		opts.World != nil && opts.World.Mode == schema.ModeManifestFree
@@ -1409,84 +1853,99 @@ func materializeTreeFSBaseline(ctx context.Context, treeFS *object.TreeFS, relSu
 		return nil, fmt.Errorf("%w: %v", ErrBaseline, err)
 	}
 
-	// Materialize ONLY historical `pb.work`, `pb.yaml`, `pb.lock`, `*.proto`, and `*.binpb` files
-	// into `tmpDir`, rejecting symlinks on control manifests (`REQ-mod-archive-format`).
-	wErr := fs.WalkDir(treeFS, ".", func(p string, d fs.DirEntry, err error) error {
-		if err != nil {
-			return err
+	startRel := path.Clean(filepath.ToSlash(relSubdir))
+	if startRel == "" {
+		startRel = "."
+	}
+	if wtRoot != "" {
+		if eval, eErr := config.EvalExistingPath(wtRoot); eErr == nil {
+			wtRoot = eval
+		} else {
+			wtRoot = filepath.Clean(wtRoot)
 		}
-		name := d.Name()
-		if d.IsDir() {
-			if name == ".git" || name == "@v" {
-				return fs.SkipDir
+	}
+	workRef := resolveHistoricalWorkRef(wtRoot, opts)
+
+	// Materialize ONLY the scoped historical subtrees reachable from `relSubdir`
+	// (ancestor control manifests, declared `<root>` / `pb.work` `use` members,
+	// active in-repo local `replace` targets, local `inputs`, and in-repo
+	// `-I`/multi-target roots), so unrelated directories (including missing
+	// promisor blobs in sparse/partial monorepo clones) are never read. Reject
+	// symlinks on control manifests (`REQ-mod-archive-format`).
+	explicitFiles, walkRoots, cachedRaw, sErr := collectHistoricalScope(treeFS, startRel, wtRoot, workRef, isManifestFreeDefault, opts)
+	if sErr != nil {
+		return nil, fmt.Errorf("%w: materializing historical tree for %q: %v", ErrBaseline, label, sErr)
+	}
+	written := make(map[string]bool, len(explicitFiles))
+	writeTreeFile := func(p string) error {
+		if written[p] {
+			return nil
+		}
+		raw, ok := cachedRaw[p]
+		if !ok {
+			var rErr error
+			raw, rErr = treeFS.ReadFile(p)
+			if rErr != nil {
+				return rErr
 			}
-			return nil
-		}
-		if d.Type()&fs.ModeSymlink != 0 {
-			if config.IsConfigFileName(name) {
-				return fmt.Errorf("historical %s at %s must not be a symbolic link", name, p)
-			}
-			return nil
-		}
-		if !d.Type().IsRegular() || !isHistoricalSchemaFilename(name) {
-			return nil
-		}
-		raw, rErr := treeFS.ReadFile(p)
-		if rErr != nil {
-			return rErr
 		}
 		dest := filepath.Join(tmpDir, filepath.FromSlash(p))
 		if mkErr := os.MkdirAll(filepath.Dir(dest), 0o755); mkErr != nil {
 			return mkErr
 		}
-		return os.WriteFile(dest, raw, 0o644)
-	})
-	if wErr != nil {
-		return nil, fmt.Errorf("%w: materializing historical tree for %q: %v", ErrBaseline, label, wErr)
+		if wErr := os.WriteFile(dest, raw, 0o644); wErr != nil {
+			return wErr
+		}
+		written[p] = true
+		return nil
+	}
+	for _, fp := range explicitFiles {
+		if err := writeTreeFile(fp); err != nil {
+			return nil, fmt.Errorf("%w: materializing historical tree for %q: %v", ErrBaseline, label, err)
+		}
+	}
+	for _, root := range walkRoots {
+		wErr := fs.WalkDir(treeFS, root, func(p string, d fs.DirEntry, err error) error {
+			if err != nil {
+				return err
+			}
+			name := d.Name()
+			if d.IsDir() {
+				if name == ".git" || name == "@v" {
+					return fs.SkipDir
+				}
+				return os.MkdirAll(filepath.Join(tmpDir, filepath.FromSlash(p)), 0o755)
+			}
+			if d.Type()&fs.ModeSymlink != 0 {
+				if config.IsConfigFileName(name) {
+					return fmt.Errorf("historical %s at %s must not be a symbolic link", name, p)
+				}
+				return nil
+			}
+			if !d.Type().IsRegular() || !isHistoricalSchemaFilename(name) {
+				return nil
+			}
+			return writeTreeFile(p)
+		})
+		if wErr != nil {
+			return nil, fmt.Errorf("%w: materializing historical tree for %q: %v", ErrBaseline, label, wErr)
+		}
 	}
 
 	var histIncludeDirs []string
-	workRef := wtRoot
-	if workRef == "" && opts.World != nil && opts.World.WorkingDir != "" {
-		workRef = opts.World.WorkingDir
-		if eval, eErr := config.EvalExistingPath(workRef); eErr == nil {
-			workRef = eval
-		}
-	}
 	sawInRepoInc := false
 	mappedInRepoInc := false
 	for _, inc := range opts.IncludeDirs {
-		incAbs := inc
-		if !filepath.IsAbs(incAbs) && opts.World != nil && opts.World.WorkingDir != "" {
-			incAbs = filepath.Join(opts.World.WorkingDir, inc)
-		}
-		if eval, eErr := config.EvalExistingPath(incAbs); eErr == nil {
-			incAbs = eval
+		if repoRel, incAbs, inRepo := mapHistoricalHostToRepo(inc, startRel, wtRoot, workRef, opts); inRepo {
+			sawInRepoInc = true
+			mapped := filepath.Join(tmpDir, filepath.FromSlash(repoRel))
+			if stInc, sErr := os.Stat(mapped); sErr == nil && stInc.IsDir() {
+				histIncludeDirs = append(histIncludeDirs, mapped)
+				mappedInRepoInc = true
+			}
 		} else {
-			incAbs = filepath.Clean(incAbs)
+			histIncludeDirs = append(histIncludeDirs, incAbs)
 		}
-		if wtRoot != "" {
-			if rel, rErr := filepath.Rel(wtRoot, incAbs); rErr == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-				sawInRepoInc = true
-				mapped := filepath.Join(tmpDir, rel)
-				if stInc, sErr := os.Stat(mapped); sErr == nil && stInc.IsDir() {
-					histIncludeDirs = append(histIncludeDirs, mapped)
-					mappedInRepoInc = true
-				}
-				continue
-			}
-		} else if workRef != "" {
-			if rel, rErr := filepath.Rel(workRef, incAbs); rErr == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-				sawInRepoInc = true
-				mapped := filepath.Join(histWorkDir, rel)
-				if stInc, sErr := os.Stat(mapped); sErr == nil && stInc.IsDir() {
-					histIncludeDirs = append(histIncludeDirs, mapped)
-					mappedInRepoInc = true
-				}
-				continue
-			}
-		}
-		histIncludeDirs = append(histIncludeDirs, incAbs)
 	}
 	if sawInRepoInc && !mappedInRepoInc {
 		return &Population{Set: NewSet(nil)}, nil
@@ -1499,12 +1958,8 @@ func materializeTreeFSBaseline(ctx context.Context, treeFS *object.TreeFS, relSu
 			if !src.IsOwned() || src.ModuleDir == "" {
 				continue
 			}
-			srcDir := filepath.Clean(src.ModuleDir)
-			if eval, eErr := config.EvalExistingPath(srcDir); eErr == nil {
-				srcDir = eval
-			}
-			if rel, rErr := filepath.Rel(wtRoot, srcDir); rErr == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-				mapped := filepath.Join(tmpDir, rel)
+			if repoRel, _, inRepo := mapHistoricalHostToRepo(src.ModuleDir, startRel, wtRoot, workRef, opts); inRepo {
+				mapped := filepath.Join(tmpDir, filepath.FromSlash(repoRel))
 				if stSrc, sErr := os.Stat(mapped); sErr == nil && stSrc.IsDir() && !slices.Contains(histIncludeDirs, mapped) {
 					histIncludeDirs = append(histIncludeDirs, mapped)
 				}

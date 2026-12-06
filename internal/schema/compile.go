@@ -76,13 +76,31 @@ func (e *UnsatisfiedImportError) Error() string {
 		if i > 0 {
 			b.WriteString("; ")
 		}
-		fmt.Fprintf(&b, "%s: module %s: file %s imports %q, which no root or module satisfies",
-			ErrUnsatisfiedImport, u.Module, u.File, u.Import)
+		if u.Module != "" {
+			fmt.Fprintf(&b, "%s: module %s: file %s imports %q, which no root or module satisfies",
+				ErrUnsatisfiedImport, u.Module, u.File, u.Import)
+		} else {
+			fmt.Fprintf(&b, "%s: file %s imports %q, which no root or module satisfies",
+				ErrUnsatisfiedImport, u.File, u.Import)
+		}
 	}
 	return b.String()
 }
 
 func (e *UnsatisfiedImportError) Unwrap() error { return ErrUnsatisfiedImport }
+
+func newUnsatisfiedImportError(missing []UnsatisfiedImport) *UnsatisfiedImportError {
+	slices.SortFunc(missing, func(a, b UnsatisfiedImport) int {
+		if c := strings.Compare(a.Module, b.Module); c != 0 {
+			return c
+		}
+		if c := strings.Compare(a.File, b.File); c != 0 {
+			return c
+		}
+		return strings.Compare(a.Import, b.Import)
+	})
+	return &UnsatisfiedImportError{Imports: slices.Compact(missing)}
+}
 
 // DescriptorSetOptions controls `Result.DescriptorSet` projection (`REQ-schema-build`).
 type DescriptorSetOptions struct {
@@ -199,6 +217,7 @@ func (w *World) compileEntries(ctx context.Context, entries []string, allowManif
 			dedupEntries,
 			[]*descriptorpb.FileDescriptorSet{{File: closureDescs}},
 			dedupEntries,
+			nil,
 			nil,
 		)
 		if lErr != nil {
@@ -364,16 +383,7 @@ func (w *World) checkReachableClosureImports(
 	}
 
 	if len(missing) > 0 {
-		slices.SortFunc(missing, func(a, b UnsatisfiedImport) int {
-			if c := strings.Compare(a.Module, b.Module); c != 0 {
-				return c
-			}
-			if c := strings.Compare(a.File, b.File); c != 0 {
-				return c
-			}
-			return strings.Compare(a.Import, b.Import)
-		})
-		return nil, nil, &UnsatisfiedImportError{Imports: slices.Compact(missing)}
+		return nil, nil, newUnsatisfiedImportError(missing)
 	}
 	if len(parseErrs) > 0 {
 		pf := parseErrs[0]

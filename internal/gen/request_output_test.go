@@ -31,9 +31,12 @@ import (
 	"github.com/google/go-containerregistry/pkg/v1/types"
 	"github.com/greatliontech/ocifs"
 	protoplugin "github.com/greatliontech/protoc-go/plugin"
+	"github.com/greatliontech/protoc-go/wkt"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/reflect/protoreflect"
 	"google.golang.org/protobuf/reflect/protoregistry"
 	"google.golang.org/protobuf/types/descriptorpb"
+	"google.golang.org/protobuf/types/dynamicpb"
 	"google.golang.org/protobuf/types/pluginpb"
 	"pgregory.net/rapid"
 
@@ -2217,4 +2220,334 @@ func layoutsByteIdentical(dirA, dirB string) (bool, error) {
 		}
 	}
 	return true, nil
+}
+
+func TestApplyOverridesNestedExtensionOptionPaths(t *testing.T) {
+	ctx := t.Context()
+	sb := pbtest.NewSandbox(t)
+	sb.WriteFiles(t, map[string]string{
+		"pb.yaml": "module: github.com/acme/editions\n",
+		"ext/v1/ext.proto": `syntax = "proto2";
+package ext.v1;
+import "google/protobuf/descriptor.proto";
+message Outer {
+  extensions 100 to 199;
+}
+message Inner {
+  optional string label = 1;
+}
+extend google.protobuf.FileOptions {
+  optional Outer outer = 50001;
+  optional string file_only = 50002;
+}
+extend Outer {
+  optional Inner inner = 100;
+}
+`,
+		// Does NOT import google/protobuf/go_features.proto: relies on embedded WKT extension lookup.
+		"bare/v1/bare.proto": `edition = "2023";
+package bare.v1;
+message Bare {
+  string id = 1;
+}
+`,
+		// Imports google/protobuf/go_features.proto via `import option` with authored API_HYBRID.
+		"authored/v1/authored.proto": `edition = "2024";
+package authored.v1;
+import "ext/v1/ext.proto";
+import option "google/protobuf/go_features.proto";
+option features.(pb.go).api_level = API_HYBRID;
+option (ext.v1.outer).(ext.v1.inner).label = "keep-me";
+message Authored {
+  string id = 1;
+}
+`,
+		// Authored empty intermediate nested extension submessage must survive `preserve: true` pruning.
+		"emptyinter/v1/empty.proto": `syntax = "proto3";
+package emptyinter.v1;
+import "ext/v1/ext.proto";
+option (ext.v1.outer) = {
+  [ext.v1.inner] {}
+};
+message EmptyInter {
+  string id = 1;
+}
+`,
+	})
+	world, err := schema.LoadWorld(ctx, schema.WorldOptions{
+		WorkingDir: sb.WorkDir,
+		Cache:      sb.Cache,
+		Getenv:     sb.Getenv,
+	})
+	if err != nil {
+		t.Fatalf("LoadWorld: %v", err)
+	}
+	inputs, err := ResolveInputs(ctx, InputOptions{
+		World:    world,
+		BaseDir:  sb.WorkDir,
+		Manifest: world.Sources[0].Manifest,
+	})
+	if err != nil {
+		t.Fatalf("ResolveInputs: %v", err)
+	}
+
+	// Malformed syntax and wrong-container nested extension paths must fail closed with ErrOverride.
+	for _, badOpt := range []string{
+		"features.(",
+		"features.()",
+		"features.((pb.go)).api_level",
+		"features.(pb.go)x",
+		"features.(pb.go).",
+		"features..field_presence",
+		"features.(ext.v1.file_only)",
+		"features.(pb.go)",
+		"features.(pb.go).nonexistent",
+		"go_package.(pb.go).api_level",
+		"(pb.go).api_level",
+		"features.(unknown.v1.ext).field",
+	} {
+		err := ApplyOverrides(inputs, []config.OverrideSpec{
+			{Files: []string{"**"}, Option: badOpt, Value: "x", HasValue: true},
+		})
+		if !errors.Is(err, ErrOverride) {
+			t.Fatalf("option %q: expected ErrOverride, got %v", badOpt, err)
+		}
+	}
+
+	// ValidateOverridesCEL(nil, ...) statically type-checks WKT feature extensions while suppressing unknown custom extensions.
+	nilErrs := ValidateOverridesCEL(nil, []config.OverrideSpec{
+		{Files: []string{"**"}, Option: "features.(pb.go).api_level", CEL: `'API_OPAQUE'`},
+		{Files: []string{"**"}, Option: "features.(pb.go).api_level", CEL: `true`},
+		{Files: []string{"**"}, Option: "(ext.v1.outer).(ext.v1.inner).label", CEL: `'ok'`},
+	})
+	if nilErrs[0] != nil {
+		t.Fatalf("unexpected error on valid WKT extension CEL: %v", nilErrs[0])
+	}
+	if nilErrs[1] == nil {
+		t.Fatal("expected return-type mismatch on features.(pb.go).api_level = true")
+	}
+	if nilErrs[2] != nil {
+		t.Fatalf("unexpected false-positive on uncompiled custom nested extension: %v", nilErrs[2])
+	}
+
+	// Apply value, CEL, leading-dot extension, nested custom extension, and preserve: true.
+	overrides := []config.OverrideSpec{
+		{Files: []string{"bare/**"}, Option: "features.(pb.go).api_level", Value: "API_OPAQUE", HasValue: true},
+		{Files: []string{"authored/**"}, Option: "features.(.pb.go).api_level", CEL: `'API_OPEN'`},
+		{Files: []string{"**"}, Option: "(ext.v1.outer).(ext.v1.inner).label", Value: "overridden", HasValue: true},
+		{Files: []string{"authored/**"}, Option: "features.(pb.go).api_level", Preserve: true},
+		{Files: []string{"authored/**"}, Option: "(ext.v1.outer).(ext.v1.inner).label", Preserve: true},
+		{Files: []string{"bare/**"}, Option: "(ext.v1.outer).(ext.v1.inner).label", Preserve: true},
+		{Files: []string{"emptyinter/**"}, Option: "(ext.v1.outer).(ext.v1.inner).label", Preserve: true},
+	}
+	if vErrs := ValidateOverridesCEL(inputs, overrides); len(vErrs) != 0 {
+		t.Fatalf("ValidateOverridesCEL: %v", vErrs)
+	}
+	if err := ApplyOverrides(inputs, overrides); err != nil {
+		t.Fatalf("ApplyOverrides: %v", err)
+	}
+
+	// Wire-roundtrip via buildCodeGeneratorRequest + proto.Marshal/Unmarshal to prove extension bytes survive serialization.
+	req, err := buildCodeGeneratorRequest(inputs, config.PluginSpec{
+		Local: []string{"protoc-gen-fake"},
+		Out:   "gen",
+	})
+	if err != nil {
+		t.Fatalf("buildCodeGeneratorRequest: %v", err)
+	}
+	wire, err := proto.Marshal(req)
+	if err != nil {
+		t.Fatalf("proto.Marshal: %v", err)
+	}
+	goFeatFile, ok := wkt.Lookup("google/protobuf/go_features.proto")
+	if !ok {
+		t.Fatal("missing embedded google/protobuf/go_features.proto")
+	}
+	pbGoExt := dynamicpb.NewExtensionType(goFeatFile.Extensions().ByName("go"))
+	typesReg := new(protoregistry.Types)
+	if err := typesReg.RegisterExtension(pbGoExt); err != nil {
+		t.Fatal(err)
+	}
+	extFile, err := inputs.FilesReg.FindFileByPath("ext/v1/ext.proto")
+	if err != nil {
+		t.Fatal(err)
+	}
+	outerExt := dynamicpb.NewExtensionType(extFile.Extensions().ByName("outer"))
+	innerExt := dynamicpb.NewExtensionType(extFile.Extensions().ByName("inner"))
+	_ = typesReg.RegisterExtension(outerExt)
+	_ = typesReg.RegisterExtension(innerExt)
+
+	decoded := new(pluginpb.CodeGeneratorRequest)
+	if err := (proto.UnmarshalOptions{Resolver: typesReg}).Unmarshal(wire, decoded); err != nil {
+		t.Fatalf("proto.Unmarshal: %v", err)
+	}
+	byName := make(map[string]*descriptorpb.FileDescriptorProto, len(decoded.ProtoFile))
+	for _, f := range decoded.ProtoFile {
+		byName[f.GetName()] = f
+	}
+
+	apiLevelOf := func(filePath string) protoreflect.Name {
+		fdp := byName[filePath]
+		if fdp == nil || fdp.Options == nil || fdp.Options.Features == nil {
+			t.Fatalf("%s: missing features", filePath)
+		}
+		fm := fdp.Options.Features.ProtoReflect()
+		if !fm.Has(pbGoExt.TypeDescriptor()) {
+			t.Fatalf("%s: missing (pb.go) feature extension", filePath)
+		}
+		gm := fm.Get(pbGoExt.TypeDescriptor()).Message()
+		lf := gm.Descriptor().Fields().ByName("api_level")
+		return lf.Enum().Values().ByNumber(gm.Get(lf).Enum()).Name()
+	}
+	if got := apiLevelOf("bare/v1/bare.proto"); got != "API_OPAQUE" {
+		t.Fatalf("bare.proto api_level = %q, want API_OPAQUE", got)
+	}
+	if got := apiLevelOf("authored/v1/authored.proto"); got != "API_HYBRID" {
+		t.Fatalf("authored.proto api_level = %q, want API_HYBRID (preserved)", got)
+	}
+
+	// Verify nested custom extension was restored to "keep-me" on authored and pruned completely on bare.
+	authOpts := byName["authored/v1/authored.proto"].Options.ProtoReflect()
+	om := authOpts.Get(outerExt.TypeDescriptor()).Message()
+	im := om.Get(innerExt.TypeDescriptor()).Message()
+	if got := im.Get(im.Descriptor().Fields().ByName("label")).String(); got != "keep-me" {
+		t.Fatalf("authored nested label = %q, want keep-me", got)
+	}
+	bareOpts := byName["bare/v1/bare.proto"].Options.ProtoReflect()
+	if bareOpts.Has(outerExt.TypeDescriptor()) {
+		t.Fatal("bare.proto should have pruned unauthored (ext.v1.outer) after preserve: true")
+	}
+	// Verify ext/v1/ext.proto itself got the "overridden" nested extension value.
+	extOpts := byName["ext/v1/ext.proto"].Options.ProtoReflect()
+	eim := extOpts.Get(outerExt.TypeDescriptor()).Message().Get(innerExt.TypeDescriptor()).Message()
+	if got := eim.Get(eim.Descriptor().Fields().ByName("label")).String(); got != "overridden" {
+		t.Fatalf("ext.proto nested label = %q, want overridden", got)
+	}
+	// Verify emptyinter cleared the overridden leaf while preserving the authored empty intermediate `[ext.v1.inner] {}`.
+	emptyOpts := byName["emptyinter/v1/empty.proto"].Options.ProtoReflect()
+	if !emptyOpts.Has(outerExt.TypeDescriptor()) {
+		t.Fatal("emptyinter.proto pruned authored (ext.v1.outer)")
+	}
+	emptyOuter := emptyOpts.Get(outerExt.TypeDescriptor()).Message()
+	if !emptyOuter.Has(innerExt.TypeDescriptor()) {
+		t.Fatal("emptyinter.proto pruned authored empty intermediate (ext.v1.inner)")
+	}
+	emptyInner := emptyOuter.Get(innerExt.TypeDescriptor()).Message()
+	if emptyInner.Has(emptyInner.Descriptor().Fields().ByName("label")) {
+		t.Fatal("emptyinter.proto retained overridden label after preserve: true")
+	}
+
+	// Regression check for `.binpb` descriptor_set inputs carrying WKT extensions (`pb.go` tag 1002 and
+	// `pb.file.cpp` tag 990) WITHOUT `google/protobuf/{go_features,cpp_file_options}.proto` in
+	// `dependency`/`option_dependency`: hydration and overrides share `wkt.DescriptorSet()` identity
+	// (no descriptor-identity panic on `pb.go` and no stale unknown tag 990 overwriting `pb.file.cpp`).
+	cppFileOptProto, ok := wkt.Lookup("google/protobuf/cpp_file_options.proto")
+	if !ok {
+		t.Fatal("missing embedded google/protobuf/cpp_file_options.proto")
+	}
+	pbFileCppExt := dynamicpb.NewExtensionType(cppFileOptProto.Extensions().ByName("cpp"))
+	_ = typesReg.RegisterExtension(pbFileCppExt)
+
+	makeSeedFDP := func(name, msgName string) *descriptorpb.FileDescriptorProto {
+		opts := &descriptorpb.FileOptions{
+			Features: &descriptorpb.FeatureSet{},
+		}
+		fm := opts.Features.ProtoReflect()
+		gm := fm.Mutable(pbGoExt.TypeDescriptor()).Message()
+		lf := gm.Descriptor().Fields().ByName("api_level")
+		gm.Set(lf, protoreflect.ValueOfEnum(lf.Enum().Values().ByName("API_HYBRID").Number()))
+		cm := opts.ProtoReflect().Mutable(pbFileCppExt.TypeDescriptor()).Message()
+		cm.Set(cm.Descriptor().Fields().ByName("namespace"), protoreflect.ValueOfString("old_ns"))
+		return &descriptorpb.FileDescriptorProto{
+			Name:    proto.String(name),
+			Package: proto.String("seed.v1"),
+			Syntax:  proto.String("editions"),
+			Edition: descriptorpb.Edition_EDITION_2026.Enum(),
+			Options: opts,
+			MessageType: []*descriptorpb.DescriptorProto{
+				{Name: proto.String(msgName)},
+			},
+		}
+	}
+	seedBytes, err := proto.Marshal(&descriptorpb.FileDescriptorSet{
+		File: []*descriptorpb.FileDescriptorProto{
+			makeSeedFDP("seed/v1/override_me.proto", "OverrideSeed"),
+			makeSeedFDP("seed/v1/preserve_me.proto", "PreserveSeed"),
+		},
+	})
+	if err != nil {
+		t.Fatalf("marshal seed descriptor set: %v", err)
+	}
+	binSB := pbtest.NewSandbox(t)
+	if err := os.WriteFile(filepath.Join(binSB.WorkDir, "seed.binpb"), seedBytes, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	binSB.WriteFiles(t, map[string]string{
+		"pb.yaml": "generate:\n  inputs:\n    - descriptor_set: seed.binpb\n  plugins:\n    - local: protoc-gen-fake\n      out: gen\ntrust:\n  allow_local: true\n",
+	})
+	binWorld, err := schema.LoadWorld(ctx, schema.WorldOptions{
+		WorkingDir: binSB.WorkDir,
+		Cache:      binSB.Cache,
+		Getenv:     binSB.Getenv,
+	})
+	if err != nil {
+		t.Fatalf("LoadWorld(binpb): %v", err)
+	}
+	binInputs, err := ResolveInputs(ctx, InputOptions{
+		World:   binWorld,
+		BaseDir: binSB.WorkDir,
+		Inputs:  []config.InputSpec{{DescriptorSet: "seed.binpb"}},
+	})
+	if err != nil {
+		t.Fatalf("ResolveInputs(binpb): %v", err)
+	}
+	binOverrides := []config.OverrideSpec{
+		{Files: []string{"**"}, Option: "features.(pb.go).api_level", Value: "API_OPAQUE", HasValue: true},
+		{Files: []string{"**"}, Option: "(pb.file.cpp).namespace", CEL: `'new_ns'`},
+		{Files: []string{"seed/v1/preserve_me.proto"}, Option: "features.(pb.go).api_level", Preserve: true},
+		{Files: []string{"seed/v1/preserve_me.proto"}, Option: "(pb.file.cpp).namespace", Preserve: true},
+	}
+	if err := ApplyOverrides(binInputs, binOverrides); err != nil {
+		t.Fatalf("ApplyOverrides(binpb): %v", err)
+	}
+	binReq, err := buildCodeGeneratorRequest(binInputs, config.PluginSpec{
+		Local: []string{"protoc-gen-fake"},
+		Out:   "gen",
+	})
+	if err != nil {
+		t.Fatalf("buildCodeGeneratorRequest(binpb): %v", err)
+	}
+	binWire, err := proto.Marshal(binReq)
+	if err != nil {
+		t.Fatalf("proto.Marshal(binpb): %v", err)
+	}
+	binDecoded := new(pluginpb.CodeGeneratorRequest)
+	if err := (proto.UnmarshalOptions{Resolver: typesReg}).Unmarshal(binWire, binDecoded); err != nil {
+		t.Fatalf("proto.Unmarshal(binpb): %v", err)
+	}
+	binByName := make(map[string]*descriptorpb.FileDescriptorProto, len(binDecoded.ProtoFile))
+	for _, f := range binDecoded.ProtoFile {
+		binByName[f.GetName()] = f
+	}
+	checkSeed := func(filePath string, wantAPI protoreflect.Name, wantNS string) {
+		t.Helper()
+		fdp := binByName[filePath]
+		if fdp == nil || fdp.Options == nil || fdp.Options.Features == nil {
+			t.Fatalf("%s: missing options/features", filePath)
+		}
+		if unk := fdp.Options.ProtoReflect().GetUnknown(); len(unk) != 0 {
+			t.Fatalf("%s: stale unknown FileOptions bytes left behind: %x", filePath, unk)
+		}
+		gm := fdp.Options.Features.ProtoReflect().Get(pbGoExt.TypeDescriptor()).Message()
+		lf := gm.Descriptor().Fields().ByName("api_level")
+		if got := lf.Enum().Values().ByNumber(gm.Get(lf).Enum()).Name(); got != wantAPI {
+			t.Fatalf("%s: api_level = %q, want %q", filePath, got, wantAPI)
+		}
+		cm := fdp.Options.ProtoReflect().Get(pbFileCppExt.TypeDescriptor()).Message()
+		if got := cm.Get(cm.Descriptor().Fields().ByName("namespace")).String(); got != wantNS {
+			t.Fatalf("%s: (pb.file.cpp).namespace = %q, want %q", filePath, got, wantNS)
+		}
+	}
+	checkSeed("seed/v1/override_me.proto", "API_OPAQUE", "new_ns")
+	checkSeed("seed/v1/preserve_me.proto", "API_HYBRID", "old_ns")
 }

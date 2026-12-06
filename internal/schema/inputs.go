@@ -604,6 +604,7 @@ func LinkCombinedInputs(
 	protoTargets []string,
 	descSets []*descriptorpb.FileDescriptorSet,
 	allTargets []string,
+	fileModule map[string]string,
 	configErr error,
 ) (*CombinedLinkResult, error) {
 	if ctx != nil {
@@ -637,6 +638,10 @@ func LinkCombinedInputs(
 	}
 
 	if len(protoTargets) > 0 && len(descSets) == 0 {
+		parsedTrees, err := checkSourceBytesClosureImports(ctx, protoTargets, sourceBytes, fileModule)
+		if err != nil {
+			return nil, err
+		}
 		mapRes, err := source.NewMap(sourceBytes)
 		if err != nil {
 			return nil, err
@@ -647,6 +652,7 @@ func LinkCombinedInputs(
 			IncludeImports:         true,
 			IncludeSourceInfo:      true,
 			RetainSourceOptions:    true,
+			Trees:                  parsedTrees,
 		})
 		if err != nil {
 			return nil, err
@@ -671,7 +677,7 @@ func LinkCombinedInputs(
 	// Compute the exact topological dependency-before-importer order across all
 	// reachable `.proto` sources, `.binpb` descriptors, and embedded WKTs first,
 	// so every path materializes into a single unified `*descriptor.Set`.
-	reachableOrder, err := collectMixedTopologicalOrder(allTargets, sourceBytes, descByPath, configErr)
+	reachableOrder, err := collectMixedTopologicalOrder(allTargets, sourceBytes, descByPath, fileModule, configErr)
 	if err != nil {
 		return nil, err
 	}
@@ -808,6 +814,63 @@ func LinkCombinedInputs(
 	}, nil
 }
 
+func checkSourceBytesClosureImports(
+	ctx context.Context,
+	entries []string,
+	sourceBytes map[string][]byte,
+	fileModule map[string]string,
+) (map[string]*syntax.Tree, error) {
+	queue := slices.Clone(entries)
+	visited := make(map[string]bool, len(entries))
+	trees := make(map[string]*syntax.Tree, len(entries))
+	var missing []UnsatisfiedImport
+
+	for head := 0; head < len(queue); head++ {
+		if ctx != nil {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+		}
+		p := queue[head]
+		if visited[p] || IsWellKnownImport(p) {
+			continue
+		}
+		visited[p] = true
+		raw, ok := sourceBytes[p]
+		if !ok {
+			continue
+		}
+		tree, imports, pErr := parseTreeAndImports(p, raw)
+		if pErr == nil {
+			trees[p] = tree
+		}
+		// Always walk declared imports even when `pErr != nil` so missing imports are
+		// reported consistently via `*UnsatisfiedImportError` (matching `World.CompileEntries`),
+		// while pure syntax errors with `len(missing) == 0` fall through to `compile.Compile`.
+		modLabel := fileModule[p]
+		for _, imp := range imports {
+			if IsWellKnownImport(imp) {
+				continue
+			}
+			if _, exists := sourceBytes[imp]; !exists {
+				missing = append(missing, UnsatisfiedImport{
+					Module: modLabel,
+					File:   p,
+					Import: imp,
+				})
+				continue
+			}
+			if !visited[imp] {
+				queue = append(queue, imp)
+			}
+		}
+	}
+	if len(missing) > 0 {
+		return nil, newUnsatisfiedImportError(missing)
+	}
+	return trees, nil
+}
+
 func wrapCombinedConfigErr(configErr error, format string, args ...any) error {
 	msg := fmt.Sprintf(format, args...)
 	if configErr != nil {
@@ -820,12 +883,25 @@ func collectMixedTopologicalOrder(
 	roots []string,
 	sourceBytes map[string][]byte,
 	descByPath map[string]*descriptorpb.FileDescriptorProto,
+	fileModule map[string]string,
 	configErr error,
 ) ([]string, error) {
 	var order []string
 	seen := make(map[string]bool)
 	active := make(map[string]bool)
 	parsedImports := make(map[string][]string)
+	var missing []UnsatisfiedImport
+	var firstParseErr error
+
+	hasProvider := func(imp string) bool {
+		if IsWellKnownImport(imp) {
+			return true
+		}
+		if _, inSrc := sourceBytes[imp]; inSrc {
+			return true
+		}
+		return descByPath[imp] != nil
+	}
 
 	var visit func(p string) error
 	visit = func(p string) error {
@@ -855,17 +931,25 @@ func collectMixedTopologicalOrder(
 			}
 
 		default:
-			if _, inSrc := sourceBytes[p]; inSrc {
+			if raw, inSrc := sourceBytes[p]; inSrc {
 				imps, ok := parsedImports[p]
 				if !ok {
-					var err error
-					imps, err = parseDeclaredProtoImports(p, sourceBytes[p], configErr)
-					if err != nil {
-						return err
+					var pErr error
+					_, imps, pErr = parseTreeAndImports(p, raw)
+					if pErr != nil && firstParseErr == nil {
+						firstParseErr = wrapCombinedConfigErr(configErr, "%v", pErr)
 					}
 					parsedImports[p] = imps
 				}
 				for _, dep := range imps {
+					if !hasProvider(dep) {
+						missing = append(missing, UnsatisfiedImport{
+							Module: fileModule[p],
+							File:   p,
+							Import: dep,
+						})
+						continue
+					}
 					if err := visit(dep); err != nil {
 						return err
 					}
@@ -877,13 +961,20 @@ func collectMixedTopologicalOrder(
 				return wrapCombinedConfigErr(configErr, "missing dependency %q in descriptor inputs", p)
 			}
 			for _, dep := range fdp.GetDependency() {
+				if !hasProvider(dep) {
+					missing = append(missing, UnsatisfiedImport{
+						Module: fileModule[p],
+						File:   p,
+						Import: dep,
+					})
+					continue
+				}
 				if err := visit(dep); err != nil {
 					return err
 				}
 			}
 			for _, odep := range fdp.GetOptionDependency() {
-				_, odepInSrc := sourceBytes[odep]
-				if IsWellKnownImport(odep) || odepInSrc || descByPath[odep] != nil {
+				if hasProvider(odep) {
 					if err := visit(odep); err != nil {
 						return err
 					}
@@ -902,15 +993,13 @@ func collectMixedTopologicalOrder(
 			return nil, err
 		}
 	}
-	return order, nil
-}
-
-func parseDeclaredProtoImports(filename string, src []byte, configErr error) ([]string, error) {
-	tree := syntax.Parse(src, syntax.Options{File: filename})
-	if diags := tree.ProtoDiagnostics(); len(diags) > 0 {
-		return nil, wrapCombinedConfigErr(configErr, "parsing %s: %s", filename, diags[0].Format(tree.LineIndex()))
+	if len(missing) > 0 {
+		return nil, newUnsatisfiedImportError(missing)
 	}
-	return tree.DeclaredImports(), nil
+	if firstParseErr != nil {
+		return nil, firstParseErr
+	}
+	return order, nil
 }
 
 func equalDescriptorSchema(a, b *descriptorpb.FileDescriptorProto) bool {

@@ -2006,3 +2006,95 @@ lint:
 		t.Fatalf("expected conflicting schema error between .proto source and stale a.binpb, got %v", err)
 	}
 }
+
+func TestLinkCombinedInputsReportsStructuredUnsatisfiedImports(t *testing.T) {
+	ctx := t.Context()
+	sources := map[string][]byte{
+		"a/v1/a.proto": []byte("edition = \"2024\";\npackage a.v1;\nimport \"b/v1/b.proto\";\nimport option \"missing/opt.proto\";\nmessage A {}\n"),
+		"b/v1/b.proto": []byte("syntax = \"proto3\";\npackage b.v1;\nimport \"missing/dep.proto\";\nimport \"google/protobuf/timestamp.proto\";\nmessage B {}\n"),
+		// Unimported broken file outside the reachable closure must not be reported.
+		"unused/broken.proto": []byte("syntax = \"proto3\";\nimport \"missing/unused.proto\";\nmessage Unused {}\n"),
+	}
+	fileMod := map[string]string{
+		"a/v1/a.proto": "github.com/acme/mod-a",
+		"b/v1/b.proto": "github.com/acme/mod-b",
+	}
+
+	_, err := LinkCombinedInputs(ctx, sources, []string{"a/v1/a.proto"}, nil, []string{"a/v1/a.proto"}, fileMod, nil)
+	if !errors.Is(err, ErrUnsatisfiedImport) {
+		t.Fatalf("expected ErrUnsatisfiedImport, got %v", err)
+	}
+	var uErr *UnsatisfiedImportError
+	if !errors.As(err, &uErr) {
+		t.Fatalf("expected *UnsatisfiedImportError, got %T: %v", err, err)
+	}
+	want := []UnsatisfiedImport{
+		{Module: "github.com/acme/mod-a", File: "a/v1/a.proto", Import: "missing/opt.proto"},
+		{Module: "github.com/acme/mod-b", File: "b/v1/b.proto", Import: "missing/dep.proto"},
+	}
+	if !slices.Equal(uErr.Imports, want) {
+		t.Fatalf("unsatisfied imports = %+v, want %+v", uErr.Imports, want)
+	}
+	if strings.Contains(err.Error(), "..") {
+		t.Fatalf("expected structured error without raw byte-offset span, got %q", err.Error())
+	}
+
+	// Empty fileModule omits the empty `module :` prefix cleanly.
+	_, errNoMod := LinkCombinedInputs(ctx, sources, []string{"b/v1/b.proto"}, nil, []string{"b/v1/b.proto"}, nil, nil)
+	if !errors.Is(errNoMod, ErrUnsatisfiedImport) || strings.Contains(errNoMod.Error(), "module :") {
+		t.Fatalf("unexpected error without fileModule: %v", errNoMod)
+	}
+
+	// Syntax error combined with a missing import still reports *UnsatisfiedImportError (matching World.CompileEntries).
+	synAndMiss := map[string][]byte{
+		"both/v1/both.proto": []byte("syntax = \"proto3\";\nimport \"missing/from_broken.proto\";\nmessage Broken { string = 1; }\n"),
+	}
+	_, bothErr := LinkCombinedInputs(ctx, synAndMiss, []string{"both/v1/both.proto"}, nil, []string{"both/v1/both.proto"}, map[string]string{"both/v1/both.proto": "github.com/acme/both"}, nil)
+	if !errors.Is(bothErr, ErrUnsatisfiedImport) || !strings.Contains(bothErr.Error(), "missing/from_broken.proto") {
+		t.Fatalf("expected ErrUnsatisfiedImport on file with syntax error + missing import, got %v", bothErr)
+	}
+
+	// Syntax errors still pass through to protoc-go compilation with line:col diagnostics.
+	badSrc := map[string][]byte{
+		"bad/v1/bad.proto": []byte("syntax = \"proto3\";\nmessage Broken { string = 1; }\n"),
+	}
+	_, synErr := LinkCombinedInputs(ctx, badSrc, []string{"bad/v1/bad.proto"}, nil, []string{"bad/v1/bad.proto"}, nil, nil)
+	if synErr == nil || errors.Is(synErr, ErrUnsatisfiedImport) {
+		t.Fatalf("expected syntax error (not ErrUnsatisfiedImport), got %v", synErr)
+	}
+
+	// Mixed `.proto` + `.binpb` inputs also collect every missing import into *UnsatisfiedImportError.
+	mixedDesc := &descriptorpb.FileDescriptorSet{
+		File: []*descriptorpb.FileDescriptorProto{
+			{
+				Name:       proto.String("desc/v1/d.proto"),
+				Package:    proto.String("desc.v1"),
+				Syntax:     proto.String("proto3"),
+				Dependency: []string{"missing/from_desc.proto"},
+			},
+		},
+	}
+	mixedSrc := map[string][]byte{
+		"src/v1/s.proto": []byte("syntax = \"proto3\";\nimport \"desc/v1/d.proto\";\nimport \"missing/from_src.proto\";\nmessage S {}\n"),
+	}
+	_, mixedErr := LinkCombinedInputs(
+		ctx,
+		mixedSrc,
+		[]string{"src/v1/s.proto"},
+		[]*descriptorpb.FileDescriptorSet{mixedDesc},
+		[]string{"src/v1/s.proto"},
+		map[string]string{"src/v1/s.proto": "github.com/acme/src", "desc/v1/d.proto": "github.com/acme/desc"},
+		nil,
+	)
+	var mixedUErr *UnsatisfiedImportError
+	if !errors.As(mixedErr, &mixedUErr) {
+		t.Fatalf("expected *UnsatisfiedImportError for mixed inputs, got %v", mixedErr)
+	}
+	wantMixed := []UnsatisfiedImport{
+		{Module: "github.com/acme/desc", File: "desc/v1/d.proto", Import: "missing/from_desc.proto"},
+		{Module: "github.com/acme/src", File: "src/v1/s.proto", Import: "missing/from_src.proto"},
+	}
+	if !slices.Equal(mixedUErr.Imports, wantMixed) {
+		t.Fatalf("mixed unsatisfied imports = %+v, want %+v", mixedUErr.Imports, wantMixed)
+	}
+}

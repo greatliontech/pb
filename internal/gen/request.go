@@ -259,6 +259,7 @@ func resolveDefaultModuleInputs(
 	order := make([]string, 0, len(topo))
 	protos := make(map[string]*descriptorpb.FileDescriptorProto, len(topo))
 	fileModule := make(map[string]string, len(topo))
+	hydrateRes := wktFallbackTypeResolver{primary: typesReg}
 	for _, fd := range topo {
 		p := fd.Path()
 		order = append(order, p)
@@ -267,7 +268,7 @@ func resolveDefaultModuleInputs(
 			rawSrc = descriptor.ToFileDescriptorProto(fd)
 		}
 		fdp := proto.Clone(rawSrc).(*descriptorpb.FileDescriptorProto)
-		descriptor.HydrateOptions(fdp, typesReg)
+		descriptor.HydrateOptions(fdp, hydrateRes)
 		protos[p] = fdp
 		if srcIdx, ok := res.ProviderOf(p); ok && srcIdx >= 0 && srcIdx < len(opts.World.Sources) {
 			fileModule[p] = opts.World.Sources[srcIdx].Module
@@ -346,14 +347,15 @@ func resolveExplicitInputs(
 		protoTargets = keptProto
 	}
 
-	linked, err := schema.LinkCombinedInputs(ctx, resolved.SourceBytes, protoTargets, resolved.DescSets, allTargets, ErrConfig)
+	linked, err := schema.LinkCombinedInputs(ctx, resolved.SourceBytes, protoTargets, resolved.DescSets, allTargets, resolved.FileModule, ErrConfig)
 	if err != nil {
 		return nil, err
 	}
+	hydrateRes := wktFallbackTypeResolver{primary: linked.TypesReg}
 	protos := make(map[string]*descriptorpb.FileDescriptorProto, len(linked.Order))
 	for _, p := range linked.Order {
 		fdp := proto.Clone(linked.RawByPath[p]).(*descriptorpb.FileDescriptorProto)
-		descriptor.HydrateOptions(fdp, linked.TypesReg)
+		descriptor.HydrateOptions(fdp, hydrateRes)
 		protos[p] = fdp
 	}
 
@@ -609,17 +611,16 @@ func ValidateOverridesCEL(inputs *CompiledInputs, overrides []config.OverrideSpe
 	}
 
 	var baseEnv *check.Env
+	wktExtLookup := buildFileExtensionLookup(nil)
 	for i, ov := range overrides {
 		if ov.CEL == "" {
 			continue
 		}
 		var targetOpt resolvedOptionTarget
 		hasBuiltInTarget := false
-		if !strings.HasPrefix(strings.TrimSpace(ov.Option), "(") {
-			if t, tErr := resolveOptionTarget(ov.Option, nil, nil); tErr == nil {
-				targetOpt = t
-				hasBuiltInTarget = true
-			}
+		if t, tErr := resolveOptionTarget(ov.Option, wktExtLookup, nil); tErr == nil {
+			targetOpt = t
+			hasBuiltInTarget = true
 		}
 		if baseEnv == nil {
 			var eErr error
@@ -649,11 +650,51 @@ func ValidateOverridesCEL(inputs *CompiledInputs, overrides []config.OverrideSpe
 	return out
 }
 
+type wktFallbackTypeResolver struct {
+	primary schema.TypeResolver
+}
+
+func (r wktFallbackTypeResolver) FindMessageByName(name protoreflect.FullName) (protoreflect.MessageType, error) {
+	if r.primary != nil {
+		if mt, err := r.primary.FindMessageByName(name); err == nil && mt != nil {
+			return mt, nil
+		}
+	}
+	return wkt.DescriptorSet().Types().FindMessageByName(name)
+}
+
+func (r wktFallbackTypeResolver) FindMessageByURL(url string) (protoreflect.MessageType, error) {
+	if r.primary != nil {
+		if mt, err := r.primary.FindMessageByURL(url); err == nil && mt != nil {
+			return mt, nil
+		}
+	}
+	return wkt.DescriptorSet().Types().FindMessageByURL(url)
+}
+
+func (r wktFallbackTypeResolver) FindExtensionByName(field protoreflect.FullName) (protoreflect.ExtensionType, error) {
+	if r.primary != nil {
+		if xt, err := r.primary.FindExtensionByName(field); err == nil && xt != nil {
+			return xt, nil
+		}
+	}
+	return wkt.DescriptorSet().Types().FindExtensionByName(field)
+}
+
+func (r wktFallbackTypeResolver) FindExtensionByNumber(message protoreflect.FullName, field protoreflect.FieldNumber) (protoreflect.ExtensionType, error) {
+	if r.primary != nil {
+		if xt, err := r.primary.FindExtensionByNumber(message, field); err == nil && xt != nil {
+			return xt, nil
+		}
+	}
+	return wkt.DescriptorSet().Types().FindExtensionByNumber(message, field)
+}
+
 type resolvedOptionTarget struct {
 	// rootField is either a built-in field on google.protobuf.FileOptions or a
 	// dynamicpb extension FieldDescriptor extending google.protobuf.FileOptions.
 	rootField protoreflect.FieldDescriptor
-	// subfields holds zero or more message subfield descriptors under rootField.
+	// subfields holds zero or more message subfield or nested extension descriptors under rootField.
 	subfields []protoreflect.FieldDescriptor
 }
 
@@ -666,9 +707,6 @@ func (t resolvedOptionTarget) leafField() protoreflect.FieldDescriptor {
 
 func buildFileExtensionLookup(filesReg *protoregistry.Files) map[protoreflect.FullName]protoreflect.ExtensionDescriptor {
 	out := make(map[protoreflect.FullName]protoreflect.ExtensionDescriptor)
-	if filesReg == nil {
-		return out
-	}
 	var walkMsg func(md protoreflect.MessageDescriptor)
 	addExts := func(xds protoreflect.ExtensionDescriptors) {
 		for i := 0; i < xds.Len(); i++ {
@@ -682,14 +720,84 @@ func buildFileExtensionLookup(filesReg *protoregistry.Files) map[protoreflect.Fu
 			walkMsg(md.Messages().Get(i))
 		}
 	}
-	filesReg.RangeFiles(func(fd protoreflect.FileDescriptor) bool {
+	addFile := func(fd protoreflect.FileDescriptor) {
 		addExts(fd.Extensions())
 		for i := 0; i < fd.Messages().Len(); i++ {
 			walkMsg(fd.Messages().Get(i))
 		}
+	}
+	// Seed authoritative embedded WKT extensions (such as Editions language feature
+	// extensions in google/protobuf/{go,cpp,java,c_sharp}_features.proto) so overrides
+	// like `features.(pb.go).api_level` resolve even when files do not explicitly import
+	// the feature file (`REQ-schema-wkt-authority`, `REQ-codegen-overrides`).
+	for _, df := range wkt.DescriptorSet().AllFiles() {
+		addFile(df)
+	}
+	if filesReg == nil {
+		return out
+	}
+	filesReg.RangeFiles(func(fd protoreflect.FileDescriptor) bool {
+		addFile(fd)
 		return true
 	})
 	return out
+}
+
+type optionPathSeg struct {
+	name  string
+	isExt bool
+}
+
+// parseOptionPath parses a Protobuf option path consisting of `.`-separated field
+// identifiers and parenthesized extension names (`(pkg.ext)` or `(.pkg.ext)`) at
+// any segment position, e.g. `features.(pb.go).api_level` or `(a.b).(c.d).leaf`.
+func parseOptionPath(s string) ([]optionPathSeg, error) {
+	var segs []optionPathSeg
+	for i := 0; i < len(s); {
+		if s[i] == '(' {
+			closeIdx := strings.IndexByte(s[i+1:], ')')
+			if closeIdx < 0 {
+				return nil, errors.New("unclosed '(' in custom extension option")
+			}
+			inner := s[i+1 : i+1+closeIdx]
+			if strings.ContainsRune(inner, '(') {
+				return nil, fmt.Errorf("invalid extension identifier %q", inner)
+			}
+			extName := strings.TrimPrefix(inner, ".")
+			if !isQualifiedProtoIdent(extName) {
+				return nil, fmt.Errorf("invalid extension identifier %q", extName)
+			}
+			segs = append(segs, optionPathSeg{name: extName, isExt: true})
+			i = i + 1 + closeIdx + 1
+			if i < len(s) {
+				if s[i] != '.' || i+1 == len(s) {
+					return nil, fmt.Errorf("unexpected trailing %q after ')'", s[i:])
+				}
+				i++
+			}
+			continue
+		}
+		dot := strings.IndexByte(s[i:], '.')
+		var part string
+		if dot < 0 {
+			part = s[i:]
+			i = len(s)
+		} else {
+			part = s[i : i+dot]
+			if i+dot+1 == len(s) {
+				return nil, fmt.Errorf("invalid option identifier %q", s)
+			}
+			i = i + dot + 1
+		}
+		if !isProtoIdent(part) {
+			return nil, fmt.Errorf("invalid option identifier %q", s)
+		}
+		segs = append(segs, optionPathSeg{name: part})
+	}
+	if len(segs) == 0 {
+		return nil, errors.New("empty option name")
+	}
+	return segs, nil
 }
 
 func resolveOptionTarget(
@@ -702,106 +810,118 @@ func resolveOptionTarget(
 		return resolvedOptionTarget{}, errors.New("empty option name")
 	}
 
+	segs, err := parseOptionPath(s)
+	if err != nil {
+		return resolvedOptionTarget{}, err
+	}
+
 	fileOptsDesc := (*descriptorpb.FileOptions)(nil).ProtoReflect().Descriptor()
+	extRes := wktFallbackTypeResolver{primary: typesReg}
 	extTypeFor := func(xd protoreflect.ExtensionDescriptor) protoreflect.ExtensionType {
-		if typesReg != nil {
-			if xt, err := typesReg.FindExtensionByName(xd.FullName()); err == nil && xt != nil {
-				return xt
-			}
+		if xt, err := extRes.FindExtensionByName(xd.FullName()); err == nil && xt != nil {
+			return xt
 		}
 		return dynamicpb.NewExtensionType(xd)
 	}
-
-	if s[0] == '(' {
-		closeIdx := strings.IndexByte(s, ')')
-		if closeIdx < 0 {
-			return resolvedOptionTarget{}, errors.New("unclosed '(' in custom extension option")
-		}
-		extName := strings.TrimPrefix(s[1:closeIdx], ".")
-		if !isQualifiedProtoIdent(extName) {
-			return resolvedOptionTarget{}, fmt.Errorf("invalid extension identifier %q", extName)
-		}
-		rest := s[closeIdx+1:]
-		var subNames []string
-		if rest != "" {
-			if rest[0] != '.' || len(rest) == 1 {
-				return resolvedOptionTarget{}, fmt.Errorf("unexpected trailing %q after ')'", rest)
-			}
-			subNames = strings.Split(rest[1:], ".")
-			for _, sn := range subNames {
-				if !isProtoIdent(sn) {
-					return resolvedOptionTarget{}, fmt.Errorf("invalid subfield identifier %q", sn)
-				}
-			}
-		}
-		xd, ok := extLookup[protoreflect.FullName(extName)]
+	resolveExt := func(name string, container protoreflect.MessageDescriptor) (protoreflect.FieldDescriptor, error) {
+		xd, ok := extLookup[protoreflect.FullName(name)]
 		if !ok {
-			return resolvedOptionTarget{}, fmt.Errorf("extension %q not found in compiled descriptors", extName)
+			return nil, fmt.Errorf("extension %q not found in compiled descriptors", name)
 		}
-		if xd.ContainingMessage().FullName() != fileOptsDesc.FullName() {
-			return resolvedOptionTarget{}, fmt.Errorf("extension %q extends %s, not %s", extName, xd.ContainingMessage().FullName(), fileOptsDesc.FullName())
+		if xd.ContainingMessage().FullName() != container.FullName() {
+			return nil, fmt.Errorf("extension %q extends %s, not %s", name, xd.ContainingMessage().FullName(), container.FullName())
 		}
-		xt := extTypeFor(xd)
-		return resolveSubfieldChain(xt.TypeDescriptor(), subNames)
+		return extTypeFor(xd).TypeDescriptor(), nil
 	}
 
-	if !isQualifiedProtoIdent(s) {
-		return resolvedOptionTarget{}, fmt.Errorf("invalid option identifier %q", s)
-	}
-	parts := strings.Split(s, ".")
-	if fd := fileOptsDesc.Fields().ByName(protoreflect.Name(parts[0])); fd != nil {
-		return resolveSubfieldChain(fd, parts[1:])
-	}
-	// Also accept unparenthesized qualified extension names (`pkg.ext`) if unambiguous.
-	if xd, ok := extLookup[protoreflect.FullName(s)]; ok {
-		if xd.ContainingMessage().FullName() != fileOptsDesc.FullName() {
-			return resolvedOptionTarget{}, fmt.Errorf("extension %q extends %s, not %s", s, xd.ContainingMessage().FullName(), fileOptsDesc.FullName())
+	allPlain := true
+	for _, seg := range segs {
+		if seg.isExt {
+			allPlain = false
+			break
 		}
-		xt := extTypeFor(xd)
-		return resolveSubfieldChain(xt.TypeDescriptor(), nil)
 	}
-	return resolvedOptionTarget{}, fmt.Errorf("unknown FileOptions field %q", s)
+	if allPlain && fileOptsDesc.Fields().ByName(protoreflect.Name(segs[0].name)) == nil {
+		// Also accept unparenthesized qualified extension names (`pkg.ext`) if unambiguous.
+		if xd, ok := extLookup[protoreflect.FullName(s)]; ok {
+			if xd.ContainingMessage().FullName() != fileOptsDesc.FullName() {
+				return resolvedOptionTarget{}, fmt.Errorf("extension %q extends %s, not %s", s, xd.ContainingMessage().FullName(), fileOptsDesc.FullName())
+			}
+			fd := extTypeFor(xd).TypeDescriptor()
+			if fd.IsList() || fd.IsMap() || fd.Kind() == protoreflect.MessageKind || fd.Kind() == protoreflect.GroupKind {
+				return resolvedOptionTarget{}, fmt.Errorf("%q is not a scalar or enum option", fd.FullName())
+			}
+			return resolvedOptionTarget{rootField: fd}, nil
+		}
+		return resolvedOptionTarget{}, fmt.Errorf("unknown FileOptions field %q", s)
+	}
+
+	curMsg := fileOptsDesc
+	var rootFD protoreflect.FieldDescriptor
+	var subs []protoreflect.FieldDescriptor
+	if len(segs) > 1 {
+		subs = make([]protoreflect.FieldDescriptor, 0, len(segs)-1)
+	}
+	for i, seg := range segs {
+		var fd protoreflect.FieldDescriptor
+		if seg.isExt {
+			fd, err = resolveExt(seg.name, curMsg)
+			if err != nil {
+				return resolvedOptionTarget{}, err
+			}
+		} else {
+			fd = curMsg.Fields().ByName(protoreflect.Name(seg.name))
+			if fd == nil {
+				if i == 0 {
+					return resolvedOptionTarget{}, fmt.Errorf("unknown FileOptions field %q", s)
+				}
+				return resolvedOptionTarget{}, fmt.Errorf("message %s has no field %q", curMsg.FullName(), seg.name)
+			}
+		}
+		isLast := i == len(segs)-1
+		if isLast {
+			if fd.IsList() || fd.IsMap() || fd.Kind() == protoreflect.MessageKind || fd.Kind() == protoreflect.GroupKind {
+				if i == 0 {
+					return resolvedOptionTarget{}, fmt.Errorf("%q is not a scalar or enum option", fd.FullName())
+				}
+				return resolvedOptionTarget{}, fmt.Errorf("%q is not a scalar or enum field", fd.FullName())
+			}
+		} else {
+			if fd.IsList() || fd.IsMap() || fd.Kind() != protoreflect.MessageKind {
+				return resolvedOptionTarget{}, fmt.Errorf("%q is not a singular message; cannot select %q", fd.FullName(), segs[i+1].name)
+			}
+			curMsg = fd.Message()
+		}
+		if i == 0 {
+			rootFD = fd
+		} else {
+			subs = append(subs, fd)
+		}
+	}
+	return resolvedOptionTarget{rootField: rootFD, subfields: subs}, nil
 }
 
-func resolveSubfieldChain(root protoreflect.FieldDescriptor, subNames []string) (resolvedOptionTarget, error) {
-	if len(subNames) == 0 {
-		if root.IsList() || root.IsMap() || root.Kind() == protoreflect.MessageKind || root.Kind() == protoreflect.GroupKind {
-			return resolvedOptionTarget{}, fmt.Errorf("%q is not a scalar or enum option", root.FullName())
-		}
-		return resolvedOptionTarget{rootField: root}, nil
+func bindFieldOnMessage(m protoreflect.Message, fd protoreflect.FieldDescriptor) protoreflect.FieldDescriptor {
+	if fd.IsExtension() || fd.Parent() == m.Descriptor() {
+		return fd
 	}
-	cur := root
-	subs := make([]protoreflect.FieldDescriptor, 0, len(subNames))
-	for i, name := range subNames {
-		if cur.IsList() || cur.IsMap() || cur.Kind() != protoreflect.MessageKind {
-			return resolvedOptionTarget{}, fmt.Errorf("%q is not a singular message; cannot select %q", cur.FullName(), name)
-		}
-		next := cur.Message().Fields().ByName(protoreflect.Name(name))
-		if next == nil {
-			return resolvedOptionTarget{}, fmt.Errorf("message %s has no field %q", cur.Message().FullName(), name)
-		}
-		if i == len(subNames)-1 {
-			if next.IsList() || next.IsMap() || next.Kind() == protoreflect.MessageKind || next.Kind() == protoreflect.GroupKind {
-				return resolvedOptionTarget{}, fmt.Errorf("%q is not a scalar or enum field", next.FullName())
-			}
-		}
-		subs = append(subs, next)
-		cur = next
+	if rebound := m.Descriptor().Fields().ByNumber(fd.Number()); rebound != nil {
+		return rebound
 	}
-	return resolvedOptionTarget{rootField: root, subfields: subs}, nil
+	return fd
 }
 
 func setOptionProtoreflectValue(opts *descriptorpb.FileOptions, target resolvedOptionTarget, v protoreflect.Value) {
 	m := opts.ProtoReflect()
 	if len(target.subfields) == 0 {
-		m.Set(target.rootField, v)
+		m.Set(bindFieldOnMessage(m, target.rootField), v)
 		return
 	}
-	cur := m.Mutable(target.rootField).Message()
+	cur := m.Mutable(bindFieldOnMessage(m, target.rootField)).Message()
 	for i := 0; i < len(target.subfields)-1; i++ {
-		cur = cur.Mutable(target.subfields[i]).Message()
+		cur = cur.Mutable(bindFieldOnMessage(cur, target.subfields[i])).Message()
 	}
-	cur.Set(target.subfields[len(target.subfields)-1], v)
+	cur.Set(bindFieldOnMessage(cur, target.subfields[len(target.subfields)-1]), v)
 }
 
 func celValueToOptionScalar(fd protoreflect.FieldDescriptor, val any) (protoreflect.Value, error) {
@@ -941,12 +1061,12 @@ func restoreAuthoredOptionValue(
 		}
 	} else {
 		// Check whether `orig` had the exact subfield chain populated.
-		hasOrigChain := orig != nil && orig.ProtoReflect().Has(target.rootField)
+		hasOrigChain := orig != nil && orig.ProtoReflect().Has(bindFieldOnMessage(orig.ProtoReflect(), target.rootField))
 		var origMsg protoreflect.Message
 		if hasOrigChain {
-			origMsg = orig.ProtoReflect().Get(target.rootField).Message()
+			origMsg = orig.ProtoReflect().Get(bindFieldOnMessage(orig.ProtoReflect(), target.rootField)).Message()
 			for i := 0; i < len(target.subfields)-1; i++ {
-				sf := target.subfields[i]
+				sf := bindFieldOnMessage(origMsg, target.subfields[i])
 				if !origMsg.Has(sf) {
 					hasOrigChain = false
 					break
@@ -955,13 +1075,13 @@ func restoreAuthoredOptionValue(
 			}
 		}
 		leaf := target.subfields[len(target.subfields)-1]
-		if hasOrigChain && origMsg.Has(leaf) {
-			dst := curM.Mutable(target.rootField).Message()
+		if hasOrigChain && origMsg.Has(bindFieldOnMessage(origMsg, leaf)) {
+			dst := curM.Mutable(bindFieldOnMessage(curM, target.rootField)).Message()
 			for i := 0; i < len(target.subfields)-1; i++ {
-				dst = dst.Mutable(target.subfields[i]).Message()
+				dst = dst.Mutable(bindFieldOnMessage(dst, target.subfields[i])).Message()
 			}
-			dst.Set(leaf, origMsg.Get(leaf))
-		} else if curM.Has(target.rootField) {
+			dst.Set(bindFieldOnMessage(dst, leaf), origMsg.Get(bindFieldOnMessage(origMsg, leaf)))
+		} else if curM.Has(bindFieldOnMessage(curM, target.rootField)) {
 			clearSubfieldAndPruneEmpty(curM, orig, target.rootField, target.subfields)
 		}
 	}
@@ -979,25 +1099,45 @@ func clearSubfieldAndPruneEmpty(
 	subs []protoreflect.FieldDescriptor,
 ) {
 	msgs := make([]protoreflect.Message, len(subs))
-	m := curRoot.Get(rootField).Message()
+	boundSubs := make([]protoreflect.FieldDescriptor, len(subs))
+	rootFD := bindFieldOnMessage(curRoot, rootField)
+	m := curRoot.Get(rootFD).Message()
 	msgs[0] = m
 	for i := 0; i < len(subs)-1; i++ {
-		if !m.Has(subs[i]) {
+		sf := bindFieldOnMessage(m, subs[i])
+		boundSubs[i] = sf
+		if !m.Has(sf) {
 			return
 		}
-		m = m.Get(subs[i]).Message()
+		m = m.Get(sf).Message()
 		msgs[i+1] = m
 	}
-	leaf := subs[len(subs)-1]
+	leaf := bindFieldOnMessage(msgs[len(subs)-1], subs[len(subs)-1])
 	msgs[len(subs)-1].Clear(leaf)
 
-	for i := len(subs) - 1; i > 0; i-- {
-		if isReflectMessageEmpty(msgs[i]) {
-			msgs[i-1].Clear(subs[i-1])
+	origHas := make([]bool, len(subs))
+	if orig != nil {
+		omRoot := orig.ProtoReflect()
+		if omRoot.Has(bindFieldOnMessage(omRoot, rootField)) {
+			origHas[0] = true
+			om := omRoot.Get(bindFieldOnMessage(omRoot, rootField)).Message()
+			for i := 0; i < len(subs)-1; i++ {
+				sf := bindFieldOnMessage(om, subs[i])
+				if !om.Has(sf) {
+					break
+				}
+				origHas[i+1] = true
+				om = om.Get(sf).Message()
+			}
 		}
 	}
-	if isReflectMessageEmpty(msgs[0]) && (orig == nil || !orig.ProtoReflect().Has(rootField)) {
-		curRoot.Clear(rootField)
+	for i := len(subs) - 1; i > 0; i-- {
+		if isReflectMessageEmpty(msgs[i]) && !origHas[i] {
+			msgs[i-1].Clear(boundSubs[i-1])
+		}
+	}
+	if isReflectMessageEmpty(msgs[0]) && !origHas[0] {
+		curRoot.Clear(rootFD)
 	}
 }
 

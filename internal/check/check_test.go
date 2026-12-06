@@ -5077,3 +5077,353 @@ func TestBuildRulesetAndRunTestsRepeatedSameAliasImport(t *testing.T) {
 		t.Fatalf("expected alias-conflict ErrRuleset mentioning %q and %q, got %v", want1, want2, err)
 	}
 }
+
+type forbidIDReader struct {
+	base   object.Reader
+	forbid map[object.ID]string
+}
+
+func (f forbidIDReader) Object(ctx context.Context, id object.ID) (object.Object, error) {
+	if label, blocked := f.forbid[id]; blocked {
+		return nil, fmt.Errorf("promised object not held locally: %s (%s)", id, label)
+	}
+	return f.base.Object(ctx, id)
+}
+
+func TestHistoricalGitBaselineScopesSubtrees(t *testing.T) {
+	ctx := t.Context()
+
+	// 1. Unit checks for collapseHistoricalRoots and joinHistoricalRepoRel.
+	if got := collapseHistoricalRoots([]string{"api/v1", "api", "api2", "api/v2", "shared"}); !slices.Equal(got, []string{"api", "api2", "shared"}) {
+		t.Fatalf("collapseHistoricalRoots = %v, want [api api2 shared]", got)
+	}
+	if got := collapseHistoricalRoots([]string{"api", ".", "shared"}); !slices.Equal(got, []string{"."}) {
+		t.Fatalf("collapseHistoricalRoots with dot = %v, want [.]", got)
+	}
+	if _, ok := joinHistoricalRepoRel("api", "../../outside"); ok {
+		t.Fatal("joinHistoricalRepoRel accepted escaping path ../../outside")
+	}
+	if got, ok := joinHistoricalRepoRel("api/sub", "../shared"); !ok || got != "api/shared" {
+		t.Fatalf("joinHistoricalRepoRel = (%q, %v), want (api/shared, true)", got, ok)
+	}
+	for _, absRaw := range []string{"C:/Users/dev/x", "C:/../../contrib", "c:rel", `\abs\path`} {
+		if got, ok := joinHistoricalRepoRel("api", absRaw); ok {
+			t.Fatalf("joinHistoricalRepoRel accepted non-relative Windows path %q -> %q", absRaw, got)
+		}
+	}
+
+	writeTree := func(t *testing.T, base string, files map[string]string) {
+		t.Helper()
+		for rel, content := range files {
+			dst := filepath.Join(base, filepath.FromSlash(rel))
+			if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(dst, []byte(content), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+
+	commitFiles := func(t *testing.T, repoDir string, files []gittest.File) object.Tree {
+		t.Helper()
+		if err := os.MkdirAll(repoDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		repo, err := git.Init(ctx, repoDir, git.DefaultInitOptions())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = gitdir.Close(repo) }()
+		tr := gittest.PersistTree(t, repo.Objects(), repo.Format(), files)
+		ident := object.Identity{Name: "PB", Email: "pb@example.test", When: object.RecordedTime{Seconds: 1700000000}}
+		c, err := object.NewCommit(ctx, repo.Format(), object.CommitSpec{Tree: tr, Author: ident, Committer: ident, Message: object.NewStringContent("c\n")})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := repo.Objects().Persist(ctx, c); err != nil {
+			t.Fatal(err)
+		}
+		mainRef := reference.MustNewName("refs/heads/main")
+		if _, err := repo.RawReferences().Update(ctx, reference.Batch{
+			Updates: []reference.Update{
+				{Name: mainRef, Old: reference.ExpectAny(), New: reference.SetDirect(c.ID())},
+				{Name: reference.MustNewName("HEAD"), Old: reference.ExpectAny(), New: reference.SetSymbolic(mainRef), NoDeref: true},
+			},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return tr
+	}
+
+	breakingRule := `celEnv: 1
+rules:
+  - id: FIELD_NO_DELETE
+    kind: breaking
+    target: field
+    severity: error
+    cel: "new != null"
+    message: "field deleted"
+`
+	const unrelatedProto = "syntax = \"proto3\";\npackage contrib.v1;\nmessage Unrelated { string secret = 1; }\n"
+
+	// 2. Direct materializeTreeFSBaseline check with a forbidding object.Reader simulating missing
+	// promisor tree & blob objects in unrelated `contrib/`.
+	mfRepo := filepath.Join(t.TempDir(), "mf")
+	mfTree := commitFiles(t, mfRepo, []gittest.File{
+		{Path: "api/v1/order.proto", Mode: object.ModeRegular, Data: []byte("syntax = \"proto3\";\npackage api.v1;\nmessage Order { string id = 1; string note = 2; }\n")},
+		{Path: "contrib/unrelated.proto", Mode: object.ModeRegular, Data: []byte(unrelatedProto)},
+		{Path: "contrib/pb.yaml", Mode: object.ModeSymlink, Data: []byte("../outside.yaml")},
+	})
+	mfGit, err := git.Open(ctx, filepath.Join(mfRepo, ".git"), git.DefaultOpenOptions())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = gitdir.Close(mfGit) }()
+	mfRootEntries, err := mfTree.Entries(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	forbid := make(map[object.ID]string)
+	for _, ent := range mfRootEntries {
+		if ent.Name() == "contrib" {
+			forbid[ent.TargetID()] = "contrib tree"
+		}
+	}
+	unrelBlob, err := object.NewBlob(ctx, mfGit.Format(), object.NewStringContent(unrelatedProto))
+	if err != nil {
+		t.Fatal(err)
+	}
+	forbid[unrelBlob.ID()] = "contrib/unrelated.proto"
+	if len(forbid) != 2 {
+		t.Fatalf("expected 2 forbidden IDs, got %v", forbid)
+	}
+	// Reload root tree via forbidIDReader so traversing into `contrib/` fails deterministically.
+	guardedReader := forbidIDReader{base: mfGit.Objects(), forbid: forbid}
+	rootObj, err := guardedReader.Object(ctx, mfTree.ID())
+	if err != nil {
+		t.Fatal(err)
+	}
+	guardedTreeFS := object.NewTreeFS(ctx, object.BindReader(rootObj.(object.Tree), guardedReader).(object.Tree))
+	apiPop, err := materializeTreeFSBaseline(ctx, guardedTreeFS, "api", mfRepo, "HEAD", BaselineOptions{})
+	if err != nil {
+		t.Fatalf("materializeTreeFSBaseline(api) touched forbidden contrib object: %v", err)
+	}
+	if !slices.Equal(apiPop.CheckedPaths, []string{"v1/order.proto"}) {
+		t.Fatalf("materializeTreeFSBaseline(api) CheckedPaths = %v, want [v1/order.proto]", apiPop.CheckedPaths)
+	}
+	// Control check: walking from "." MUST hit the forbidden contrib object so the test cannot pass trivially.
+	if _, err := materializeTreeFSBaseline(ctx, guardedTreeFS, ".", mfRepo, "HEAD", BaselineOptions{}); err == nil || !strings.Contains(err.Error(), "promised object not held locally") {
+		t.Fatalf("expected root walk to hit promised object error, got %v", err)
+	}
+	// Scoping from relSubdir = "." with `-I api` (from repo root) and `-I .` (from `api/`, e.g. targeted run)
+	// must NOT short-circuit to walking "." or touch `contrib/`.
+	incRootPop, err := materializeTreeFSBaseline(ctx, guardedTreeFS, ".", mfRepo, "HEAD", BaselineOptions{
+		IncludeDirs: []string{"api"},
+		World:       &schema.World{Mode: schema.ModeManifestFree, WorkingDir: mfRepo},
+	})
+	if err != nil {
+		t.Fatalf("materializeTreeFSBaseline(., -I api) touched forbidden contrib object: %v", err)
+	}
+	if !slices.Equal(incRootPop.CheckedPaths, []string{"v1/order.proto"}) {
+		t.Fatalf("materializeTreeFSBaseline(., -I api) CheckedPaths = %v, want [v1/order.proto]", incRootPop.CheckedPaths)
+	}
+	incSubPop, err := materializeTreeFSBaseline(ctx, guardedTreeFS, ".", mfRepo, "HEAD", BaselineOptions{
+		IncludeDirs: []string{"."},
+		World:       &schema.World{Mode: schema.ModeManifestFree, WorkingDir: filepath.Join(mfRepo, "api")},
+	})
+	if err != nil {
+		t.Fatalf("materializeTreeFSBaseline(., -I . from api/) touched forbidden contrib object: %v", err)
+	}
+	if !slices.Equal(incSubPop.CheckedPaths, []string{"v1/order.proto"}) {
+		t.Fatalf("materializeTreeFSBaseline(., -I . from api/) CheckedPaths = %v, want [v1/order.proto]", incSubPop.CheckedPaths)
+	}
+	// Multi-target manifest-free run (anchored at ".") with two subtrees skips `contrib/`.
+	mtRepo := filepath.Join(t.TempDir(), "mt")
+	mtTree := commitFiles(t, mtRepo, []gittest.File{
+		{Path: "api/v1/a.proto", Mode: object.ModeRegular, Data: []byte("syntax = \"proto3\";\npackage api.v1;\nmessage A {}\n")},
+		{Path: "api/v2/b.proto", Mode: object.ModeRegular, Data: []byte("syntax = \"proto3\";\npackage api.v2;\nmessage B {}\n")},
+		{Path: "contrib/unrelated.proto", Mode: object.ModeRegular, Data: []byte(unrelatedProto)},
+	})
+	mtGit, err := git.Open(ctx, filepath.Join(mtRepo, ".git"), git.DefaultOpenOptions())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = gitdir.Close(mtGit) }()
+	mtForbid := map[object.ID]string{unrelBlob.ID(): "contrib/unrelated.proto"}
+	mtEntries, err := mtTree.Entries(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, ent := range mtEntries {
+		if ent.Name() == "contrib" {
+			mtForbid[ent.TargetID()] = "contrib tree"
+		}
+	}
+	mtReader := forbidIDReader{base: mtGit.Objects(), forbid: mtForbid}
+	mtRootObj, err := mtReader.Object(ctx, mtTree.ID())
+	if err != nil {
+		t.Fatal(err)
+	}
+	mtFS := object.NewTreeFS(ctx, object.BindReader(mtRootObj.(object.Tree), mtReader).(object.Tree))
+	mtPop, err := materializeTreeFSBaseline(ctx, mtFS, ".", mtRepo, "HEAD", BaselineOptions{
+		World: &schema.World{
+			Mode:       schema.ModeManifestFree,
+			WorkingDir: mtRepo,
+			Sources: []schema.ModuleSource{
+				{Kind: schema.SourceOwned, ModuleDir: filepath.Join(mtRepo, "api", "v1")},
+				{Kind: schema.SourceOwned, ModuleDir: filepath.Join(mtRepo, "api", "v2")},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("materializeTreeFSBaseline(., multi-target) touched forbidden contrib object: %v", err)
+	}
+	if !slices.Equal(mtPop.CheckedPaths, []string{"a.proto", "b.proto"}) {
+		t.Fatalf("materializeTreeFSBaseline(., multi-target) CheckedPaths = %v, want [a.proto b.proto]", mtPop.CheckedPaths)
+	}
+
+	// Root `pb.yaml` declaring `root: api` scopes strictly to `api/` without walking `contrib/`.
+	rootModRepo := filepath.Join(t.TempDir(), "rootmod")
+	rootModTree := commitFiles(t, rootModRepo, []gittest.File{
+		{Path: "pb.yaml", Mode: object.ModeRegular, Data: []byte("module: github.com/acme/rootmod\nroot: api\n")},
+		{Path: "api/v1/r.proto", Mode: object.ModeRegular, Data: []byte("syntax = \"proto3\";\npackage api.v1;\nmessage R {}\n")},
+		{Path: "contrib/unrelated.proto", Mode: object.ModeRegular, Data: []byte(unrelatedProto)},
+	})
+	rmGit, err := git.Open(ctx, filepath.Join(rootModRepo, ".git"), git.DefaultOpenOptions())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = gitdir.Close(rmGit) }()
+	rmForbid := map[object.ID]string{unrelBlob.ID(): "contrib/unrelated.proto"}
+	rmEntries, err := rootModTree.Entries(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, ent := range rmEntries {
+		if ent.Name() == "contrib" {
+			rmForbid[ent.TargetID()] = "contrib tree"
+		}
+	}
+	rmReader := forbidIDReader{base: rmGit.Objects(), forbid: rmForbid}
+	rmRootObj, err := rmReader.Object(ctx, rootModTree.ID())
+	if err != nil {
+		t.Fatal(err)
+	}
+	rmFS := object.NewTreeFS(ctx, object.BindReader(rmRootObj.(object.Tree), rmReader).(object.Tree))
+	rmPop, err := materializeTreeFSBaseline(ctx, rmFS, ".", rootModRepo, "HEAD", BaselineOptions{})
+	if err != nil {
+		t.Fatalf("materializeTreeFSBaseline(., root: api) touched forbidden contrib object: %v", err)
+	}
+	if !slices.Equal(rmPop.CheckedPaths, []string{"v1/r.proto"}) {
+		t.Fatalf("materializeTreeFSBaseline(., root: api) CheckedPaths = %v, want [v1/r.proto]", rmPop.CheckedPaths)
+	}
+
+	// End-to-end Breaking on `api/` ignores unrelated symlinked `contrib/pb.yaml`.
+	writeTree(t, mfRepo, map[string]string{
+		"api/pb.yaml":            "module: github.com/acme/repo/api\nbreaking:\n  rulesets:\n    - path: ./rules\n      alias: local\n  enable:\n    - local:FIELD_NO_DELETE\n",
+		"api/rules/b.rules.yaml": breakingRule,
+		"api/v1/order.proto":     "syntax = \"proto3\";\npackage api.v1;\nmessage Order { string id = 1; }\n",
+	})
+	res, err := Breaking(ctx, BreakingOptions{
+		WorkingDir: filepath.Join(mfRepo, "api"),
+		Against:    "HEAD",
+	})
+	if err != nil {
+		t.Fatalf("Breaking on subdir with unrelated contrib/pb.yaml symlink failed: %v", err)
+	}
+	if len(res.Findings) != 1 || res.Findings[0].Rule != "local:FIELD_NO_DELETE" {
+		t.Fatalf("expected 1 FIELD_NO_DELETE finding, got %+v", res.Findings)
+	}
+
+	// 3. Workspace `pb.work` at repo root with `use: [common, app]` and member local `replace: ../shared`
+	// resolves both `common` and `shared` without reading unrelated `contrib/` (forbidden tree & symlink).
+	wsRepo := filepath.Join(t.TempDir(), "ws")
+	const wsWork = "use:\n  - common\n  - app\nreplace:\n  github.com/acme/overridden: ./shared\n"
+	const commonYAML = "module: github.com/acme/common\n"
+	const commonProto = "syntax = \"proto3\";\npackage common.v1;\nmessage Id { string v = 1; }\n"
+	const sharedYAML = "module: github.com/acme/shared\n"
+	const sharedProto = "syntax = \"proto3\";\npackage shared.v1;\nmessage Tag { string k = 1; }\n"
+	// `app/pb.yaml` sets `github.com/acme/overridden` to `../contrib/blocked`, which `pb.work` overrides to `./shared`.
+	const appYAML = "module: github.com/acme/app\ndeps:\n  github.com/acme/common: v0.1.0\n  github.com/acme/shared: v0.1.0\nreplace:\n  github.com/acme/overridden: ../contrib/blocked\n  github.com/acme/shared: ../shared\nbreaking:\n  rulesets:\n    - path: ./rules\n      alias: local\n  enable:\n    - local:FIELD_NO_DELETE\n"
+	const oldAppProto = "syntax = \"proto3\";\npackage app.v1;\nimport \"common/v1/id.proto\";\nimport \"shared/v1/tag.proto\";\nmessage Item { common.v1.Id id = 1; shared.v1.Tag tag = 2; string removed = 3; }\n"
+	const newAppProto = "syntax = \"proto3\";\npackage app.v1;\nimport \"common/v1/id.proto\";\nimport \"shared/v1/tag.proto\";\nmessage Item { common.v1.Id id = 1; shared.v1.Tag tag = 2; }\n"
+	wsTree := commitFiles(t, wsRepo, []gittest.File{
+		{Path: "pb.work", Mode: object.ModeRegular, Data: []byte(wsWork)},
+		{Path: "common/pb.yaml", Mode: object.ModeRegular, Data: []byte(commonYAML)},
+		{Path: "common/common/v1/id.proto", Mode: object.ModeRegular, Data: []byte(commonProto)},
+		{Path: "shared/pb.yaml", Mode: object.ModeRegular, Data: []byte(sharedYAML)},
+		{Path: "shared/shared/v1/tag.proto", Mode: object.ModeRegular, Data: []byte(sharedProto)},
+		{Path: "app/pb.yaml", Mode: object.ModeRegular, Data: []byte(appYAML)},
+		{Path: "app/app/v1/item.proto", Mode: object.ModeRegular, Data: []byte(oldAppProto)},
+		{Path: "contrib/unrelated.proto", Mode: object.ModeRegular, Data: []byte(unrelatedProto)},
+		{Path: "contrib/pb.yaml", Mode: object.ModeSymlink, Data: []byte("../outside.yaml")},
+	})
+	wsGit, err := git.Open(ctx, filepath.Join(wsRepo, ".git"), git.DefaultOpenOptions())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = gitdir.Close(wsGit) }()
+	wsEntries, err := wsTree.Entries(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wsForbid := map[object.ID]string{unrelBlob.ID(): "contrib/unrelated.proto"}
+	for _, ent := range wsEntries {
+		if ent.Name() == "contrib" {
+			wsForbid[ent.TargetID()] = "contrib tree"
+		}
+	}
+	wsGuardedReader := forbidIDReader{base: wsGit.Objects(), forbid: wsForbid}
+	wsRootObj, err := wsGuardedReader.Object(ctx, wsTree.ID())
+	if err != nil {
+		t.Fatal(err)
+	}
+	wsGuardedFS := object.NewTreeFS(ctx, object.BindReader(wsRootObj.(object.Tree), wsGuardedReader).(object.Tree))
+	wsPop, err := materializeTreeFSBaseline(ctx, wsGuardedFS, "app", wsRepo, "HEAD", BaselineOptions{})
+	if err != nil {
+		t.Fatalf("materializeTreeFSBaseline(app workspace) failed: %v", err)
+	}
+	if !slices.Equal(wsPop.CheckedPaths, []string{"app/v1/item.proto"}) {
+		t.Fatalf("materializeTreeFSBaseline(app workspace) CheckedPaths = %v, want [app/v1/item.proto]", wsPop.CheckedPaths)
+	}
+	writeTree(t, wsRepo, map[string]string{
+		"pb.work":                    wsWork,
+		"common/pb.yaml":             commonYAML,
+		"common/common/v1/id.proto":  commonProto,
+		"shared/pb.yaml":             sharedYAML,
+		"shared/shared/v1/tag.proto": sharedProto,
+		"app/pb.yaml":                appYAML,
+		"app/rules/b.rules.yaml":     breakingRule,
+		"app/app/v1/item.proto":      newAppProto,
+	})
+	wsRes, err := Breaking(ctx, BreakingOptions{
+		WorkingDir: filepath.Join(wsRepo, "app"),
+		Against:    "HEAD",
+	})
+	if err != nil {
+		t.Fatalf("Breaking on workspace member with replace failed: %v", err)
+	}
+	if len(wsRes.Findings) != 1 || wsRes.Findings[0].Rule != "local:FIELD_NO_DELETE" {
+		t.Fatalf("expected 1 FIELD_NO_DELETE finding in workspace, got %+v", wsRes.Findings)
+	}
+
+	// 4. Symlinked control manifest in-scope (`api/pb.yaml`) is still rejected.
+	symRepo := filepath.Join(t.TempDir(), "sym")
+	commitFiles(t, symRepo, []gittest.File{
+		{Path: "api/pb.yaml", Mode: object.ModeSymlink, Data: []byte("../other.yaml")},
+		{Path: "api/v1/a.proto", Mode: object.ModeRegular, Data: []byte("syntax = \"proto3\";\npackage api.v1;\nmessage A {}\n")},
+	})
+	writeTree(t, symRepo, map[string]string{
+		"api/pb.yaml":            "module: github.com/acme/sym/api\nbreaking:\n  rulesets:\n    - path: ./rules\n      alias: local\n  enable:\n    - local:FIELD_NO_DELETE\n",
+		"api/rules/b.rules.yaml": breakingRule,
+		"api/v1/a.proto":         "syntax = \"proto3\";\npackage api.v1;\nmessage A {}\n",
+	})
+	_, symErr := Breaking(ctx, BreakingOptions{
+		WorkingDir: filepath.Join(symRepo, "api"),
+		Against:    "HEAD",
+	})
+	if !errors.Is(symErr, ErrBaseline) || !strings.Contains(symErr.Error(), "must not be a symbolic link") {
+		t.Fatalf("expected symlink rejection ErrBaseline, got %v", symErr)
+	}
+}
