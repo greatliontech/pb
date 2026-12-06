@@ -163,8 +163,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-cfg-machine-settings"
-  content_hash: "cd7e720d8d641f50a9b2d3f507d9d6e0319bb7ecda3a27b1f86494a2a20ead94"
-  source_hash: "cf50a75e29f4cc264ece2b587c56c380cd160fadd79a6a3f50f2d4238880f2ce"
+  content_hash: "0021c23eb86d2285145028b295f86262f46355c55721ffb0f3c69d1d8dd35161"
+  source_hash: "93469a9133c2afae9a84a9416254c25aff050d45a356b4611fa51b99923eca53"
   backend: "go"
   symbol: "github.com/greatliontech/pb/internal/config.LoadMachineSettingsWithEnv"
   role: BINDING_ROLE_IMPLEMENTS
@@ -173,8 +173,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-cfg-machine-settings"
-  content_hash: "cd7e720d8d641f50a9b2d3f507d9d6e0319bb7ecda3a27b1f86494a2a20ead94"
-  source_hash: "cf50a75e29f4cc264ece2b587c56c380cd160fadd79a6a3f50f2d4238880f2ce"
+  content_hash: "0021c23eb86d2285145028b295f86262f46355c55721ffb0f3c69d1d8dd35161"
+  source_hash: "93469a9133c2afae9a84a9416254c25aff050d45a356b4611fa51b99923eca53"
   backend: "go"
   symbol: "github.com/greatliontech/pb/internal/config.TestRuleFileAndMachineSettings"
   role: BINDING_ROLE_TESTS
@@ -193,8 +193,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-cfg-machine-settings"
-  content_hash: "cd7e720d8d641f50a9b2d3f507d9d6e0319bb7ecda3a27b1f86494a2a20ead94"
-  source_hash: "cf50a75e29f4cc264ece2b587c56c380cd160fadd79a6a3f50f2d4238880f2ce"
+  content_hash: "0021c23eb86d2285145028b295f86262f46355c55721ffb0f3c69d1d8dd35161"
+  source_hash: "93469a9133c2afae9a84a9416254c25aff050d45a356b4611fa51b99923eca53"
   backend: "go"
   symbol: "github.com/greatliontech/pb/internal/config.ParseMachineConfig"
   role: BINDING_ROLE_IMPLEMENTS
