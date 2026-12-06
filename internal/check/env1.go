@@ -87,9 +87,9 @@ type userFunction struct {
 }
 
 type compiledScope struct {
-	opts []cel.EnvOption
-	err  error
-	busy bool
+	byName map[string]cel.EnvOption
+	err    error
+	busy   bool
 }
 
 type funcKey struct {
@@ -235,7 +235,7 @@ func (e *Env) CompileRule(r *ResolvedRule) (*CompiledRule, error) {
 		}
 	}
 
-	scopeOpts, err := e.compileScopeOnce(r.Scope)
+	scopeByName, err := e.compileScopeOnce(r.Scope)
 	if err != nil {
 		return nil, err
 	}
@@ -264,8 +264,43 @@ func (e *Env) CompileRule(r *ResolvedRule) (*CompiledRule, error) {
 		paramOpts = append(paramOpts, cel.Variable(qualName, pt))
 	}
 
-	allOpts := make([]cel.EnvOption, 0, len(scopeOpts)+len(targetOpts)+len(paramOpts))
-	allOpts = append(allOpts, scopeOpts...)
+	// Parse expressions once against `e.base` (which owns all parser macros) and
+	// attach only the directly referenced user functions so `ruleEnv.Extend` and
+	// `ruleEnv.Program` stay O(direct callees) instead of O(total scope functions).
+	predParsed, iss := e.base.Parse(r.CEL)
+	if iss != nil && iss.Err() != nil {
+		return nil, fmt.Errorf("%w: %s: %v", ErrCompile, r.QualifiedID(), iss.Err())
+	}
+	var msgParsed *cel.Ast
+	var msgParseErr error
+	if r.Message.CEL != "" {
+		var mIss *cel.Issues
+		msgParsed, mIss = e.base.Parse(r.Message.CEL)
+		if mIss != nil && mIss.Err() != nil {
+			msgParseErr = mIss.Err()
+		}
+	}
+	var fixParsed *cel.Ast
+	var fixParseErr error
+	if r.Fix != nil {
+		var fIss *cel.Issues
+		fixParsed, fIss = e.base.Parse(r.Fix.ReplacementCEL)
+		if fIss != nil && fIss.Err() != nil {
+			fixParseErr = fIss.Err()
+		}
+	}
+
+	allOpts := make([]cel.EnvOption, 0, len(targetOpts)+len(paramOpts)+4)
+	if len(scopeByName) > 0 {
+		seenFn := make(map[string]bool)
+		collectReferencedScopeFuncs(predParsed, scopeByName, seenFn, &allOpts)
+		if msgParsed != nil && msgParseErr == nil {
+			collectReferencedScopeFuncs(msgParsed, scopeByName, seenFn, &allOpts)
+		}
+		if fixParsed != nil && fixParseErr == nil {
+			collectReferencedScopeFuncs(fixParsed, scopeByName, seenFn, &allOpts)
+		}
+	}
 	allOpts = append(allOpts, targetOpts...)
 	allOpts = append(allOpts, paramOpts...)
 
@@ -274,7 +309,7 @@ func (e *Env) CompileRule(r *ResolvedRule) (*CompiledRule, error) {
 		return nil, fmt.Errorf("%w: %s: %v", ErrCompile, r.QualifiedID(), err)
 	}
 
-	predAST, iss := ruleEnv.Compile(r.CEL)
+	predAST, iss := ruleEnv.Check(predParsed)
 	if iss != nil && iss.Err() != nil {
 		return nil, fmt.Errorf("%w: %s: %v", ErrCompile, r.QualifiedID(), iss.Err())
 	}
@@ -294,7 +329,10 @@ func (e *Env) CompileRule(r *ResolvedRule) (*CompiledRule, error) {
 	}
 
 	if r.Message.CEL != "" {
-		msgAST, mIss := ruleEnv.Compile(r.Message.CEL)
+		if msgParseErr != nil {
+			return nil, fmt.Errorf("%w: %s: message.cel: %v", ErrCompile, r.QualifiedID(), msgParseErr)
+		}
+		msgAST, mIss := ruleEnv.Check(msgParsed)
 		if mIss != nil && mIss.Err() != nil {
 			return nil, fmt.Errorf("%w: %s: message.cel: %v", ErrCompile, r.QualifiedID(), mIss.Err())
 		}
@@ -309,7 +347,10 @@ func (e *Env) CompileRule(r *ResolvedRule) (*CompiledRule, error) {
 	}
 
 	if r.Fix != nil {
-		fixAST, fIss := ruleEnv.Compile(r.Fix.ReplacementCEL)
+		if fixParseErr != nil {
+			return nil, fmt.Errorf("%w: %s: fix.replacement_cel: %v", ErrCompile, r.QualifiedID(), fixParseErr)
+		}
+		fixAST, fIss := ruleEnv.Check(fixParsed)
 		if fIss != nil && fIss.Err() != nil {
 			return nil, fmt.Errorf("%w: %s: fix.replacement_cel: %v", ErrCompile, r.QualifiedID(), fIss.Err())
 		}
@@ -599,7 +640,34 @@ func targetBindingOptions(kind Kind, target Target) ([]cel.EnvOption, error) {
 
 // --- Non-recursive Ruleset Scope & User Function Compilation ---
 
-func (e *Env) compileScopeOnce(sc *RulesetScope) ([]cel.EnvOption, error) {
+func collectReferencedScopeFuncs(parsed *cel.Ast, available map[string]cel.EnvOption, seen map[string]bool, out *[]cel.EnvOption) {
+	if parsed == nil || len(available) == 0 {
+		return
+	}
+	celast.PreOrderVisit(parsed.NativeRep().Expr(), celast.NewExprVisitor(func(ex celast.Expr) {
+		if ex.Kind() != celast.CallKind {
+			return
+		}
+		c := ex.AsCall()
+		var key string
+		if !c.IsMemberFunction() {
+			key = strings.TrimPrefix(c.FunctionName(), ".")
+		} else if tgt := c.Target(); tgt != nil && tgt.Kind() == celast.IdentKind {
+			key = strings.TrimPrefix(tgt.AsIdent(), ".") + "." + c.FunctionName()
+		} else {
+			return
+		}
+		if seen[key] {
+			return
+		}
+		if opt, ok := available[key]; ok {
+			seen[key] = true
+			*out = append(*out, opt)
+		}
+	}))
+}
+
+func (e *Env) compileScopeOnce(sc *RulesetScope) (map[string]cel.EnvOption, error) {
 	if sc == nil {
 		return nil, nil
 	}
@@ -607,16 +675,16 @@ func (e *Env) compileScopeOnce(sc *RulesetScope) ([]cel.EnvOption, error) {
 		if cached.busy {
 			return nil, fmt.Errorf("%w: %s: cyclic ruleset scope compilation", ErrCompile, sc.Label)
 		}
-		return cached.opts, cached.err
+		return cached.byName, cached.err
 	}
 	cs := &compiledScope{busy: true}
 	e.scopes[sc] = cs
-	cs.opts, cs.err = e.compileScopeImpl(sc)
+	cs.byName, cs.err = e.compileScopeImpl(sc)
 	cs.busy = false
-	return cs.opts, cs.err
+	return cs.byName, cs.err
 }
 
-func (e *Env) compileScopeImpl(sc *RulesetScope) ([]cel.EnvOption, error) {
+func (e *Env) compileScopeImpl(sc *RulesetScope) (map[string]cel.EnvOption, error) {
 	aliases := make([]string, 0, len(sc.Imported))
 	for a := range sc.Imported {
 		if isReservedAlias(a) {
@@ -626,7 +694,7 @@ func (e *Env) compileScopeImpl(sc *RulesetScope) ([]cel.EnvOption, error) {
 	}
 	sort.Strings(aliases)
 
-	var lent []cel.EnvOption
+	available := make(map[string]cel.EnvOption, len(sc.Functions))
 	for _, alias := range aliases {
 		impScope := sc.Imported[alias]
 		if _, err := e.compileScopeOnce(impScope); err != nil {
@@ -634,44 +702,51 @@ func (e *Env) compileScopeImpl(sc *RulesetScope) ([]cel.EnvOption, error) {
 		}
 		for _, fn := range impScope.Functions {
 			uf := e.functions[funcKey{scope: impScope, name: fn.Name}]
-			lent = append(lent, e.declareUserFunction(alias+"."+fn.Name, uf))
+			qual := alias + "." + fn.Name
+			opt := e.declareUserFunction(qual, uf)
+			if e.base.HasFunction(qual) {
+				if _, err := e.base.Extend(opt); err != nil {
+					return nil, fmt.Errorf("%w: %s: imported function %s: %v", ErrCompile, sc.Label, qual, err)
+				}
+			}
+			available[qual] = opt
 		}
 	}
 
-	orderedFns, err := e.topologicalFunctionOrder(sc)
+	orderedFns, parsedByName, err := e.topologicalFunctionOrder(sc)
 	if err != nil {
 		return nil, err
 	}
-	var opts []cel.EnvOption
-	opts = append(opts, lent...)
 	for _, fn := range orderedFns {
-		uf, err := e.compileUserFunction(sc, fn, lent)
+		uf, err := e.compileUserFunction(sc, fn, parsedByName[fn.Name], available)
 		if err != nil {
 			return nil, err
 		}
-		opts = append(opts, e.declareUserFunction(fn.Name, uf))
+		available[fn.Name] = e.declareUserFunction(fn.Name, uf)
 	}
-	return opts, nil
+	return available, nil
 }
 
-func (e *Env) topologicalFunctionOrder(sc *RulesetScope) ([]ScopeFunction, error) {
+func (e *Env) topologicalFunctionOrder(sc *RulesetScope) ([]ScopeFunction, map[string]*cel.Ast, error) {
 	own := make(map[string]ScopeFunction, len(sc.Functions))
 	for _, fn := range sc.Functions {
 		own[fn.Name] = fn
 	}
 	calls := make(map[string][]string, len(sc.Functions))
+	parsedByName := make(map[string]*cel.Ast, len(sc.Functions))
 	for _, fn := range sc.Functions {
 		parsed, iss := e.base.Parse(fn.CEL)
 		if iss != nil && iss.Err() != nil {
-			return nil, fmt.Errorf("%w: %s (%s): function %s: %v", ErrCompile, sc.Label, fn.File, fn.Name, iss.Err())
+			return nil, nil, fmt.Errorf("%w: %s (%s): function %s: %v", ErrCompile, sc.Label, fn.File, fn.Name, iss.Err())
 		}
+		parsedByName[fn.Name] = parsed
 		seen := make(map[string]bool)
 		celast.PreOrderVisit(parsed.NativeRep().Expr(), celast.NewExprVisitor(func(ex celast.Expr) {
 			if ex.Kind() != celast.CallKind {
 				return
 			}
 			c := ex.AsCall()
-			name := c.FunctionName()
+			name := strings.TrimPrefix(c.FunctionName(), ".")
 			if _, isOwn := own[name]; isOwn && !seen[name] && !c.IsMemberFunction() {
 				seen[name] = true
 				calls[fn.Name] = append(calls[fn.Name], name)
@@ -713,13 +788,13 @@ func (e *Env) topologicalFunctionOrder(sc *RulesetScope) ([]ScopeFunction, error
 	}
 	for _, fn := range sc.Functions {
 		if err := visit(fn.Name); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 	}
-	return order, nil
+	return order, parsedByName, nil
 }
 
-func (e *Env) compileUserFunction(sc *RulesetScope, fn ScopeFunction, lent []cel.EnvOption) (*userFunction, error) {
+func (e *Env) compileUserFunction(sc *RulesetScope, fn ScopeFunction, parsed *cel.Ast, available map[string]cel.EnvOption) (*userFunction, error) {
 	key := funcKey{scope: sc, name: fn.Name}
 	if uf, exists := e.functions[key]; exists {
 		return uf, nil
@@ -735,7 +810,7 @@ func (e *Env) compileUserFunction(sc *RulesetScope, fn ScopeFunction, lent []cel
 		name:     fn.Name,
 		overload: fmt.Sprintf("%s.%s#%d", sc.Label, fn.Name, len(e.functions)),
 	}
-	var opts []cel.EnvOption
+	opts := make([]cel.EnvOption, 0, len(fn.Params)+4)
 	for _, p := range fn.Params {
 		pt, err := celTypeOf(p.ParsedType)
 		if err != nil {
@@ -750,17 +825,14 @@ func (e *Env) compileUserFunction(sc *RulesetScope, fn ScopeFunction, lent []cel
 		return nil, fmt.Errorf("%w: %s: function %s return type: %v", ErrCompile, where, fn.Name, err)
 	}
 	uf.ret = ret
-	opts = append(opts, lent...)
-	for _, prev := range sc.Functions {
-		if compiledPrev, ok := e.functions[funcKey{scope: sc, name: prev.Name}]; ok {
-			opts = append(opts, e.declareUserFunction(compiledPrev.name, compiledPrev))
-		}
+	if len(available) > 0 {
+		collectReferencedScopeFuncs(parsed, available, make(map[string]bool), &opts)
 	}
 	fnEnv, err := e.base.Extend(opts...)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %s: function %s: %v", ErrCompile, where, fn.Name, err)
 	}
-	ast, iss := fnEnv.Compile(fn.CEL)
+	ast, iss := fnEnv.Check(parsed)
 	if iss != nil && iss.Err() != nil {
 		return nil, fmt.Errorf("%w: %s: function %s: %v", ErrCompile, where, fn.Name, iss.Err())
 	}

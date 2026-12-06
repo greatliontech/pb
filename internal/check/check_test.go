@@ -5427,3 +5427,266 @@ rules:
 		t.Fatalf("expected symlink rejection ErrBaseline, got %v", symErr)
 	}
 }
+
+func TestScopedFunctionPruningComprehensionFixMsgAndErrorOrder(t *testing.T) {
+	ctx := context.Background()
+	sb := pbtest.NewSandbox(t)
+	sb.WriteFiles(t, map[string]string{
+		"pb.yaml": `module: github.com/acme/scoped
+lint:
+  rulesets:
+    - path: ./rules
+      alias: local
+`,
+		"core/helpers.rules.yaml": `celEnv: 1
+functions:
+  - name: formatMsg
+    params:
+      - name: n
+        type: string
+    returns: string
+    cel: "'rename ' + n"
+  - name: upperName
+    params:
+      - name: n
+        type: string
+    returns: string
+    cel: n.upperAscii()
+  - name: okField
+    params:
+      - name: n
+        type: string
+    returns: bool
+    cel: n != "bad"
+rules: []
+`,
+		"rules/style.rules.yaml": `celEnv: 1
+imports:
+  - alias: c
+    path: ../core
+functions:
+  - name: localMsg
+    params:
+      - name: n
+        type: string
+    returns: string
+    cel: c.formatMsg(n)
+  - name: localFix
+    params:
+      - name: n
+        type: string
+    returns: string
+    cel: c.upperName(n)
+  - name: allFieldsOK
+    params:
+      - name: m
+        type: google.protobuf.DescriptorProto
+    returns: bool
+    cel: cel.bind(fs, m.field, fs.all(f, c.okField(f.name)))
+rules:
+  - id: CHECK_MSG_AND_FIX_HELPERS
+    kind: lint
+    target: message
+    severity: error
+    cel: allFieldsOK(message)
+    message:
+      cel: localMsg(message.name)
+    fix:
+      replacement_cel: localFix(message.name)
+`,
+		"acme/v1/a.proto": "edition = \"2023\";\npackage acme.v1;\nmessage Order { string bad = 1; }\n",
+	})
+	rep, err := Lint(ctx, LintOptions{WorkingDir: sb.WorkDir, Cache: sb.Cache, Getenv: sb.Getenv})
+	if err != nil {
+		t.Fatalf("Lint with msg/fix/comprehension helpers failed: %v", err)
+	}
+	if len(rep.Findings) != 1 {
+		t.Fatalf("expected 1 finding, got %+v", rep.Findings)
+	}
+	f := rep.Findings[0]
+	if f.Message != "rename Order" {
+		t.Fatalf("message = %q, want %q", f.Message, "rename Order")
+	}
+	if f.Fix == nil || f.Fix.NewText != "ORDER" {
+		t.Fatalf("fix = %+v, want NewText=ORDER", f.Fix)
+	}
+
+	// Eager validation: broken unused helper in imported scope still fails compilation.
+	brokenHelperRS, err := BuildRulesetFromFiles("mem:broken", "b", map[string][]byte{
+		"b.rules.yaml": []byte(`celEnv: 1
+functions:
+  - name: unusedBroken
+    params: []
+    returns: bool
+    cel: "123"
+rules:
+  - id: OK
+    kind: lint
+    target: message
+    severity: error
+    cel: "true"
+    message: ok
+`),
+	}, nil)
+	if err != nil {
+		t.Fatalf("BuildRulesetFromFiles: %v", err)
+	}
+	brokenSel, err := SelectRules(KindLint, []*ImportedRuleset{{Alias: "b", Ruleset: brokenHelperRS}}, SelectionConfig{})
+	if err != nil {
+		t.Fatalf("SelectRules(broken): %v", err)
+	}
+	env, err := NewEnv(NewSet(nil), nil)
+	if err != nil {
+		t.Fatalf("NewEnv: %v", err)
+	}
+	if _, err := env.CompileRule(brokenSel[0]); !errors.Is(err, ErrCompile) || !strings.Contains(err.Error(), "unusedBroken") {
+		t.Fatalf("expected eager ErrCompile for unusedBroken, got %v", err)
+	}
+
+	// Error ordering: predicate return-type mismatch reports before message.cel parse error.
+	orderRS, err := BuildRulesetFromFiles("mem:order", "o", map[string][]byte{
+		"o.rules.yaml": []byte(`celEnv: 1
+rules:
+  - id: BAD_ORDER
+    kind: lint
+    target: message
+    severity: error
+    cel: "'not-a-bool'"
+    message:
+      cel: "1 +"
+`),
+	}, nil)
+	if err != nil {
+		t.Fatalf("BuildRulesetFromFiles(order): %v", err)
+	}
+	orderSel, err := SelectRules(KindLint, []*ImportedRuleset{{Alias: "o", Ruleset: orderRS}}, SelectionConfig{})
+	if err != nil {
+		t.Fatalf("SelectRules(order): %v", err)
+	}
+	if _, err := env.CompileRule(orderSel[0]); !errors.Is(err, ErrCompile) || !strings.Contains(err.Error(), "must return bool") {
+		t.Fatalf("expected predicate return-type ErrCompile ahead of message.cel parse error, got %v", err)
+	}
+
+	// Leading-dot root-qualified calls (.localHelper, .alias.importedHelper, forward .laterHelper)
+	// resolve cleanly, and .self() recursion is rejected as a forbidden cycle.
+	dotSB := pbtest.NewSandbox(t)
+	dotSB.WriteFiles(t, map[string]string{
+		"pb.yaml": `module: github.com/acme/dot
+lint:
+  rulesets:
+    - path: ./rules
+      alias: local
+`,
+		"core/helpers.rules.yaml": `celEnv: 1
+functions:
+  - name: tag
+    params:
+      - name: s
+        type: string
+    returns: string
+    cel: "'dot:' + s"
+rules: []
+`,
+		"rules/dot.rules.yaml": `celEnv: 1
+imports:
+  - alias: c
+    path: ../core
+functions:
+  - name: earlyCaller
+    params:
+      - name: s
+        type: string
+    returns: bool
+    cel: .laterHelper(s)
+  - name: laterHelper
+    params:
+      - name: s
+        type: string
+    returns: bool
+    cel: .c.tag(s) == "dot:OK"
+rules:
+  - id: DOT_QUALIFIED
+    kind: lint
+    target: message
+    severity: error
+    cel: .earlyCaller(message.name)
+    message:
+      cel: .c.tag(message.name)
+`,
+		"acme/v1/a.proto": "edition = \"2023\";\npackage acme.v1;\nmessage Bad {}\n",
+	})
+	dotRep, err := Lint(ctx, LintOptions{WorkingDir: dotSB.WorkDir, Cache: dotSB.Cache, Getenv: dotSB.Getenv})
+	if err != nil {
+		t.Fatalf("Lint with leading-dot root-qualified calls failed: %v", err)
+	}
+	if len(dotRep.Findings) != 1 || dotRep.Findings[0].Message != "dot:Bad" {
+		t.Fatalf("expected 1 finding with message dot:Bad, got %+v", dotRep.Findings)
+	}
+
+	cycleRS, err := BuildRulesetFromFiles("mem:dotcycle", "dc", map[string][]byte{
+		"dc.rules.yaml": []byte(`celEnv: 1
+functions:
+  - name: self
+    params:
+      - name: n
+        type: int
+    returns: bool
+    cel: .self(n)
+rules:
+  - id: OK
+    kind: lint
+    target: message
+    severity: error
+    cel: "true"
+    message: ok
+`),
+	}, nil)
+	if err != nil {
+		t.Fatalf("BuildRulesetFromFiles(dotcycle): %v", err)
+	}
+	cycleSel, err := SelectRules(KindLint, []*ImportedRuleset{{Alias: "dc", Ruleset: cycleRS}}, SelectionConfig{})
+	if err != nil {
+		t.Fatalf("SelectRules(dotcycle): %v", err)
+	}
+	if _, err := env.CompileRule(cycleSel[0]); !errors.Is(err, ErrCompile) || !strings.Contains(err.Error(), "recursive function cycle") {
+		t.Fatalf("expected recursive function cycle ErrCompile for .self(n), got %v", err)
+	}
+
+	// Eager overload-collision rejection for imported <alias>.<fn> colliding with built-in
+	// namespaced celEnv: 1 function (base64.encode(bytes)), even on an unused rule (`cel: "true"`).
+	collSB := pbtest.NewSandbox(t)
+	collSB.WriteFiles(t, map[string]string{
+		"pb.yaml": `module: github.com/acme/coll
+lint:
+  rulesets:
+    - path: ./rules
+      alias: local
+`,
+		"enc/helpers.rules.yaml": `celEnv: 1
+functions:
+  - name: encode
+    params:
+      - name: b
+        type: bytes
+    returns: string
+    cel: "'x'"
+rules: []
+`,
+		"rules/coll.rules.yaml": `celEnv: 1
+imports:
+  - alias: base64
+    path: ../enc
+rules:
+  - id: UNUSED
+    kind: lint
+    target: message
+    severity: error
+    cel: "true"
+    message: ok
+`,
+		"acme/v1/a.proto": "edition = \"2023\";\npackage acme.v1;\nmessage M {}\n",
+	})
+	if _, err := Lint(ctx, LintOptions{WorkingDir: collSB.WorkDir, Cache: collSB.Cache, Getenv: collSB.Getenv}); !errors.Is(err, ErrCompile) || !strings.Contains(err.Error(), "base64.encode") {
+		t.Fatalf("expected eager ErrCompile for colliding base64.encode import, got %v", err)
+	}
+}

@@ -126,27 +126,12 @@ func buildProtoContext(
 	}
 
 	if wktB != nil {
-		for _, impPath := range slices.Sorted(maps.Keys(wktB.byPath)) {
-			fileURI := wktB.uriByIm[impPath]
-			if fileURI == "" {
-				continue
+		for _, pf := range wktB.protoFiles(enc) {
+			pctx.byURI[pf.uri] = pf
+			if pf.absPath != "" {
+				pctx.byPath[pf.absPath] = pf
 			}
-			absPath, _ := uriToFilePath(fileURI)
-			rawText := wktB.byPath[impPath]
-			pf := &protoFile{
-				importPath: impPath,
-				absPath:    absPath,
-				uri:        fileURI,
-				text:       rawText,
-				sha256:     sha256.Sum256(rawText),
-				isWKT:      true,
-				mapper:     protocol.NewMapper(rawText, enc),
-			}
-			pctx.byURI[fileURI] = pf
-			if absPath != "" {
-				pctx.byPath[absPath] = pf
-			}
-			pctx.byImport[impPath] = pf
+			pctx.byImport[pf.importPath] = pf
 		}
 	}
 

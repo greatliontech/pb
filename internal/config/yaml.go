@@ -462,9 +462,55 @@ func nonEmptyWhere(where string) string {
 
 var yamlLikeRE = regexp.MustCompile(`(?i)^([-+]?(\.?[0-9]|\.(inf|nan)$)|(y|yes|n|no|on|off|true|false|null|~|<<|=)$)`)
 
+// isSafePlainASCII reports whether non-empty v (with no leading/trailing space)
+// uses only unambiguous plain-scalar ASCII characters that cannot start or
+// contain any YAML 1.1/1.2 indicator, comment, mapping separator, or number.
+func isSafePlainASCII(v string) bool {
+	c0 := v[0]
+	if !((c0 >= 'A' && c0 <= 'Z') || (c0 >= 'a' && c0 <= 'z') || c0 == '_' || c0 == '/') {
+		return false
+	}
+	for i := 1; i < len(v); i++ {
+		c := v[i]
+		if !((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+			c == '_' || c == '.' || c == '/' || c == '+' || c == '-' || c == ' ') {
+			return false
+		}
+	}
+	return true
+}
+
+func isYAMLWordFold(v string) bool {
+	if len(v) > 5 {
+		return false
+	}
+	switch {
+	case strings.EqualFold(v, "y"), strings.EqualFold(v, "yes"),
+		strings.EqualFold(v, "n"), strings.EqualFold(v, "no"),
+		strings.EqualFold(v, "on"), strings.EqualFold(v, "off"),
+		strings.EqualFold(v, "true"), strings.EqualFold(v, "false"),
+		strings.EqualFold(v, "null"):
+		return true
+	}
+	return false
+}
+
 // Spell formats a YAML string scalar as plain text when every YAML 1.1/1.2
 // schema reads it back identically as a string, and double-quoted otherwise.
 func Spell(v string) string {
+	if v == "" || v[0] == ' ' || v[len(v)-1] == ' ' {
+		return strconv.Quote(v)
+	}
+	if isSafePlainASCII(v) {
+		if isYAMLWordFold(v) {
+			return strconv.Quote(v)
+		}
+		return v
+	}
+	return spellViaParser(v)
+}
+
+func spellViaParser(v string) string {
 	for _, r := range v {
 		if r < 0x20 || r == 0x7f || r == 0x85 || r == 0x2028 || r == 0x2029 {
 			return strconv.Quote(v)

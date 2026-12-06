@@ -21,6 +21,7 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"sync"
 
 	"github.com/greatliontech/lsp/protocol"
 	"github.com/greatliontech/lsp/uri"
@@ -517,10 +518,45 @@ func discoverEvalContexts(snap *Snapshot, overlay *schema.Overlay, cacheRoot str
 // wktBundle holds the 20 embedded `google/protobuf/*.proto` files materialized at deterministic
 // read-only cache file URIs (`REQ-editor-navigation`).
 type wktBundle struct {
-	dir     string
-	byPath  map[string][]byte
-	uriByIm map[string]uri.URI
-	imByURI map[uri.URI]string
+	dir        string
+	byPath     map[string][]byte
+	uriByIm    map[string]uri.URI
+	imByURI    map[uri.URI]string
+	mu         sync.Mutex
+	filesByEnc map[protocol.PositionEncodingKind][]*protoFile
+}
+
+// protoFiles returns cached immutable `*protoFile` descriptors (including SHA-256
+// and `protocol.Mapper`) for all 20 embedded WKT sources under `enc`.
+func (b *wktBundle) protoFiles(enc protocol.PositionEncodingKind) []*protoFile {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if cached, ok := b.filesByEnc[enc]; ok {
+		return cached
+	}
+	files := make([]*protoFile, 0, len(b.byPath))
+	for _, impPath := range slices.Sorted(maps.Keys(b.byPath)) {
+		fileURI := b.uriByIm[impPath]
+		if fileURI == "" {
+			continue
+		}
+		absPath, _ := uriToFilePath(fileURI)
+		rawText := b.byPath[impPath]
+		files = append(files, &protoFile{
+			importPath: impPath,
+			absPath:    absPath,
+			uri:        fileURI,
+			text:       rawText,
+			sha256:     sha256.Sum256(rawText),
+			isWKT:      true,
+			mapper:     protocol.NewMapper(rawText, enc),
+		})
+	}
+	if b.filesByEnc == nil {
+		b.filesByEnc = make(map[protocol.PositionEncodingKind][]*protoFile, 1)
+	}
+	b.filesByEnc[enc] = files
+	return files
 }
 
 func materializeWKTs(cacheRoot string) (*wktBundle, error) {
