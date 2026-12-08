@@ -432,7 +432,7 @@ func (c *Cache) Clean(ctx context.Context, opts CleanOptions) error {
 	if cleanPlugins {
 		keptPlugins := false
 		pluginRoot := filepath.Join(c.root, "plugins")
-		ociDir := filepath.Join(pluginRoot, "oci")
+		ociDir := PluginOCIDir(c.root)
 		if st, stErr := os.Stat(ociDir); stErr == nil && st.IsDir() {
 			ofs, oErr := ocifs.New(ocifs.WithWorkDir(ociDir))
 			if oErr != nil {

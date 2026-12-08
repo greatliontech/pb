@@ -1181,7 +1181,7 @@ func FetchSkeleton(
 	fopts.Listing = listing
 	fopts.WantIDs = wantIDs
 	fopts.FilterSpec = "blob:none"
-	fopts.Negotiation = transport.NegotiationNoop
+	fopts.Negotiator = transport.NegotiationNoop
 	fopts.UnpromotedDelivery = true
 	fopts.NoProgress = true
 	if shallow {
@@ -1227,7 +1227,7 @@ func FetchBlobs(
 	fopts.Listing = listing
 	fopts.WantIDs = blobIDs
 	fopts.Refetch = true
-	fopts.Negotiation = transport.NegotiationNoop
+	fopts.Negotiator = transport.NegotiationNoop
 	fopts.UnpromotedDelivery = true
 	fopts.NoProgress = true
 	_, err := peer.Fetch(ctx, fopts)

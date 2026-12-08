@@ -520,7 +520,7 @@ message Item { string id = 1; }
 	}
 
 	concurrentStore, err := ocifs.New(
-		ocifs.WithWorkDir(filepath.Join(cacheDir, "plugins", "oci")),
+		ocifs.WithWorkDir(fetch.PluginOCIDir(cacheDir)),
 		ocifs.WithPullPolicy(ocifs.PullNever),
 	)
 	if err != nil {
@@ -551,11 +551,11 @@ message Item { string id = 1; }
 		t.Fatalf("ExportVerified served tampered cached export without removing rogue file!")
 	}
 
-	// Now corrupt the underlying content-CAS blob in `<cache>/plugins/oci/blobs/sha256/<hex>` AND dirty the export:
+	// Now corrupt the underlying content-CAS blob in `<ociDir>/blobs/sha256/<hex>` AND dirty the export:
 	// `ExportVerified` MUST fail closed with `ocifs.ErrIntegrity`!
 	binHash := sha256.Sum256(binBytes)
 	binHex := hex.EncodeToString(binHash[:])
-	casBlobPath := filepath.Join(cacheDir, "plugins", "oci", "blobs", "sha256", binHex)
+	casBlobPath := filepath.Join(fetch.PluginOCIDir(cacheDir), "blobs", "sha256", binHex)
 	_ = os.Chmod(casBlobPath, 0o644)
 	if err := os.WriteFile(casBlobPath, []byte("corrupted-cas-bytes"), 0o644); err != nil {
 		t.Fatal(err)

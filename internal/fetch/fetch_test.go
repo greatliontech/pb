@@ -38,6 +38,7 @@ import (
 	objmem "github.com/greatliontech/git-go/stores/object/mem"
 	"github.com/greatliontech/git-go/transport"
 	tssh "github.com/greatliontech/git-go/transport/ssh"
+	"github.com/greatliontech/ocifs"
 	"github.com/greatliontech/pb/internal/config"
 	"github.com/greatliontech/pb/internal/mod"
 	"github.com/greatliontech/pb/internal/pbtest/gittest"
@@ -3930,5 +3931,99 @@ func TestLookupSSHAuthSockRealHostVsHermetic(t *testing.T) {
 	hermeticUnset := lookupSSHAuthSock(func(string) string { return "" })
 	if hermeticUnset.IsSet() {
 		t.Fatalf("lookupSSHAuthSock(hermetic empty) = %v, want unset", hermeticUnset)
+	}
+}
+
+func TestPrePandoPluginCacheIsolationAndClean(t *testing.T) {
+	t.Parallel()
+
+	populateLegacy := func(t *testing.T, cacheDir string) (legacyDir, modDir, evFile string) {
+		t.Helper()
+		legacyDir = filepath.Join(cacheDir, "plugins", "oci")
+		bkDir := filepath.Join(legacyDir, "bookkeeping")
+		if err := os.MkdirAll(bkDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(bkDir, "db"), []byte("gmdb-legacy-header\x00\x00"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(bkDir, "db.wal"), []byte("wal"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		evFile = filepath.Join(cacheDir, "plugins", "evidence", "sample.json")
+		if err := os.MkdirAll(filepath.Dir(evFile), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(evFile, []byte(`{"ok":true}`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		modDir = filepath.Join(cacheDir, "example.com", "acme")
+		if err := os.MkdirAll(modDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(modDir, "v1.0.0.zip"), []byte("zip"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return legacyDir, modDir, evFile
+	}
+
+	// 1. Paired negative control: opening the legacy pre-pando directory directly with ocifs v0.15+ MUST fail closed.
+	cacheDir := t.TempDir()
+	legacyDir, modDir, evFile := populateLegacy(t, cacheDir)
+	if _, err := ocifs.New(ocifs.WithWorkDir(legacyDir)); err == nil || !strings.Contains(err.Error(), "pre-pando") {
+		t.Fatalf("negative control: expected ocifs.New on legacy pre-pando dir to fail with pre-pando error, got %v", err)
+	}
+
+	// 2. NewAcquirer MUST isolate its pando store at PluginOCIDir(cacheDir), succeed cleanly, and preserve plugins/evidence.
+	acq, err := NewAcquirer(AcquirerOptions{
+		CacheDir:   cacheDir,
+		PullPolicy: ocifs.PullIfNotPresent,
+		Getenv:     func(string) string { return "" },
+	})
+	if err != nil {
+		t.Fatalf("NewAcquirer on cache with pre-pando plugins/oci: %v", err)
+	}
+	if _, stErr := os.Stat(PluginOCIDir(cacheDir)); stErr != nil {
+		_ = acq.Close()
+		t.Fatalf("expected PluginOCIDir initialized at %s: %v", PluginOCIDir(cacheDir), stErr)
+	}
+	if _, stErr := os.Stat(evFile); stErr != nil {
+		_ = acq.Close()
+		t.Fatalf("expected plugins/evidence preserved: %v", stErr)
+	}
+	if err := acq.Close(); err != nil {
+		t.Fatalf("acq.Close: %v", err)
+	}
+
+	// 3. Clean(PluginCache: true) MUST succeed, reclaim both legacy plugins/oci and oci-v2, and preserve module caches.
+	cache, err := NewCache(cacheDir)
+	if err != nil {
+		t.Fatalf("NewCache: %v", err)
+	}
+	if err := cache.Clean(context.Background(), CleanOptions{PluginCache: true}); err != nil {
+		t.Fatalf("Cache.Clean(PluginCache): %v", err)
+	}
+	if _, stErr := os.Stat(filepath.Join(cacheDir, "plugins")); !os.IsNotExist(stErr) {
+		t.Fatalf("expected plugins/ (including legacy pre-pando oci) removed, stat err=%v", stErr)
+	}
+	if _, stErr := os.Stat(modDir); stErr != nil {
+		t.Fatalf("expected module cache preserved by PluginCache-only clean: %v", stErr)
+	}
+
+	// 4. Bare Clean (defaulting to both caches) when ONLY legacy pre-pando plugins/oci exists MUST remove both plugins and modules.
+	cacheDir2 := t.TempDir()
+	_, modDir2, _ := populateLegacy(t, cacheDir2)
+	cache2, err := NewCache(cacheDir2)
+	if err != nil {
+		t.Fatalf("NewCache(cacheDir2): %v", err)
+	}
+	if err := cache2.Clean(context.Background(), CleanOptions{}); err != nil {
+		t.Fatalf("Cache.Clean(all) with legacy-only pre-pando plugins/oci: %v", err)
+	}
+	if _, stErr := os.Stat(filepath.Join(cacheDir2, "plugins")); !os.IsNotExist(stErr) {
+		t.Fatalf("expected plugins/ removed by bare Clean, stat err=%v", stErr)
+	}
+	if _, stErr := os.Stat(modDir2); !os.IsNotExist(stErr) {
+		t.Fatalf("expected module cache removed by bare Clean, stat err=%v", stErr)
 	}
 }

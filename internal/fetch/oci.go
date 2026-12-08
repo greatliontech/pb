@@ -278,9 +278,17 @@ func toProvenanceCarriers(items []ocifs.Carrier) []provenance.ImageCarrier {
 	return out
 }
 
+// PluginOCIDir returns the directory housing pb's pando-backed ocifs store
+// under cacheDir. Using a dedicated versioned subdirectory keeps existing
+// pre-pando plugin caches (<cacheDir>/plugins/oci) from breaking warm
+// machines or pb clean.
+func PluginOCIDir(cacheDir string) string {
+	return filepath.Join(cacheDir, "plugins", "oci-v2")
+}
+
 // AcquirerOptions configures an OCI plugin `Acquirer`.
 type AcquirerOptions struct {
-	// CacheDir is the root pb cache directory (`<CacheDir>/plugins/{oci,evidence}`).
+	// CacheDir is the root pb cache directory (`<CacheDir>/plugins/{oci-v2,evidence}`).
 	CacheDir               string
 	PullPolicy             ocifs.PullPolicy
 	TrustConfig            *config.TrustConfig
@@ -369,7 +377,7 @@ func NewAcquirer(opts AcquirerOptions) (*Acquirer, error) {
 	}
 
 	pluginDir := filepath.Join(absCache, "plugins")
-	ociDir := filepath.Join(pluginDir, "oci")
+	ociDir := PluginOCIDir(absCache)
 	evDir := filepath.Join(pluginDir, "evidence")
 
 	a := &Acquirer{

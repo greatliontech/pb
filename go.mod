@@ -6,13 +6,13 @@ require (
 	cel.dev/cel-go v0.32.0
 	github.com/goccy/go-yaml v1.19.2
 	github.com/google/go-containerregistry v0.22.0
-	github.com/greatliontech/git-go v0.3.2
-	github.com/greatliontech/glob v0.3.0
-	github.com/greatliontech/lsp v0.2.0
-	github.com/greatliontech/ocifs v0.14.0
+	github.com/greatliontech/git-go v0.1.1
+	github.com/greatliontech/glob v0.3.1
+	github.com/greatliontech/lsp v0.2.1
+	github.com/greatliontech/ocifs v0.15.0
 	github.com/greatliontech/protoc-go v0.5.0
-	github.com/greatliontech/provenance v0.1.1
-	github.com/greatliontech/sandbox v0.10.0
+	github.com/greatliontech/provenance v0.1.2
+	github.com/greatliontech/sandbox v0.10.2
 	github.com/greatliontech/stipulator/stipulate/structural v0.3.1
 	github.com/spf13/cobra v1.10.2
 	golang.org/x/crypto v0.57.0
@@ -32,8 +32,11 @@ require (
 	github.com/elastic/go-seccomp-bpf v1.6.0 // indirect
 	github.com/go-json-experiment/json v0.0.0-20260623181947-01eb4420fa68 // indirect
 	github.com/google/uuid v1.6.0 // indirect
-	github.com/greatliontech/gmdb v0.5.4 // indirect
 	github.com/greatliontech/go-x-tools v0.50.1-0.20261009182129-f5608c7b7b28 // indirect
+	github.com/greatliontech/hamt v0.1.3 // indirect
+	github.com/greatliontech/oslock v0.1.0 // indirect
+	github.com/greatliontech/pando v0.1.2 // indirect
+	github.com/greatliontech/xaes v0.1.0 // indirect
 	github.com/inconshreveable/mousetrap v1.1.0 // indirect
 	github.com/klauspost/compress v1.20.5 // indirect
 	github.com/klauspost/cpuid/v2 v2.3.0 // indirect

@@ -279,9 +279,9 @@ func TestCommandSurfaceAndLifecycle(t *testing.T) {
 		t.Fatalf("pb plugin push: %+v", pPush)
 	}
 
-	// Pull and hold the image in `<cacheDir>/plugins/oci` via `ocifs.Hold`, then verify `pb clean --plugincache`
+	// Pull and hold the image in `fetch.PluginOCIDir(cacheDir)` via `ocifs.Hold`, then verify `pb clean --plugincache`
 	// respects the active hold lease while `pb clean --modcache` cleans only modules!
-	ociDir := filepath.Join(cacheDir, "plugins", "oci")
+	ociDir := fetch.PluginOCIDir(cacheDir)
 	ofs, err := ocifs.New(ocifs.WithWorkDir(ociDir), ocifs.WithTransport(ociReg.DirectTransport()))
 	if err != nil {
 		t.Fatalf("ocifs.New: %v", err)
@@ -304,10 +304,10 @@ func TestCommandSurfaceAndLifecycle(t *testing.T) {
 		t.Fatalf("expected example.com module cache removed by --modcache")
 	}
 	if _, stErr := os.Stat(ociDir); stErr != nil {
-		t.Fatalf("expected plugins/oci preserved by --modcache: %v", stErr)
+		t.Fatalf("expected OCI plugin store preserved by --modcache: %v", stErr)
 	}
 
-	// `--plugincache` while `hold` is active MUST keep `plugins/oci` intact!
+	// `--plugincache` while `hold` is active MUST keep the OCI plugin store intact!
 	cPlugHeld := execCLI(t, baseTmp, baseEnv, "", nil, nil, "clean", "--plugincache")
 	if cPlugHeld.code != 0 {
 		t.Fatalf("pb clean --plugincache (held): %+v", cPlugHeld)
