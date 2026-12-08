@@ -36,7 +36,6 @@ jobs:
     timeout-minutes: 30
     env:
       GOTOOLCHAIN: local
-      GOPRIVATE: github.com/greatliontech/*
       # gcr.io/distroless/static-debian13:nonroot (CA certs + nonroot 65532:65532 + /tmp)
       OCI_BASE_IMAGE: gcr.io/distroless/static-debian13@sha256:8ce6dd87e9823c5b48dcfb2c8604714ccb351ce59607327bcc4957448da279b5
     steps:
@@ -194,21 +193,6 @@ jobs:
             echo "oci-needed=$missing_oci"
           } >> "$GITHUB_OUTPUT"
 
-      - uses: actions/create-github-app-token@v3
-        if: steps.assets.outputs.release-needed == 'true' && vars.GLT_RELEASER_APP_ID != ''
-        id: app-token
-        with:
-          app-id: ${{ vars.GLT_RELEASER_APP_ID }}
-          private-key: ${{ secrets.GLT_RELEASER_APP_KEY }}
-          owner: greatliontech
-          permission-contents: read
-
-      - name: Configure private GitHub module access
-        if: steps.assets.outputs.release-needed == 'true' && steps.app-token.outputs.token != ''
-        env:
-          APP_TOKEN: ${{ steps.app-token.outputs.token }}
-        run: git config --global url."https://x-access-token:${APP_TOKEN}@github.com/".insteadOf "https://github.com/"
-
       - uses: actions/setup-go@v7
         if: steps.assets.outputs.release-needed == 'true'
         with:
@@ -318,12 +302,6 @@ jobs:
           done
 
           ./dist/pb-linux-amd64 plugin push "ghcr.io/${repo_lower}:latest" --from dist/oci --force
-
-      - name: Clean temporary Git credentials
-        if: always() && steps.app-token.outputs.token != ''
-        env:
-          APP_TOKEN: ${{ steps.app-token.outputs.token }}
-        run: git config --global --remove-section "url.https://x-access-token:${APP_TOKEN}@github.com/" || true
 
       - name: Clean temporary Docker config
         if: always()

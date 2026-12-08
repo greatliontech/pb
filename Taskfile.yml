@@ -9,7 +9,6 @@ vars:
 # a newer one the host holds.
 env:
   GOTOOLCHAIN: go{{.GOVER}}
-  GOPRIVATE: github.com/greatliontech/*
 
 tasks:
   default:

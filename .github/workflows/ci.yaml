@@ -20,24 +20,10 @@ jobs:
     timeout-minutes: 45
     env:
       GOTOOLCHAIN: local
-      GOPRIVATE: github.com/greatliontech/*
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - uses: actions/create-github-app-token@v3
-        id: app-token
-        if: (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.GLT_RELEASER_APP_ID != ''
-        with:
-          app-id: ${{ vars.GLT_RELEASER_APP_ID }}
-          private-key: ${{ secrets.GLT_RELEASER_APP_KEY }}
-          owner: greatliontech
-          permission-contents: read
-      - name: Configure private GitHub module access
-        if: steps.app-token.outputs.token != ''
-        env:
-          APP_TOKEN: ${{ steps.app-token.outputs.token }}
-        run: git config --global url."https://x-access-token:${APP_TOKEN}@github.com/".insteadOf "https://github.com/"
       - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
@@ -81,11 +67,6 @@ jobs:
         run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=1
       - name: The OS row's arm under a delegated scope
         run: systemd-run --user --scope -q -p Delegate=yes env PB_TEST_REQUIRE_OS_ROW=1 go test ./internal/gen/ -run '^TestRunOnOSRow$' -count=1 -timeout=10m
-      - name: Clean temporary Git credentials
-        if: always() && steps.app-token.outputs.token != ''
-        env:
-          APP_TOKEN: ${{ steps.app-token.outputs.token }}
-        run: git config --global --remove-section "url.https://x-access-token:${APP_TOKEN}@github.com/" || true
 
   # The records tier (matching greatliontech/actions go-gate.yml): the
   # requirement corpus compiles, records are clean, and every binding
@@ -97,24 +78,10 @@ jobs:
     timeout-minutes: 30
     env:
       GOTOOLCHAIN: local
-      GOPRIVATE: github.com/greatliontech/*
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - uses: actions/create-github-app-token@v3
-        id: app-token
-        if: (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.GLT_RELEASER_APP_ID != ''
-        with:
-          app-id: ${{ vars.GLT_RELEASER_APP_ID }}
-          private-key: ${{ secrets.GLT_RELEASER_APP_KEY }}
-          owner: greatliontech
-          permission-contents: read
-      - name: Configure private GitHub module access
-        if: steps.app-token.outputs.token != ''
-        env:
-          APP_TOKEN: ${{ steps.app-token.outputs.token }}
-        run: git config --global url."https://x-access-token:${APP_TOKEN}@github.com/".insteadOf "https://github.com/"
       - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
@@ -136,11 +103,6 @@ jobs:
             exit 1
           fi
           grep -cE ' current +resolved ' "$RUNNER_TEMP/bindings.txt"
-      - name: Clean temporary Git credentials
-        if: always() && steps.app-token.outputs.token != ''
-        env:
-          APP_TOKEN: ${{ steps.app-token.outputs.token }}
-        run: git config --global --remove-section "url.https://x-access-token:${APP_TOKEN}@github.com/" || true
 
   # The portable half of the suite on macOS and Windows
   # (docs/specs/cli.md REQ-cli-platform-pure-go).
@@ -153,25 +115,10 @@ jobs:
     timeout-minutes: 40
     env:
       GOTOOLCHAIN: local
-      GOPRIVATE: github.com/greatliontech/*
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - uses: actions/create-github-app-token@v3
-        id: app-token
-        if: (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.GLT_RELEASER_APP_ID != ''
-        with:
-          app-id: ${{ vars.GLT_RELEASER_APP_ID }}
-          private-key: ${{ secrets.GLT_RELEASER_APP_KEY }}
-          owner: greatliontech
-          permission-contents: read
-      - name: Configure private GitHub module access
-        if: steps.app-token.outputs.token != ''
-        env:
-          APP_TOKEN: ${{ steps.app-token.outputs.token }}
-        run: git config --global url."https://x-access-token:${APP_TOKEN}@github.com/".insteadOf "https://github.com/"
-        shell: bash
       - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
@@ -199,10 +146,4 @@ jobs:
       - name: The generation and runner suite, native arm demanded
         if: ${{ !cancelled() }}
         run: PB_TEST_REQUIRE_SANDBOX=1 go test ./internal/gen/ -count=1 -timeout=30m
-        shell: bash
-      - name: Clean temporary Git credentials
-        if: always() && steps.app-token.outputs.token != ''
-        env:
-          APP_TOKEN: ${{ steps.app-token.outputs.token }}
-        run: git config --global --remove-section "url.https://x-access-token:${APP_TOKEN}@github.com/" || true
         shell: bash

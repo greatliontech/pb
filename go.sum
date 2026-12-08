@@ -41,8 +41,8 @@ github.com/greatliontech/oslock v0.1.0 h1:eUZPDGT/0uBCPRoiytsMMSaORE3JQI+l1vVRwd
 github.com/greatliontech/oslock v0.1.0/go.mod h1:ZkmQhMrR58sSTifhFo0rj0t2bkMI3fZEd9QOLvOQyNc=
 github.com/greatliontech/pando v0.1.2 h1:U5wfEOTZkyViR/4oj8Mzuu4tb3gHmf2fqefgW/zTCNE=
 github.com/greatliontech/pando v0.1.2/go.mod h1:HIcgs3nzyXq2blrELbUJ5ZwyS2xkwGcul9/bnEomUjc=
-github.com/greatliontech/protoc-go v0.5.0 h1:gYXSVQE8tuT7u7rvRXlSEANHLCtM1Ug1co6TlMKGklM=
-github.com/greatliontech/protoc-go v0.5.0/go.mod h1:exr6WvaKhH2MV6Ida3YB/EemvUgb2pqMYhhxIMZvRJY=
+github.com/greatliontech/protoc-go v0.5.1 h1:z6QqivKTucRFjPTRorRmBh9FpKeq/CCQp3f8ObTvwwg=
+github.com/greatliontech/protoc-go v0.5.1/go.mod h1:exr6WvaKhH2MV6Ida3YB/EemvUgb2pqMYhhxIMZvRJY=
 github.com/greatliontech/provenance v0.1.2 h1:o0svZeNHNGYzRqqm7GhdxIWZYZSA0PQw0OrGEr84jKY=
 github.com/greatliontech/provenance v0.1.2/go.mod h1:ReCl9biXoT23HD19ePrhR2NsWUsvnFAzqgihlnuplfk=
 github.com/greatliontech/sandbox v0.10.2 h1:6QQi8iYlI+XfVxW19tJS644EBIEIAboemutuXJm4Fjo=
