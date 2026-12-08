@@ -1,0 +1,233 @@
+# Updates Formula/pb.rb in greatliontech/homebrew-tap after a successful
+# Create Release run (or manual workflow_dispatch). While greatliontech/pb
+# is private, this workflow exits cleanly without publishing broken URLs to
+# the public homebrew-tap repository. On workflow_run it also skips superseded,
+# all-skipped, and non-release runs; use workflow_dispatch to push template-only
+# updates or republish an existing release tag.
+name: Update Homebrew Formula
+
+on:
+  workflow_run:
+    workflows: [Create Release]
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to publish to homebrew-tap (defaults to latest release)"
+        required: false
+        type: string
+
+permissions:
+  actions: read
+  contents: read
+
+concurrency:
+  group: homebrew
+  cancel-in-progress: false
+
+jobs:
+  homebrew:
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.conclusion == 'success' &&
+       github.event.workflow_run.head_branch == 'main' &&
+       github.event.workflow_run.head_repository.full_name == github.repository)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check repository visibility and resolve release tag
+        id: gate
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          EVENT_NAME: ${{ github.event_name }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          is_private=$(gh api "repos/${REPO}" --jq '.private')
+          if [ "$is_private" = "true" ]; then
+            echo "${REPO} is private; skipping public homebrew-tap update until launch"
+            echo "proceed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          semver_re='^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z.-]+)?$'
+
+          if [ "$EVENT_NAME" = "workflow_run" ]; then
+            tip=$(gh api "repos/${REPO}/git/ref/heads/main" --jq '.object.sha')
+            if [ "$tip" != "$HEAD_SHA" ]; then
+              echo "main moved to ${tip} since ${HEAD_SHA}; skipping superseded Create Release run"
+              echo "proceed=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+
+            ok_jobs=$(gh api "repos/${REPO}/actions/runs/${RUN_ID}/jobs" \
+              --jq '[.jobs[] | select(.conclusion == "success")] | length')
+            if [ "${ok_jobs:-0}" -eq 0 ]; then
+              echo "upstream Create Release run ${RUN_ID} had no executed success jobs; skipping"
+              echo "proceed=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+
+            tag=$(gh release view --repo "$REPO" --json tagName --jq '.tagName' 2>/dev/null || true)
+            if [ -z "$tag" ]; then
+              echo "no published release found yet; skipping"
+              echo "proceed=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+
+            if [[ ! "$tag" =~ $semver_re ]]; then
+              echo "invalid release tag format: ${tag}" >&2
+              exit 1
+            fi
+
+            tag_sha=$(gh api "repos/${REPO}/commits/${tag}" --jq '.sha' 2>/dev/null || true)
+            if [ "$tag_sha" != "$HEAD_SHA" ]; then
+              echo "latest release ${tag} points to ${tag_sha:-unknown}, not ${HEAD_SHA}; skipping non-release commit"
+              echo "proceed=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          else
+            if [ -n "$INPUT_TAG" ]; then
+              if [[ ! "$INPUT_TAG" =~ $semver_re ]]; then
+                echo "invalid tag input: ${INPUT_TAG}" >&2
+                exit 1
+              fi
+              tag="$INPUT_TAG"
+            else
+              tag=$(gh release view --repo "$REPO" --json tagName --jq '.tagName')
+              if [[ ! "$tag" =~ $semver_re ]]; then
+                echo "invalid release tag format: ${tag}" >&2
+                exit 1
+              fi
+            fi
+          fi
+
+          {
+            echo "proceed=true"
+            echo "tag=${tag}"
+            echo "version=${tag#v}"
+          } >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@v7
+        if: steps.gate.outputs.proceed == 'true'
+        with:
+          ref: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.head_sha || github.sha }}
+          persist-credentials: false
+
+      - uses: sigstore/cosign-installer@v4.1.4
+        if: steps.gate.outputs.proceed == 'true'
+
+      - name: Verify checksums and render Formula/pb.rb
+        id: render
+        if: steps.gate.outputs.proceed == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          TAG: ${{ steps.gate.outputs.tag }}
+          VERSION: ${{ steps.gate.outputs.version }}
+        run: |
+          set -euo pipefail
+          check_dir="$RUNNER_TEMP/brew-check"
+          rm -rf "$check_dir"
+          mkdir -p "$check_dir"
+
+          gh release download "$TAG" --repo "$REPO" \
+            --pattern checksums.txt \
+            --pattern checksums.txt.sigstore.json \
+            --dir "$check_dir" --clobber
+
+          cosign verify-blob \
+            --bundle "$check_dir/checksums.txt.sigstore.json" \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+            --certificate-identity "https://github.com/${REPO}/.github/workflows/create-release.yaml@refs/heads/main" \
+            "$check_dir/checksums.txt"
+
+          extract_sha() {
+            asset="$1"
+            sha=$(awk -v a="$asset" '$2 == a || $2 == "*"a { print $1 }' "$check_dir/checksums.txt")
+            if [[ ! "$sha" =~ ^[0-9a-f]{64}$ ]]; then
+              echo "missing or invalid SHA-256 for ${asset} in checksums.txt" >&2
+              exit 1
+            fi
+            printf '%s' "$sha"
+          }
+
+          sha_darwin_arm64=$(extract_sha pb-darwin-arm64)
+          sha_darwin_amd64=$(extract_sha pb-darwin-amd64)
+          sha_linux_arm64=$(extract_sha pb-linux-arm64)
+          sha_linux_amd64=$(extract_sha pb-linux-amd64)
+
+          tap_dir="$RUNNER_TEMP/homebrew-tap"
+          rm -rf "$tap_dir"
+          git clone https://github.com/greatliontech/homebrew-tap.git "$tap_dir"
+
+          mkdir -p "$tap_dir/Formula"
+          sed \
+            -e "s/version \"VERSION\"/version \"${VERSION}\"/" \
+            -e "s/CHECKSUM_DARWIN_ARM64/${sha_darwin_arm64}/" \
+            -e "s/CHECKSUM_DARWIN_AMD64/${sha_darwin_amd64}/" \
+            -e "s/CHECKSUM_LINUX_ARM64/${sha_linux_arm64}/" \
+            -e "s/CHECKSUM_LINUX_AMD64/${sha_linux_amd64}/" \
+            packaging/brew/pb.rb > "$tap_dir/Formula/pb.rb"
+
+          if grep -qE 'VERSION|CHECKSUM_' "$tap_dir/Formula/pb.rb"; then
+            echo "unreplaced placeholder left in Formula/pb.rb" >&2
+            exit 1
+          fi
+
+          cd "$tap_dir"
+          if git diff --quiet Formula/pb.rb && git ls-files --error-unmatch Formula/pb.rb >/dev/null 2>&1; then
+            echo "Formula/pb.rb is already up to date for ${TAG}"
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          echo "changed=true" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/create-github-app-token@v3
+        id: tap-token
+        if: steps.render.outputs.changed == 'true'
+        with:
+          app-id: ${{ vars.GLT_RELEASER_APP_ID }}
+          private-key: ${{ secrets.GLT_RELEASER_APP_KEY }}
+          owner: greatliontech
+          repositories: homebrew-tap
+          permission-contents: write
+
+      - name: Push Formula/pb.rb to greatliontech/homebrew-tap
+        if: steps.render.outputs.changed == 'true'
+        env:
+          TAP_TOKEN: ${{ steps.tap-token.outputs.token }}
+          TAG: ${{ steps.gate.outputs.tag }}
+        run: |
+          set -euo pipefail
+          if [ -z "$TAP_TOKEN" ]; then
+            echo "tap-token output is empty" >&2
+            exit 1
+          fi
+          auth_b64=$(printf 'x-access-token:%s' "$TAP_TOKEN" | base64 -w0)
+          echo "::add-mask::${auth_b64}"
+          auth_header="AUTHORIZATION: basic ${auth_b64}"
+
+          cd "$RUNNER_TEMP/homebrew-tap"
+          branch=$(git symbolic-ref --short HEAD)
+          git config user.name "greatbot"
+          git config user.email "bot@greatlion.tech"
+          git add Formula/pb.rb
+          git commit -m "Update pb to ${TAG}"
+
+          for attempt in 1 2 3; do
+            if git -c "http.https://github.com/.extraheader=${auth_header}" push origin "$branch"; then
+              exit 0
+            fi
+            if [ "$attempt" -eq 3 ]; then
+              echo "failed to push Formula/pb.rb after 3 attempts" >&2
+              exit 1
+            fi
+            echo "push attempt ${attempt} failed; fetching and rebasing onto origin/${branch}"
+            git -c "http.https://github.com/.extraheader=${auth_header}" pull --rebase origin "$branch"
+          done
