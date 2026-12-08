@@ -2,10 +2,12 @@
 # over conventional commits, the tag spelled v<version>), after CI
 # passed on main: the binaries for every platform pb builds for,
 # cross-compiled with no C toolchain (docs/specs/cli.md REQ-cli-platform-pure-go),
-# plus checksums.txt and a keyless Sigstore cosign bundle attached to the
-# release. If a failed run left the tagged commit's release missing assets,
-# re-running on that exact commit completes the upload without touching
-# older tags.
+# plus checksums.txt, a keyless Sigstore cosign bundle attached to the
+# release, and a daemonless multi-arch ghcr.io/<owner>/<repo> OCI image
+# (linux/amd64 + linux/arm64) built with pb itself and signed keyless with
+# cosign. If a failed run left the tagged commit's release missing assets
+# or missing/unsigned OCI image tags, re-running on that exact commit
+# completes the upload/publish without touching older tags.
 name: Create Release
 
 on:
@@ -17,6 +19,7 @@ on:
 permissions:
   contents: write
   id-token: write
+  packages: write
 
 concurrency:
   group: release
@@ -34,6 +37,8 @@ jobs:
     env:
       GOTOOLCHAIN: local
       GOPRIVATE: github.com/greatliontech/*
+      # gcr.io/distroless/static-debian13:nonroot (CA certs + nonroot 65532:65532 + /tmp)
+      OCI_BASE_IMAGE: gcr.io/distroless/static-debian13@sha256:8ce6dd87e9823c5b48dcfb2c8604714ccb351ce59607327bcc4957448da279b5
     steps:
       # semrel tags the branch's tip: the commit that passed must still be
       # main's tip, else a later push rides a release its own CI never ran.
@@ -68,11 +73,31 @@ jobs:
           target: ${{ github.event.workflow_run.head_sha }}
           release-token: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Check whether release assets must be built and uploaded
+      - uses: sigstore/cosign-installer@v4.1.4
+        if: steps.tip.outputs.at-tip == 'true'
+
+      - name: Prepare temporary Docker config for GHCR
+        if: steps.tip.outputs.at-tip == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ACTOR: ${{ github.actor }}
+        run: |
+          set -euo pipefail
+          docker_dir="$RUNNER_TEMP/docker-config"
+          mkdir -p "$docker_dir"
+          chmod 0700 "$docker_dir"
+          umask 077
+          auth=$(printf '%s:%s' "$ACTOR" "$GH_TOKEN" | base64 -w0)
+          echo "::add-mask::${auth}"
+          printf '{"auths":{"ghcr.io":{"auth":"%s"}}}\n' "$auth" > "$docker_dir/config.json"
+          echo "DOCKER_CONFIG=$docker_dir" >> "$GITHUB_ENV"
+
+      - name: Check whether release assets or OCI image must be published
         if: steps.tip.outputs.at-tip == 'true'
         id: assets
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ACTOR: ${{ github.actor }}
           RELEASED: ${{ steps.semrel.outputs.released }}
           NEXT_VER: ${{ steps.semrel.outputs.next-version }}
           CUR_VER: ${{ steps.semrel.outputs.current-version }}
@@ -81,22 +106,31 @@ jobs:
         run: |
           set -euo pipefail
           if [ "$RELEASED" = "true" ]; then
-            echo "tag=$NEXT_VER" >> "$GITHUB_OUTPUT"
-            echo "needed=true" >> "$GITHUB_OUTPUT"
+            {
+              echo "tag=$NEXT_VER"
+              echo "release-needed=true"
+              echo "oci-needed=true"
+            } >> "$GITHUB_OUTPUT"
             exit 0
           fi
           if [ -z "$CUR_VER" ]; then
-            echo "needed=false" >> "$GITHUB_OUTPUT"
+            {
+              echo "release-needed=false"
+              echo "oci-needed=false"
+            } >> "$GITHUB_OUTPUT"
             exit 0
           fi
           tag_sha=$(git rev-list -n 1 "refs/tags/${CUR_VER}" 2>/dev/null || true)
           if [ "$tag_sha" != "$HEAD_SHA" ]; then
-            echo "latest tag ${CUR_VER} points to ${tag_sha:-unknown}, not ${HEAD_SHA}; nothing to upload"
-            echo "needed=false" >> "$GITHUB_OUTPUT"
+            echo "latest tag ${CUR_VER} points to ${tag_sha:-unknown}, not ${HEAD_SHA}; nothing to publish"
+            {
+              echo "release-needed=false"
+              echo "oci-needed=false"
+            } >> "$GITHUB_OUTPUT"
             exit 0
           fi
           existing=$(gh release view "$CUR_VER" --repo "$REPO" --json assets --jq '.assets[].name')
-          missing=false
+          missing_release=false
           for want in \
             pb-linux-amd64 \
             pb-linux-arm64 \
@@ -108,14 +142,60 @@ jobs:
             checksums.txt.sigstore.json; do
             if ! printf '%s\n' "$existing" | grep -qxF "$want"; then
               echo "missing release asset on ${CUR_VER}: ${want}"
-              missing=true
+              missing_release=true
             fi
           done
-          echo "tag=$CUR_VER" >> "$GITHUB_OUTPUT"
-          echo "needed=$missing" >> "$GITHUB_OUTPUT"
+
+          missing_oci=$missing_release
+          if [ "$missing_oci" = "false" ]; then
+            repo_lower=$(printf '%s' "$REPO" | tr '[:upper:]' '[:lower:]')
+            tok=$(curl -sfL -u "${ACTOR}:${GH_TOKEN}" \
+              "https://ghcr.io/token?service=ghcr.io&scope=repository:${repo_lower}:pull" | jq -r '.token // empty' || true)
+            [ -n "$tok" ] && echo "::add-mask::${tok}"
+            accept="application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json"
+            hdr_file="$RUNNER_TEMP/oci-manifest.hdr"
+            body_file="$RUNNER_TEMP/oci-manifest.json"
+            if [ -z "$tok" ] || ! curl -sf -D "$hdr_file" -o "$body_file" \
+              -H "Authorization: Bearer ${tok}" -H "Accept: ${accept}" \
+              "https://ghcr.io/v2/${repo_lower}/manifests/${CUR_VER}"; then
+              echo "OCI image ghcr.io/${repo_lower}:${CUR_VER} missing"
+              missing_oci=true
+            else
+              cur_dgst=$(awk 'tolower($1)=="docker-content-digest:"{gsub("\r",""); print $2}' "$hdr_file")
+              mapfile -t child_dgsts < <(jq -r '.manifests[].digest // empty' "$body_file")
+              if [ -z "$cur_dgst" ] || [ "${#child_dgsts[@]}" -lt 2 ]; then
+                echo "OCI index ghcr.io/${repo_lower}:${CUR_VER} incomplete (digest=${cur_dgst:-missing}, platforms=${#child_dgsts[@]})"
+                missing_oci=true
+              else
+                for d in "$cur_dgst" "${child_dgsts[@]}"; do
+                  if ! cosign verify \
+                    --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+                    --certificate-identity "https://github.com/${REPO}/.github/workflows/create-release.yaml@refs/heads/main" \
+                    "ghcr.io/${repo_lower}@${d}" >/dev/null 2>&1; then
+                    echo "OCI digest ghcr.io/${repo_lower}@${d} unsigned or invalid"
+                    missing_oci=true
+                    break
+                  fi
+                done
+              fi
+              if [ "$missing_oci" = "false" ]; then
+                lat_dgst=$(curl -sfI -H "Authorization: Bearer ${tok}" -H "Accept: ${accept}" \
+                  "https://ghcr.io/v2/${repo_lower}/manifests/latest" | awk 'tolower($1)=="docker-content-digest:"{gsub("\r",""); print $2}' || true)
+                if [ "$cur_dgst" != "$lat_dgst" ]; then
+                  echo "OCI :latest digest (${lat_dgst:-missing}) differs from ${CUR_VER} (${cur_dgst})"
+                  missing_oci=true
+                fi
+              fi
+            fi
+          fi
+          {
+            echo "tag=$CUR_VER"
+            echo "release-needed=$missing_release"
+            echo "oci-needed=$missing_oci"
+          } >> "$GITHUB_OUTPUT"
 
       - uses: actions/create-github-app-token@v3
-        if: steps.assets.outputs.needed == 'true'
+        if: steps.assets.outputs.release-needed == 'true' && vars.GLT_RELEASER_APP_ID != ''
         id: app-token
         with:
           app-id: ${{ vars.GLT_RELEASER_APP_ID }}
@@ -124,19 +204,18 @@ jobs:
           permission-contents: read
 
       - name: Configure private GitHub module access
-        if: steps.assets.outputs.needed == 'true'
-        run: git config --global url."https://x-access-token:${{ steps.app-token.outputs.token }}@github.com/".insteadOf "https://github.com/"
+        if: steps.assets.outputs.release-needed == 'true' && steps.app-token.outputs.token != ''
+        env:
+          APP_TOKEN: ${{ steps.app-token.outputs.token }}
+        run: git config --global url."https://x-access-token:${APP_TOKEN}@github.com/".insteadOf "https://github.com/"
 
       - uses: actions/setup-go@v7
-        if: steps.assets.outputs.needed == 'true'
+        if: steps.assets.outputs.release-needed == 'true'
         with:
           go-version-file: go.mod
 
-      - uses: sigstore/cosign-installer@v4.1.4
-        if: steps.assets.outputs.needed == 'true'
-
       - name: Build, checksum, and sign binaries
-        if: steps.assets.outputs.needed == 'true'
+        if: steps.assets.outputs.release-needed == 'true'
         env:
           TAG: ${{ steps.assets.outputs.tag }}
           REPO: ${{ github.repository }}
@@ -160,11 +239,92 @@ jobs:
             dist/checksums.txt
           ls -l dist
 
-      - name: Upload release assets
-        if: steps.assets.outputs.needed == 'true'
+      - name: Upload release assets sequentially
+        if: steps.assets.outputs.release-needed == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
           TAG: ${{ steps.assets.outputs.tag }}
         run: |
           set -euo pipefail
-          gh release upload "$TAG" dist/pb-* dist/checksums.txt dist/checksums.txt.sigstore.json --clobber
+          gh release upload "$TAG" --repo "$REPO" dist/pb-* --clobber
+          gh release upload "$TAG" --repo "$REPO" dist/checksums.txt --clobber
+          gh release upload "$TAG" --repo "$REPO" dist/checksums.txt.sigstore.json --clobber
+
+      - name: Publish and sign multi-arch GHCR OCI image
+        if: steps.assets.outputs.oci-needed == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          TAG: ${{ steps.assets.outputs.tag }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          if [ ! -f dist/pb-linux-amd64 ] || [ ! -f dist/pb-linux-arm64 ]; then
+            gh release download "$TAG" --repo "$REPO" \
+              --pattern pb-linux-amd64 \
+              --pattern pb-linux-arm64 \
+              --pattern checksums.txt \
+              --pattern checksums.txt.sigstore.json \
+              --dir dist --clobber
+            cosign verify-blob \
+              --bundle dist/checksums.txt.sigstore.json \
+              --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+              --certificate-identity "https://github.com/${REPO}/.github/workflows/create-release.yaml@refs/heads/main" \
+              dist/checksums.txt
+            (cd dist && sha256sum -c --ignore-missing checksums.txt)
+            chmod +x dist/pb-linux-amd64 dist/pb-linux-arm64
+          fi
+
+          rm -rf dist/oci-stage dist/oci
+          mkdir -p dist/oci-stage/amd64 dist/oci-stage/arm64
+          cp dist/pb-linux-amd64 dist/oci-stage/amd64/pb
+          cp dist/pb-linux-arm64 dist/oci-stage/arm64/pb
+
+          ./dist/pb-linux-amd64 plugin build \
+            --out dist/oci \
+            --entrypoint /pb \
+            --platform linux/amd64=dist/oci-stage/amd64 \
+            --platform linux/arm64=dist/oci-stage/arm64 \
+            --base "linux/amd64=${OCI_BASE_IMAGE}" \
+            --base "linux/arm64=${OCI_BASE_IMAGE}"
+
+          repo_lower=$(printf '%s' "$REPO" | tr '[:upper:]' '[:lower:]')
+          image_ref=$(./dist/pb-linux-amd64 plugin push "ghcr.io/${repo_lower}:${TAG}" --from dist/oci)
+          digest="${image_ref##*@}"
+          echo "Published ${image_ref}"
+
+          idx_json="dist/oci/blobs/sha256/${digest#sha256:}"
+          [ -f "$idx_json" ] || idx_json="dist/oci/index.json"
+          jq -e '.manifests | length == 2' "$idx_json" >/dev/null
+          mapfile -t child_digests < <(jq -r '.manifests[].digest' "$idx_json")
+
+          digest_re='^sha256:[0-9a-f]{64}$'
+          for d in "$digest" "${child_digests[@]}"; do
+            if [[ ! "$d" =~ $digest_re ]]; then
+              echo "unexpected OCI digest: ${d}" >&2
+              exit 1
+            fi
+            if ! cosign verify \
+              --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+              --certificate-identity "https://github.com/${REPO}/.github/workflows/create-release.yaml@refs/heads/main" \
+              "ghcr.io/${repo_lower}@${d}" >/dev/null 2>&1; then
+              cosign sign --yes "ghcr.io/${repo_lower}@${d}"
+            fi
+            cosign verify \
+              --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+              --certificate-identity "https://github.com/${REPO}/.github/workflows/create-release.yaml@refs/heads/main" \
+              "ghcr.io/${repo_lower}@${d}"
+          done
+
+          ./dist/pb-linux-amd64 plugin push "ghcr.io/${repo_lower}:latest" --from dist/oci --force
+
+      - name: Clean temporary Git credentials
+        if: always() && steps.app-token.outputs.token != ''
+        env:
+          APP_TOKEN: ${{ steps.app-token.outputs.token }}
+        run: git config --global --remove-section "url.https://x-access-token:${APP_TOKEN}@github.com/" || true
+
+      - name: Clean temporary Docker config
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/docker-config"
