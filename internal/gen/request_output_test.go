@@ -1008,10 +1008,14 @@ func TestOutputStagingCleanAndSymlinkGuards(t *testing.T) {
 
 	baseDir := t.TempDir()
 	pbtest.WriteFilesIn(t, baseDir, map[string]string{
-		"pb.yaml":                  "module: github.com/acme/demo\nroot: proto\n",
-		"proto/acme/v1/api.proto":  "edition = \"2023\";\npackage acme.v1;\n",
-		"rules/custom.rules.yaml":  "celEnv: 1\nrules: []\n",
-		"existing_clean/sub.proto": "edition = \"2023\";\n",
+		"pb.yaml":                                 "module: github.com/acme/demo\nroot: proto\n",
+		"proto/acme/v1/api.proto":                 "edition = \"2023\";\npackage acme.v1;\n",
+		"rules/custom.rules.yaml":                 "celEnv: 1\nrules: []\n",
+		"existing_clean/sub.proto":                "edition = \"2023\";\n",
+		"existing_test_yaml/suite.test.yaml":      "cases: []\n",
+		"existing_test_upper/sub/SUITE.TEST.YAML": "cases: []\n",
+		"existing_ok_yaml/api.openapi.yaml":       "openapi: 3.1.0\n",
+		"existing_ok_yaml/.test.yaml":             "not-a-named-test-suite: true\n",
 	})
 	outsideDir := t.TempDir()
 	_ = os.Symlink(outsideDir, filepath.Join(baseDir, "sym_out"))
@@ -1033,6 +1037,7 @@ func TestOutputStagingCleanAndSymlinkGuards(t *testing.T) {
 		name     string
 		jobClean bool
 		plugins  []config.PluginSpec
+		wantSub  string
 	}{
 		{
 			name:    "clean-resolution-root",
@@ -1053,6 +1058,17 @@ func TestOutputStagingCleanAndSymlinkGuards(t *testing.T) {
 		{
 			name:    "clean-contains-on-disk-proto",
 			plugins: []config.PluginSpec{{Ref: "ghcr.io/a/b:v1", Out: "existing_clean", Clean: true}},
+			wantSub: "contains protected source/rule/test/config file",
+		},
+		{
+			name:    "clean-contains-on-disk-test-yaml",
+			plugins: []config.PluginSpec{{Ref: "ghcr.io/a/b:v1", Out: "existing_test_yaml", Clean: true}},
+			wantSub: "contains protected source/rule/test/config file",
+		},
+		{
+			name:    "clean-contains-on-disk-test-yaml-casefold",
+			plugins: []config.PluginSpec{{Ref: "ghcr.io/a/b:v1", Out: "existing_test_upper", Clean: true}},
+			wantSub: "contains protected source/rule/test/config file",
 		},
 		{
 			name:    "out-symlink-component",
@@ -1079,8 +1095,45 @@ func TestOutputStagingCleanAndSymlinkGuards(t *testing.T) {
 	}
 
 	for _, tc := range forbiddenCases {
-		if _, err := newOutputStaging(guards, tc.jobClean, tc.plugins); !errors.Is(err, ErrOutput) {
+		_, err := newOutputStaging(guards, tc.jobClean, tc.plugins)
+		if !errors.Is(err, ErrOutput) {
 			t.Errorf("%s: expected ErrOutput, got %v", tc.name, err)
+			continue
+		}
+		if tc.wantSub != "" && !strings.Contains(err.Error(), tc.wantSub) {
+			t.Errorf("%s: expected error containing %q, got %v", tc.name, tc.wantSub, err)
+		}
+	}
+
+	// Paired negative control: normal generated YAML (`api.openapi.yaml`) and bare `.test.yaml`
+	// (empty stem) are NOT protected under `clean: true`; however, creating a `*.test.yaml` file
+	// before `Commit()` MUST still be caught by `prepareAndSwap()`'s commit-time guard without deleting disk files.
+	okYAMLStaging, err := newOutputStaging(guards, false, []config.PluginSpec{{Ref: "ghcr.io/a/b:v1", Out: "existing_ok_yaml", Clean: true}})
+	if err != nil {
+		t.Fatalf("clean on directory with api.openapi.yaml and bare .test.yaml unexpectedly failed: %v", err)
+	}
+	okResp, _ := proto.Marshal(&pluginpb.CodeGeneratorResponse{
+		File: []*pluginpb.CodeGeneratorResponse_File{{
+			Name:    proto.String("api.openapi.yaml"),
+			Content: proto.String("openapi: 3.1.1\n"),
+		}},
+	})
+	if err := okYAMLStaging.RecordPluginResponse(0, "openapi", nil, okResp); err != nil {
+		t.Fatal(err)
+	}
+	lateTestYAML := filepath.Join(baseDir, "existing_ok_yaml", "late.test.yaml")
+	if err := os.WriteFile(lateTestYAML, []byte("cases: []\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := okYAMLStaging.Commit(); !errors.Is(err, ErrOutput) || !strings.Contains(err.Error(), "contains protected source/rule/test/config file") {
+		t.Fatalf("expected Commit() to refuse late *.test.yaml with ErrOutput protected-file error, got %v", err)
+	}
+	for _, keep := range []string{
+		lateTestYAML,
+		filepath.Join(baseDir, "existing_ok_yaml", "api.openapi.yaml"),
+	} {
+		if _, err := os.Stat(keep); err != nil {
+			t.Fatalf("expected %s to remain intact after refused Commit(): %v", keep, err)
 		}
 	}
 

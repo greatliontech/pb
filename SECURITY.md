@@ -8,7 +8,7 @@ Report vulnerabilities privately through GitHub's [Private Vulnerability Reporti
 
 - **Supply-chain provenance or lockfile bypasses**: Offline Sigstore/SSH/OpenPGP/PKIX verification bypasses, Git Merkle tree-skeleton mismatches, OCI carrier/digest confusion, or silent `pb.lock` provenance downgrades (`docs/specs/provenance.md`).
 - **Archive & workspace path escapes**: Path traversal, symlink/gitlink materialization, Windows reserved-name or Unicode case-folding collisions, or external dependency `pb.yaml` escaping `{module, root, deps}` projection (`docs/specs/modules.md`, `docs/specs/config.md`).
-- **Plugin sandbox or output-confinement escapes**: Network access, host environment/credential leaks, `os.Root` escape, `generate.clean: true` destroying protected source/config/rule files, or `pb lsp` mutating project files/lockfiles during passive evaluation (`docs/specs/generation.md`, `docs/specs/lsp.md`).
+- **Plugin sandbox or output-confinement escapes**: Network access, host environment/credential leaks, `os.Root` escape, `generate.clean: true` destroying protected source/config/rule/test files, or `pb lsp` mutating project files/lockfiles during passive evaluation (`docs/specs/generation.md`, `docs/specs/lsp.md`).
 - **Credential & transport leaks**: Credentials sent over cleartext HTTP, `.netrc` `default` stanza leakage, repository-local `.git/config` credential-helper execution, or SSH `known_hosts` bypass (`docs/specs/modules.md`).
 - **CEL or parser DoS / resource exhaustion**: Panics, unbounded memory/CPU usage, or cost-limit bypasses on untrusted `.proto`, YAML, or `*.rules.yaml` inputs (`docs/specs/checking.md`, `docs/specs/schema.md`).
 

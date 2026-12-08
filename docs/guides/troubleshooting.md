@@ -106,7 +106,7 @@ Recent Linux distributions restrict unprivileged user namespaces via AppArmor (`
 
 - **Refused overlap**: `pb` blocks `clean: true` if an `out:` directory is `.`, equals or overlaps a module/resolution root, overlaps an input `path:` subtree or contains a `descriptor_set:` `.binpb` file (including across sibling jobs or workspace members), traverses a symlink, overlaps an uncleaned sibling plugin's `out:` directory within the same job, or overlaps any sibling job/workspace unit's `out:` directory in a multi-job (`--job`/`--all-jobs`) or workspace run.
 - **`plugins[].clean: false` does not disable job-level `clean: true`**: The effective flag is additive (`job.clean || plugin.clean`). Move `clean: true` onto individual plugin entries when only some outputs should be wiped.
-- **Hand-written files inside `out:`**: `pb` protects `.proto`, `pb.yaml`, `pb.work`, `pb.lock`, `*.rules.yaml`, and declared `descriptor_set` / `path` inputs — it does **not** protect hand-written target-language files like `doc.go`, `go.mod`, `lib.rs`, or `index.ts`. Always point `clean: true` at a dedicated generated-only directory (such as `gen/go` or `src/gen`).
+- **Hand-written files inside `out:`**: `pb` protects `.proto`, `pb.yaml`, `pb.work`, `pb.lock`, `*.rules.yaml`, `*.test.yaml`, and declared `descriptor_set` / `path` inputs — it does **not** protect hand-written target-language files like `doc.go`, `go.mod`, `lib.rs`, or `index.ts`. Always point `clean: true` at a dedicated generated-only directory (such as `gen/go` or `src/gen`).
 
 ### Bare `pb generate` fails when only `generate.jobs.*` exist
 

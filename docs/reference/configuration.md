@@ -175,7 +175,7 @@ Unless `lint.disallow_comment_ignores: true` is set, a line comment `// pb:ignor
 | Key | Type | Description |
 | :--- | :--- | :--- |
 | `inputs` | `InputSpec[]` | Input population for the generation run (defaults to enclosing module when `module` is set; required when `module` is omitted). |
-| `clean` | `bool` | Delete existing contents of every plugin `out` directory before writing new outputs (refuses overlapping module roots, source files, symlinks, or uncleaned sibling `out` trees). |
+| `clean` | `bool` | Delete existing contents of every plugin `out` directory before writing new outputs (refuses overlapping module roots, source/rule/test files, symlinks, or uncleaned sibling `out` trees). |
 | `plugins` | `PluginSpec[]` | Non-empty ordered list of OCI or `local` plugin invocations. |
 | `overrides` | `OverrideSpec[]` | Declaration-ordered declarative and `celEnv: 1` `FileOptions` overrides applied to non-WKT descriptors before building `CodeGeneratorRequest`s. |
 | `jobs` | `map<name, GenerateJob>` | Named generation recipes (`^[A-Za-z0-9_-]+$`), each accepting `{inputs, clean, plugins, overrides}`. |

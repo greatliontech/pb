@@ -867,7 +867,7 @@ func inspectExistingCleanTreeInRoot(root *os.Root, dirSlash string) error {
 				continue
 			}
 			if isProtectedFilename(name) {
-				return fmt.Errorf("contains protected source/rule/config file %q", childSlash)
+				return fmt.Errorf("contains protected source/rule/test/config file %q", childSlash)
 			}
 		}
 		return nil
@@ -880,7 +880,7 @@ func isProtectedFilename(leaf string) bool {
 		return true
 	}
 	lower := strings.ToLower(leaf)
-	return config.IsProtoFileName(lower) || config.IsRuleFileName(lower)
+	return config.IsProtoFileName(lower) || config.IsRuleFileName(lower) || config.IsTestFileName(lower)
 }
 
 func verifyNoOnDiskCaseCollisionInRoot(root *os.Root, parentSlash, wantLeaf string) error {
