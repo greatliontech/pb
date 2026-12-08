@@ -49,7 +49,7 @@ Commands that load a Protobuf world (`build`, `export`, `convert`, `ls-files`, `
 | Flag | Short | Type | Default | Description |
 | :--- | :--- | :--- | :--- | :--- |
 | `--config <path>` | — | `string` | `""` | Explicit `pb.yaml` configuration file overriding directory-discovered `pb.yaml` (disables automatic `pb.lock` writes). |
-| `--include <dir>` | `-I` | `string[]` | `[]` | Manifest-free include root directory (repeatable; searched in declaration order for non-WKT imports, while standard `google/protobuf/*.proto` Well-Known Types always resolve from `pb`'s embedded bundle first). |
+| `--include <dir>` | `-I` | `string[]` | `[]` | Manifest-free include root directory (repeatable; fails closed when two roots provide the same non-WKT import path, while standard `google/protobuf/*.proto` Well-Known Types always resolve from `pb`'s embedded bundle first). |
 | `--locked` | — | `bool` | `false` | Fail closed if `pb.lock` is missing, incomplete, or out of date with `pb.yaml` / `pb.work` (supported on all world-loading commands except `pb lsp`, which always runs offline). |
 
 ---
@@ -192,7 +192,7 @@ Compare current `.proto` schemas against a baseline schema (`--against` or `brea
 2. **`pinned`**: exact version of the enclosing module recorded in `pb.lock` (never queries remote origins).
 3. **Remote module release** (`<module-path>@<version>`): fetched and provenance-verified via `pb`'s module client.
 4. **Local directory** (starts with `./`, `../`, `/`, `\`, or `<drive>:\`): sibling or checkout directory on disk.
-5. **Remote Git ref** (`<https-or-ssh-url>.git#<ref>`): shallow in-process `git-go` fetch over `https://`, `ssh://`, SCP `user@host:repo.git`, or `file://` (honoring `PBSSH`, `.netrc`, Git credential helpers, and SSH agents/keys).
+5. **Remote Git ref** (`<https-or-ssh-url>.git#<ref>[,subdir=<rel>]`): shallow in-process `git-go` fetch over `https://`, `ssh://`, SCP `user@host:repo.git`, or `file://` (honoring `PBSSH`, `.netrc`, Git credential helpers, and SSH agents/keys; optional `,subdir=<rel>` targets a repository subdirectory).
 6. **Local Git revision** (`main`, `HEAD~1`, `v1.2.0`, commit OID): read directly in-process from the enclosing Git repository via `git-go`, reconstructing historical `pb.yaml` / `pb.lock` context when present.
 
 | Flag | Short | Type | Default | Description |
@@ -242,8 +242,8 @@ pb fmt [flags] [paths...]
 Format `.proto` files (`proto2`, `proto3`, and Editions `2023`..`2026`) and `pb` YAML contract files (`pb.yaml`, `pb.work`, `*.rules.yaml`, `*.test.yaml`, and explicit `pb/config.yaml` paths) into zero-configuration canonical form while preserving comments.
 
 With no `-w`, `-d`, `--check`, or `--exit-code` flags:
-- Single file or `-` (`stdin` with `--stdin-name <name>`): writes formatted output to `stdout`.
-- Directory arguments (including default `.`): prints paths of files that differ from canonical format to `stdout`.
+- `-` (`stdin` with `--stdin-name <name>`): writes formatted canonical output to `stdout`.
+- File or directory arguments (including single files and default `.`): prints paths of files that differ from canonical format to `stdout` (`pb.lock` is rejected because `pb dep` writes canonical lockfiles automatically).
 
 | Flag | Short | Type | Default | Description |
 | :--- | :--- | :--- | :--- | :--- |
@@ -365,7 +365,7 @@ Manage `.proto` module dependencies, external CEL ruleset pins, OCI codegen plug
 pb dep get <module>[@<version|latest|branch|commit|none>]...
 ```
 
-Add, upgrade, explicitly downgrade (lowering owned `deps` requirements whose floor exceeds the requested version), or remove (`<module>@none`) `.proto` module dependencies in `pb.yaml` and update `pb.lock`. Unversioned `<module>` defaults to `@latest` (highest non-prerelease SemVer tag, else highest prerelease tag, else default-branch `HEAD` pseudo-version). Branch names and commit hashes resolve to canonical `vX.Y.Z-0.YYYYMMDDHHMMSS-<12hex>` pseudo-versions.
+Add, upgrade, explicitly downgrade (lowering owned `deps` requirements whose floor exceeds the requested version), or remove (`<module>@none`) `.proto` module dependencies in `pb.yaml` and update `pb.lock`. Unversioned `<module>` defaults to `@latest` (highest non-prerelease SemVer tag, else highest prerelease tag, else default-branch `HEAD` pseudo-version). Branch names and commit hashes resolve to one of the three canonical pseudo-version forms (`v0.0.0-YYYYMMDDHHMMSS-<12hex>`, `vX.Y.(Z+1)-0.YYYYMMDDHHMMSS-<12hex>`, or `vX.Y.Z-<pre>.0.YYYYMMDDHHMMSS-<12hex>`).
 
 ```sh
 pb dep get github.com/bufbuild/protovalidate/proto/protovalidate@latest
@@ -379,7 +379,7 @@ pb dep get github.com/acme/legacy@none
 pb dep update [<module|ruleset|plugin-ref>[@<version>]...]
 ```
 
-With no arguments, advance all direct `deps` modules and external `rulesets` to their highest available release versions and reconcile `pb.lock`. With explicit arguments, update the named module(s), ruleset(s), or OCI plugin tag reference(s) (`<registry>/<repo>:<tag>`), explicitly authorizing digest/provenance rotation for re-tagged OCI plugins in `pb.lock`.
+With no arguments, advance all direct `deps` modules and external `rulesets` strictly forward to their highest available release versions (never downgrading an already-higher requirement) and re-resolve all declared OCI plugin tag references from their remote registries using `plugin_pull: always`, reconciling `pb.lock`. With explicit arguments, update only the named module(s), ruleset(s), or OCI plugin tag reference(s) (`<registry>/<repo>:<tag>`), explicitly authorizing digest/provenance rotation for re-tagged OCI plugins in `pb.lock`.
 
 ```sh
 pb dep update

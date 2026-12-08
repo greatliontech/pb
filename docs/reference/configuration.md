@@ -19,7 +19,7 @@ Every `pb` YAML file (`pb.yaml`, `pb.work`, `pb.lock`, `*.rules.yaml`, `*.test.y
 
 1. **Single mapping document**: Valid UTF-8 YAML containing one mapping document.
 2. **Forbidden constructs**: YAML anchors (`&`), aliases (`*`), merge keys (`<<`), explicit type tags (`!!str`), non-string mapping keys, duplicate mapping keys, unknown keys for the file's schema, NUL bytes, and unquoted YAML null tokens (`null`, `Null`, `NULL`, `~`) are rejected at parse time.
-3. **Canonical formatting (`pb fmt`)**: UTF-8 with `\n` line endings, two-space block indentation, schema-canonical key order, raw-byte lexical sorting of map keys (where order is not declaration-significant), unquoted plain scalars wherever YAML 1.1/1.2 parsers read identical text without boolean/numeric/null coercion (double-quoted or `|` / `|-` block literals otherwise), and idempotent re-emission while preserving `#` comments.
+3. **Canonical formatting (`pb fmt`)**: UTF-8 with `\n` line endings, two-space block indentation, schema-canonical key order, raw-byte lexical sorting of map keys (where order is not declaration-significant) and set-like lists (`use`, `enable`, `exclude`, `ignore[].paths`, `ignore[].rules`), unquoted plain scalars wherever YAML 1.1/1.2 parsers read identical text without boolean/numeric/null coercion (double-quoted or `|` / `|-` block literals otherwise), and idempotent re-emission while preserving `#` comments. (`pb fmt` rejects `pb.lock` because `pb dep` emits canonical lockfiles automatically.)
 
 ---
 
@@ -49,7 +49,7 @@ replace:
 lint:
   rulesets:
     - path: github.com/greatliontech/buf-rules
-      version: v0.2.2
+      version: v0.3.0
       alias: buf
   enable:
     - buf:COMMENT_MESSAGE
@@ -72,7 +72,7 @@ breaking:
   against: pinned
   rulesets:
     - path: github.com/greatliontech/buf-rules
-      version: v0.2.2
+      version: v0.3.0
       alias: buf
   enable:
     - buf:FILE
@@ -154,7 +154,7 @@ When `module` is set at the top of `pb.yaml` and `inputs` is omitted, `lint`, `b
 | :--- | :--- | :--- | :--- |
 | `against` | `breaking` | `string` | Default baseline reference (`pinned`, `<module>@<version>`, `<repo>.git#<ref>`, local Git rev like `main`, local dir, or `.binpb` path); overridden by `--against`. |
 | `inputs` | `lint`, `breaking` | `InputSpec[]` | Explicit target schema population (defaults to owned module `.proto` files). |
-| `rulesets` | `lint`, `breaking` | `RulesetImport[]` | Imported rulesets (`[{path, version?, alias}]`). `path` is either a local/absolute directory (`./rules`, `../shared`; `version` forbidden) or a module path (`github.com/greatliontech/buf-rules`) with SemVer `version` (pinned independently under `pb.lock` `rulesets`). `alias` matches `^[A-Za-z][A-Za-z0-9_]*$`. |
+| `rulesets` | `lint`, `breaking` | `RulesetImport[]` | Imported rulesets (`[{path, version?, alias}]`). `path` is either a local/absolute directory (`./rules`, `../shared`; `version` forbidden) or a module path (`github.com/greatliontech/pb-rules`, `github.com/greatliontech/buf-rules`). `version` is required for external modules except when `path` matches the enclosing module, a workspace member, or an active `replace` entry (external rulesets are pinned independently under `pb.lock` `rulesets`, including transitive `*.rules.yaml` `imports`). `alias` matches `^[A-Za-z][A-Za-z0-9_]*$`. |
 | `enable` | `lint`, `breaking` | `string[]` | Enabled rule/tag selectors (`<alias>:<ID>`, `<alias>:<TAG>`, or unambiguous bare `<ID>` / `<TAG>`). Defaults to all imported rules of that kind when omitted. |
 | `exclude` | `lint`, `breaking` | `string[]` | Non-empty list of rule/tag selectors subtracted from `enable`. |
 | `severity` | `lint`, `breaking` | `map<selector, "error"\|"warning">` | Override effective diagnostic severity per rule or tag selector (`error` causes exit `1`; `warning` prints without failing). |
@@ -193,18 +193,18 @@ Each plugin entry specifies **exactly one** of `ref` or `local`, plus required `
 | `files` | `string[]` | No | Non-empty list of path globs restricting `file_to_generate` for this plugin. |
 | `include_imports` | `bool` | No | Include transitive non-WKT imports in `file_to_generate`. |
 | `include_wkt` | `bool` | No | Include Google Well-Known Types in `file_to_generate` (requires `include_imports: true`). |
-| `clean` | `bool` | No | Per-plugin `out` directory clean override. |
+| `clean` | `bool` | No | Additive per-plugin `out` directory clean toggle (`effectiveClean = job.clean || plugin.clean`; setting `false` does not disable a job-level `clean: true`). |
 
 #### `generate.overrides[]` (`OverrideSpec`)
 
-Overrides mutate `google.protobuf.FileOptions` — scalar/enum fields (`go_package`, `java_package`, `java_multiple_files`, `csharp_namespace`, `ruby_package`, `objc_class_prefix`, `php_namespace`, `swift_prefix`, etc.), dotted singular message subfield chains (`features.field_presence`, `features.enum_type`), or custom `FileOptions` extensions (`(<ext.fqn>)` or `(<ext.fqn>).<subfield>`) — in declaration order over non-WKT descriptors. Each entry requires `files`, `option`, and **exactly one** of `preserve`, `value`, or `cel`:
+Overrides mutate `google.protobuf.FileOptions` — scalar/enum fields (`go_package`, `java_package`, `java_multiple_files`, `csharp_namespace`, `ruby_package`, `objc_class_prefix`, `php_namespace`, `swift_prefix`, etc.), dotted singular message subfield chains (`features.field_presence`, `features.enum_type`), custom `FileOptions` extensions (`(<ext.fqn>)` or `(<ext.fqn>).<subfield>`), and nested extension paths (`features.(pb.go).api_level`, resolving embedded `google/protobuf/*_features.proto` extensions automatically) — in declaration order over non-WKT descriptors. Each entry requires `files`, `option`, and **exactly one** of `preserve`, `value`, or `cel`:
 
 | Key | Type | Required | Description |
 | :--- | :--- | :--- | :--- |
 | `files` | `string[]` | Yes | Non-empty list of `.proto` import-path globs (`["*"]`, `["acme/v1/*.proto", "acme/v2/*.proto"]`). |
 | `module` | `string` | No | Restrict override to files owned by `<module-path>` (mutually exclusive with `except`; fails closed if absent from the build). |
 | `except` | `string[]` | No | Non-empty unique list of module paths excluded from this override (mutually exclusive with `module`; fails closed if any named module is absent from the build). |
-| `option` | `string` | Yes | Standard `FileOptions` scalar/enum field, dotted message subfield chain (`features.field_presence`), or custom `FileOptions` extension (`(<full.extension.name>)` / `(<full.extension.name>).<subfield>`). |
+| `option` | `string` | Yes | Standard `FileOptions` scalar/enum field, dotted message subfield chain (`features.field_presence`), custom `FileOptions` extension (`(<full.extension.name>)` / `(<full.extension.name>).<subfield>`), or nested extension path (`features.(pb.go).api_level`). |
 | `preserve` | `true` | 1 of 3 | Restore the `.proto`-authored option value over narrower paths after a broader override earlier in the list. |
 | `value` | `string \| bool \| number` | 1 of 3 | Exact literal scalar or enum assignment. |
 | `cel` | `string` | 1 of 3 | Bounded-cost `celEnv: 1` expression evaluated over `file` (`FileDescriptorProto`), returning a compatible scalar or `optional_type(<T>)` where `optional.none()` leaves the file's option untouched. |
@@ -288,10 +288,29 @@ modules:
         san: https://github.com/acme/common/.github/workflows/release.yml@refs/tags/v1.2.0
 rulesets:
   - path: github.com/greatliontech/buf-rules
-    version: v0.2.2
+    version: v0.3.0
     digest: h1:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=
     modfile: sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
-    provenance: none
+    provenance:
+      type: git-signed-tag
+      objectFormat: sha1
+      object: "0123456789abcdef0123456789abcdef01234567"
+      repo: https://github.com/greatliontech/buf-rules
+      identity:
+        issuer: https://token.actions.githubusercontent.com
+        san: https://github.com/greatliontech/buf-rules/.github/workflows/create-release.yaml@refs/heads/main
+  - path: github.com/greatliontech/pb-rules
+    version: v0.1.1
+    digest: h1:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=
+    modfile: sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+    provenance:
+      type: git-signed-tag
+      objectFormat: sha1
+      object: "0123456789abcdef0123456789abcdef01234567"
+      repo: https://github.com/greatliontech/pb-rules
+      identity:
+        issuer: https://token.actions.githubusercontent.com
+        san: https://github.com/greatliontech/pb-rules/.github/workflows/create-release.yaml@refs/heads/main
 plugins:
   - ref: ghcr.io/acme/protoc-gen-acme:v1.0.0
     scheme: oci

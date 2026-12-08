@@ -8,9 +8,9 @@
 
 New to `pb` or moving an existing repository off `buf` / `protoc`? Start here:
 
-- **[Getting Started](guides/getting-started.md)** — Install `pb`, initialize `pb.yaml`, compile `.proto` schemas, add Git dependencies, enforce lint/breaking checks, and generate Go + Connect code.
-- **[How `pb` Works (Core Concepts)](guides/concepts.md)** — Understand the 4 files (`pb.yaml`, `pb.work`, `pb.lock`, host `pb/config.yaml`), the 4 world modes, Git module paths & tags (no `/v2` suffixes), pure MVS, `PBCACHE`, and `--locked` reproducibility.
-- **[Migrating from Buf](guides/migrating-from-buf.md)** — Convert `buf.yaml`, `buf.work.yaml`, `buf.lock`, `buf.gen*.yaml`, and `// buf:lint:ignore` comments in one shot with `pb migrate`.
+- **[Getting Started](guides/getting-started.md)** — Install `pb`, initialize `pb.yaml`, compile `.proto` schemas, add Git dependencies, enforce lint/breaking checks with `pb-rules` (`--fix`), and generate Go + Connect code.
+- **[How `pb` Works (Core Concepts)](guides/concepts.md)** — Understand the 4 files (`pb.yaml`, `pb.work`, `pb.lock`, host `pb/config.yaml`), the 4 world modes, external manifest projection, Protobuf Editions (`2023`–`2026`), all 20 embedded Well-Known Types, Git module paths & tags (no `/v2` suffixes), pure MVS, `PBCACHE`, `--locked`, and explicit non-goals.
+- **[Migrating from Buf](guides/migrating-from-buf.md)** — Convert `buf.yaml`, `buf.work.yaml`, `buf.lock`, `buf.gen*.yaml`, and `// buf:lint:ignore` comments in one shot with `pb migrate`, and graduate cleanly from `buf-rules` to `pb-rules`.
 
 ---
 
@@ -18,20 +18,21 @@ New to `pb` or moving an existing repository off `buf` / `protoc`? Start here:
 
 Task-oriented guides and copy-pasteable recipes for schema authors and service consumers:
 
-- **[Modules, Workspaces & Publishing](guides/modules-and-workspaces.md)** — Single-repo `root:` layouts, monorepo subdirectory modules, `pb.work` workspaces, `.proto`-less consumer projects, raw upstream Git repos, MVS graph inspection, and tagging/publishing module releases.
-- **[Code Generation, Language Stacks & OCI Plugins](guides/code-generation-and-plugins.md)** — Idiomatic `pb.yaml` stacks for Go, TypeScript/ES, Python, Rust, and Java/Kotlin; `generate.overrides` (`value`, `cel`, `preserve: true`); named `jobs`; the [`pb-plugins`](https://github.com/greatliontech/pb-plugins) catalog; OS sandboxing; and daemonless `pb plugin {build, push}`.
-- **[Lint, Breaking & Custom Rules](guides/lint-breaking-and-rules.md)** — Using and parameterizing [`buf-rules`](https://github.com/greatliontech/buf-rules), choosing `--against` baselines, waivers (`ignore` vs. `// pb:ignore`), authoring custom `*.rules.yaml` rules with `--fix` quick-fixes, testing with `pb test`, and sharing org rulesets.
-- **[Compiling Descriptors, Exporting Trees & Transcoding Payloads](guides/compiling-and-payloads.md)** — Deterministic `.binpb` `FileDescriptorSet` builds (`pb build`), `.binpb` inputs, wire/JSON/textproto payload transcoding & debugging (`pb convert`), `.proto` closure export (`pb export`), and manifest-free `-I` usage.
+- **[Modules, Workspaces & Publishing](guides/modules-and-workspaces.md)** — Single-repo `root:` layouts, monorepo subdirectory modules, `pb.work` workspaces, local & remote fork `replace`, vanity `?pb-get=1` discovery and `.git` splits, raw upstream Git repos, MVS graph inspection, `pb clean`, and tagging/publishing module releases.
+- **[Code Generation, Language Stacks & OCI Plugins](guides/code-generation-and-plugins.md)** — Idiomatic `pb.yaml` stacks for Go, TypeScript/ES, Python, Rust, and Java/Kotlin; `generate.overrides` (`value`, `cel`, `preserve: true`, nested `features.(pb.go).*`); per-plugin `files:`, `include_imports` / `include_wkt`, and `@@protoc_insertion_point`; repeatable `--job` / `--all-jobs`; the [`pb-plugins`](https://github.com/greatliontech/pb-plugins) catalog; OS sandboxing; `CodeGeneratorRequest`/`Response` contract; and daemonless `pb plugin {build, push}`.
+- **[Lint, Breaking & Custom Rules](guides/lint-breaking-and-rules.md)** — Native [`pb-rules`](https://github.com/greatliontech/pb-rules) (`--fix`, 83 Editions-first rules, 91 exported helpers), custom `*.rules.yaml` authoring and testing (`*.test.yaml` and inline `*_test.proto`), `--against` baselines (including `,subdir=`), waivers (`ignore` vs. `// pb:ignore`), and [`buf-rules`](https://github.com/greatliontech/buf-rules) for Buf-migration compatibility.
+- **[Compiling Descriptors, Formatting, Exporting Trees & Transcoding Payloads](guides/compiling-and-payloads.md)** — Deterministic `.binpb` `FileDescriptorSet` builds (`pb build`), `.binpb` inputs, explicit `--config <path>`, `pb fmt` canonical rules & `--stdin-name`, wire/JSON/textproto payload transcoding (`pb convert`), `.proto` closure export (`pb export`), and manifest-free `-I` usage.
 
 ---
 
 ## Security, Private Infrastructure & Tooling
 
-Supply-chain verification, enterprise Git/OCI auth, editor setup, and CI automation:
+Supply-chain verification, enterprise Git/OCI auth, editor setup, CI automation, and troubleshooting:
 
-- **[Supply-Chain Provenance & Trust Policy](guides/provenance-and-trust.md)** — Signing Git module tags/commits (`gitsign` / SSH / PGP) and OCI plugins (`cosign`), enforcing offline `trust:` policies, `PBTRUSTEDROOT`, Git Merkle tree binding, and `pb.lock` no-downgrade protection.
-- **[Private Origins, Proxies & OCI Registries](guides/private-origins-and-registries.md)** — Private Git over HTTPS (`.netrc`, Git `credential.helper`, `~/.git-credentials`) and SSH (`PBSSH` host/user/port routing + merged Unix/Windows SSH agent & key auth), corporate proxies (`PBPROXY`, `PBNOPROXY`), air-gapped CI, and private OCI registries.
-- **[Editor Integration (`pb lsp`) & CI Pipelines](guides/editors-and-ci.md)** — VS Code (`vscode-pb`), Neovim (`pb.nvim`), and JetBrains (`intellij-pb`) setup, JSON Schemas, shell completions, and GitHub Actions ([`pb-action`](https://github.com/greatliontech/pb-action)) / GitLab CI pipelines.
+- **[Supply-Chain Provenance & Trust Policy](guides/provenance-and-trust.md)** — Threat model & trust boundaries, signing Git tags/commits (`gitsign` offline Rekor mode / `semrel-action@v0` / SSH / PGP) and OCI plugins (`cosign`), enforcing offline `trust:` policies for `pb-rules`, `buf-rules`, and `pb-plugins`, `PBTRUSTEDROOT`, Git Merkle tree binding, and `pb.lock` no-downgrade holds.
+- **[Private Origins, Proxies & OCI Registries](guides/private-origins-and-registries.md)** — Private Git over HTTPS (`.netrc`, Git `credential.helper`, `~/.git-credentials`) and SSH (`PBSSH` host/user/port routing + merged Unix/Windows SSH agent & key auth), corporate proxies (`PBPROXY`, `PBNOPROXY`, stateless proxy wire protocol), `PBPLUGINPULL` / `--plugin-pull`, air-gapped CI, and private OCI registries.
+- **[Editor Integration (`pb lsp`) & CI Pipelines](guides/editors-and-ci.md)** — Full `pb lsp` feature inventory, VS Code (`vscode-pb`), Neovim (`pb.nvim`), JetBrains (`intellij-pb`), Helix, Emacs (`eglot`), and Zed setup, JSON Schemas, shell completions, local `pre-commit` hooks, GitHub Actions (`pb-action@v0`), scheduled `pb dep update` PRs, and GitLab CI pipelines.
+- **[Troubleshooting](guides/troubleshooting.md)** — Practical diagnoses and fixes for AppArmor `unprivileged_userns`, `pb.lock` downgrade refusals, duplicate import providers, unreferenced `pb.work` siblings, `clean: true` overlaps, `pb migrate` re-runs, overlapping quick-fix edits, `gitsign` offline Rekor proofs, shallow clones, SSH custom ports, and LSP quick-fixes.
 
 ---
 

@@ -4,6 +4,9 @@
 
 All transport and credential settings live in host-scoped `PB*` environment variables or `<UserConfigDir>/pb/config.yaml` (`$XDG_CONFIG_HOME/pb/config.yaml` on Linux, `~/Library/Application Support/pb/config.yaml` on macOS, `%AppData%\pb\config.yaml` on Windows).
 
+> [!NOTE]
+> Unlike Go (`GOPRIVATE` / `GONOSUMDB`), `pb` has **no** `PBDIRECT` or `PBNOSUM` variables: `PBPROXY` composes explicit `https://` mirrors with `direct` and `off`, `PBNOPROXY` bypasses proxies for private prefixes, and `pb.lock` + offline cryptographic provenance verification replace any central checksum database.
+
 ---
 
 ## 1. Private Git Repositories over HTTPS
@@ -36,7 +39,7 @@ export PBNOPROXY="github.com/acme/*,gitlab.corp.internal/*"
 pb dep tidy --locked
 ```
 
-In GitHub Actions, [`greatliontech/pb-action`](https://github.com/greatliontech/pb-action) provisions an isolated `0600` `.netrc` for the GitHub host automatically via its `token:` input (and honors `PBNETRC` when you supply a custom multi-host `.netrc`) — see [Editors & CI](editors-and-ci.md).
+In GitHub Actions, [`greatliontech/pb-action@v0`](https://github.com/greatliontech/pb-action) provisions an isolated `0600` `.netrc` for the GitHub host automatically via its `token:` input (and honors `PBNETRC` when you supply a custom multi-host `.netrc`) — see [Editors & CI](editors-and-ci.md).
 
 ---
 
@@ -99,6 +102,26 @@ PBPROXY=off PBPLUGINPULL=never pb check --locked
 PBPROXY=off PBPLUGINPULL=never pb generate --locked
 ```
 
+### Stateless HTTPS Proxy Wire Contract
+
+`pb` does not require a proprietary server; any static object store or reverse proxy can implement its read-only HTTPS module proxy protocol (authenticated via host-exact `.netrc` Basic credentials when private):
+
+- **Case escaping**: Uppercase ASCII letters `A`–`Z` in both `<module-path>` and `<version>` are encoded as `!<lower>` (for example `Acme` -> `!acme`), producing `<esc-path>` and `<esc-ver>`.
+- **Endpoints**:
+
+  | Method & Path | Response & Semantics |
+  | :--- | :--- |
+  | `GET <base>/<esc-path>/@v/list` | Newline-separated list of known SemVer tags. |
+  | `GET <base>/<esc-path>/@v/<esc-ver>.info` | JSON metadata object (`Version`, `Time`) for the requested release or pseudo-version. |
+  | `GET <base>/<esc-path>/@v/<esc-ver>.mod` | Must return `200 OK` with bytes **identical** to `pb.yaml` inside `.zip` (recorded in `pb.lock` `modfile: sha256:<hex>`), or canonical `module: <path>\n` (with `pb.lock` `modfile` omitted) when synthesized for a raw `.proto` repository. |
+  | `GET <base>/<esc-path>/@v/<esc-ver>.zip` | Canonical store/deflate Unix-attribute ZIP archive (`<= 500 MiB` total content; clean relative UTF-8 `/` paths free of `.`/`..`, control bytes, Windows-illegal characters, trailing dots/spaces, reserved device names, and Unicode simple-case-folding collisions). |
+  | `GET <base>/<esc-path>/@v/<esc-ver>.prov` | Optional detached provenance envelope (`Content-Type: application/vnd.pb.provenance.v1+json`) shaped as `{"formatVersion": 1, "evidence": [...]}` where each recognized entry declares `"type": "git-signed-tag"` (`objectFormat`: `"sha1"`\|`"sha256"`, canonical standard Base64 `tag`, `commit`, and `treePath[]`) or `"type": "git-signed-commit"` (`objectFormat`, canonical standard Base64 `commit`, and `treePath[]`). Unknown envelope/entry fields and non-canonical Base64 are rejected, unrecognized `evidence[].type` objects are ignored, and HTTP `404`/`410` indicates no detached provenance on the serving source. |
+  | `GET <base>/<esc-path>/@latest` | JSON metadata for the highest available release version (or fallback pseudo-version). |
+
+- **Fallback & redirects**: `PBPROXY` entries execute left-to-right, falling through to the next entry **only** on HTTP `404` or `410` for `list`, `.info`, `.mod`, `.zip`, and `@latest` (never on TLS, transport, `5xx`, digest, or provenance errors; redirects are bounded and HTTPS-only).
+- **Archive manifest & digest**: `pb` verifies every `.zip` identically whether served by a proxy or `direct` Git by hashing `pb-module-manifest/v1\n` followed by sorted `<mode> <sha256-or-oid-hex> <path>\n` lines (`100644`/`100755` regular files, unfollowed `120000` symlinks, `160000` gitlinks) into `h1:<standard-base64-sha256>`.
+- **Local `PBCACHE` layout**: Content-addressed module artifacts are stored at `<cache>/<esc-path>/@v/<esc-ver>.<safe-digest>.<kind>`.
+
 ---
 
 ## 4. Private OCI Plugin Registries
@@ -108,6 +131,14 @@ PBPROXY=off PBPLUGINPULL=never pb generate --locked
 1. `DOCKER_AUTH_CONFIG` (inline Docker `config.json` JSON string — ideal for CI secrets)
 2. `$DOCKER_CONFIG/config.json` (default `~/.docker/config.json`), including `credsStore` and registry-scoped `credHelpers` (`docker-credential-ecr-login`, `docker-credential-gcloud`, `docker-credential-acr-env`, `docker-credential-osxkeychain`, etc.)
 3. `REGISTRY_AUTH_FILE`, `$XDG_RUNTIME_DIR/containers/auth.json`, and `$XDG_CONFIG_HOME/containers/auth.json` (Podman / `skopeo` / `buildah` login stores)
+
+### Controlling Registry Pulls (`--plugin-pull` / `PBPLUGINPULL`)
+
+Control when `pb generate` contacts OCI registries (precedence: `--plugin-pull` > `PBPLUGINPULL` > `pb/config.yaml` `plugin_pull`):
+
+- **`if-not-present` (default)**: Reuses verified digests already cached under `PBCACHE`, pulling only missing images.
+- **`always`**: Always queries the registry tag endpoint to check digest freshness before running (note that a re-tagged digest still fails closed against `pb.lock` until explicitly rotated with `pb dep update <ref>`).
+- **`never`**: Strictly offline — fails closed if the pinned image digest or required provenance carrier is not already present in `PBCACHE`.
 
 ### Publishing and Consuming a Private OCI Plugin
 

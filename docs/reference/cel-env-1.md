@@ -2,7 +2,7 @@
 
 `pb` evaluates all lint rules, breaking-change rules, dynamic diagnostic messages, deterministic quick-fixes (`*.rules.yaml`), and dynamic file-option overrides (`pb.yaml` `generate.overrides[].cel`) inside a pure, hermetic, cost-bounded Common Expression Language environment versioned as **`celEnv: 1`**.
 
-`pb` embeds **zero hardcoded rules**: every lint or breaking rule is authored in `celEnv: 1` (either in external version-pinned rulesets such as [`github.com/greatliontech/buf-rules`](https://github.com/greatliontech/buf-rules) or in project-local `*.rules.yaml` files).
+`pb` embeds **zero hardcoded rules**: every lint or breaking rule is authored in `celEnv: 1` (either in external version-pinned rulesets such as [`github.com/greatliontech/pb-rules`](https://github.com/greatliontech/pb-rules) or [`github.com/greatliontech/buf-rules`](https://github.com/greatliontech/buf-rules), or in project-local `*.rules.yaml` files).
 
 ## Contents
 

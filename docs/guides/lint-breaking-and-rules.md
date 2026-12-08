@@ -4,45 +4,49 @@
 
 ---
 
-## 1. Using & Tuning External Rulesets (`buf-rules`)
+## 1. Native Editions-First Ruleset (`pb-rules`)
 
-Import version-pinned rulesets in `pb.yaml` under `lint.rulesets` and `breaking.rulesets`:
+For greenfield and Editions-first (`2023`–`2026`) repositories, import [`github.com/greatliontech/pb-rules`](https://github.com/greatliontech/pb-rules) in `pb.yaml` under `lint.rulesets` and `breaking.rulesets`:
 
 ```yaml title="pb.yaml"
 module: github.com/acme/orders
 root: proto
 lint:
   rulesets:
-    - path: github.com/greatliontech/buf-rules
-      version: v0.2.2
-      alias: buf
+    - path: github.com/greatliontech/pb-rules
+      version: v0.1.1
+      alias: pb
   enable:
-    - buf:COMMENT_SERVICE
-    - buf:STANDARD
+    - pb:COMMENT_SERVICE
+    - pb:EDITIONS
+    - pb:STRUCTURE
+    - pb:STYLE
   exclude:
-    - buf:PACKAGE_DIRECTORY_MATCH
+    - pb:PACKAGE_DIRECTORY_MATCH
   severity:
-    buf:COMMENT_SERVICE: warning
+    pb:COMMENT_SERVICE: warning
   params:
-    buf:ENUM_ZERO_VALUE_SUFFIX:
+    pb:EDITION_REQUIRED:
+      min_edition: "2023"
+    pb:ENUM_ZERO_VALUE_SUFFIX:
       suffix: _UNSPECIFIED
-    buf:SERVICE_SUFFIX:
+    pb:SERVICE_SUFFIX:
       suffix: API
   ignore:
     - paths:
         - acme/legacy/**
       rules:
-        - buf:FIELD_LOWER_SNAKE_CASE
+        - pb:FIELD_LOWER_SNAKE_CASE
 breaking:
   against: main
   rulesets:
-    - path: github.com/greatliontech/buf-rules
-      version: v0.2.2
-      alias: buf
+    - path: github.com/greatliontech/pb-rules
+      version: v0.1.1
+      alias: pb
   enable:
-    - buf:FILE
+    - pb:SOURCE
   params:
-    buf:FILE:
+    pb:SOURCE:
       ignore_unstable_packages: true
 ```
 
@@ -56,34 +60,40 @@ pb check --against main  # unified lint + breaking gate
 pb check --format json   # machine-readable NDJSON findings on stdout
 ```
 
-### `buf-rules` Categories & Parameters Reference
+> [!NOTE]
+> If two rules produce overlapping quick-fix byte edits on the same file (for example two naming fixes rewriting the same identifier), `pb lint --fix` fails atomically with an overlapping quick-fix conflict error without modifying any file on disk. Identifier quick-fixes update declaration sites only; re-run `pb lint --fix` after resolving conflicts or updating references.
 
-[`github.com/greatliontech/buf-rules`](https://github.com/greatliontech/buf-rules) implements 113 Buf lint and breaking rules with typed `params`:
+### `pb-rules` Categories & Parameters Reference
 
-| Kind | Category Tag | Scope |
-| :--- | :--- | :--- |
-| **`lint`** | `buf:MINIMAL` | Package presence, directory/package layout, unique package per directory, and acyclic package imports |
-| **`lint`** | `buf:BASIC` | `MINIMAL` + PascalCase/snake_case/UPPER_SNAKE_CASE naming, first enum value zero, no enum alias, no `required` fields, explicit `syntax`/`edition`, and used non-`public` imports |
-| **`lint`** | `buf:STANDARD` | `BASIC` + `lower_snake_case.proto` filenames, enum value prefix & zero-value suffix, package version suffix, `Service` suffix, unique `Request`/`Response` types, and standard RPC naming |
-| **`lint`** | `buf:COMMENTS` | Non-empty leading doc comments on enums, enum values, fields, messages, oneofs, services, and RPCs |
-| **`lint`** | `buf:UNARY_RPC` | Disallows client- and server-streaming RPCs |
-| **`breaking`** | `buf:FILE` | Per-file source, wire, and generated-stub compatibility (strictest; catches moving types between files) |
-| **`breaking`** | `buf:PACKAGE` | Per-package source, wire, and generated-stub compatibility (allows moving types between files in the same package) |
-| **`breaking`** | `buf:WIRE_JSON` | Binary wire + ProtoJSON field/enum name compatibility |
-| **`breaking`** | `buf:WIRE` | Binary wire-only compatibility |
+[`github.com/greatliontech/pb-rules`](https://github.com/greatliontech/pb-rules) provides **83 rules** (44 lint, 39 breaking), **12 deterministic `--fix` rules**, and **91 exported `celEnv: 1` helper functions**:
 
-In addition to the categorized rules above, `buf-rules` includes individual opt-in rules (`buf:IMPORT_NO_WEAK`, `buf:STABLE_PACKAGE_NO_IMPORT_UNSTABLE`, `buf:FIELD_SAME_CTYPE`, `buf:FIELD_SAME_LABEL`, `buf:FILE_SAME_JAVA_STRING_CHECK_UTF8`, `buf:MESSAGE_SAME_MESSAGE_SET_WIRE_FORMAT`) that can be enabled explicitly by rule ID in `enable:`.
+| Kind | Category Tag | Rules | `--fix` | Scope |
+| :--- | :--- | ---: | ---: | :--- |
+| **`lint`** | `pb:STYLE` | 13 | 12 | Canonical casing (`PascalCase`, `lower_snake_case`, `UPPER_SNAKE_CASE`), enum value prefix, zero-value suffix, `Service` suffix, filename casing (`FILE_LOWER_SNAKE_CASE` has no `--fix`) |
+| **`lint`** | `pb:STRUCTURE` | 15 | 0 | Package presence & directory match, acyclic package imports, version suffix, stable-no-import-unstable, used imports, no `public`/`weak` imports, enum zero-first & no `allow_alias`, RPC naming & unique req/resp |
+| **`lint`** | `pb:DOCS` | 8 | 0 | Non-empty leading doc comments on messages, fields, oneofs, extensions, enums, enum values, services, and RPCs |
+| **`lint`** | `pb:EDITIONS` | 8 | 0 | Explicit `edition`/`syntax`, `EDITION_REQUIRED` (`min_edition`), no `LEGACY_REQUIRED`, no `DELIMITED` encoding, `OPEN` enums, `utf8_validation = VERIFY`, and `json_format = ALLOW` |
+| **`breaking`** | `pb:WIRE` | 16 | — | Binary wire-format compatibility |
+| **`breaking`** | `pb:WIRE_JSON` | 23 | — | Binary wire + canonical ProtoJSON compatibility |
+| **`breaking`** | `pb:SOURCE` | 31 | — | Package-scoped source/API compatibility (allows moving declarations between files in the same package) |
 
-Typed `params` supported on `buf-rules`:
+Typed `params` supported on `pb-rules`:
 
 | Target Rule / Tag | Parameter | Type & Default |
 | :--- | :--- | :--- |
-| `buf:ENUM_ZERO_VALUE_SUFFIX` | `suffix` | `string` (default `"_UNSPECIFIED"`) |
-| `buf:SERVICE_SUFFIX` | `suffix` | `string` (default `"Service"`) |
-| `buf:RPC_REQUEST_STANDARD_NAME` | `allow_empty` | `bool` (default `false`) |
-| `buf:RPC_RESPONSE_STANDARD_NAME` | `allow_empty` | `bool` (default `false`) |
-| `buf:RPC_REQUEST_RESPONSE_UNIQUE` | `allow_same`, `allow_empty_requests`, `allow_empty_responses` | `bool` (all default `false`) |
-| `buf:FILE`, `buf:PACKAGE`, `buf:WIRE_JSON`, `buf:WIRE` *(or any individual `buf:*` breaking rule)* | `ignore_unstable_packages` | `bool` (default `false` — skips `v1alpha1`, `v1beta1`, `v1test`, etc. when `true`) |
+| `pb:EDITION_REQUIRED` | `min_edition` | `string` (default `"2023"`; accepts `"2023"`, `"2024"`, `"2026"`) |
+| `pb:ENUM_ZERO_VALUE_SUFFIX` | `suffix` | `string` (default `"_UNSPECIFIED"`) |
+| `pb:SERVICE_SUFFIX` | `suffix` | `string` (default `"Service"`) |
+| `pb:RPC_REQUEST_STANDARD_NAME` | `allow_empty` | `bool` (default `false`) |
+| `pb:RPC_RESPONSE_STANDARD_NAME` | `allow_empty` | `bool` (default `false`) |
+| `pb:RPC_REQUEST_RESPONSE_UNIQUE` | `allow_same`, `allow_empty_requests`, `allow_empty_responses` | `bool` (all default `false`) |
+| `pb:SOURCE`, `pb:WIRE_JSON`, `pb:WIRE` *(or any individual `pb:*` breaking rule)* | `ignore_unstable_packages` | `bool` (default `false` — skips `v1alpha1`, `v1beta1`, `v1test*`, etc. when `true`) |
+
+### Buf-Migration Compatibility (`buf-rules`)
+
+Teams migrating existing Buf configurations (or running `pb migrate`) can import [`github.com/greatliontech/buf-rules@v0.3.0`](https://github.com/greatliontech/buf-rules), a thin compatibility adapter over `pb-rules@v0.1.1` preserving all **113 Buf rule IDs**, tags (`buf:MINIMAL`, `buf:BASIC`, `buf:STANDARD`, `buf:COMMENTS`, `buf:UNARY_RPC`; `buf:FILE`, `buf:PACKAGE`, `buf:WIRE_JSON`, `buf:WIRE`), opt-in rules (`buf:IMPORT_NO_WEAK`, `buf:STABLE_PACKAGE_NO_IMPORT_UNSTABLE`, `buf:FIELD_SAME_CTYPE`, `buf:FIELD_SAME_LABEL`, `buf:FILE_SAME_JAVA_STRING_CHECK_UTF8`, `buf:MESSAGE_SAME_MESSAGE_SET_WIRE_FORMAT`), and typed `params` (`suffix`, `allow_empty`, `allow_same`, `allow_empty_requests`, `allow_empty_responses`, `ignore_unstable_packages`).
+
+Because `buf-rules@v0.3.0` imports `github.com/greatliontech/pb-rules@v0.1.1` for its shared CEL helper predicates, `pb dep tidy` automatically pins **both** `buf-rules@v0.3.0` and transitive `pb-rules@v0.1.1` in `pb.lock` under `rulesets:`. See [Migrating from Buf](migrating-from-buf.md) for a step-by-step graduation path from `buf-rules` to `pb-rules`.
 
 ### Choosing Breaking Baselines (`--against`)
 
@@ -92,7 +102,7 @@ Typed `params` supported on `buf-rules`:
 - **Local Git revision**: `pb breaking --against main`, `HEAD~1`, `v1.2.0`
 - **Pinned lockfile release**: `pb breaking --against pinned`
 - **Remote module version**: `pb breaking --against github.com/acme/orders@v1.2.0`
-- **Remote Git ref (ideal for `fetch-depth: 1` shallow CI clones)**: `pb breaking --against https://github.com/acme/orders.git#main`
+- **Remote Git ref (ideal for `fetch-depth: 1` shallow CI clones)**: `pb breaking --against https://github.com/acme/orders.git#main` (append `,subdir=<rel>` when the module lives inside a repository subdirectory, e.g. `https://github.com/acme/monorepo.git#main,subdir=apis/orders`)
 - **Local directory**: `pb breaking --against ../orders-v1`
 - **Compiled descriptor set**: `pb breaking --against ./baseline.binpb`
 
@@ -108,7 +118,7 @@ syntax = "proto3";
 package acme.orders.v1;
 
 message LegacyOrder {
-  // pb:ignore buf:FIELD_LOWER_SNAKE_CASE preserved for wire JSON compatibility
+  // pb:ignore pb:FIELD_LOWER_SNAKE_CASE preserved for wire JSON compatibility
   string orderID = 1;
 }
 ```
@@ -121,6 +131,7 @@ Set `lint.disallow_comment_ignores: true` in `pb.yaml` when organization policy 
 
 Custom `*.rules.yaml` files are authored in `celEnv: 1`:
 - **`pb lint` and `pb breaking`** evaluate only rulesets explicitly imported in `pb.yaml` under `lint.rulesets` / `breaking.rulesets` (for example `path: ./rules` with `alias: acme` — note that `path: .` on a `root: proto` module resolves inside `proto/`, so rules in `./rules` outside `proto/` use `path: ./rules`).
+- **Sharing helpers via `imports`**: Multiple sibling `*.rules.yaml` files in the same ruleset may repeat identical `imports` entries (`path`, `version`, `alias`) cleanly (for example importing `github.com/greatliontech/pb-rules@v0.1.1` as `core` across separate lint and breaking files to reuse its 91 exported helpers).
 - **`pb test`** discovers `*.rules.yaml` files directly from the target directory tree without requiring `pb.yaml` `rulesets` imports.
 
 Each rule's `cel` expression returns `true` when the declaration conforms and `false` to emit a diagnostic:
@@ -180,7 +191,7 @@ rules:
       cel: "\"enum value \" + old.name + \" (=\" + string(old.number) + \") was deleted\""
 ```
 
-See the [`celEnv: 1` Reference](../reference/cel-env-1.md) for all 11 targets, bound variables, and 22 helper functions.
+See the [`celEnv: 1` Reference](../reference/cel-env-1.md) for all 11 targets, bound variables, and 21 `pb` built-in helper functions and `matches`.
 
 ---
 
@@ -237,6 +248,17 @@ cases:
         base: true
 ```
 
+For quick single-file `lint` rule assertions, add an inline `*_test.proto` fixture with `// rules:` and `// want` comments:
+
+```protobuf title="rules/acme_test.proto"
+// rules: MESSAGE_PASCAL
+edition = "2023";
+
+package acme.v1;
+
+message line_item {} // want error MESSAGE_PASCAL: message line_item must be PascalCase
+```
+
 Execute all suites (or filter to a single rule):
 
 ```sh
@@ -248,4 +270,4 @@ pb test --rule MESSAGE_PASCAL ./rules
 
 ## 5. Publishing a Shared Organization Ruleset
 
-To share custom governance rules across every repository in your organization, place `pb.yaml` (`module: github.com/acme/proto-rules`), your `*.rules.yaml` files, and your `*.test.yaml` suites in a Git repository, verify with `pb fmt --check && pb test`, and tag `v0.1.0`. Downstream repositories import `github.com/acme/proto-rules` alongside `buf-rules` in `lint.rulesets` and `breaking.rulesets`, pinned by digest and provenance in `pb.lock`.
+To share custom governance rules across every repository in your organization, place `pb.yaml` (`module: github.com/acme/proto-rules`), your `*.rules.yaml` files (optionally importing `github.com/greatliontech/pb-rules@v0.1.1` to reuse its 91 helpers), and your `*.test.yaml` / `*_test.proto` suites in a Git repository, verify with `pb fmt --check && pb test`, and tag `v0.1.0`. Downstream repositories import `github.com/acme/proto-rules` alongside `pb-rules` in `lint.rulesets` and `breaking.rulesets`, pinned by digest and provenance in `pb.lock`.

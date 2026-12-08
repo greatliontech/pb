@@ -53,13 +53,22 @@ generate:
         - import_extension=none
 ```
 
+### Per-Plugin File Selection, Imports & Output Cleaning
+
+Each `generate.plugins[]` entry supports fine-grained control over `file_to_generate` and output cleaning:
+
+- **`files`**: Non-empty list of forward-slash globs restricting which files from `generate.inputs` enter this plugin's `file_to_generate` (e.g., running an OpenAPI generator only on `acme/public/v1/*.proto`).
+- **`include_imports: true`**: Adds transitive non-WKT imported `.proto` files to `file_to_generate`.
+- **`include_wkt: true`** *(requires `include_imports: true`)*: Also includes embedded `google/protobuf/*.proto` Well-Known Types in `file_to_generate`.
+- **`clean: true` (additive)**: `plugins[].clean` is **additive** (`effectiveClean = job.clean || plugin.clean`) — setting `clean: false` on a plugin does **not** disable a job-level `generate.clean: true`. Always point `clean: true` at a dedicated generated-code directory (`gen/go`, `gen/rust/src/proto`, `web/src/gen`), never a directory holding hand-written files like `doc.go`, `lib.rs`, or `index.ts`, because cleaning deletes all existing entries in `out` before committing fresh output. (`pb` automatically rejects `clean: true` if `out` overlaps the resolution root, a module root, source/rule files, sibling `path` / `descriptor_set` inputs, symlinks, or an uncleaned sibling plugin's `out` tree.)
+
 ---
 
 ## 2. Idiomatic Language Recipes (`pb-plugins`)
 
 [`greatliontech/pb-plugins`](https://github.com/greatliontech/pb-plugins) publishes **73 keyless-signed multi-platform OCI plugins** under `ghcr.io/greatliontech/pb-plugins/<owner>/<plugin>:<tag>`, mirroring upstream BSR plugin names 1-to-1.
 
-### Go (Protobuf + Connect RPC or gRPC)
+### Go (Protobuf + Editions Opaque API + Connect RPC or gRPC)
 
 ```yaml title="pb.yaml"
 module: github.com/acme/orders
@@ -81,6 +90,10 @@ generate:
         - "**/*.proto"
       option: go_package
       cel: "dir(file) != \"\" ? optional.of(\"github.com/acme/orders/gen/go/\" + dir(file)) : optional.none()"
+    - files:
+        - "**/*.proto"
+      option: features.(pb.go).api_level
+      value: API_OPAQUE
 ```
 
 ### TypeScript / Web (Protobuf-ES v2 + Connect-Query)
@@ -123,6 +136,8 @@ generate:
 
 ### Rust (`buffa` + `connectrpc/rust`)
 
+Point `out` at a dedicated generated subdirectory (`gen/rust/src/proto`) when `clean: true` is enabled so hand-written `gen/rust/src/lib.rs` is preserved:
+
 ```yaml title="pb.yaml"
 module: github.com/acme/orders
 root: proto
@@ -130,9 +145,9 @@ generate:
   clean: true
   plugins:
     - ref: ghcr.io/greatliontech/pb-plugins/anthropics/buffa:v0.9.2
-      out: gen/rust/src
+      out: gen/rust/src/proto
     - ref: ghcr.io/greatliontech/pb-plugins/connectrpc/rust:v0.9.0
-      out: gen/rust/src
+      out: gen/rust/src/proto
       opt: extern_path=.=crate::proto
 ```
 
@@ -202,20 +217,27 @@ generate:
         - github.com/googleapis/googleapis
       option: go_package
       cel: "dir(file) != \"\" ? optional.of(\"github.com/acme/orders/gen/go/\" + dir(file)) : optional.none()"
-    # 2. Force Java multiple files across v1 and v2 APIs
+    # 2. Opt into Go Opaque API across Editions files (resolves embedded go_features.proto automatically)
+    - files:
+        - "**/*.proto"
+      except:
+        - github.com/googleapis/googleapis
+      option: features.(pb.go).api_level
+      value: API_OPAQUE
+    # 3. Force Java multiple files across v1 and v2 APIs
     - files:
         - acme/orders/v1/*.proto
         - acme/orders/v2/*.proto
       option: java_multiple_files
       value: "true"
-    # 3. Preserve the .proto-authored go_package on a hand-pinned legacy file
+    # 4. Preserve the .proto-authored go_package on a hand-pinned legacy file
     - files:
         - acme/orders/v1/legacy_wire.proto
       option: go_package
       preserve: true
 ```
 
-Overrides apply in declaration order (later rules win), skip Well-Known Types automatically, and support standard `FileOptions` fields, dotted singular message subfields (`features.field_presence`), and custom `FileOptions` extensions (`(acme.v1.file_tier)`).
+Overrides apply in declaration order (later rules win), skip Well-Known Types automatically, and support standard `FileOptions` fields, dotted singular message subfields (`features.field_presence`), custom `FileOptions` extensions (`(acme.v1.file_tier)`), and nested extension option paths such as `features.(pb.go).api_level` (resolving embedded `google/protobuf/*_features.proto` extensions automatically even when a `.proto` file does not explicitly import them).
 
 ---
 
@@ -251,9 +273,11 @@ pb generate --job go-sdk --job web-sdk   # runs named jobs in flag order
 pb generate --all-jobs                   # runs default generate (if any) + all generate.jobs.*
 ```
 
+`--job` and `--all-jobs` are mutually exclusive; `--job` rejects empty, duplicate, or undefined names (and never splits values on commas).
+
 ---
 
-## 5. Execution Runners, Sandboxing & Local Development
+## 5. Execution Runners, Sandboxing & Plugin Protocol
 
 ### Runner Modes (`--runner` / `PBRUNNER`)
 
@@ -273,6 +297,22 @@ pb generate --plugin-override ghcr.io/acme/protoc-gen-acme:v1.0.0=./bin/protoc-g
 ```
 
 For purely local host plugins (`local: protoc-gen-custom`), opt in explicitly via `trust.allow_local: true` in `pb.yaml` (local plugins still run inside `pb`'s sandbox with network denied).
+
+### `CodeGeneratorRequest` / `CodeGeneratorResponse` Contract
+
+For plugin authors, `pb` implements the standard `protoc` stdio protobuf plugin protocol deterministically:
+
+- **`CodeGeneratorRequest`**:
+  - `file_to_generate`: Selected target files (plus transitive imports if `include_imports: true`, excluding WKTs unless `include_wkt: true`).
+  - `proto_file`: Full reachable `dependency` and `option_dependency` closure in post-order topological order. `RETENTION_SOURCE` options (and pruned `SourceCodeInfo` paths) are stripped **strictly** from `file_to_generate` entries while preserved on non-generated dependency descriptors.
+  - `source_file_descriptors`: Full source-retention `FileDescriptorProto`s strictly for `file_to_generate` entries in matching topological order.
+  - `parameter`: `opt` verbatim when scalar, or joined with `,` in declaration order when a list.
+  - **Zero host/compiler metadata**: `compiler_version` and host environment variables are omitted/scrubbed so plugin output is reproducible across machines.
+- **`CodeGeneratorResponse`**:
+  - Decoded with an isolated empty extension registry.
+  - **Feature enforcement**: Checks `FEATURE_PROTO3_OPTIONAL` and `FEATURE_SUPPORTS_EDITIONS` with inclusive `[minimum_edition, maximum_edition]` bounds across non-exempted `file_to_generate` entries (`google/protobuf/*` exempt).
+  - **Continuation chunks & insertion points**: Assembles unnamed continuation chunks and splices `insertion_point` patches (`@@protoc_insertion_point(<name>)` both at line-start and inline `/* @@protoc_insertion_point(<name>) */`, shifting byte offsets in sibling `<filename>.pb.meta` `GeneratedCodeInfo` annotations) in plugin declaration order against files produced earlier in the same invocation (failing closed if the target file or named marker is missing).
+  - **Path safety & atomic commit**: Validates every filename against archive path rules (no `..`, control bytes, Windows-illegal characters, or Unicode simple-case-folding collisions across units/plugins), stages inside destination-parent directories confined via `os.Root`, and commits atomically only after every plugin succeeds.
 
 ---
 

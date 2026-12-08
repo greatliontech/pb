@@ -1,12 +1,24 @@
 # Getting Started with `pb`
 
-This guide walks through installing `pb`, initializing a Protocol Buffers module, adding external Git dependencies, formatting and linting `.proto` schemas, checking for breaking changes, and generating Go + Connect RPC code inside `pb`'s OS sandbox.
+This guide walks through installing `pb`, initializing a Protocol Buffers Editions module, adding external Git dependencies, formatting and linting `.proto` schemas with [`pb-rules`](https://github.com/greatliontech/pb-rules) (including deterministic `--fix`), checking for breaking changes, and generating Go + Connect RPC code inside `pb`'s OS sandbox.
 
 ---
 
 ## 1. Install `pb`
 
-Download a pre-built static binary (`pb-linux-amd64`, `pb-linux-arm64`, `pb-darwin-amd64`, `pb-darwin-arm64`, `pb-windows-amd64.exe`, or `pb-windows-arm64.exe`) and verify `checksums.txt` from [GitHub Releases](https://github.com/greatliontech/pb/releases), or build from source with Go:
+Download a pre-built static binary (`pb-linux-amd64`, `pb-linux-arm64`, `pb-darwin-amd64`, `pb-darwin-arm64`, `pb-windows-amd64.exe`, or `pb-windows-arm64.exe`) from [GitHub Releases](https://github.com/greatliontech/pb/releases) and verify `checksums.txt` with its keyless Sigstore `cosign` bundle (`checksums.txt.sigstore.json`, published starting at `v0.15.0`):
+
+```sh
+cosign verify-blob \
+  --bundle checksums.txt.sigstore.json \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+  --certificate-identity https://github.com/greatliontech/pb/.github/workflows/create-release.yaml@refs/heads/main \
+  checksums.txt
+sha256sum -c --ignore-missing checksums.txt
+# macOS: shasum -a 256 -c --ignore-missing checksums.txt
+```
+
+Or build from source with Go:
 
 ```sh
 go install github.com/greatliontech/pb/cmd/pb@latest
@@ -19,7 +31,7 @@ From a local `pb` checkout, `task install` builds `./cmd/pb` into `~/.local/bin/
 
 ## 2. Initialize a Module (`pb init`)
 
-Inside a Git repository (or passing an explicit `<host>/<owner>/<repo>` module path), initialize `pb.yaml`:
+Inside a Git repository (or passing an explicit `<host>/<owner>/<repo>` module path), initialize `pb.yaml` (note the verb is `pb init`, not `pb mod init`):
 
 ```sh
 mkdir orders && cd orders
@@ -63,7 +75,7 @@ service OrderService {
 ```
 
 > [!NOTE]
-> All 20 standard `google/protobuf/*.proto` Well-Known Types (`timestamp.proto`, `duration.proto`, `any.proto`, `descriptor.proto`, etc.) are embedded directly inside `pb` and resolve automatically with zero `deps` in `pb.yaml`.
+> All 20 standard `google/protobuf/*.proto` Well-Known Types (`timestamp.proto`, `duration.proto`, `any.proto`, `descriptor.proto`, `go_features.proto`, etc.) are embedded directly inside `pb` and resolve automatically with zero `deps` in `pb.yaml` (see the full list in [How `pb` Works](concepts.md)).
 
 ---
 
@@ -102,38 +114,60 @@ pb dep tidy
 
 ---
 
-## 5. Lint and Check Breaking Changes (`pb lint`, `pb breaking`, `pb check`)
+## 5. Lint, Auto-Fix & Check Breaking Changes (`pb lint`, `pb breaking`, `pb check`)
 
-`pb` embeds zero hardcoded rules; instead, you import version-pinned `celEnv: 1` rulesets such as [`github.com/greatliontech/buf-rules`](https://github.com/greatliontech/buf-rules) or author local `*.rules.yaml` files:
+`pb` embeds zero hardcoded rules — zero rules run until you import a ruleset. For new repositories, import [`github.com/greatliontech/pb-rules`](https://github.com/greatliontech/pb-rules) (83 Editions-first `celEnv: 1` rules, including 12 deterministic `--fix` rules in `pb:STYLE` and keyless-signed Git release tags):
 
 ```yaml title="pb.yaml"
 module: github.com/acme/orders
 root: proto
 lint:
   rulesets:
-    - path: github.com/greatliontech/buf-rules
-      version: v0.2.2
-      alias: buf
+    - path: github.com/greatliontech/pb-rules
+      version: v0.1.1
+      alias: pb
   enable:
-    - buf:STANDARD
+    - pb:EDITIONS
+    - pb:STRUCTURE
+    - pb:STYLE
 breaking:
   against: main
   rulesets:
-    - path: github.com/greatliontech/buf-rules
-      version: v0.2.2
-      alias: buf
+    - path: github.com/greatliontech/pb-rules
+      version: v0.1.1
+      alias: pb
   enable:
-    - buf:FILE
+    - pb:SOURCE
 ```
 
-Pin the ruleset in `pb.lock`, run `pb lint`, commit your initial baseline on `main`, and run `pb check` (which runs both `lint` and `breaking` against `breaking.against`):
+Pin the ruleset in `pb.lock`, run `pb lint` (or `pb lint --fix` to apply deterministic casing/naming fixes atomically), commit your initial baseline on `main`, and run `pb check` (which runs both `lint` and `breaking` against `breaking.against`):
 
 ```sh
 pb dep tidy
 pb lint
+pb lint --fix
 git add . && git commit -m "Initial orders schema"
 pb check
 ```
+
+To add a project-local auto-fixing rule right beside your schema, drop a `*.rules.yaml` file in `./rules`, register `- path: ./rules` (`alias: local`) under `lint.rulesets`, and add `local:FIELD_LOWER_SNAKE` to `lint.enable` when `enable` is set (see the full walkthrough with `pb test` in [Lint, Breaking & Custom Rules](lint-breaking-and-rules.md)):
+
+```yaml title="rules/local_fix.rules.yaml"
+celEnv: 1
+rules:
+  - id: FIELD_LOWER_SNAKE
+    kind: lint
+    target: field
+    severity: error
+    cel: field.name == case(field.name, "snake")
+    message:
+      cel: "\"field \" + field.name + \" must be lower_snake_case\""
+    fix:
+      replacement_cel: case(field.name, "snake")
+```
+
+> [!TIP]
+> Migrating from Buf and need exact Buf rule IDs (`buf:STANDARD`, `buf:FILE`)? Import [`github.com/greatliontech/buf-rules@v0.3.0`](https://github.com/greatliontech/buf-rules) or let `pb migrate` configure it for you — see [Migrating from Buf](migrating-from-buf.md).
 
 ---
 
@@ -175,5 +209,7 @@ Every OCI plugin runs inside `pb`'s native OS sandbox (user namespaces + seccomp
 
 - Understand how `pb` separates project manifests, workspaces, lockfiles, and host settings in [How `pb` Works](concepts.md).
 - Coming from Buf? Convert your repository in one command with [Migrating from Buf](migrating-from-buf.md).
-- Explore Go, TypeScript, Python, Rust, and JVM generation stacks in [Code Generation & Plugins](code-generation-and-plugins.md).
-- Set up your IDE (`pb lsp`) and CI checks (`pb-action`) in [Editors & CI](editors-and-ci.md).
+- Explore Go, TypeScript, Python, Rust, and JVM generation stacks (plus `--job` / `--all-jobs` and `features.(pb.go).*`) in [Code Generation & Plugins](code-generation-and-plugins.md).
+- Require offline cryptographic verification (`trust.posture: require-provenance`) in [Provenance & Trust](provenance-and-trust.md).
+- Set up your IDE (`pb lsp`) and CI checks (`pb-action@v0`) in [Editors & CI](editors-and-ci.md).
+- Hit an error? See [Troubleshooting](troubleshooting.md).
