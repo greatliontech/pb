@@ -79,7 +79,7 @@ pb generate               # run verified OCI plugins inside the native OS sandbo
 
 ### Pre-built Binary or Go Toolchain
 
-Download a static binary (`pb-<os>-<arch>`) from [GitHub Releases](https://github.com/greatliontech/pb/releases) and verify `checksums.txt` (signed keyless with Sigstore `cosign` in `checksums.txt.sigstore.json` starting at `v0.15.0`):
+Download a static binary (`pb-<os>-<arch>`) from [GitHub Releases](https://github.com/greatliontech/pb/releases) and verify `checksums.txt` (signed keyless with Sigstore `cosign` in `checksums.txt.sigstore.json`):
 
 ```sh
 cosign verify-blob \
@@ -95,6 +95,15 @@ Or install from source with Go:
 
 ```sh
 go install github.com/greatliontech/pb/cmd/pb@latest
+```
+
+Or pin `pb` per repository with Go's `tool` directive (`Go 1.27.4+`, inside an existing Go module; pass `GOWORK=off` if using a `go.work` workspace) using a dedicated `tools.mod` so `pb`'s dependencies stay out of your `go.mod` (commit `tools.mod` and `tools.sum` alongside `go.mod`):
+
+```sh
+# First-time setup (no-op if tools.mod already exists)
+test -f tools.mod || printf 'module tools\n' > tools.mod
+go get -modfile=tools.mod -tool github.com/greatliontech/pb/cmd/pb@latest
+go tool -modfile=tools.mod pb version
 ```
 
 From a local checkout, `task install` builds `~/.local/bin/pb` and installs `zsh` completions.

@@ -66,7 +66,7 @@ Each `generate.plugins[]` entry supports fine-grained control over `file_to_gene
 
 ## 2. Idiomatic Language Recipes (`pb-plugins`)
 
-[`greatliontech/pb-plugins`](https://github.com/greatliontech/pb-plugins) publishes **73 keyless-signed multi-platform OCI plugins** under `ghcr.io/greatliontech/pb-plugins/<owner>/<plugin>:<tag>`, mirroring upstream BSR plugin names 1-to-1.
+[`greatliontech/pb-plugins`](https://github.com/greatliontech/pb-plugins) publishes **73 keyless-signed multi-platform OCI plugins** under `ghcr.io/greatliontech/pb-plugins/<owner>/<plugin>:<tag>`.
 
 ### Go (Protobuf + Editions Opaque API + Connect RPC or gRPC)
 

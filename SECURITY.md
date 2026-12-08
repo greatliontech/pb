@@ -29,7 +29,7 @@ We aim to acknowledge reports promptly, coordinate a fix and regression test, an
 
 ## Verifying Release Artifacts
 
-Starting at `v0.15.0`, `pb` GitHub Releases attach `checksums.txt` and a keyless Sigstore `cosign` bundle (`checksums.txt.sigstore.json`) signed by `.github/workflows/create-release.yaml@refs/heads/main` (`https://token.actions.githubusercontent.com`). Verify `checksums.txt` with `cosign verify-blob` and check your downloaded binary digest before running it.
+Every `pb` GitHub Release attaches `checksums.txt` and a keyless Sigstore `cosign` bundle (`checksums.txt.sigstore.json`) signed by `.github/workflows/create-release.yaml@refs/heads/main` (`https://token.actions.githubusercontent.com`). Verify `checksums.txt` with `cosign verify-blob` and check your downloaded binary digest before running it.
 
 ## Supported Versions
 

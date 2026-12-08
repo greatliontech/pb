@@ -6,7 +6,7 @@ This guide walks through installing `pb`, initializing a Protocol Buffers Editio
 
 ## 1. Install `pb`
 
-Download a pre-built static binary (`pb-linux-amd64`, `pb-linux-arm64`, `pb-darwin-amd64`, `pb-darwin-arm64`, `pb-windows-amd64.exe`, or `pb-windows-arm64.exe`) from [GitHub Releases](https://github.com/greatliontech/pb/releases) and verify `checksums.txt` with its keyless Sigstore `cosign` bundle (`checksums.txt.sigstore.json`, published starting at `v0.15.0`):
+Download a pre-built static binary (`pb-linux-amd64`, `pb-linux-arm64`, `pb-darwin-amd64`, `pb-darwin-arm64`, `pb-windows-amd64.exe`, or `pb-windows-arm64.exe`) from [GitHub Releases](https://github.com/greatliontech/pb/releases) and verify `checksums.txt` with its keyless Sigstore `cosign` bundle (`checksums.txt.sigstore.json`):
 
 ```sh
 cosign verify-blob \
@@ -23,6 +23,15 @@ Or build from source with Go:
 ```sh
 go install github.com/greatliontech/pb/cmd/pb@latest
 pb version
+```
+
+Or pin `pb` per repository with Go's `tool` directive (`Go 1.27.4+`, inside an existing Go module; pass `GOWORK=off` if using a `go.work` workspace) using a separate `tools.mod` so `pb`'s dependencies stay out of your `go.mod` (commit `tools.mod` and `tools.sum` alongside `go.mod`):
+
+```sh
+# First-time setup (no-op if tools.mod already exists)
+test -f tools.mod || printf 'module tools\n' > tools.mod
+go get -modfile=tools.mod -tool github.com/greatliontech/pb/cmd/pb@latest
+go tool -modfile=tools.mod pb version
 ```
 
 From a local `pb` checkout, `task install` builds `./cmd/pb` into `~/.local/bin/pb` and installs `zsh` completions. Generate completions for other shells with `pb completion {bash|zsh|fish|powershell}` (see [Editors & CI](editors-and-ci.md)).
