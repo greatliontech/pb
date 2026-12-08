@@ -141,6 +141,7 @@ func TestGuidesAndReadmeSnippetsLinksAndRuleSuites(t *testing.T) {
 		"modules-and-workspaces.md",
 		"private-origins-and-registries.md",
 		"provenance-and-trust.md",
+		"troubleshooting.md",
 	}
 	if !slices.Equal(guideFiles, wantGuides) {
 		t.Fatalf("docs/guides/*.md = %v, want %v", guideFiles, wantGuides)
@@ -170,13 +171,13 @@ func TestGuidesAndReadmeSnippetsLinksAndRuleSuites(t *testing.T) {
 		t.Fatalf("expected at least 12 verified titled snippets across docs/guides/*.md, got %d", totalGuideSnips)
 	}
 
-	// Execute `rules/acme.rules.yaml` + `rules/acme.test.yaml` from `docs/guides/lint-breaking-and-rules.md`
-	// through the real `pb test` CLI command!
+	// Execute `rules/acme.rules.yaml` + `rules/acme.test.yaml` + `rules/acme_test.proto`
+	// from `docs/guides/lint-breaking-and-rules.md` through the real `pb test` CLI command!
 	suiteDir := t.TempDir()
 	envMap := isolatedCLIEnvMap(t)
 	wroteRuleSuite := 0
 	for _, sn := range lintGuideSnips {
-		if sn.title == "rules/acme.rules.yaml" || sn.title == "rules/acme.test.yaml" {
+		if sn.title == "rules/acme.rules.yaml" || sn.title == "rules/acme.test.yaml" || sn.title == "rules/acme_test.proto" {
 			dst := filepath.Join(suiteDir, filepath.FromSlash(sn.title))
 			if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
 				t.Fatal(err)
@@ -187,11 +188,11 @@ func TestGuidesAndReadmeSnippetsLinksAndRuleSuites(t *testing.T) {
 			wroteRuleSuite++
 		}
 	}
-	if wroteRuleSuite != 2 {
-		t.Fatalf("expected rules/acme.rules.yaml and rules/acme.test.yaml in lint-breaking-and-rules.md, got %d", wroteRuleSuite)
+	if wroteRuleSuite != 3 {
+		t.Fatalf("expected rules/acme.rules.yaml, rules/acme.test.yaml, and rules/acme_test.proto in lint-breaking-and-rules.md, got %d", wroteRuleSuite)
 	}
 	res := execCLI(t, suiteDir, envMap, "", nil, nil, "test", "./rules")
-	if res.code != 0 || !strings.Contains(res.stdout, "2 passed") {
+	if res.code != 0 || !strings.Contains(res.stdout, "3 passed") {
 		t.Fatalf("pb test ./rules on lint-breaking-and-rules.md fixtures failed: code=%d stdout=%q stderr=%q",
 			res.code, res.stdout, res.stderr)
 	}
@@ -200,15 +201,36 @@ func TestGuidesAndReadmeSnippetsLinksAndRuleSuites(t *testing.T) {
 func TestDocumentedEndToEndWorkflows(t *testing.T) {
 	t.Parallel()
 
-	// Pre-populate a hermetic module proxy serving `github.com/greatliontech/buf-rules@v0.2.2`,
+	// Load the real vendored `pb-rules` corpus so `getting-started.md` executes against all 83 rules
+	// and `buf-rules@v0.3.0` exercises transitive `pb-rules@v0.1.1` lockfile pinning offline.
+	rawPBRules, err := readTestdataRulesetFiles("pb-rules")
+	if err != nil {
+		t.Fatalf("readTestdataRulesetFiles(pb-rules): %v", err)
+	}
+	pbRuleFiles := map[string]string{
+		"pb.yaml": "module: github.com/greatliontech/pb-rules\n",
+	}
+	for k, v := range rawPBRules {
+		pbRuleFiles[k] = string(v)
+	}
+
+	// Pre-populate a hermetic module proxy serving `github.com/greatliontech/pb-rules@v0.1.1`,
+	// `github.com/greatliontech/buf-rules@v0.3.0`,
 	// `github.com/bufbuild/protovalidate/proto/protovalidate@v0.10.0`,
 	// `github.com/googleapis/googleapis@v0.0.0-20260115120000-0123456789ab`, and
 	// `github.com/acme/common@v1.3.0` so documented workflows execute with zero external network I/O.
 	_, clientOpts := startTestModuleProxy(t, map[string][]pbtest.ModuleSpec{
+		"github.com/greatliontech/pb-rules": {
+			buildProxyModuleVer(t, "github.com/greatliontech/pb-rules", "v0.1.1", pbRuleFiles),
+		},
 		"github.com/greatliontech/buf-rules": {
-			buildProxyModuleVer(t, "github.com/greatliontech/buf-rules", "v0.2.2", map[string]string{
+			buildProxyModuleVer(t, "github.com/greatliontech/buf-rules", "v0.3.0", map[string]string{
 				"pb.yaml": "module: github.com/greatliontech/buf-rules\n",
 				"buf.rules.yaml": `celEnv: 1
+imports:
+  - path: github.com/greatliontech/pb-rules
+    version: v0.1.1
+    alias: core
 rules:
   - id: FIELD_LOWER_SNAKE_CASE
     kind: lint
@@ -229,7 +251,7 @@ rules:
       - name: suffix
         type: string
         default: _UNSPECIFIED
-    cel: enumValue.number != 0 || enumValue.name.endsWith(params.suffix)
+    cel: core.enumZeroValueSuffix(enumValue, params.suffix)
     message:
       cel: "\"zero enum value \" + enumValue.name + \" must end with \" + params.suffix"
   - id: FILE_NO_DELETE
@@ -298,7 +320,7 @@ message Money {
 		}
 		_, gsRaw := readRepoDoc(t, "docs/guides/getting-started.md")
 		gsSnips := extractFenceSnippets(t, "getting-started.md", gsRaw, false)
-		var orderProto, step5PBYAML string
+		var orderProto, step5PBYAML, localFixRules string
 		for _, sn := range gsSnips {
 			if sn.title == "proto/acme/orders/v1/order.proto" {
 				orderProto = sn.body
@@ -306,9 +328,12 @@ message Money {
 			if sn.title == "pb.yaml" && strings.Contains(sn.body, "against: main") {
 				step5PBYAML = sn.body
 			}
+			if sn.title == "rules/local_fix.rules.yaml" {
+				localFixRules = sn.body
+			}
 		}
-		if orderProto == "" || step5PBYAML == "" {
-			t.Fatal("missing expected order.proto or step 5 pb.yaml snippet in getting-started.md")
+		if orderProto == "" || step5PBYAML == "" || localFixRules == "" {
+			t.Fatal("missing expected order.proto, step 5 pb.yaml, or rules/local_fix.rules.yaml snippet in getting-started.md")
 		}
 		if err := os.WriteFile(filepath.Join(dir, "pb.yaml"), []byte("module: github.com/acme/orders\nroot: proto\n"), 0o644); err != nil {
 			t.Fatal(err)
@@ -364,6 +389,32 @@ message Money {
 		}
 		pbBytes, _ := os.ReadFile(filepath.Join(dir, "pb.yaml"))
 		lockBytes, _ := os.ReadFile(filepath.Join(dir, "pb.lock"))
+		if !strings.Contains(string(lockBytes), "path: github.com/greatliontech/pb-rules") || !strings.Contains(string(lockBytes), "version: v0.1.1") {
+			t.Fatalf("expected pb.lock to pin pb-rules@v0.1.1, got:\n%s", lockBytes)
+		}
+
+		// Negative + `--fix` probe proving `pb-rules@v0.1.1` rules actually execute and auto-fix on the project.
+		violatingOrderProto := strings.Replace(orderProto, "string order_id = 1;", "string orderID = 1;", 1)
+		if err := os.WriteFile(protoFile, []byte(violatingOrderProto), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if badRes := execCLI(t, dir, envMap, "", clientOpts, nil, "lint"); badRes.code == 0 || !strings.Contains(badRes.stderr, "pb:FIELD_LOWER_SNAKE_CASE") {
+			t.Fatalf("expected pb lint to report pb:FIELD_LOWER_SNAKE_CASE on violating order.proto, got: %+v", badRes)
+		}
+		if fixRes := execCLI(t, dir, envMap, "", clientOpts, nil, "lint", "--fix"); fixRes.code != 0 {
+			t.Fatalf("expected pb lint --fix to fix pb:FIELD_LOWER_SNAKE_CASE, got: %+v", fixRes)
+		}
+		repairedProto, err := os.ReadFile(protoFile)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(repairedProto) != orderProto {
+			t.Fatalf("expected pb lint --fix to restore canonical order.proto:\ngot:\n%s\nwant:\n%s", repairedProto, orderProto)
+		}
+		if r := execCLI(t, dir, envMap, "", clientOpts, nil, "lint"); r.code != 0 {
+			t.Fatalf("pb lint after --fix failed: %+v", r)
+		}
+
 		commitMainBranch(t, dir, map[string]string{
 			"pb.yaml":                          string(pbBytes),
 			"pb.lock":                          string(lockBytes),
@@ -379,6 +430,35 @@ message Money {
 		}
 		if _, err := os.Stat(filepath.Join(exportDir, "acme", "orders", "v1", "order.proto")); err != nil {
 			t.Fatalf("expected exported order.proto: %v", err)
+		}
+
+		// Execute the `rules/local_fix.rules.yaml` quick-fix snippet from `getting-started.md` via `pb lint --fix`.
+		fixDir := t.TempDir()
+		if err := os.MkdirAll(filepath.Join(fixDir, "rules"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Join(fixDir, "proto", "acme", "v1"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(fixDir, "rules", "local_fix.rules.yaml"), []byte(localFixRules), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(fixDir, "pb.yaml"), []byte("module: github.com/acme/fix\nroot: proto\nlint:\n  rulesets:\n    - path: ./rules\n      alias: local\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		badProto := filepath.Join(fixDir, "proto", "acme", "v1", "bad.proto")
+		if err := os.WriteFile(badProto, []byte("edition = \"2023\";\n\npackage acme.v1;\n\nmessage Bad {\n  string orderID = 1;\n}\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if r := execCLI(t, fixDir, envMap, "", clientOpts, nil, "lint", "--fix"); r.code != 0 {
+			t.Fatalf("pb lint --fix on getting-started.md local_fix.rules.yaml failed: %+v", r)
+		}
+		fixedBytes, err := os.ReadFile(badProto)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(string(fixedBytes), "string order_id = 1;") {
+			t.Fatalf("expected pb lint --fix to rewrite orderID -> order_id, got:\n%s", fixedBytes)
 		}
 	})
 
@@ -475,6 +555,9 @@ message Order {
 		if err != nil {
 			t.Fatal(err)
 		}
+		if !strings.Contains(string(lockBytes), "github.com/greatliontech/buf-rules") || !strings.Contains(string(lockBytes), "github.com/greatliontech/pb-rules") {
+			t.Fatalf("expected pb.lock to pin both buf-rules and transitive pb-rules, got:\n%s", lockBytes)
+		}
 		commitMainBranch(t, exDir, map[string]string{
 			"pb.yaml":                          wantPrunedPBYAML,
 			"pb.lock":                          string(lockBytes),
@@ -569,7 +652,7 @@ lint:
 		cpSnips := extractFenceSnippets(t, "compiling-and-payloads.md", cpRaw, false)
 		var consumerBinpbYAML string
 		for _, sn := range cpSnips {
-			if sn.title == "pb.yaml" {
+			if sn.title == "pb.yaml" && strings.Contains(sn.body, "descriptor_set:") {
 				consumerBinpbYAML = sn.body
 			}
 		}

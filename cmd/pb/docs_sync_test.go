@@ -369,15 +369,15 @@ func rulesetDefinesRuleOrTag(rs *check.Ruleset, kind check.Kind, bare string) bo
 	return false
 }
 
-func verifyManifestRuleSelection(t *testing.T, sn titledFenceSnippet, m *config.Manifest, bufRS *check.Ruleset) {
+func verifyManifestRuleSelection(t *testing.T, sn titledFenceSnippet, m *config.Manifest, pbRS, bufRS *check.Ruleset) {
 	t.Helper()
-	for _, problem := range checkManifestRuleSelection(m, bufRS) {
+	for _, problem := range checkManifestRuleSelection(m, pbRS, bufRS) {
 		t.Errorf("%s:%d (%s): %s", sn.file, sn.line, sn.title, problem)
 	}
 }
 
-func checkManifestRuleSelection(m *config.Manifest, bufRS *check.Ruleset) []string {
-	if m == nil || bufRS == nil {
+func checkManifestRuleSelection(m *config.Manifest, pbRS, bufRS *check.Ruleset) []string {
+	if m == nil || (pbRS == nil && bufRS == nil) {
 		return nil
 	}
 	var problems []string
@@ -388,40 +388,92 @@ func checkManifestRuleSelection(m *config.Manifest, bufRS *check.Ruleset) []stri
 		ignores []config.IgnoreEntry,
 	) {
 		var imported []*check.ImportedRuleset
-		bufAliases := make(map[string]bool)
+		declaredAliases := make(map[string]bool)
+		knownAliases := make(map[string]bool)
 		hasOtherImports := false
 		for _, imp := range imports {
+			declaredAliases[imp.Alias] = true
 			_, hasReplace := m.Replace[imp.Path]
 			if !config.IsLocalOrAbsPath(imp.Path) && imp.Version == "" && m.Module != imp.Path && !hasReplace {
 				problems = append(problems, string(kind)+".rulesets["+strconv.Quote(imp.Path)+"] is missing required version")
 			}
-			if imp.Path == "github.com/greatliontech/buf-rules" {
+			switch {
+			case imp.Path == "github.com/greatliontech/pb-rules" && pbRS != nil:
+				imported = append(imported, &check.ImportedRuleset{
+					Alias:   imp.Alias,
+					Ruleset: pbRS,
+				})
+				knownAliases[imp.Alias] = true
+			case imp.Path == "github.com/greatliontech/buf-rules" && bufRS != nil:
 				imported = append(imported, &check.ImportedRuleset{
 					Alias:   imp.Alias,
 					Ruleset: bufRS,
 				})
-				bufAliases[imp.Alias] = true
-			} else {
+				knownAliases[imp.Alias] = true
+			default:
 				hasOtherImports = true
+			}
+		}
+
+		checkBareAmbiguity := func(fieldLabel, sel string) {
+			if strings.Contains(sel, ":") {
+				return
+			}
+			definers := 0
+			for _, imp := range imported {
+				if rulesetDefinesRuleOrTag(imp.Ruleset, kind, sel) {
+					definers++
+				}
+			}
+			if definers > 1 {
+				problems = append(problems, fieldLabel+" bare rule selector "+strconv.Quote(sel)+" is ambiguous across imported rulesets")
 			}
 		}
 
 		evalCfg := selCfg
 		evalIgnores := ignores
 		if hasOtherImports {
+			checkDeclaredAlias := func(fieldLabel, sel string) {
+				if alias, _, ok := strings.Cut(sel, ":"); ok && !declaredAliases[alias] {
+					problems = append(problems, fieldLabel+" references undeclared ruleset alias "+strconv.Quote(alias))
+				}
+			}
+			for _, sel := range selCfg.Enable {
+				checkDeclaredAlias(string(kind)+".enable", sel)
+				checkBareAmbiguity(string(kind)+".enable", sel)
+			}
+			for _, sel := range selCfg.Exclude {
+				checkDeclaredAlias(string(kind)+".exclude", sel)
+				checkBareAmbiguity(string(kind)+".exclude", sel)
+			}
+			for sel := range selCfg.Severity {
+				checkDeclaredAlias(string(kind)+".severity["+strconv.Quote(sel)+"]", sel)
+				checkBareAmbiguity(string(kind)+".severity["+strconv.Quote(sel)+"]", sel)
+			}
+			for sel := range selCfg.Params {
+				checkDeclaredAlias(string(kind)+".params["+strconv.Quote(sel)+"]", sel)
+				checkBareAmbiguity(string(kind)+".params["+strconv.Quote(sel)+"]", sel)
+			}
+			for idx, ig := range ignores {
+				for _, sel := range ig.Rules {
+					label := string(kind) + ".ignore[" + strconv.Itoa(idx) + "]"
+					checkDeclaredAlias(label, sel)
+					checkBareAmbiguity(label, sel)
+				}
+			}
 			if len(imported) == 0 {
 				return
 			}
 			// If `enable` or `exclude` contains unprefixed bare selectors alongside custom rulesets,
-			// skip partial projection; otherwise validate all `<bufAlias>:`-prefixed selectors.
+			// skip partial projection; otherwise validate all known-ruleset `<alias>:`-prefixed selectors.
 			for _, sel := range append(slices.Clone(selCfg.Enable), selCfg.Exclude...) {
 				if !strings.Contains(sel, ":") {
 					return
 				}
 			}
-			hasBufSelector := func(sel string) bool {
+			hasKnownSelector := func(sel string) bool {
 				alias, _, ok := strings.Cut(sel, ":")
-				return ok && bufAliases[alias]
+				return ok && knownAliases[alias]
 			}
 			evalCfg = check.SelectionConfig{
 				HasEnable: selCfg.HasEnable,
@@ -429,34 +481,34 @@ func checkManifestRuleSelection(m *config.Manifest, bufRS *check.Ruleset) []stri
 				Params:    make(map[string]map[string]config.ParamValue),
 			}
 			for _, sel := range selCfg.Enable {
-				if hasBufSelector(sel) {
+				if hasKnownSelector(sel) {
 					evalCfg.Enable = append(evalCfg.Enable, sel)
 				}
 			}
 			for _, sel := range selCfg.Exclude {
-				if hasBufSelector(sel) {
+				if hasKnownSelector(sel) {
 					evalCfg.Exclude = append(evalCfg.Exclude, sel)
 				}
 			}
 			for sel, sev := range selCfg.Severity {
-				if hasBufSelector(sel) {
+				if hasKnownSelector(sel) {
 					evalCfg.Severity[sel] = sev
 				}
 			}
 			for sel, pm := range selCfg.Params {
-				if hasBufSelector(sel) {
+				if hasKnownSelector(sel) {
 					evalCfg.Params[sel] = pm
 				}
 			}
 			evalIgnores = make([]config.IgnoreEntry, len(ignores))
 			for i, ig := range ignores {
-				var bufRules []string
+				var knownRules []string
 				for _, sel := range ig.Rules {
-					if hasBufSelector(sel) {
-						bufRules = append(bufRules, sel)
+					if hasKnownSelector(sel) {
+						knownRules = append(knownRules, sel)
 					}
 				}
-				evalIgnores[i] = config.IgnoreEntry{Paths: ig.Paths, Rules: bufRules}
+				evalIgnores[i] = config.IgnoreEntry{Paths: ig.Paths, Rules: knownRules}
 			}
 		}
 
@@ -479,16 +531,8 @@ func checkManifestRuleSelection(m *config.Manifest, bufRS *check.Ruleset) []stri
 		}
 		for idx, ig := range evalIgnores {
 			for _, sel := range ig.Rules {
-				if !strings.Contains(sel, ":") {
-					definers := 0
-					for _, imp := range imported {
-						if rulesetDefinesRuleOrTag(imp.Ruleset, kind, sel) {
-							definers++
-						}
-					}
-					if definers > 1 {
-						problems = append(problems, string(kind)+".ignore["+strconv.Itoa(idx)+"] bare rule selector "+strconv.Quote(sel)+" is ambiguous across imported rulesets")
-					}
+				if !hasOtherImports {
+					checkBareAmbiguity(string(kind)+".ignore["+strconv.Itoa(idx)+"]", sel)
 				}
 				if !selectorMatchesSelectedRule(sel, selected) {
 					problems = append(problems, string(kind)+".ignore["+strconv.Itoa(idx)+"] rule "+strconv.Quote(sel)+" matches zero selected rules")
@@ -520,6 +564,10 @@ func checkManifestRuleSelection(m *config.Manifest, bufRS *check.Ruleset) []stri
 
 func TestCheckManifestRuleSelection(t *testing.T) {
 	t.Parallel()
+	pbRS, err := loadTestdataPBRuleset()
+	if err != nil {
+		t.Fatalf("loadTestdataPBRuleset: %v", err)
+	}
 	bufRS, err := loadTestdataBufRuleset()
 	if err != nil {
 		t.Fatalf("loadTestdataBufRuleset: %v", err)
@@ -540,13 +588,13 @@ module: github.com/acme/orders
 lint:
   rulesets:
     - path: github.com/greatliontech/buf-rules
-      version: v0.2.2
+      version: v0.3.0
       alias: buf
   enable:
     - buf:STANDARD
   severity:
     buf:COMMENT_SERVICE: warning
-`), bufRS); len(probs) != 1 || !strings.Contains(probs[0], `lint.severity["buf:COMMENT_SERVICE"] is inert`) {
+`), pbRS, bufRS); len(probs) != 1 || !strings.Contains(probs[0], `lint.severity["buf:COMMENT_SERVICE"] is inert`) {
 		t.Fatalf("expected inert severity error, got %v", probs)
 	}
 
@@ -556,7 +604,7 @@ module: github.com/acme/orders
 lint:
   rulesets:
     - path: github.com/greatliontech/buf-rules
-      version: v0.2.2
+      version: v0.3.0
       alias: buf
   enable:
     - buf:STANDARD
@@ -565,7 +613,7 @@ lint:
   params:
     buf:STANDARD:
       allow_same: true
-`), bufRS); len(probs) != 1 || !strings.Contains(probs[0], `lint.params["buf:STANDARD"]["allow_same"] is inert`) {
+`), pbRS, bufRS); len(probs) != 1 || !strings.Contains(probs[0], `lint.params["buf:STANDARD"]["allow_same"] is inert`) {
 		t.Fatalf("expected inert tag-keyed param error, got %v", probs)
 	}
 
@@ -575,7 +623,7 @@ module: github.com/acme/orders
 lint:
   enable:
     - buf:STANDARD
-`), bufRS); len(probs) == 0 {
+`), pbRS, bufRS); len(probs) == 0 {
 		t.Fatal("expected SelectRules error when rulesets is omitted with non-empty enable")
 	}
 
@@ -586,7 +634,7 @@ lint:
   rulesets:
     - path: github.com/greatliontech/buf-rules
       alias: buf
-`), bufRS); len(probs) != 1 || !strings.Contains(probs[0], "missing required version") {
+`), pbRS, bufRS); len(probs) != 1 || !strings.Contains(probs[0], "missing required version") {
 		t.Fatalf("expected missing version error, got %v", probs)
 	}
 
@@ -596,10 +644,10 @@ module: github.com/acme/orders
 lint:
   rulesets:
     - path: github.com/greatliontech/buf-rules
-      version: v0.2.2
+      version: v0.3.0
       alias: buf
     - path: github.com/greatliontech/buf-rules
-      version: v0.2.2
+      version: v0.3.0
       alias: buf2
   enable:
     - buf:STANDARD
@@ -608,7 +656,7 @@ lint:
         - legacy/**
       rules:
         - FIELD_LOWER_SNAKE_CASE
-`), bufRS); len(probs) == 0 || !strings.Contains(probs[0], "ambiguous") {
+`), pbRS, bufRS); len(probs) == 0 || !strings.Contains(probs[0], "ambiguous") {
 		t.Fatalf("expected ambiguous bare ignore rule error, got %v", probs)
 	}
 
@@ -620,7 +668,7 @@ lint:
     - path: ./rules
       alias: acme
     - path: github.com/greatliontech/buf-rules
-      version: v0.2.2
+      version: v0.3.0
       alias: buf
   enable:
     - acme:SERVICE_DOC_REQUIRED
@@ -636,8 +684,131 @@ lint:
         - second/**
       rules:
         - buf:COMMENT_SERVICE
-`), bufRS); len(probs) != 2 || !strings.Contains(probs[0], `lint.severity["buf:COMMENT_SERVICE"] is inert`) || !strings.Contains(probs[1], `lint.ignore[1]`) {
+`), pbRS, bufRS); len(probs) != 2 || !strings.Contains(probs[0], `lint.severity["buf:COMMENT_SERVICE"] is inert`) || !strings.Contains(probs[1], `lint.ignore[1]`) {
 		t.Fatalf("expected mixed-ruleset inert buf severity and lint.ignore[1] errors, got %v", probs)
+	}
+
+	// 7. Native `pb-rules` catches inert severity and inert tag-keyed params (including when excluded).
+	if probs := checkManifestRuleSelection(mustParse(t, `
+module: github.com/acme/orders
+lint:
+  rulesets:
+    - path: github.com/greatliontech/pb-rules
+      version: v0.1.1
+      alias: pb
+  enable:
+    - pb:EDITIONS
+    - pb:STYLE
+  exclude:
+    - pb:EDITION_REQUIRED
+  severity:
+    pb:COMMENT_SERVICE: warning
+  params:
+    pb:EDITIONS:
+      min_edition: "2024"
+`), pbRS, bufRS); len(probs) != 2 || !strings.Contains(probs[0], `lint.severity["pb:COMMENT_SERVICE"] is inert`) || !strings.Contains(probs[1], `lint.params["pb:EDITIONS"]["min_edition"] is inert`) {
+		t.Fatalf("expected pb-rules inert severity and param errors, got %v", probs)
+	}
+
+	// 8. Combined `pb-rules` + `buf-rules` in the same section validates qualified selectors cleanly
+	//    and catches ambiguous bare selectors.
+	if probs := checkManifestRuleSelection(mustParse(t, `
+module: github.com/acme/orders
+lint:
+  rulesets:
+    - path: github.com/greatliontech/pb-rules
+      version: v0.1.1
+      alias: pb
+    - path: github.com/greatliontech/buf-rules
+      version: v0.3.0
+      alias: buf
+  enable:
+    - pb:EDITIONS
+    - buf:STANDARD
+`), pbRS, bufRS); len(probs) != 0 {
+		t.Fatalf("expected valid combined pb-rules + buf-rules selection, got %v", probs)
+	}
+	if probs := checkManifestRuleSelection(mustParse(t, `
+module: github.com/acme/orders
+lint:
+  rulesets:
+    - path: github.com/greatliontech/pb-rules
+      version: v0.1.1
+      alias: pb
+    - path: github.com/greatliontech/buf-rules
+      version: v0.3.0
+      alias: buf
+  enable:
+    - pb:STYLE
+    - buf:STANDARD
+  ignore:
+    - paths:
+        - legacy/**
+      rules:
+        - FIELD_LOWER_SNAKE_CASE
+`), pbRS, bufRS); len(probs) == 0 || !strings.Contains(probs[0], "ambiguous") {
+		t.Fatalf("expected ambiguous bare ignore rule across pb-rules + buf-rules, got %v", probs)
+	}
+
+	// 9. Mixed local `./rules` + `pb-rules` + `buf-rules` catches undeclared aliases and bare ambiguity under hasOtherImports.
+	probs := checkManifestRuleSelection(mustParse(t, `
+module: github.com/acme/orders
+lint:
+  rulesets:
+    - path: ./rules
+      alias: acme
+    - path: github.com/greatliontech/pb-rules
+      version: v0.1.1
+      alias: pb
+    - path: github.com/greatliontech/buf-rules
+      version: v0.3.0
+      alias: buf
+  enable:
+    - acme:CUSTOM
+    - pbb:STYLE
+    - pb:STYLE
+    - buf:STANDARD
+  severity:
+    FIELD_LOWER_SNAKE_CASE: warning
+    ghost:COMMENT_SERVICE: warning
+`), pbRS, bufRS)
+	joined := strings.Join(probs, "\n")
+	for _, want := range []string{
+		`lint.enable references undeclared ruleset alias "pbb"`,
+		`lint.severity["ghost:COMMENT_SERVICE"] references undeclared ruleset alias "ghost"`,
+		`lint.severity["FIELD_LOWER_SNAKE_CASE"] bare rule selector "FIELD_LOWER_SNAKE_CASE" is ambiguous`,
+	} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("expected %q in problems, got:\n%s", want, joined)
+		}
+	}
+
+	// 10. Mixed local `./rules` + `pb-rules` + `buf-rules` also catches ambiguous bare selectors in `enable` and `exclude` before early return.
+	bareProbs := checkManifestRuleSelection(mustParse(t, `
+module: github.com/acme/orders
+lint:
+  rulesets:
+    - path: ./rules
+      alias: acme
+    - path: github.com/greatliontech/pb-rules
+      version: v0.1.1
+      alias: pb
+    - path: github.com/greatliontech/buf-rules
+      version: v0.3.0
+      alias: buf
+  enable:
+    - FIELD_LOWER_SNAKE_CASE
+  exclude:
+    - ENUM_ZERO_VALUE_SUFFIX
+`), pbRS, bufRS)
+	bareJoined := strings.Join(bareProbs, "\n")
+	for _, want := range []string{
+		`lint.enable bare rule selector "FIELD_LOWER_SNAKE_CASE" is ambiguous`,
+		`lint.exclude bare rule selector "ENUM_ZERO_VALUE_SUFFIX" is ambiguous`,
+	} {
+		if !strings.Contains(bareJoined, want) {
+			t.Fatalf("expected %q in problems, got:\n%s", want, bareJoined)
+		}
 	}
 }
 
@@ -710,7 +881,7 @@ func verifyMarkdownTitledSnippets(t *testing.T, mdPath string, raw string, requi
 					continue
 				}
 				verifyManifestOverrides(t, sn, m)
-				verifyManifestRuleSelection(t, sn, m, bufRS)
+				verifyManifestRuleSelection(t, sn, m, pbRS, bufRS)
 			}
 			if config.IsRuleFileName(sn.title) {
 				if _, err := config.ParseRuleFile(src); err != nil {
@@ -859,8 +1030,8 @@ jobs:
   proto:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v5
-      - uses: greatliontech/pb-action@main
+      - uses: actions/checkout@v7
+      - uses: greatliontech/pb-action@v0
         with:
           generate: check
           token: ${{ secrets.ORG_TOKEN }}
@@ -870,7 +1041,7 @@ jobs:
 	}
 
 	fragmentMissingTopKeys := []byte(`steps:
-  - uses: greatliontech/pb-action@main
+  - uses: greatliontech/pb-action@v0
 `)
 	if probs := checkGitHubWorkflowYAML(fragmentMissingTopKeys); len(probs) < 2 {
 		t.Fatalf("expected missing 'on' and 'jobs' errors on fragment, got %v", probs)
@@ -881,7 +1052,7 @@ jobs:
   proto:
     runs-on: ubuntu-latest
     steps:
-      - uses: greatliontech/pb-action@main
+      - uses: greatliontech/pb-action@v0
         with:
           github-token: ${{ secrets.GH_TOKEN }}
           noproxy: github.com/acme/*
@@ -896,7 +1067,7 @@ func isAllowedExternalYAMLTitle(title string) bool {
 	slash := filepath.ToSlash(title)
 	base := filepath.Base(slash)
 	switch base {
-	case "buf.yaml", "buf.work.yaml", "buf.lock", "buf.gen.yaml", ".gitlab-ci.yml":
+	case "buf.yaml", "buf.work.yaml", "buf.lock", "buf.gen.yaml", ".gitlab-ci.yml", ".pre-commit-config.yaml":
 		return true
 	}
 	if strings.HasPrefix(base, "buf.gen.") && strings.HasSuffix(base, ".yaml") {
