@@ -1053,10 +1053,8 @@ rules:
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(projDir, "pb.yaml"), []byte(`module: github.com/acme/fixproj
-lint:
-  rulesets:
-    - path: ./rules
-      alias: local
+rulesets:
+  local: ./rules
 `), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -1165,11 +1163,8 @@ rules:
 	}
 	projDir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(projDir, "pb.yaml"), []byte(`module: github.com/acme/consumer
-lint:
-  rulesets:
-    - path: example.com/org/style-rules
-      version: v1.0.0
-      alias: style
+rulesets:
+  style: example.com/org/style-rules@v1.0.0
 trust:
   posture: allow-unsigned
 `), 0o644); err != nil {
@@ -1245,11 +1240,8 @@ trust:
 
 	// Verify `require-provenance` rejects the unsigned cached ruleset (`fetch.ErrProvenanceRejected`)!
 	if err := os.WriteFile(filepath.Join(projDir, "pb.yaml"), []byte(`module: github.com/acme/consumer
-lint:
-  rulesets:
-    - path: example.com/org/style-rules
-      version: v1.0.0
-      alias: style
+rulesets:
+  style: example.com/org/style-rules@v1.0.0
 trust:
   posture: require-provenance
   modules:
@@ -1367,14 +1359,13 @@ message skipped_entirely {}
 
 	// `consumer` selects `apis` via `lint.inputs`, downgrades `FIELD_SNAKE` to `warning`, and ignores `acme/v1/skip.proto`;
 	// test `// pb:ignore` first before adding a rule-scoped `{paths, rules}` entry in `ignore`.
-	if err := os.WriteFile(filepath.Join(consDir, "pb.yaml"), []byte(`lint:
+	if err := os.WriteFile(filepath.Join(consDir, "pb.yaml"), []byte(`rulesets:
+  r1: ../rules1
+lint:
   inputs:
     - module: github.com/acme/apis
       files:
         - "acme/v1/*.proto"
-  rulesets:
-    - path: ../rules1
-      alias: r1
   enable:
     - r1:STYLE
   severity:
@@ -1385,9 +1376,6 @@ message skipped_entirely {}
 breaking:
   inputs:
     - module: github.com/acme/apis
-  rulesets:
-    - path: ../rules1
-      alias: r1
 `), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -1412,12 +1400,11 @@ breaking:
 	}
 
 	// With rule-scoped `ignore: [{paths: [acme/v1/order.proto], rules: [r1:MSG_PASCAL]}]`, only `warning` `BadField` remains -> `Failing == false`!
-	if err := os.WriteFile(filepath.Join(consDir, "pb.yaml"), []byte(`lint:
+	if err := os.WriteFile(filepath.Join(consDir, "pb.yaml"), []byte(`rulesets:
+  r1: ../rules1
+lint:
   inputs:
     - module: github.com/acme/apis
-  rulesets:
-    - path: ../rules1
-      alias: r1
   severity:
     r1:FIELD_SNAKE: warning
   ignore:
@@ -1436,13 +1423,12 @@ breaking:
 	}
 
 	// `disallow_comment_ignores: true` ignores `// pb:ignore` comments!
-	if err := os.WriteFile(filepath.Join(consDir, "pb.yaml"), []byte(`lint:
+	if err := os.WriteFile(filepath.Join(consDir, "pb.yaml"), []byte(`rulesets:
+  r1: ../rules1
+lint:
   inputs:
     - module: github.com/acme/apis
       files: [acme/v1/order.proto]
-  rulesets:
-    - path: ../rules1
-      alias: r1
   enable: [r1:MSG_PASCAL]
   disallow_comment_ignores: true
 `), 0o644); err != nil {
@@ -1461,15 +1447,13 @@ message bad_ambig {}
 `), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(consDir, "pb.yaml"), []byte(`lint:
+	if err := os.WriteFile(filepath.Join(consDir, "pb.yaml"), []byte(`rulesets:
+  r1: ../rules1
+  r2: ../rules2
+lint:
   inputs:
     - module: github.com/acme/apis
       files: [acme/v1/ambig.proto]
-  rulesets:
-    - path: ../rules1
-      alias: r1
-    - path: ../rules2
-      alias: r2
 `), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -1478,13 +1462,12 @@ message bad_ambig {}
 	}
 
 	// Zero-match `inputs.files` glob MUST fail closed (`ErrConfig`)!
-	if err := os.WriteFile(filepath.Join(consDir, "pb.yaml"), []byte(`lint:
+	if err := os.WriteFile(filepath.Join(consDir, "pb.yaml"), []byte(`rulesets:
+  r1: ../rules1
+lint:
   inputs:
     - module: github.com/acme/apis
       files: ["nonexistent/**/*.proto"]
-  rulesets:
-    - path: ../rules1
-      alias: r1
 `), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -1762,11 +1745,10 @@ message Order {
 	}
 	if err := os.WriteFile(filepath.Join(repoDir, "pb.yaml"), fmt.Appendf(nil, `module: example.com/acme/orders
 root: proto
+rulesets:
+  brk: %s
 breaking:
   against: HEAD~1
-  rulesets:
-    - path: %s
-      alias: brk
 `, filepath.ToSlash(rulesDir)), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -1904,10 +1886,8 @@ breaking:
 	// Set `trust: allow-unsigned` on `repoDir/pb.yaml` and write `pb.lock` for `pinned` test!
 	if err := os.WriteFile(filepath.Join(repoDir, "pb.yaml"), fmt.Appendf(nil, `module: example.com/acme/orders
 root: proto
-breaking:
-  rulesets:
-    - path: %s
-      alias: brk
+rulesets:
+  brk: %s
 trust:
   posture: allow-unsigned
 `, filepath.ToSlash(rulesDir)), 0o644); err != nil {
@@ -2783,11 +2763,8 @@ rules:
 	if err := os.WriteFile(filepath.Join(projDir, "pb.yaml"), []byte(`module: example.com/app/api
 trust:
   posture: allow-unsigned
-lint:
-  rulesets:
-    - path: example.com/org/rooted-rules
-      version: v1.0.0
-      alias: rooted
+rulesets:
+  rooted: example.com/org/rooted-rules@v1.0.0
 `), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -2993,18 +2970,14 @@ rules:
 	}
 	if err := os.WriteFile(filepath.Join(wsDir, "pb.yaml"), []byte(`module: example.com/ws/root
 root: rootpkg
-lint:
-  rulesets:
-    - path: ./rules-root
-      alias: r
+rulesets:
+  r: ./rules-root
 `), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(subDir, "pb.yaml"), []byte(`module: example.com/ws/sub
-lint:
-  rulesets:
-    - path: ../rules-sub
-      alias: s
+rulesets:
+  s: ../rules-sub
 `), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -3061,21 +3034,18 @@ lint:
 	// 4. When root `.` is a module-less consumer `pb.yaml` (`root: .`, so `incDir == modDir == wsDir`)
 	// with `lint.inputs: [{path: ./rootpkg}]` (containing `UnfixedOrder`) and member `"sub"` sets `root: subpkg`,
 	// targeting member directory `"sub"` directly must evaluate ONLY `"sub"` (0 findings, never routing `"sub"` to `.`)!
-	if err := os.WriteFile(filepath.Join(wsDir, "pb.yaml"), []byte(`lint:
+	if err := os.WriteFile(filepath.Join(wsDir, "pb.yaml"), []byte(`rulesets:
+  r: ./rules-root
+lint:
   inputs:
     - path: rootpkg
-  rulesets:
-    - path: ./rules-root
-      alias: r
 `), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(subDir, "pb.yaml"), []byte(`module: example.com/ws/sub
 root: subpkg
-lint:
-  rulesets:
-    - path: ../rules-sub
-      alias: s
+rulesets:
+  s: ../rules-sub
 `), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -3223,11 +3193,10 @@ replace:
 root: proto
 replace:
   github.com/greatliontech/pb-rules: %s
+rulesets:
+  buf: %s
 breaking:
   against: HEAD
-  rulesets:
-    - path: %s
-      alias: buf
   enable:
     - buf:FILE_NO_DELETE
 `, pbRulesDir, bufRulesDir), 0o644); err != nil {
@@ -3286,11 +3255,10 @@ breaking:
 root: rootpkg
 replace:
   github.com/greatliontech/pb-rules: %s
+rulesets:
+  buf: %s
 breaking:
   against: HEAD
-  rulesets:
-    - path: %s
-      alias: buf
   enable:
     - buf:FILE_NO_DELETE
 `, pbRulesDir, bufRulesDir)
@@ -3298,11 +3266,10 @@ breaking:
 root: subpkg
 replace:
   github.com/greatliontech/pb-rules: %s
+rulesets:
+  buf: %s
 breaking:
   against: HEAD
-  rulesets:
-    - path: %s
-      alias: buf
   enable:
     - buf:FILE_NO_DELETE
 `, pbRulesDir, bufRulesDir)
@@ -3529,10 +3496,8 @@ func TestPbTestExternalRulesDirMapParamsWantFixedAndEmptyPairedRules(t *testing.
 	}
 	if err := os.WriteFile(filepath.Join(projDir, "pb.yaml"), []byte(`module: example.com/acme/api
 root: proto
-lint:
-  rulesets:
-    - path: ./rules
-      alias: local
+rulesets:
+  local: ./rules
 `), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -3688,10 +3653,9 @@ func TestBufRulesParameterizedOptionsEndToEnd(t *testing.T) {
 	pbYAML := `module: github.com/acme/paramcheck
 replace:
   github.com/greatliontech/pb-rules: ` + filepath.ToSlash(pbCorpusDir) + `
+rulesets:
+  buf: ` + filepath.ToSlash(bufCorpusDir) + `
 lint:
-  rulesets:
-    - path: ` + filepath.ToSlash(bufCorpusDir) + `
-      alias: buf
   enable:
     - buf:STANDARD
   exclude:
@@ -3710,9 +3674,6 @@ lint:
       allow_empty_requests: true
       allow_empty_responses: true
 breaking:
-  rulesets:
-    - path: ` + filepath.ToSlash(bufCorpusDir) + `
-      alias: buf
   enable:
     - buf:FILE
     - buf:PACKAGE
@@ -3813,7 +3774,7 @@ func TestRunTestsNoDuplicateForNestedLocalRulesetDir(t *testing.T) {
 	if err := os.MkdirAll(rulesDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(dir, "pb.yaml"), []byte("module: github.com/acme/testdup\nlint:\n  rulesets:\n    - alias: local\n      path: ./rules\n"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, "pb.yaml"), []byte("module: github.com/acme/testdup\nrulesets:\n  local: ./rules\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(rulesDir, "style.rules.yaml"), []byte("celEnv: 1\nrules:\n  - id: NO_FOO\n    kind: lint\n    target: message\n    severity: error\n    cel: message.name != \"Foo\"\n    message: message Foo is forbidden\n"), 0o644); err != nil {
@@ -4111,10 +4072,9 @@ rules:
 		t.Fatal(err)
 	}
 	pbYAML := `module: github.com/acme/mixed
+rulesets:
+  rs: ./rules
 lint:
-  rulesets:
-    - path: ./rules
-      alias: rs
   inputs:
     - path: common/v1/types.proto
     - descriptor_set: api/v1/svc.binpb
@@ -4206,10 +4166,8 @@ rules:
 		t.Fatal(err)
 	}
 	pbYAML := `module: github.com/acme/utf8fix
-lint:
-  rulesets:
-    - path: ./rules
-      alias: r
+rulesets:
+  r: ./rules
 `
 	if err := os.WriteFile(filepath.Join(dir, "pb.yaml"), []byte(pbYAML), 0o644); err != nil {
 		t.Fatal(err)
@@ -4411,12 +4369,10 @@ rules:
   example.com/rules/alias: example.com/rules/remote@v1.0.0
 trust:
   posture: allow-unsigned
+rulesets:
+  r: example.com/rules/alias@v1.0.0
 breaking:
   against: example.com/acme/base@v1.0.0
-  rulesets:
-    - alias: r
-      path: example.com/rules/alias
-      version: v1.0.0
 `))
 	if err != nil {
 		t.Fatal(err)
@@ -4461,10 +4417,8 @@ export message BadItem {
 `
 	sb.WriteFiles(t, map[string]string{
 		"pb.yaml": `module: example.com/acme/app
-lint:
-  rulesets:
-    - alias: r
-      path: ./rules
+rulesets:
+  r: ./rules
 `,
 		"rules/style.rules.yaml": `celEnv: 1
 rules:
@@ -4625,13 +4579,12 @@ rules:
 	}
 
 	// 5. Explicit `lint.inputs` MUST NOT reuse `cleanSet` (even when `lint.inputs` selects all owned files!).
-	overrideInputs, err := config.ParseManifest([]byte(`lint:
+	overrideInputs, err := config.ParseManifest([]byte(`rulesets:
+  r: ./rules
+lint:
   inputs:
     - path: .
       files: ["acme/v1/a.proto", "acme/v1/b.proto"]
-  rulesets:
-    - alias: r
-      path: ./rules
 `))
 	if err != nil {
 		t.Fatal(err)
@@ -4769,14 +4722,8 @@ rules:
     message: map or map_entry field inherited DELIMITED message_encoding
 `,
 	})
-	policyManifest, err := config.ParseManifest([]byte(`lint:
-  rulesets:
-    - alias: p
-      path: ./rules
-breaking:
-  rulesets:
-    - alias: p
-      path: ./rules
+	policyManifest, err := config.ParseManifest([]byte(`rulesets:
+  p: ./rules
 `))
 	if err != nil {
 		t.Fatal(err)
@@ -4874,12 +4821,11 @@ rules:
 	commitTreeHelper(t, ctx, unrelatedGitRepo, nil, "main", "unrelated init", 1_700_000_020, map[string]string{
 		"README.md": "unrelated\n",
 	})
-	explicitInputsManifest, err := config.ParseManifest(fmt.Appendf(nil, `breaking:
+	explicitInputsManifest, err := config.ParseManifest(fmt.Appendf(nil, `rulesets:
+  p: %s
+breaking:
   inputs:
     - path: apis/orders
-  rulesets:
-    - alias: p
-      path: %s
 `, filepath.ToSlash(filepath.Join(extPolicyDir, "rules"))))
 	if err != nil {
 		t.Fatal(err)
@@ -5321,7 +5267,7 @@ rules:
 
 	// End-to-end Breaking on `api/` ignores unrelated symlinked `contrib/pb.yaml`.
 	writeTree(t, mfRepo, map[string]string{
-		"api/pb.yaml":            "module: github.com/acme/repo/api\nbreaking:\n  rulesets:\n    - path: ./rules\n      alias: local\n  enable:\n    - local:FIELD_NO_DELETE\n",
+		"api/pb.yaml":            "module: github.com/acme/repo/api\nrulesets:\n  local: ./rules\nbreaking:\n  enable:\n    - local:FIELD_NO_DELETE\n",
 		"api/rules/b.rules.yaml": breakingRule,
 		"api/v1/order.proto":     "syntax = \"proto3\";\npackage api.v1;\nmessage Order { string id = 1; }\n",
 	})
@@ -5345,7 +5291,7 @@ rules:
 	const sharedYAML = "module: github.com/acme/shared\n"
 	const sharedProto = "syntax = \"proto3\";\npackage shared.v1;\nmessage Tag { string k = 1; }\n"
 	// `app/pb.yaml` sets `github.com/acme/overridden` to `../contrib/blocked`, which `pb.work` overrides to `./shared`.
-	const appYAML = "module: github.com/acme/app\ndeps:\n  github.com/acme/common: v0.1.0\n  github.com/acme/shared: v0.1.0\nreplace:\n  github.com/acme/overridden: ../contrib/blocked\n  github.com/acme/shared: ../shared\nbreaking:\n  rulesets:\n    - path: ./rules\n      alias: local\n  enable:\n    - local:FIELD_NO_DELETE\n"
+	const appYAML = "module: github.com/acme/app\ndeps:\n  github.com/acme/common: v0.1.0\n  github.com/acme/shared: v0.1.0\nreplace:\n  github.com/acme/overridden: ../contrib/blocked\n  github.com/acme/shared: ../shared\nrulesets:\n  local: ./rules\nbreaking:\n  enable:\n    - local:FIELD_NO_DELETE\n"
 	const oldAppProto = "syntax = \"proto3\";\npackage app.v1;\nimport \"common/v1/id.proto\";\nimport \"shared/v1/tag.proto\";\nmessage Item { common.v1.Id id = 1; shared.v1.Tag tag = 2; string removed = 3; }\n"
 	const newAppProto = "syntax = \"proto3\";\npackage app.v1;\nimport \"common/v1/id.proto\";\nimport \"shared/v1/tag.proto\";\nmessage Item { common.v1.Id id = 1; shared.v1.Tag tag = 2; }\n"
 	wsTree := commitFiles(t, wsRepo, []gittest.File{
@@ -5415,7 +5361,7 @@ rules:
 		{Path: "api/v1/a.proto", Mode: object.ModeRegular, Data: []byte("syntax = \"proto3\";\npackage api.v1;\nmessage A {}\n")},
 	})
 	writeTree(t, symRepo, map[string]string{
-		"api/pb.yaml":            "module: github.com/acme/sym/api\nbreaking:\n  rulesets:\n    - path: ./rules\n      alias: local\n  enable:\n    - local:FIELD_NO_DELETE\n",
+		"api/pb.yaml":            "module: github.com/acme/sym/api\nrulesets:\n  local: ./rules\nbreaking:\n  enable:\n    - local:FIELD_NO_DELETE\n",
 		"api/rules/b.rules.yaml": breakingRule,
 		"api/v1/a.proto":         "syntax = \"proto3\";\npackage api.v1;\nmessage A {}\n",
 	})
@@ -5433,10 +5379,8 @@ func TestScopedFunctionPruningComprehensionFixMsgAndErrorOrder(t *testing.T) {
 	sb := pbtest.NewSandbox(t)
 	sb.WriteFiles(t, map[string]string{
 		"pb.yaml": `module: github.com/acme/scoped
-lint:
-  rulesets:
-    - path: ./rules
-      alias: local
+rulesets:
+  local: ./rules
 `,
 		"core/helpers.rules.yaml": `celEnv: 1
 functions:
@@ -5572,10 +5516,8 @@ rules:
 	dotSB := pbtest.NewSandbox(t)
 	dotSB.WriteFiles(t, map[string]string{
 		"pb.yaml": `module: github.com/acme/dot
-lint:
-  rulesets:
-    - path: ./rules
-      alias: local
+rulesets:
+  local: ./rules
 `,
 		"core/helpers.rules.yaml": `celEnv: 1
 functions:
@@ -5657,10 +5599,8 @@ rules:
 	collSB := pbtest.NewSandbox(t)
 	collSB.WriteFiles(t, map[string]string{
 		"pb.yaml": `module: github.com/acme/coll
-lint:
-  rulesets:
-    - path: ./rules
-      alias: local
+rulesets:
+  local: ./rules
 `,
 		"enc/helpers.rules.yaml": `celEnv: 1
 functions:
@@ -5688,5 +5628,139 @@ rules:
 	})
 	if _, err := Lint(ctx, LintOptions{WorkingDir: collSB.WorkDir, Cache: collSB.Cache, Getenv: collSB.Getenv}); !errors.Is(err, ErrCompile) || !strings.Contains(err.Error(), "base64.encode") {
 		t.Fatalf("expected eager ErrCompile for colliding base64.encode import, got %v", err)
+	}
+}
+
+func TestTopLevelRulesetsWithoutLintOrBreakingSections(t *testing.T) {
+	ctx := context.Background()
+	sb := pbtest.NewSandbox(t)
+	oldDir := filepath.Join(t.TempDir(), "old")
+	sb.WriteFiles(t, map[string]string{
+		"pb.yaml": `module: github.com/acme/sharedrs
+rulesets:
+  local: ./rules
+`,
+		"rules/all.rules.yaml": `celEnv: 1
+rules:
+  - id: MSG_PASCAL
+    kind: lint
+    target: message
+    severity: error
+    cel: case(message.name, "pascal") == message.name
+    message: "message must be PascalCase"
+  - id: NO_MSG_DELETE
+    kind: breaking
+    target: message
+    severity: error
+    cel: "new != null"
+    message: "message deleted"
+`,
+		"acme/v1/a.proto": "edition = \"2023\";\npackage acme.v1;\nmessage bad_name {}\n",
+	})
+	pbtest.WriteFilesIn(t, oldDir, map[string]string{
+		"acme/v1/a.proto": "edition = \"2023\";\npackage acme.v1;\nmessage bad_name {}\nmessage Deleted {}\n",
+	})
+
+	// `pb lint` with top-level `rulesets:` and omitted `lint:` enables all imported lint rules.
+	lintRep, err := Lint(ctx, LintOptions{WorkingDir: sb.WorkDir, Cache: sb.Cache, Getenv: sb.Getenv})
+	if err != nil {
+		t.Fatalf("Lint: %v", err)
+	}
+	if len(lintRep.Findings) != 1 || lintRep.Findings[0].Rule != "local:MSG_PASCAL" {
+		t.Fatalf("expected 1 local:MSG_PASCAL finding, got %+v", lintRep.Findings)
+	}
+
+	// `pb check` without `--against` runs lint only (does not fail on missing breaking baseline).
+	chkLintOnly, err := Check(ctx, CheckOptions{WorkingDir: sb.WorkDir, Cache: sb.Cache, Getenv: sb.Getenv})
+	if err != nil {
+		t.Fatalf("Check (no against): %v", err)
+	}
+	if len(chkLintOnly.Findings) != 1 || chkLintOnly.Findings[0].Rule != "local:MSG_PASCAL" {
+		t.Fatalf("Check (no against) findings = %+v, want [local:MSG_PASCAL]", chkLintOnly.Findings)
+	}
+
+	// `pb breaking --against` with top-level `rulesets:` and omitted `breaking:` enables all imported breaking rules.
+	brkRep, err := Breaking(ctx, BreakingOptions{WorkingDir: sb.WorkDir, Against: oldDir, Cache: sb.Cache, Getenv: sb.Getenv})
+	if err != nil {
+		t.Fatalf("Breaking: %v", err)
+	}
+	if len(brkRep.Findings) != 1 || brkRep.Findings[0].Rule != "local:NO_MSG_DELETE" {
+		t.Fatalf("Breaking findings = %+v, want [local:NO_MSG_DELETE]", brkRep.Findings)
+	}
+
+	// `pb check --against` runs both lint and breaking from the single top-level `rulesets:` declaration.
+	chkBoth, err := Check(ctx, CheckOptions{WorkingDir: sb.WorkDir, Against: oldDir, Cache: sb.Cache, Getenv: sb.Getenv})
+	if err != nil {
+		t.Fatalf("Check (--against): %v", err)
+	}
+	if len(chkBoth.Findings) != 2 {
+		t.Fatalf("Check (--against) findings = %+v, want 2 findings", chkBoth.Findings)
+	}
+
+	// Explicit `lint: { enable: [] }` disables lint while `breaking` still runs from top-level `rulesets:`,
+	// and explicit `breaking: { enable: [] }` disables breaking while `lint` still runs.
+	sb.WriteFiles(t, map[string]string{
+		"pb.yaml": `module: github.com/acme/sharedrs
+rulesets:
+  local: ./rules
+lint:
+  enable: []
+`,
+	})
+	if rep, err := Lint(ctx, LintOptions{WorkingDir: sb.WorkDir, Cache: sb.Cache, Getenv: sb.Getenv}); err != nil || len(rep.Findings) != 0 {
+		t.Fatalf("Lint with enable: [] = (%+v, %v), want 0 findings", rep, err)
+	}
+	if rep, err := Breaking(ctx, BreakingOptions{WorkingDir: sb.WorkDir, Against: oldDir, Cache: sb.Cache, Getenv: sb.Getenv}); err != nil || len(rep.Findings) != 1 || rep.Findings[0].Rule != "local:NO_MSG_DELETE" {
+		t.Fatalf("Breaking with lint.enable: [] = (%+v, %v), want [local:NO_MSG_DELETE]", rep, err)
+	}
+	sb.WriteFiles(t, map[string]string{
+		"pb.yaml": `module: github.com/acme/sharedrs
+rulesets:
+  local: ./rules
+breaking:
+  enable: []
+`,
+	})
+	if rep, err := Breaking(ctx, BreakingOptions{WorkingDir: sb.WorkDir, Against: oldDir, Cache: sb.Cache, Getenv: sb.Getenv}); err != nil || len(rep.Findings) != 0 {
+		t.Fatalf("Breaking with enable: [] = (%+v, %v), want 0 findings", rep, err)
+	}
+	if rep, err := Lint(ctx, LintOptions{WorkingDir: sb.WorkDir, Cache: sb.Cache, Getenv: sb.Getenv}); err != nil || len(rep.Findings) != 1 || rep.Findings[0].Rule != "local:MSG_PASCAL" {
+		t.Fatalf("Lint with breaking.enable: [] = (%+v, %v), want [local:MSG_PASCAL]", rep, err)
+	}
+
+	// Multiple aliases (`lint_only` + `brk_only`) scope cleanly per section without lint-only rulesets breaking `pb breaking`.
+	sb.WriteFiles(t, map[string]string{
+		"pb.yaml": `module: github.com/acme/sharedrs
+rulesets:
+  brk_only: ./rules_brk
+  lint_only: ./rules_lint
+lint:
+  enable:
+    - lint_only:MSG_PASCAL
+breaking:
+  enable:
+    - brk_only:NO_MSG_DELETE
+`,
+		"rules_lint/l.rules.yaml": `celEnv: 1
+rules:
+  - id: MSG_PASCAL
+    kind: lint
+    target: message
+    severity: error
+    cel: case(message.name, "pascal") == message.name
+    message: "message must be PascalCase"
+`,
+		"rules_brk/b.rules.yaml": `celEnv: 1
+rules:
+  - id: NO_MSG_DELETE
+    kind: breaking
+    target: message
+    severity: error
+    cel: "new != null"
+    message: "message deleted"
+`,
+	})
+	if rep, err := Check(ctx, CheckOptions{WorkingDir: sb.WorkDir, Against: oldDir, Cache: sb.Cache, Getenv: sb.Getenv}); err != nil || len(rep.Findings) != 2 {
+		t.Fatalf("Check across split aliases = (%+v, %v), want 2 findings", rep, err)
 	}
 }

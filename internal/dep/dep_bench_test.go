@@ -55,11 +55,8 @@ trust:
 deps:
   example.com/acme/common: v0.1.0
   example.com/ext/money: v1.2.0
-lint:
-  rulesets:
-    - alias: std
-      path: example.com/rules/std
-      version: v1.0.0
+rulesets:
+  std: example.com/rules/std@v1.0.0
 `,
 		"app/acme/app/v1/app.proto": "edition = \"2024\";\npackage acme.app.v1;\nimport \"acme/common/v1/common.proto\";\nimport \"ext/money/v1/money.proto\";\nexport message Order { acme.common.v1.Header hdr = 1; ext.money.v1.Money price = 2; }\n",
 	})

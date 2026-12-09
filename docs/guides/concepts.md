@@ -15,7 +15,7 @@ Most repositories commit only **two** files at the repository root (`pb.yaml` an
 
 | File | Committed to Git? | Scope | Responsibility |
 | :--- | :--- | :--- | :--- |
-| **`pb.yaml`** | Yes | Module or consumer project | Declares optional `module:` identity & `root:`, minimal `deps` version floors, `lint` / `breaking` rulesets & parameters, `generate` plugins/overrides/jobs, and `trust` policy. |
+| **`pb.yaml`** | Yes | Module or consumer project | Declares optional `module:` identity & `root:`, minimal `deps` version floors, top-level `rulesets`, `lint` / `breaking` selection & parameters, `generate` plugins/overrides/jobs, and `trust` policy. |
 | **`pb.work`** | Yes *(monorepos only)* | Multi-project workspace root | Joins sibling `pb.yaml` directories (`use:`) into one shared MVS build list, owning workspace-wide `replace` and `trust` policy. Never needed in single-module repos. |
 | **`pb.lock`** | Yes | Resolution root (`pb.work` if present, else `pb.yaml`) | Pins exact `h1:` archive digests, OCI manifest-list `sha256:` digests, Git Merkle tree bindings, and verified provenance identities across all transitive modules, rulesets, and plugins. |
 | **`pb/config.yaml`** *(or `PB*` env vars)* | **Never** (host-only) | Developer laptop or CI runner | Configures module proxies (`proxy`, `noproxy`), SSH routing (`ssh`), `.netrc` location, private Sigstore roots (`trusted_root`), cache path (`cache`), and plugin runner (`runner`, `plugin_pull`). |
@@ -24,7 +24,7 @@ Because transport and auth live solely in `pb/config.yaml` / `PB*`, one teammate
 
 ### External Dependency Manifest Projection
 
-When `pb` fetches an external dependency or external ruleset, it projects **only `{module, root, deps}`** from the remote `pb.yaml`. Any `replace`, `lint`, `breaking`, `generate`, or `trust` blocks inside a dependency's `pb.yaml` are discarded automatically — a third-party dependency can never hijack your `replace` table, disable your `trust` policy, or inject local plugins.
+When `pb` fetches an external dependency or external ruleset, it projects **only `{module, root, deps}`** from the remote `pb.yaml`. Any `replace`, `rulesets`, `lint`, `breaking`, `generate`, or `trust` blocks inside a dependency's `pb.yaml` are discarded automatically — a third-party dependency can never hijack your `replace` table, disable your `trust` policy, or inject local plugins.
 
 ---
 

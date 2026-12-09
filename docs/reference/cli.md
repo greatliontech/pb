@@ -164,7 +164,7 @@ pb generate --plugin-override ghcr.io/acme/protoc-gen-go:v1.0.0=./bin/protoc-gen
 pb lint [flags] [targets...]
 ```
 
-Evaluate configured `lint.rulesets` (local directories or external modules) over target `.proto` schemas (zero rules run when no rulesets are imported). Emits sorted single-line diagnostics (`path:line:col: severity RULE: message`) to `stderr` under `--format text`, or newline-delimited JSON objects (`{rule, severity, message, path, line, column, end_line, end_column}`) to `stdout` under `--format json`.
+Evaluate configured top-level `rulesets` (local directories or external modules) over target `.proto` schemas (zero rules run when no rulesets are imported). Emits sorted single-line diagnostics (`path:line:col: severity RULE: message`) to `stderr` under `--format text`, or newline-delimited JSON objects (`{rule, severity, message, path, line, column, end_line, end_column}`) to `stdout` under `--format json`.
 
 | Flag | Short | Type | Default | Description |
 | :--- | :--- | :--- | :--- | :--- |

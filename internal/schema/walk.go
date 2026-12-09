@@ -280,7 +280,7 @@ func ReadLocalDir(absDir string, opts LocalDirOptions) (*LocalDirResult, error) 
 
 // ExtraRuleFile represents a standalone `*.rules.yaml` file discovered inside a module's
 // `ModuleDir` outside `<ModuleDir>/<root>` and outside local ruleset directories already
-// imported by `lint.rulesets` / `breaking.rulesets`.
+// imported by top-level `rulesets`.
 type ExtraRuleFile struct {
 	RelPath  string // forward-slash path relative to ModuleDir
 	HostPath string // absolute host path
@@ -289,10 +289,10 @@ type ExtraRuleFile struct {
 }
 
 // DeclaredLocalRulesetDirs returns the deduplicated canonical directory paths of all local
-// filesystem rulesets declared in `manifest.Lint.Rulesets` and `manifest.Breaking.Rulesets`
+// filesystem rulesets declared in top-level `manifest.Rulesets`
 // (resolved relative to `manifestBaseDir`), excluding `includeDir` when non-empty.
 func DeclaredLocalRulesetDirs(manifest *config.Manifest, manifestBaseDir, includeDir string) []string {
-	if manifest == nil {
+	if manifest == nil || len(manifest.Rulesets) == 0 {
 		return nil
 	}
 	incClean := ""
@@ -304,30 +304,22 @@ func DeclaredLocalRulesetDirs(manifest *config.Manifest, manifestBaseDir, includ
 	}
 	var out []string
 	seen := make(map[string]bool)
-	note := func(imps []config.RulesetImport) {
-		for _, imp := range imps {
-			if !config.IsLocalOrAbsPath(imp.Path) {
-				continue
-			}
-			absDir := imp.Path
-			if !filepath.IsAbs(absDir) {
-				absDir = filepath.Join(manifestBaseDir, filepath.FromSlash(imp.Path))
-			}
-			c := filepath.Clean(absDir)
-			if eval, err := config.EvalExistingPath(c); err == nil {
-				c = eval
-			}
-			if (incClean == "" || c != incClean) && !seen[c] {
-				seen[c] = true
-				out = append(out, c)
-			}
+	for _, imp := range manifest.RulesetImports() {
+		if !config.IsLocalOrAbsPath(imp.Path) {
+			continue
 		}
-	}
-	if manifest.Lint != nil {
-		note(manifest.Lint.Rulesets)
-	}
-	if manifest.Breaking != nil {
-		note(manifest.Breaking.Rulesets)
+		absDir := imp.Path
+		if !filepath.IsAbs(absDir) {
+			absDir = filepath.Join(manifestBaseDir, filepath.FromSlash(imp.Path))
+		}
+		c := filepath.Clean(absDir)
+		if eval, err := config.EvalExistingPath(c); err == nil {
+			c = eval
+		}
+		if (incClean == "" || c != incClean) && !seen[c] {
+			seen[c] = true
+			out = append(out, c)
+		}
 	}
 	return out
 }

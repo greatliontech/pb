@@ -67,11 +67,11 @@ func lintCmd(env *cliEnv) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "lint [targets...]",
 		Short: "Run parameterized CEL lint rules over .proto schemas",
-		Long: `Evaluate configured lint.rulesets (local directories or external modules) over
-the target .proto schemas. Zero rules run when no rulesets are imported. Text
-findings are written to stderr (or NDJSON to stdout with --format json), exiting
-1 when any error-severity finding is reported. Pass --fix to apply deterministic
-rule quick-fixes atomically in place.`,
+		Long: `Evaluate configured top-level rulesets (local directories or external modules)
+over the target .proto schemas. Zero rules run when no rulesets are imported.
+Text findings are written to stderr (or NDJSON to stdout with --format json),
+exiting 1 when any error-severity finding is reported. Pass --fix to apply
+deterministic rule quick-fixes atomically in place.`,
 		Example: `  # Lint the enclosing module or workspace
   pb lint
 

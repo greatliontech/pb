@@ -12,6 +12,8 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/goccy/go-yaml/lexer"
+	yamltoken "github.com/goccy/go-yaml/token"
 	"github.com/greatliontech/lsp/protocol"
 	"github.com/greatliontech/lsp/uri"
 	"github.com/greatliontech/protoc-go/compile"
@@ -521,13 +523,265 @@ func filterStaticYAMLValueItems(vals []yamlKeyDoc, prefix string, repRng *protoc
 	return out
 }
 
-func parseManifestRulesetsResilient(raw []byte, offset int, wantKind check.Kind) *config.Manifest {
+func manifestTopLevelKey(line string) string {
+	if line == "" || line[0] == ' ' || line[0] == '\t' || line[0] == '#' {
+		return ""
+	}
+	k, _, ok := strings.Cut(line, ":")
+	if !ok {
+		return ""
+	}
+	k = strings.TrimSpace(k)
+	if len(k) >= 2 && ((k[0] == '"' && k[len(k)-1] == '"') || (k[0] == '\'' && k[len(k)-1] == '\'')) {
+		k = k[1 : len(k)-1]
+	}
+	switch k {
+	case "module", "root", "deps", "replace", "rulesets", "lint", "breaking", "generate", "trust":
+		return k
+	default:
+		return ""
+	}
+}
+
+func trackedTopLevelKey(line string) string {
+	switch k := manifestTopLevelKey(line); k {
+	case "rulesets", "trust":
+		return k
+	default:
+		return ""
+	}
+}
+
+// hasColZeroQuotedLineBreak reports whether a quoted YAML scalar's raw source
+// crosses a column-0 non-blank line. Inside a flow collection (`inFlow`), a
+// lone closing quote at column 0 (`"./rules\\\n"`) is permitted; all other
+// column-0 continuations are rejected so unclosed quotes cannot pair across
+// top-level sections.
+func hasColZeroQuotedLineBreak(origin string, inFlow bool) bool {
+	s := strings.TrimSpace(origin)
+	for i := 0; i+1 < len(s); i++ {
+		if s[i] == '\n' && s[i+1] != ' ' && s[i+1] != '\t' && s[i+1] != '\n' {
+			if inFlow && i+1 == len(s)-1 {
+				continue
+			}
+			return true
+		}
+	}
+	return false
+}
+
+// scanTrackedYAMLSection tokenizes `src[lineStarts[start]:]` with a fresh
+// YAML 1.2 lexer (`goccy/go-yaml/lexer`) for a candidate column-0 `rulesets:`
+// or `trust:` section and validates the isolated slice directly via
+// `config.ParseManifest` (single source of truth). Unrelated preceding sections
+// are never lexed, so broken quotes or unclosed flow blocks in earlier
+// `lint:`/`breaking:` sections can never leak into `rulesets:` or `trust:`.
+func scanTrackedYAMLSection(src string, lineStarts []int, start int) (key string, parsed *config.Manifest, endIdx int, ok bool) {
+	numLines := len(lineStarts)
+	if start < 0 || start >= numLines {
+		return "", nil, start + 1, false
+	}
+	tokens := lexer.Tokenize(src[lineStarts[start]:])
+	firstIdx := -1
+	for i, tk := range tokens {
+		if tk == nil || tk.Position == nil || tk.Type == yamltoken.CommentType || tk.Type == yamltoken.SpaceType {
+			continue
+		}
+		firstIdx = i
+		break
+	}
+	if firstIdx < 0 {
+		return "", nil, start + 1, false
+	}
+	tk0 := tokens[firstIdx]
+	if tk0.Position.Line != 1 || tk0.Position.Column != 1 || tk0.Type == yamltoken.InvalidType {
+		return "", nil, start + 1, false
+	}
+	if tk0.Value != "rulesets" && tk0.Value != "trust" {
+		return "", nil, start + 1, false
+	}
+
+	colonIdx := -1
+	for j := firstIdx + 1; j < len(tokens); j++ {
+		tk := tokens[j]
+		if tk == nil || tk.Type == yamltoken.CommentType || tk.Type == yamltoken.SpaceType {
+			continue
+		}
+		if tk.Type == yamltoken.MappingValueType {
+			colonIdx = j
+		}
+		break
+	}
+	if colonIdx < 0 {
+		return "", nil, start + 1, false
+	}
+
+	key = tk0.Value
+	var flowStack []yamltoken.Type
+	invalid := false
+	end := numLines
+
+	for _, tk := range tokens[colonIdx+1:] {
+		if tk == nil || tk.Position == nil {
+			continue
+		}
+		if tk.Type == yamltoken.CommentType || tk.Type == yamltoken.SpaceType {
+			continue
+		}
+		if tk.Type == yamltoken.MappingEndType || tk.Type == yamltoken.SequenceEndType {
+			if len(flowStack) > 0 {
+				want := yamltoken.MappingStartType
+				if tk.Type == yamltoken.SequenceEndType {
+					want = yamltoken.SequenceStartType
+				}
+				if flowStack[len(flowStack)-1] != want {
+					invalid = true
+				} else {
+					flowStack = flowStack[:len(flowStack)-1]
+				}
+				continue
+			}
+			// Unmatched `]` or `}` at column 1 terminates the preceding section cleanly;
+			// indented unmatched closing delimiters mark the current section invalid.
+			if tk.Position.Line > 1 && tk.Position.Column == 1 {
+				end = min(start+tk.Position.Line-1, numLines)
+				break
+			}
+			invalid = true
+			continue
+		}
+		if len(flowStack) == 0 && tk.Position.Line > 1 && tk.Position.Column == 1 {
+			end = min(start+tk.Position.Line-1, numLines)
+			break
+		}
+		if tk.Type == yamltoken.MappingStartType || tk.Type == yamltoken.SequenceStartType {
+			flowStack = append(flowStack, tk.Type)
+			continue
+		}
+		if tk.Type == yamltoken.InvalidType {
+			invalid = true
+			continue
+		}
+		if (tk.Type == yamltoken.DoubleQuoteType || tk.Type == yamltoken.SingleQuoteType) && hasColZeroQuotedLineBreak(tk.Origin, len(flowStack) > 0) {
+			invalid = true
+		}
+	}
+	if len(flowStack) != 0 || invalid || end <= start {
+		return "", nil, start + 1, false
+	}
+	endByte := len(src)
+	if end < numLines {
+		endByte = lineStarts[end]
+	}
+	section := src[lineStarts[start]:endByte]
+	if !strings.HasSuffix(section, "\n") {
+		section += "\n"
+	}
+	m, err := config.ParseManifest([]byte("module: example.com/resilient\n" + section))
+	if err != nil || m == nil {
+		return "", nil, start + 1, false
+	}
+	return key, m, end, true
+}
+
+// extractTrackedManifest parses the top-level `rulesets:` and optional `trust:`
+// sections out of a possibly incomplete `pb.yaml` draft, lexing only candidate
+// column-0 `rulesets:`/`trust:` sections so broken unrelated sections never
+// interfere and manifests without `rulesets:` short-circuit immediately.
+func extractTrackedManifest(raw []byte) *config.Manifest {
+	if !bytes.Contains(raw, []byte("rulesets")) {
+		return nil
+	}
+	src := strings.ReplaceAll(strings.ReplaceAll(string(raw), "\r\n", "\n"), "\r", "\n")
+	lineStarts := []int{0}
+	for i := 0; i < len(src); i++ {
+		if src[i] == '\n' {
+			lineStarts = append(lineStarts, i+1)
+		}
+	}
+	lineText := func(idx int) string {
+		lo := lineStarts[idx]
+		hi := len(src)
+		if idx+1 < len(lineStarts) {
+			hi = lineStarts[idx+1] - 1
+		}
+		return src[lo:hi]
+	}
+
+	hasCandidateRulesets := false
+	for i := range lineStarts {
+		if trackedTopLevelKey(lineText(i)) == "rulesets" {
+			hasCandidateRulesets = true
+			break
+		}
+	}
+	if !hasCandidateRulesets {
+		return nil
+	}
+
+	var (
+		rulesets      map[string]config.RulesetTarget
+		rulesetsCount int
+		trust         *config.TrustConfig
+		trustCount    int
+	)
+	for i := 0; i < len(lineStarts); {
+		if trackedTopLevelKey(lineText(i)) == "" {
+			i++
+			continue
+		}
+		key, parsed, endIdx, ok := scanTrackedYAMLSection(src, lineStarts, i)
+		if ok && endIdx > i {
+			// A valid `trust:` block has a closed schema whose keys (`posture`,
+			// `allow_local`, `min_tier`, `modules`, `plugins`, `prefix`, `issuer`,
+			// `san`, `keys`) are disjoint from all top-level `pb.yaml` keys; reject
+			// broken `trust:` blocks that pair unclosed flow tokens across another
+			// top-level manifest section.
+			if key == "trust" {
+				swallowedSection := false
+				for k := i + 1; k < endIdx; k++ {
+					if manifestTopLevelKey(lineText(k)) != "" {
+						swallowedSection = true
+						break
+					}
+				}
+				if swallowedSection {
+					i++
+					continue
+				}
+				trustCount++
+				trust = parsed.Trust
+			} else if key == "rulesets" {
+				rulesetsCount++
+				rulesets = parsed.Rulesets
+			}
+			i = endIdx
+			continue
+		}
+		i++
+	}
+	if rulesetsCount != 1 {
+		return nil
+	}
+	if trustCount > 1 {
+		trust = nil
+	}
+	return &config.Manifest{
+		Module:   "example.com/resilient",
+		Root:     ".",
+		Rulesets: rulesets,
+		Trust:    trust,
+	}
+}
+
+func parseManifestRulesetsResilient(raw []byte, offset int) *config.Manifest {
 	if m, err := config.ParseManifest(raw); err == nil && m != nil {
 		return m
 	}
+	var cloned []byte
 	ls, le := lineBoundsAtOffset(raw, offset)
 	if le > ls {
-		cloned := slices.Clone(raw)
+		cloned = slices.Clone(raw)
 		for i := ls; i < le; i++ {
 			cloned[i] = ' '
 		}
@@ -535,87 +789,11 @@ func parseManifestRulesetsResilient(raw []byte, offset int, wantKind check.Kind)
 			return m
 		}
 	}
-
-	targetTop := "lint"
-	if wantKind == check.KindBreaking {
-		targetTop = "breaking"
-	}
-	lines := strings.Split(strings.ReplaceAll(string(raw), "\r\n", "\n"), "\n")
-	curTop := ""
-	inRulesets := false
-	rulesetsIndent := 0
-	var rulesetsLines []string
-	var trustLines []string
-
-	for _, line := range lines {
-		trimmed := strings.TrimSpace(line)
-		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
-			continue
-		}
-		indent := len(line) - len(strings.TrimLeft(line, " \t"))
-		if indent == 0 {
-			inRulesets = false
-			key, _, hasC := strings.Cut(trimmed, ":")
-			if hasC {
-				curTop = strings.TrimSpace(key)
-				if curTop == "trust" {
-					trustLines = append(trustLines, line)
-				}
-			} else {
-				curTop = ""
-			}
-			continue
-		}
-		if curTop == "trust" {
-			trustLines = append(trustLines, line)
-			continue
-		}
-		if curTop != targetTop {
-			continue
-		}
-		if !inRulesets {
-			if trimmed == "rulesets:" || strings.HasPrefix(trimmed, "rulesets: ") || strings.HasPrefix(trimmed, "rulesets:\t") || strings.HasPrefix(trimmed, "rulesets:[") {
-				inRulesets = true
-				rulesetsIndent = indent
-				rulesetsLines = append(rulesetsLines, line)
-			}
-			continue
-		}
-		if indent > rulesetsIndent || (indent == rulesetsIndent && strings.HasPrefix(trimmed, "-")) {
-			rulesetsLines = append(rulesetsLines, line)
-		} else {
-			inRulesets = false
-		}
-	}
-	if len(rulesetsLines) == 0 {
-		return nil
-	}
-
-	buildSnippet := func(withTrust bool) []byte {
-		var b strings.Builder
-		b.WriteString("module: example.com/resilient\n")
-		if withTrust && len(trustLines) > 0 {
-			for _, tl := range trustLines {
-				b.WriteString(tl)
-				b.WriteByte('\n')
-			}
-		}
-		b.WriteString(targetTop)
-		b.WriteString(":\n")
-		for _, rl := range rulesetsLines {
-			b.WriteString(rl)
-			b.WriteByte('\n')
-		}
-		return []byte(b.String())
-	}
-
-	if len(trustLines) > 0 {
-		if m, err := config.ParseManifest(buildSnippet(true)); err == nil && m != nil {
-			return m
-		}
-	}
-	if m, err := config.ParseManifest(buildSnippet(false)); err == nil && m != nil {
+	if m := extractTrackedManifest(raw); m != nil {
 		return m
+	}
+	if len(cloned) > 0 {
+		return extractTrackedManifest(cloned)
 	}
 	return nil
 }
@@ -669,21 +847,11 @@ func (s *Server) manifestRuleCompletionItems(
 	onlyParameterized bool,
 	appendColon bool,
 ) []protocol.CompletionItem {
-	m := parseManifestRulesetsResilient(raw, offset, wantKind)
+	m := parseManifestRulesetsResilient(raw, offset)
 	if m == nil {
 		return nil
 	}
-	var imports []config.RulesetImport
-	switch wantKind {
-	case check.KindLint:
-		if m.Lint != nil {
-			imports = m.Lint.Rulesets
-		}
-	case check.KindBreaking:
-		if m.Breaking != nil {
-			imports = m.Breaking.Rulesets
-		}
-	}
+	imports := m.RulesetImports()
 	if len(imports) == 0 {
 		return nil
 	}
@@ -977,8 +1145,9 @@ func (s *Server) completeManifestYAML(
 			{"root", "Relative `.proto` root directory (defaults to `.`)"},
 			{"deps", "Direct module dependencies (`<module-path>: <version>`)"},
 			{"replace", "Root-only local path or `<module>@<version>` replacements"},
-			{"lint", "Lint rulesets, selection, parameters, and suppressions"},
-			{"breaking", "Breaking-change baseline, rulesets, selection, and suppressions"},
+			{"rulesets", "Imported external or local CEL rulesets (`<alias>: <path>[@<version>]`)"},
+			{"lint", "Lint inputs, selection, parameters, and suppressions"},
+			{"breaking", "Breaking-change baseline, inputs, selection, and suppressions"},
 			{"generate", "Sandboxed/OCI code generation inputs and jobs"},
 			{"trust", "Provenance trust policy (`posture`, `allow_local`, `min_tier`, `modules`, `plugins`)"},
 		})
@@ -1035,7 +1204,6 @@ func (s *Server) completeManifestYAML(
 		}
 		if topKey == "lint" {
 			return makeYAMLKeyItems([]yamlKeyDoc{
-				{"rulesets", "Imported external or local rulesets"},
 				{"enable", "Enabled rule IDs or tags"},
 				{"exclude", "Excluded rule IDs or tags"},
 				{"severity", "Per-rule or per-tag severity overrides (`error` | `warning`)"},
@@ -1047,7 +1215,6 @@ func (s *Server) completeManifestYAML(
 		}
 		return makeYAMLKeyItems([]yamlKeyDoc{
 			{"against", "Default baseline (`pinned`, `<rev>`, `<dir>`, `*.binpb`, `<repo>.git#<ref>`)"},
-			{"rulesets", "Imported external or local rulesets"},
 			{"enable", "Enabled breaking rule IDs or tags"},
 			{"exclude", "Excluded breaking rule IDs or tags"},
 			{"severity", "Per-rule or per-tag severity overrides (`error` | `warning`)"},

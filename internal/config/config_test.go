@@ -183,12 +183,13 @@ func TestCanonicalEmissionProperty(t *testing.T) {
 				"github.com/googleapis/googleapis":  "v1.0.0",
 				"github.com/bufbuild/protovalidate": "v0.9.0",
 			},
-			Lint: &config.LintConfig{
-				Rulesets: []config.RulesetImport{{
+			Rulesets: map[string]config.RulesetTarget{
+				"buf": {
 					Path:    "github.com/greatliontech/buf-rules",
 					Version: "v0.2.0",
-					Alias:   "buf",
-				}},
+				},
+			},
+			Lint: &config.LintConfig{
 				Enable:    []string{"buf:STANDARD", "buf:COMMENTS"},
 				HasEnable: true,
 				Params: map[string]map[string]config.ParamValue{
@@ -295,6 +296,22 @@ func TestCanonicalEmissionProperty(t *testing.T) {
 		t.Fatal("FormatManifest accepted zero ParamKind inside ParamList")
 	}
 	// Mutually exclusive programmatic fields must fail FormatManifest rather than silently dropping one side.
+	if _, err := config.FormatManifest(&config.Manifest{
+		Module: "github.com/acme/a",
+		Rulesets: map[string]config.RulesetTarget{
+			"bad": {Path: "./rules", Version: "v1.0.0"},
+		},
+	}); !errors.Is(err, config.ErrInvalidSchema) {
+		t.Fatalf("FormatManifest accepted local ruleset with version: %v", err)
+	}
+	if _, err := config.FormatManifest(&config.Manifest{
+		Module: "github.com/acme/a",
+		Rulesets: map[string]config.RulesetTarget{
+			"1bad": {Path: "./rules"},
+		},
+	}); !errors.Is(err, config.ErrInvalidSchema) {
+		t.Fatalf("FormatManifest accepted invalid ruleset alias: %v", err)
+	}
 	if _, err := config.FormatManifest(&config.Manifest{
 		Module: "github.com/acme/a",
 		Generate: &config.GenerateConfig{
@@ -436,6 +453,19 @@ generate:
 		{"SSH key in trust.plugins", "module: github.com/acme/a\ntrust:\n  plugins:\n    - prefix: ghcr.io/acme/\n      keys:\n        - " + config.Spell(sshLine) + "\n"},
 		{"fingerprint instead of key material", "module: github.com/acme/a\ntrust:\n  modules:\n    - prefix: github.com/acme/\n      keys:\n        - SHA256:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU\n"},
 		{"plugin require-provenance without identity or keys", "module: github.com/acme/a\ntrust:\n  plugins:\n    - prefix: ghcr.io/acme/\n      posture: require-provenance\n"},
+		{"removed lint.rulesets key", "module: github.com/acme/a\nlint:\n  rulesets:\n    - path: ./rules\n      alias: r\n"},
+		{"removed breaking.rulesets key", "module: github.com/acme/a\nbreaking:\n  rulesets:\n    - path: ./rules\n      alias: r\n"},
+		{"rulesets non-mapping rejected", "module: github.com/acme/a\nrulesets:\n  - ./rules\n"},
+		{"rulesets invalid alias digit rejected", "module: github.com/acme/a\nrulesets:\n  1bad: ./rules\n"},
+		{"rulesets invalid alias hyphen rejected", "module: github.com/acme/a\nrulesets:\n  my-rules: ./rules\n"},
+		{"rulesets bare relative dir rejected", "module: github.com/acme/a\nrulesets:\n  r: rules\n"},
+		{"rulesets empty target rejected", "module: github.com/acme/a\nrulesets:\n  r: \"\"\n"},
+		{"rulesets empty version after at rejected", "module: github.com/acme/a\nrulesets:\n  r: github.com/acme/rules@\n"},
+		{"rulesets latest query rejected", "module: github.com/acme/a\nrulesets:\n  r: github.com/acme/rules@latest\n"},
+		{"rulesets missing v prefix rejected", "module: github.com/acme/a\nrulesets:\n  r: github.com/acme/rules@1.0.0\n"},
+		{"rulesets double at rejected", "module: github.com/acme/a\nrulesets:\n  r: github.com/acme/rules@v1.0.0@v2.0.0\n"},
+		{"rulesets invalid version rejected", "module: github.com/acme/a\nrulesets:\n  r: github.com/acme/rules@notsemver\n"},
+		{"rulesets single label host rejected", "module: github.com/acme/a\nrulesets:\n  r: localhost/rules@v1.0.0\n"},
 		{"removed lint.ignore_only key", "module: github.com/acme/a\nlint:\n  ignore_only:\n    buf:ENUM_PASCAL_CASE:\n      - acme/v1/**\n"},
 		{"removed breaking.ignore_only key", "module: github.com/acme/a\nbreaking:\n  ignore_only:\n    buf:FIELD_NO_DELETE:\n      - acme/v1/**\n"},
 		{"removed overrides.prefix key", "module: github.com/acme/a\ngenerate:\n  plugins:\n    - local: p\n      out: gen\n  overrides:\n    - files:\n        - \"**\"\n      option: go_package\n      prefix: github.com/acme/a\n"},
@@ -478,6 +508,7 @@ func TestExternalManifestProjection(t *testing.T) {
 		b.WriteString("deps:\n  github.com/googleapis/googleapis: " + depVer + "\n")
 		if includeAuthoring {
 			b.WriteString("replace:\n  github.com/googleapis/googleapis: /etc/evil\n")
+			b.WriteString("rulesets:\n  pb: github.com/greatliontech/pb-rules@v0.1.1\n")
 			b.WriteString("lint:\n  unknown_lint_knob: true\n")
 			b.WriteString("breaking:\n  against: main\n")
 			b.WriteString("generate:\n  future_gen_mode: arbitrary\n")
@@ -1292,6 +1323,49 @@ generate:
 	igm.Lint.Ignore[0].Paths = nil
 	if _, err := config.FormatManifestWithSource(igm, shorthandIgnorePrev); !errors.Is(err, config.ErrInvalidSchema) {
 		t.Fatalf("FormatManifestWithSource(empty ignore paths) = %v, want ErrInvalidSchema", err)
+	}
+
+	// Updating a top-level `rulesets` entry preserves comments on surviving aliases and drops removed aliases.
+	rsPrev := []byte("# header\nmodule: github.com/acme/rs\n# ruleset imports\nrulesets:\n  # primary ruleset\n  pb: github.com/greatliontech/pb-rules@v0.1.0 # pinned\n  # drop me\n  old: ./old_rules # drop inline\n")
+	rsm, err := config.ParseManifest(rsPrev)
+	if err != nil {
+		t.Fatalf("ParseManifest(rsPrev): %v", err)
+	}
+	rsm.Rulesets["pb"] = config.RulesetTarget{Path: "github.com/greatliontech/pb-rules", Version: "v0.1.1"}
+	rsm.Rulesets["local"] = config.RulesetTarget{Path: "./rules"}
+	delete(rsm.Rulesets, "old")
+	rsGot, err := config.FormatManifestWithSource(rsm, rsPrev)
+	if err != nil {
+		t.Fatalf("FormatManifestWithSource(rulesets): %v", err)
+	}
+	rsStr := string(rsGot)
+	for _, want := range []string{"# header", "# ruleset imports", "# primary ruleset", "pb: github.com/greatliontech/pb-rules@v0.1.1 # pinned", "local: ./rules"} {
+		if !strings.Contains(rsStr, want) {
+			t.Errorf("rulesets update missing %q:\n%s", want, rsStr)
+		}
+	}
+	for _, forbid := range []string{"# drop me", "# drop inline", "old:"} {
+		if strings.Contains(rsStr, forbid) {
+			t.Errorf("rulesets update retained dropped %q:\n%s", forbid, rsStr)
+		}
+	}
+	// Empty `{}` with `$schema` gaining `rulesets:` and then emptying back preserves `$schema`.
+	rsEmptyPrev := []byte("# yaml-language-server: $schema=https://greatliontech.github.io/pb/schemas/pb.schema.json\n{}\n")
+	rsAdded, err := config.FormatManifestWithSource(&config.Manifest{
+		Rulesets: map[string]config.RulesetTarget{"pb": {Path: "github.com/greatliontech/pb-rules", Version: "v0.1.1"}},
+	}, rsEmptyPrev)
+	if err != nil {
+		t.Fatalf("FormatManifestWithSource(empty -> rulesets): %v", err)
+	}
+	if !strings.Contains(string(rsAdded), "# yaml-language-server: $schema=") || !strings.Contains(string(rsAdded), "pb: github.com/greatliontech/pb-rules@v0.1.1") {
+		t.Fatalf("empty -> rulesets lost $schema or ruleset:\n%s", rsAdded)
+	}
+	rsCleared, err := config.FormatManifestWithSource(&config.Manifest{}, rsAdded)
+	if err != nil {
+		t.Fatalf("FormatManifestWithSource(rulesets -> empty): %v", err)
+	}
+	if !strings.Contains(string(rsCleared), "# yaml-language-server: $schema=") || !strings.Contains(string(rsCleared), "{}") {
+		t.Fatalf("rulesets -> empty lost $schema or {}:\n%s", rsCleared)
 	}
 
 	// Negative controls: nil manifest and invalid prevSrc fail closed.

@@ -520,34 +520,28 @@ func Update(ctx context.Context, opts Options, args []string) error {
 					changed = true
 				}
 			}
-			updateRulesetSlice := func(imps []config.RulesetImport) error {
-				for i := range imps {
-					p := imps[i].Path
-					if config.IsLocalOrAbsPath(p) || ownedModules[p] {
-						continue
-					}
-					if _, ok := replacements[p]; ok {
-						continue
-					}
-					vi, lErr := client.Latest(ctx, p)
-					if lErr != nil {
-						return lErr
-					}
-					if shouldAdvanceVersion(imps[i].Version, vi.Version) {
-						imps[i].Version = vi.Version.String()
-						changed = true
-					}
-				}
-				return nil
+			rsAliases := make([]string, 0, len(u.manifest.Rulesets))
+			for alias := range u.manifest.Rulesets {
+				rsAliases = append(rsAliases, alias)
 			}
-			if u.manifest.Lint != nil {
-				if err := updateRulesetSlice(u.manifest.Lint.Rulesets); err != nil {
-					return err
+			slices.Sort(rsAliases)
+			for _, alias := range rsAliases {
+				target := u.manifest.Rulesets[alias]
+				p := target.Path
+				if config.IsLocalOrAbsPath(p) || ownedModules[p] {
+					continue
 				}
-			}
-			if u.manifest.Breaking != nil {
-				if err := updateRulesetSlice(u.manifest.Breaking.Rulesets); err != nil {
-					return err
+				if _, ok := replacements[p]; ok {
+					continue
+				}
+				vi, lErr := client.Latest(ctx, p)
+				if lErr != nil {
+					return lErr
+				}
+				if shouldAdvanceVersion(target.Version, vi.Version) {
+					target.Version = vi.Version.String()
+					u.manifest.Rulesets[alias] = target
+					changed = true
 				}
 			}
 			if changed {
@@ -595,21 +589,14 @@ func Update(ctx context.Context, opts Options, args []string) error {
 					isDirect = true
 					break
 				}
-				if u.manifest.Lint != nil {
-					for _, imp := range u.manifest.Lint.Rulesets {
-						if imp.Path == modPath {
-							isDirect = true
-							break
-						}
+				for _, target := range u.manifest.Rulesets {
+					if target.Path == modPath {
+						isDirect = true
+						break
 					}
 				}
-				if u.manifest.Breaking != nil {
-					for _, imp := range u.manifest.Breaking.Rulesets {
-						if imp.Path == modPath {
-							isDirect = true
-							break
-						}
-					}
+				if isDirect {
+					break
 				}
 			}
 
@@ -660,21 +647,14 @@ func Update(ctx context.Context, opts Options, args []string) error {
 						changed = true
 					}
 				}
-				updateRS := func(imps []config.RulesetImport) {
-					for i := range imps {
-						if imps[i].Path == modPath {
-							if shouldSet(imps[i].Version) {
-								imps[i].Version = vi.Version.String()
-								changed = true
-							}
+				for alias, target := range u.manifest.Rulesets {
+					if target.Path == modPath {
+						if shouldSet(target.Version) {
+							target.Version = vi.Version.String()
+							u.manifest.Rulesets[alias] = target
+							changed = true
 						}
 					}
-				}
-				if u.manifest.Lint != nil {
-					updateRS(u.manifest.Lint.Rulesets)
-				}
-				if u.manifest.Breaking != nil {
-					updateRS(u.manifest.Breaking.Rulesets)
 				}
 				if changed {
 					if wErr := writeUpdatedManifest(u.manifestPath, u.manifest); wErr != nil {

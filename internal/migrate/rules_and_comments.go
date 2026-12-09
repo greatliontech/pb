@@ -563,11 +563,6 @@ func resolveRules(src *bufSource, l *migLayout) ([]Fact, error) {
 	}
 
 	l.HonorsComments = make(map[string]bool, len(decls))
-	rsImport := []config.RulesetImport{{
-		Path:    Ruleset,
-		Version: l.RulesetVersion,
-		Alias:   rulesetAlias,
-	}}
 
 	for _, d := range decls {
 		rootedDir := src.Rooted(d.dir)
@@ -626,9 +621,14 @@ func resolveRules(src *bufSource, l *migLayout) ([]Fact, error) {
 				}
 			}
 			needsRuleset := len(enable) > 0 || len(exclude) > 0 || len(params) > 0 || hasRuleScopedIgnore
-			var rulesets []config.RulesetImport
 			if needsRuleset && l.RulesetVersion != "" {
-				rulesets = slices.Clone(rsImport)
+				if manifest.Rulesets == nil {
+					manifest.Rulesets = make(map[string]config.RulesetTarget)
+				}
+				manifest.Rulesets[rulesetAlias] = config.RulesetTarget{
+					Path:    Ruleset,
+					Version: l.RulesetVersion,
+				}
 			} else if needsRuleset && l.RulesetVersion == "" {
 				// `Ruleset` version discovery failed and was already recorded as an unmapped fact;
 				// omit unresolvable `buf:` references so the written manifest remains schema-valid for `tidy`.
@@ -650,7 +650,6 @@ func resolveRules(src *bufSource, l *migLayout) ([]Fact, error) {
 
 			if kind == check.KindLint {
 				manifest.Lint = &config.LintConfig{
-					Rulesets:               rulesets,
 					Enable:                 enable,
 					HasEnable:              true,
 					Exclude:                exclude,
@@ -660,7 +659,6 @@ func resolveRules(src *bufSource, l *migLayout) ([]Fact, error) {
 				}
 			} else {
 				manifest.Breaking = &config.BreakingConfig{
-					Rulesets:  rulesets,
 					Enable:    enable,
 					HasEnable: true,
 					Exclude:   exclude,

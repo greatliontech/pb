@@ -132,11 +132,8 @@ replace:
 deps:
   github.com/acme/localdep: v0.0.0-20260101000000-000000000000
   github.com/acme/upstream-api: v1.0.0
-lint:
-  rulesets:
-    - path: github.com/acme/top-rules
-      version: v0.1.0
-      alias: top
+rulesets:
+  top: github.com/acme/top-rules@v0.1.0
 `), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -203,11 +200,8 @@ rules:
 	if err := os.WriteFile(filepath.Join(combDir, "pb.yaml"), []byte(`module: github.com/acme/c
 deps:
   github.com/acme/combined: v1.0.0
-lint:
-  rulesets:
-    - path: github.com/acme/combined
-      version: v1.0.0
-      alias: comb
+rulesets:
+  comb: github.com/acme/combined@v1.0.0
 `), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -747,16 +741,10 @@ deps:
   example.com/local/rep: v0.1.0
 replace:
   example.com/local/rep: ./sym_rep
-lint:
-  rulesets:
-    - path: ./local-rules
-      alias: loc
-    - path: example.com/local/rep
-      version: v0.1.0
-      alias: lrep
-    - path: example.com/acme/combined
-      version: v1.0.0
-      alias: comb
+rulesets:
+  comb: example.com/acme/combined@v1.0.0
+  loc: ./local-rules
+  lrep: example.com/local/rep@v0.1.0
 `), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -849,11 +837,8 @@ lint:
 	// 4. External cached ruleset importing a local filesystem path (`./forbidden-local`) MUST fail closed!
 	projBadRS := t.TempDir()
 	if err := os.WriteFile(filepath.Join(projBadRS, "pb.yaml"), []byte(`module: github.com/acme/badrs
-lint:
-  rulesets:
-    - path: example.com/rules/badlocal
-      version: v0.1.0
-      alias: bad
+rulesets:
+  bad: example.com/rules/badlocal@v0.1.0
 `), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -1014,10 +999,8 @@ func TestTidyNestedLocalRulesetWithDefaultRootAndRelativeImport(t *testing.T) {
 		"pb.yaml": `module: example.com/acme/defaultroot
 trust:
   posture: allow-unsigned
-lint:
-  rulesets:
-    - alias: r
-      path: ./rules
+rulesets:
+  r: ./rules
 `,
 		"acme/v1/item.proto": "syntax = \"proto3\";\npackage acme.v1;\nmessage Item { int32 id = 1; }\n",
 		"rules/helper/h.rules.yaml": `celEnv: 1
@@ -1161,14 +1144,12 @@ trust:
 		"apis/ledger/pb.yaml": fmt.Sprintf(`module: example.com/acme/ledger
 deps:
   example.com/acme/signedmod: v1.0.0
+rulesets:
+  r: example.com/acme/signedmod@v1.0.0
 lint:
   inputs:
     - path: .
     - descriptor_set: descriptors/audit_v1.binpb
-  rulesets:
-    - alias: r
-      path: example.com/acme/signedmod
-      version: v1.0.0
 generate:
   plugins:
     - ref: %s
@@ -1581,11 +1562,8 @@ func TestUpdateDoesNotDowngradeNewerPseudoVersionOrPrerelease(t *testing.T) {
 deps:
   example.com/m/api: %s
   example.com/m/old: v1.0.0
-lint:
-  rulesets:
-    - path: example.com/r/rules
-      version: %s
-      alias: r
+rulesets:
+  r: example.com/r/rules@%s
 `, pseudoVer, preVer),
 		"app/v1/app.proto": `syntax = "proto3";
 package app.v1;
@@ -1616,7 +1594,7 @@ message App {
 	if got := m.Deps["example.com/m/api"]; got != pseudoVer {
 		t.Fatalf("api dep downgraded to %q, want %q", got, pseudoVer)
 	}
-	if got := m.Lint.Rulesets[0].Version; got != preVer {
+	if got := m.Rulesets["r"].Version; got != preVer {
 		t.Fatalf("rules version downgraded to %q, want %q", got, preVer)
 	}
 
@@ -1628,7 +1606,7 @@ message App {
 	if got := m.Deps["example.com/m/api"]; got != pseudoVer {
 		t.Fatalf("tagless Update downgraded api to %q, want %q", got, pseudoVer)
 	}
-	if got := m.Lint.Rulesets[0].Version; got != preVer {
+	if got := m.Rulesets["r"].Version; got != preVer {
 		t.Fatalf("tagless Update downgraded rules to %q, want %q", got, preVer)
 	}
 
@@ -1640,7 +1618,7 @@ message App {
 	if got := m.Deps["example.com/m/api"]; got != "v1.0.0" {
 		t.Fatalf("explicit Update api = %q, want v1.0.0", got)
 	}
-	if got := m.Lint.Rulesets[0].Version; got != "v0.2.0" {
+	if got := m.Rulesets["r"].Version; got != "v0.2.0" {
 		t.Fatalf("explicit Update rules = %q, want v0.2.0", got)
 	}
 
@@ -1653,10 +1631,8 @@ message App {
 		"app/pb.yaml": `module: example.com/ws/app
 deps:
   example.com/r/rules: v0.1.0
-lint:
-  rulesets:
-    - path: example.com/r/rules
-      alias: r
+rulesets:
+  r: example.com/r/rules
 `,
 		"app/app/v1/a.proto": "syntax = \"proto3\";\npackage app.v1;\nmessage A {}\n",
 	})
@@ -1929,5 +1905,64 @@ message H { google.type.Money m = 1; }
 	}
 	if !errors.Is(deadErr, fetch.ErrVersionNotFound) && !errors.Is(deadErr, fetch.ErrOriginNotFound) {
 		t.Fatalf("expected deadDepErrs error to preserve wrapped fetch sentinel, got %v", deadErr)
+	}
+
+	// 7. `dep update` updates all aliases referencing the same external ruleset module while preserving comments.
+	rsProxy := pbtest.NewProxyServer(t,
+		pbtest.ModuleSpec{
+			Path:    "example.com/r/shared",
+			Version: "v1.0.0",
+			Files: map[string]string{
+				"r.rules.yaml": "celEnv: 1\nrules:\n  - id: OK\n    kind: lint\n    target: file\n    severity: error\n    cel: \"true\"\n    message: ok\n",
+			},
+		},
+		pbtest.ModuleSpec{
+			Path:    "example.com/r/shared",
+			Version: "v1.2.0",
+			Files: map[string]string{
+				"r.rules.yaml": "celEnv: 1\nrules:\n  - id: OK\n    kind: lint\n    target: file\n    severity: error\n    cel: \"true\"\n    message: ok\n",
+			},
+		},
+	)
+	rsSB := pbtest.NewSandbox(t)
+	rsSB.WriteFiles(t, map[string]string{
+		"pb.yaml": `# rulesets header
+module: example.com/acme/multialias
+rulesets:
+  # first alias
+  a: example.com/r/shared@v1.0.0 # inline a
+  # second alias
+  b: example.com/r/shared@v1.0.0 # inline b
+  # local stays untouched
+  loc: ./rules
+`,
+		"rules/loc.rules.yaml": "celEnv: 1\nrules:\n  - id: L\n    kind: lint\n    target: file\n    severity: error\n    cel: \"true\"\n    message: ok\n",
+		"acme/v1/a.proto":      "syntax = \"proto3\";\npackage acme.v1;\nmessage A {}\n",
+	})
+	if err := Update(ctx, Options{
+		WorkingDir:    rsSB.WorkDir,
+		CacheDir:      rsSB.CacheDir,
+		Cache:         rsSB.Cache,
+		ClientOptions: pbtest.NewProxyChain(t, true, rsProxy),
+		Getenv:        rsSB.Getenv,
+	}, []string{"example.com/r/shared"}); err != nil {
+		t.Fatalf("Update(multi-alias ruleset): %v", err)
+	}
+	rsRaw, err := os.ReadFile(filepath.Join(rsSB.WorkDir, "pb.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{
+		"# rulesets header",
+		"# first alias",
+		"a: example.com/r/shared@v1.2.0 # inline a",
+		"# second alias",
+		"b: example.com/r/shared@v1.2.0 # inline b",
+		"# local stays untouched",
+		"loc: ./rules",
+	} {
+		if !strings.Contains(string(rsRaw), want) {
+			t.Fatalf("multi-alias ruleset Update missing %q:\n%s", want, rsRaw)
+		}
 	}
 }

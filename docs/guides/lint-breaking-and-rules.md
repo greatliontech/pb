@@ -6,11 +6,11 @@
 
 ## 1. Native Editions-First Ruleset (`pb-rules`)
 
-For greenfield and Editions-first (`2023`–`2026`) repositories, import [`github.com/greatliontech/pb-rules`](https://github.com/greatliontech/pb-rules) in `pb.yaml` under `lint.rulesets` and `breaking.rulesets`:
+For greenfield and Editions-first (`2023`–`2026`) repositories, import [`github.com/greatliontech/pb-rules`](https://github.com/greatliontech/pb-rules) in `pb.yaml` under top-level `rulesets`:
 
 > [!NOTE]
 > **Zero-config defaults & `proto2`/`proto3` compatibility:**
-> - `pb` ships zero built-in rules — running `pb lint` with no `lint.rulesets` compiles your schemas and exits `0` with zero rules checked.
+> - `pb` ships zero built-in rules — running `pb lint` with no `rulesets` compiles your schemas and exits `0` with zero rules checked.
 > - Importing a ruleset while omitting `enable:` enables **all** rules of that kind in that ruleset.
 > - Omitting both `--against` and `breaking.against` fails on `pb breaking` (exit `1`), while `pb check` runs `lint` only.
 > - Existing `proto2` and `proto3` schemas work unchanged alongside Editions `2023`–`2026`: on `proto3`, add `pb:EDITION_REQUIRED` to `lint.exclude` when using `pb:EDITIONS`; on `proto2`, omit `pb:EDITIONS` (as `proto2` defaults also violate `ENUM_OPEN`, `STRING_UTF8_VERIFY`, `MESSAGE_JSON_FORMAT_ALLOW`, and `ENUM_JSON_FORMAT_ALLOW`).
@@ -18,11 +18,9 @@ For greenfield and Editions-first (`2023`–`2026`) repositories, import [`githu
 ```yaml title="pb.yaml"
 module: github.com/acme/orders
 root: proto
+rulesets:
+  pb: github.com/greatliontech/pb-rules@v0.1.1
 lint:
-  rulesets:
-    - path: github.com/greatliontech/pb-rules
-      version: v0.1.1
-      alias: pb
   enable:
     - pb:COMMENT_SERVICE
     - pb:EDITIONS
@@ -46,10 +44,6 @@ lint:
         - pb:FIELD_LOWER_SNAKE_CASE
 breaking:
   against: main
-  rulesets:
-    - path: github.com/greatliontech/pb-rules
-      version: v0.1.1
-      alias: pb
   enable:
     - pb:SOURCE
   params:
@@ -122,11 +116,9 @@ Because `buf-rules@v0.3.0` imports `github.com/greatliontech/pb-rules@v0.1.1` fo
 ```yaml title="ignore/pb.yaml"
 module: github.com/acme/orders
 root: proto
+rulesets:
+  pb: github.com/greatliontech/pb-rules@v0.1.1
 lint:
-  rulesets:
-    - path: github.com/greatliontech/pb-rules
-      version: v0.1.1
-      alias: pb
   enable:
     - pb:STYLE
   ignore:
@@ -157,7 +149,7 @@ message LegacyOrder {
 ## 3. Authoring Custom `*.rules.yaml` Rules
 
 Custom `*.rules.yaml` files are authored in `celEnv: 1`:
-- **`pb lint` and `pb breaking`** evaluate only rulesets explicitly imported in `pb.yaml` under `lint.rulesets` / `breaking.rulesets` (note that `path: .` on a `root: proto` module resolves inside `proto/`, so rules in `./rules` outside `proto/` use `path: ./rules`).
+- **`pb lint` and `pb breaking`** evaluate only rulesets explicitly imported in `pb.yaml` under top-level `rulesets` (note that `.` on a `root: proto` module resolves inside `proto/`, so rules in `./rules` outside `proto/` use `./rules`).
 - **Sharing helpers via `imports`**: Any `*.rules.yaml` file (or multiple sibling files repeating the same import) can import local helper directories or external rulesets like `github.com/greatliontech/pb-rules@v0.1.1` to reuse exported functions via `<alias>.<fn>(...)`.
 - **`pb test`** discovers `*.rules.yaml` files directly from the target directory tree without requiring `pb.yaml` `rulesets` imports.
 
@@ -166,13 +158,10 @@ Wire a project-local `./rules` directory alongside `pb-rules` in `pb.yaml`:
 ```yaml title="local-rules/pb.yaml"
 module: github.com/acme/orders
 root: proto
+rulesets:
+  acme: ./rules
+  pb: github.com/greatliontech/pb-rules@v0.1.1
 lint:
-  rulesets:
-    - path: ./rules
-      alias: acme
-    - path: github.com/greatliontech/pb-rules
-      version: v0.1.1
-      alias: pb
   enable:
     - acme:DOCS
     - acme:NAMING
@@ -180,12 +169,6 @@ lint:
     - pb:STYLE
 breaking:
   against: main
-  rulesets:
-    - path: ./rules
-      alias: acme
-    - path: github.com/greatliontech/pb-rules
-      version: v0.1.1
-      alias: pb
   enable:
     - acme:ORG
     - acme:WIRE
@@ -376,14 +359,10 @@ Downstream repositories import `github.com/acme/proto-rules` alongside `pb-rules
 ```yaml title="downstream/pb.yaml"
 module: github.com/acme/orders
 root: proto
+rulesets:
+  acme: github.com/acme/proto-rules@v0.1.0
+  pb: github.com/greatliontech/pb-rules@v0.1.1
 lint:
-  rulesets:
-    - path: github.com/acme/proto-rules
-      version: v0.1.0
-      alias: acme
-    - path: github.com/greatliontech/pb-rules
-      version: v0.1.1
-      alias: pb
   enable:
     - acme:ORG
     - pb:EDITIONS

@@ -179,18 +179,15 @@ pb generate --all-jobs
 
 ### `pb lint` succeeds immediately with zero checks
 
-`pb` has zero hardcoded rules (and unimported local `*.rules.yaml` files are ignored by `pb lint`; on a `root: proto` module, `path: .` refers to `proto/`, so rules outside `proto/` must use `path: ./rules`). Import at least one ruleset in `pb.yaml`:
+`pb` has zero hardcoded rules (and unimported local `*.rules.yaml` files are ignored by `pb lint`; on a `root: proto` module, `.` refers to `proto/`, so rules outside `proto/` must use `./rules`). Import at least one ruleset in `pb.yaml`:
 
 ```yaml title="lint/pb.yaml"
 module: github.com/acme/orders
 root: proto
+rulesets:
+  local: ./rules
+  pb: github.com/greatliontech/pb-rules@v0.1.1
 lint:
-  rulesets:
-    - path: ./rules
-      alias: local
-    - path: github.com/greatliontech/pb-rules
-      version: v0.1.1
-      alias: pb
   enable:
     - local:CUSTOM_RULE
     - pb:EDITIONS

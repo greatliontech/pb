@@ -980,7 +980,7 @@ func (s *Server) validateWorldRuleFiles(
 			}
 		}
 
-		// 2. Validate each declared local ruleset directory (`lint.rulesets` / `breaking.rulesets`) in its own scope.
+		// 2. Validate each declared local ruleset directory (`rulesets`) in its own scope.
 		for _, absDir := range declaredLocalDirs {
 			if seenLocalRulesetDirs[absDir] {
 				continue
@@ -1785,7 +1785,7 @@ func (s *Server) runLiveLint(
 			if !src.IsOwned() {
 				continue
 			}
-			if len(src.ProtoFiles) == 0 && (src.Manifest == nil || src.Manifest.Lint == nil || (len(src.Manifest.Lint.Inputs) == 0 && len(src.Manifest.Lint.Rulesets) == 0)) {
+			if len(src.ProtoFiles) == 0 && (src.Manifest == nil || (len(src.Manifest.Rulesets) == 0 && (src.Manifest.Lint == nil || len(src.Manifest.Lint.Inputs) == 0))) {
 				continue
 			}
 			disallow := src.Manifest != nil && src.Manifest.Lint != nil && src.Manifest.Lint.DisallowCommentIgnores

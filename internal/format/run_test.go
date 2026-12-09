@@ -42,6 +42,13 @@ trust: # inline trust comment
       issuer: https://token.actions.githubusercontent.com
       prefix: github.com/acme
 
+# Rulesets block
+rulesets:
+  # zeta ruleset (unsorted)
+  zeta: ./rules # inline zeta
+  # buf compat ruleset
+  buf: github.com/greatliontech/buf-rules@v0.1.0 # inline buf ruleset
+
 # Lint policy
 lint:
   disallow_comment_ignores: false # carried from false default
@@ -59,10 +66,6 @@ lint:
       max_len: 120 # max len
     buf:A_RULE:
       allow_empty: true
-  rulesets:
-    - alias: buf
-      version: v0.1.0
-      path: github.com/greatliontech/buf-rules
 
 # Generation block
 generate:
@@ -129,15 +132,19 @@ module: github.com/acme/orders # inline module
 		if !bytes.Equal(plainIn, plainOut) {
 			t.Fatalf("semantic manifest changed:\n%s", firstDifference(plainOut, plainIn))
 		}
-		// Verify canonical key order (`module` precedes `deps` precedes `lint` precedes `trust`)
+		// Verify canonical key order (`module` < `deps` < `rulesets` < `lint` < `trust`)
 		text := string(got1)
 		if !(strings.Index(text, "module: github.com/acme/orders") < strings.Index(text, "deps:") &&
-			strings.Index(text, "deps:") < strings.Index(text, "lint:") &&
+			strings.Index(text, "deps:") < strings.Index(text, "rulesets:") &&
+			strings.Index(text, "rulesets:") < strings.Index(text, "lint:") &&
 			strings.Index(text, "lint:") < strings.Index(text, "trust:")) {
 			t.Fatalf("top-level keys not in canonical order:\n%s", text)
 		}
 		if !(strings.Index(text, "github.com/alpha/one") < strings.Index(text, "github.com/zeta/two")) {
 			t.Fatalf("deps keys not sorted:\n%s", text)
+		}
+		if !(strings.Index(text, "buf: github.com/greatliontech/buf-rules@v0.1.0") < strings.Index(text, "zeta: ./rules")) {
+			t.Fatalf("rulesets keys not sorted:\n%s", text)
 		}
 	})
 

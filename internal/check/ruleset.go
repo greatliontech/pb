@@ -742,7 +742,7 @@ func LoadRulesets(ctx context.Context, opts RulesetLoadOptions, imports []config
 }
 
 // verifyProjectLockedRulesets enforces `--locked` drift checks against the `rulesets` section of
-// `pb.lock` across all owned manifests (`lint.rulesets`, `breaking.rulesets`, and local `.rules.yaml`
+// `pb.lock` across all owned manifests (top-level `rulesets` and local `*.rules.yaml`
 // `imports`), failing with `fetch.ErrLockedDrift` if any pin is missing, modified, or stale (`REQ-mod-proxy-protocol`).
 func verifyProjectLockedRulesets(
 	ctx context.Context,
@@ -781,15 +781,8 @@ func verifyProjectLockedRulesets(
 
 	if cfgOverride != nil {
 		cfgBase := cmp.Or(cfgDir, filepath.Dir(world.LockPath), world.WorkingDir)
-		if cfgOverride.Lint != nil {
-			if err := collectPins(cfgOverride.Lint.Rulesets, cfgBase); err != nil {
-				return err
-			}
-		}
-		if cfgOverride.Breaking != nil {
-			if err := collectPins(cfgOverride.Breaking.Rulesets, cfgBase); err != nil {
-				return err
-			}
+		if err := collectPins(cfgOverride.RulesetImports(), cfgBase); err != nil {
+			return err
 		}
 		tree, incDir, sErr := schema.ScanModuleTree(cfgBase, schema.ScanOptions{
 			RootSubdir:          cmp.Or(cfgOverride.Root, "."),
@@ -831,15 +824,8 @@ func verifyProjectLockedRulesets(
 				continue
 			}
 			if src.Manifest != nil {
-				if src.Manifest.Lint != nil {
-					if err := collectPins(src.Manifest.Lint.Rulesets, src.ModuleDir); err != nil {
-						return err
-					}
-				}
-				if src.Manifest.Breaking != nil {
-					if err := collectPins(src.Manifest.Breaking.Rulesets, src.ModuleDir); err != nil {
-						return err
-					}
+				if err := collectPins(src.Manifest.RulesetImports(), src.ModuleDir); err != nil {
+					return err
 				}
 			}
 

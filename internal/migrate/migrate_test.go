@@ -2021,3 +2021,87 @@ func TestWellKnownImportHintModulesSyncWithMigrateCatalog(t *testing.T) {
 		}
 	}
 }
+
+func TestMigrateEmitsSingleTopLevelRulesetsMap(t *testing.T) {
+	ctx := context.Background()
+	proxy := pbtest.NewProxyServer(t, pbtest.ModuleSpec{
+		Path:    Ruleset,
+		Version: "v0.3.0",
+		Files: map[string]string{
+			"lint.rules.yaml": `celEnv: 1
+rules:
+  - id: PACKAGE_DIRECTORY_MATCH
+    kind: lint
+    target: file
+    severity: error
+    tags: [STANDARD]
+    cel: "true"
+    message: ok
+  - id: FILE_NO_DELETE
+    kind: breaking
+    target: file
+    severity: error
+    tags: [FILE]
+    cel: "true"
+    message: ok
+`,
+		},
+	})
+	clientOpts := pbtest.NewProxyChain(t, true, proxy)
+
+	dir := t.TempDir()
+	pbtest.WriteFilesIn(t, dir, map[string]string{
+		"buf.yaml":        "version: v2\nlint:\n  use:\n    - STANDARD\nbreaking:\n  use:\n    - FILE\n",
+		"acme/v1/a.proto": "syntax = \"proto3\";\npackage acme.v1;\nmessage A {}\n",
+	})
+	var rep bytes.Buffer
+	if err := Run(ctx, Options{
+		Dir:           dir,
+		ModulePath:    "github.com/acme/migtoprs",
+		Out:           &rep,
+		CacheDir:      t.TempDir(),
+		ClientOptions: clientOpts,
+		Getenv:        func(string) string { return "" },
+	}); err != nil {
+		t.Fatalf("Run: %v\n%s", err, rep.String())
+	}
+	raw, err := os.ReadFile(filepath.Join(dir, "pb.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawStr := string(raw)
+	if !strings.Contains(rawStr, "rulesets:\n  buf: github.com/greatliontech/buf-rules@v0.3.0\n") {
+		t.Fatalf("expected single top-level rulesets entry, got:\n%s", rawStr)
+	}
+	if strings.Contains(rawStr, "  rulesets:") || strings.Count(rawStr, "rulesets:") != 1 {
+		t.Fatalf("expected exactly one top-level rulesets: key in migrated pb.yaml, got:\n%s", rawStr)
+	}
+	if !strings.Contains(rep.String(), "rulesets.buf: github.com/greatliontech/buf-rules@v0.3.0") {
+		t.Fatalf("expected updated rulesets report fact, got:\n%s", rep.String())
+	}
+
+	// When both lint and breaking are disabled (ignore: ["."]), migrated pb.yaml omits `rulesets:` altogether.
+	disabledDir := t.TempDir()
+	pbtest.WriteFilesIn(t, disabledDir, map[string]string{
+		"buf.yaml":        "version: v2\nlint:\n  ignore:\n    - .\nbreaking:\n  ignore:\n    - .\n",
+		"acme/v1/a.proto": "syntax = \"proto3\";\npackage acme.v1;\nmessage A {}\n",
+	})
+	var disRep bytes.Buffer
+	if err := Run(ctx, Options{
+		Dir:           disabledDir,
+		ModulePath:    "github.com/acme/migdisabled",
+		Out:           &disRep,
+		CacheDir:      t.TempDir(),
+		ClientOptions: clientOpts,
+		Getenv:        func(string) string { return "" },
+	}); err != nil {
+		t.Fatalf("Run(disabled): %v\n%s", err, disRep.String())
+	}
+	disRaw, err := os.ReadFile(filepath.Join(disabledDir, "pb.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(disRaw), "rulesets:") {
+		t.Fatalf("expected no rulesets: when both lint and breaking are disabled, got:\n%s", disRaw)
+	}
+}

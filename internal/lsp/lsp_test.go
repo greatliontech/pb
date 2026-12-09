@@ -744,10 +744,8 @@ func TestLiveDiagnosticsAndSupersededTurnDropping(t *testing.T) {
 	tmp := t.TempDir()
 	pbtest.WriteFilesIn(t, tmp, map[string]string{
 		"pb.yaml": `module: github.com/acme/diag
-lint:
-  rulesets:
-    - alias: local
-      path: ./rules
+rulesets:
+  local: ./rules
 `,
 		"rules/lint.rules.yaml": `celEnv: 1
 rules:
@@ -1322,10 +1320,8 @@ func TestRefactoringCodeActionsAndCodeLens(t *testing.T) {
 	pbtest.WriteFilesIn(t, tmp, map[string]string{
 		"pb.work": "use:\n  - core\n  - edge\n",
 		"core/pb.yaml": `module: github.com/acme/core
-lint:
-  rulesets:
-    - alias: local
-      path: ./rules
+rulesets:
+  local: ./rules
 `,
 		"core/rules/style.rules.yaml": `celEnv: 1
 rules:
@@ -1785,7 +1781,7 @@ func TestReplaceIsolationDefaultEnumGroupRenameAndSiblingLint(t *testing.T) {
 	wsDir := filepath.Join(baseTmp, "ws")
 
 	pbtest.WriteFilesIn(t, extRepDir, map[string]string{
-		"pb.yaml": "module: github.com/acme/rep\nlint:\n  rulesets:\n    - alias: r\n      path: ./rules\n",
+		"pb.yaml": "module: github.com/acme/rep\nrulesets:\n  r: ./rules\n",
 		"rules/rep.rules.yaml": `celEnv: 1
 rules:
   - id: REP_FAIL
@@ -1852,10 +1848,8 @@ message Order {
 }
 `,
 		"sibling/pb.yaml": `module: github.com/acme/sibling
-lint:
-  rulesets:
-    - alias: org
-      path: ../shared_rules
+rulesets:
+  org: ../shared_rules
 `,
 		"sibling/sib/v1/sib.proto": `syntax = "proto3";
 package app.v2;
@@ -1867,12 +1861,11 @@ message Wrapper {
 
 message ForbiddenMsg {}
 `,
-		"consumer/pb.yaml": `lint:
+		"consumer/pb.yaml": `rulesets:
+  org: ../shared_rules
+lint:
   inputs:
     - module: github.com/acme/sibling
-  rulesets:
-    - alias: org
-      path: ../shared_rules
 `,
 	})
 
@@ -3420,12 +3413,9 @@ func TestLSPExtraModuleRulesetsAndConfigOverrideDiagnostics(t *testing.T) {
 	pbtest.WriteFilesIn(t, projDir, map[string]string{
 		"pb.yaml": `module: example.com/acme/rulesproj
 root: proto
-lint:
-  rulesets:
-    - alias: ra
-      path: ./rules_a
-    - alias: rb
-      path: ./rules_b
+rulesets:
+  ra: ./rules_a
+  rb: ./rules_b
 `,
 		"proto/acme/v1/ok.proto": "syntax = \"proto3\";\npackage acme.v1;\nmessage Good { int32 id = 1; }\n",
 		"rules_a/a.rules.yaml": `celEnv: 1
@@ -3579,10 +3569,8 @@ func TestLSPManifestFreeIncludeDirDoesNotLeakUnimportedIntoLintSet(t *testing.T)
 		"ext/used.proto":   "edition = \"2024\";\npackage ext.v1;\nexport message Used {\n  string id = 1;\n}\n",
 	})
 	pbtest.WriteFilesIn(t, cfgDir, map[string]string{
-		"lint.pb.yaml": `lint:
-  rulesets:
-    - alias: r
-      path: ./rules
+		"lint.pb.yaml": `rulesets:
+  r: ./rules
 `,
 		"rules/closure.rules.yaml": `celEnv: 1
 rules:
@@ -4775,10 +4763,9 @@ extend google.protobuf.FeatureSet {
 		"pb.yaml": `module: github.com/acme/consumer
 deps:
   github.com/acme/remoteopts: v0.2.0
+rulesets:
+  org: ./rules
 lint:
-  rulesets:
-    - alias: org
-      path: ./rules
   enable:
     - org:STYLE
 trust:
@@ -5024,18 +5011,14 @@ export message User {
 	yamlDraft := `module: github.com/acme/consumer
 deps:
   github.com/acme/remoteopts: v0.2.0
+rulesets:
+  org: ./rules
 lint:
-  rulesets:
-    - alias: org
-      path: ./rules
   enable:
     - org:
   params:
     
 breaking:
-  rulesets:
-    - alias: org
-      path: ./rules
   enable: [
 generate:
   overrides:
@@ -5250,14 +5233,12 @@ rules:
 		"orders/pb.yaml": `module: github.com/acme/orders
 deps:
   github.com/acme/remoteopts: v0.2.0
+rulesets:
+  rmod: github.com/acme/rulesmod@v0.1.0
 lint:
   inputs:
     - path: .
     - descriptor_set: binext.binpb
-  rulesets:
-    - alias: rmod
-      path: github.com/acme/rulesmod
-      version: v0.1.0
 `,
 		"orders/acme/orders/v1/order.proto": "edition = \"2024\";\npackage acme.orders.v1;\nexport message Order { string id = 1; }\n",
 	})
@@ -5297,11 +5278,9 @@ lint:
 	ordersDraft := `module: github.com/acme/orders
 deps:
   github.com/acme/remoteopts: v0.2.0
+rulesets:
+  rmod: github.com/acme/rulesmod@v0.1.0
 lint:
-  rulesets:
-    - alias: rmod
-      path: github.com/acme/rulesmod
-      version: v0.1.0
   enable:
     - rmod:
 generate:
@@ -5461,7 +5440,7 @@ func TestLSPSymlinkedWorkspaceAndConfigClientURIPreservation(t *testing.T) {
 	}
 
 	pbtest.WriteFilesIn(t, filepath.Join(realRoot, "ws"), map[string]string{
-		"pb.yaml": "module: github.com/acme/symws\nlint:\n  rulesets:\n    - alias: local\n      path: ./rules\n",
+		"pb.yaml": "module: github.com/acme/symws\nrulesets:\n  local: ./rules\n",
 		"rules/check.rules.yaml": `celEnv: 1
 rules:
   - id: NO_BAD_FIELD
@@ -5725,5 +5704,87 @@ message Pay { google.type.Money amount = 1; }
 	}
 	if !foundHint {
 		t.Fatalf("expected LSP unsatisfied import diagnostic to include googleapis hint, got %#v", diags)
+	}
+}
+
+func TestLSPManifestRulesetsKeyAndFlowCompletions(t *testing.T) {
+	tmp := t.TempDir()
+	pbtest.WriteFilesIn(t, tmp, map[string]string{
+		"pb.yaml": "module: github.com/acme/yamlcomp\nrulesets:\n  org: ./rules\n",
+		"rules/style.rules.yaml": `celEnv: 1
+rules:
+  - id: MSG_PASCAL
+    kind: lint
+    target: message
+    severity: error
+    cel: case(message.name, "pascal") == message.name
+    message: pascal
+`,
+		"api/v1/a.proto": "syntax = \"proto3\";\npackage api.v1;\nmessage Ok {}\n",
+	})
+	sess := startSession(t, lsp.Options{})
+	defer sess.cleanShutdown(t)
+
+	if _, err := sess.peer.Initialize(sess.ctx, &protocol.InitializeParams{
+		WorkspaceFoldersInitializeParams: protocol.WorkspaceFoldersInitializeParams{
+			WorkspaceFolders: protocol.NewNullable([]protocol.WorkspaceFolder{{URI: fileURI(tmp), Name: "yamlcomp"}}),
+		},
+	}); err != nil {
+		t.Fatalf("Initialize: %v", err)
+	}
+	if err := sess.peer.Initialized(sess.ctx, &protocol.InitializedParams{}); err != nil {
+		t.Fatalf("Initialized: %v", err)
+	}
+	sess.waitEval(t)
+
+	manifestURI := fileURI(filepath.Join(tmp, "pb.yaml"))
+	// 1. Top-level completions include `rulesets`; `lint:` and `breaking:` omit removed `rulesets`.
+	keyDraft := "module: github.com/acme/yamlcomp\n\nlint:\n  \nbreaking:\n  \n"
+	_ = sess.peer.DidOpen(sess.ctx, &protocol.DidOpenTextDocumentParams{
+		TextDocument: protocol.TextDocumentItem{URI: manifestURI, Version: 1, Text: keyDraft},
+	})
+	topPos := protocol.ByteOffsetToPosition([]byte(keyDraft), strings.Index(keyDraft, "\n\n")+1, protocol.PositionEncodingKindUTF8)
+	topComp, err := sess.peer.Completion(sess.ctx, &protocol.CompletionParams{
+		TextDocumentPositionParams: protocol.TextDocumentPositionParams{TextDocument: protocol.TextDocumentIdentifier{URI: manifestURI}, Position: topPos},
+	})
+	if err != nil {
+		t.Fatalf("Completion(top-level): %v", err)
+	}
+	if _, ok := findCompletionItemByLabel(topComp.(protocol.CompletionItemSlice), "rulesets"); !ok {
+		t.Fatalf("expected top-level completion to include rulesets, got %+v", topComp)
+	}
+	for _, sec := range []string{"lint:\n  ", "breaking:\n  "} {
+		pos := protocol.ByteOffsetToPosition([]byte(keyDraft), strings.Index(keyDraft, sec)+len(sec), protocol.PositionEncodingKindUTF8)
+		comp, err := sess.peer.Completion(sess.ctx, &protocol.CompletionParams{
+			TextDocumentPositionParams: protocol.TextDocumentPositionParams{TextDocument: protocol.TextDocumentIdentifier{URI: manifestURI}, Position: pos},
+		})
+		if err != nil {
+			t.Fatalf("Completion(%q): %v", sec, err)
+		}
+		if _, leaked := findCompletionItemByLabel(comp.(protocol.CompletionItemSlice), "rulesets"); leaked {
+			t.Fatalf("removed key `rulesets` leaked into %q completions: %+v", sec, comp)
+		}
+	}
+
+	// 2. Multi-line flow `rulesets: { ... }` (including closing brace comment & next-line `{`)
+	// resolves inside broken `lint.enable` drafts via resilient parser.
+	for idx, flowDraft := range []string{
+		"module: github.com/acme/yamlcomp\nrulesets: {\n  org: ./rules\n} # local rules\nlint:\n  enable:\n    - org:\n",
+		"module: github.com/acme/yamlcomp\nrulesets:\n  {\norg: ./rules\n}\nlint:\n  enable:\n    - org:\n",
+	} {
+		_ = sess.peer.DidChange(sess.ctx, &protocol.DidChangeTextDocumentParams{
+			TextDocument:   protocol.VersionedTextDocumentIdentifier{TextDocumentIdentifier: protocol.TextDocumentIdentifier{URI: manifestURI}, Version: int32(2 + idx)},
+			ContentChanges: []protocol.TextDocumentContentChangeEvent{&protocol.TextDocumentContentChangeWholeDocument{Text: flowDraft}},
+		})
+		flowPos := protocol.ByteOffsetToPosition([]byte(flowDraft), strings.Index(flowDraft, "    - org:\n")+len("    - org:"), protocol.PositionEncodingKindUTF8)
+		flowComp, err := sess.peer.Completion(sess.ctx, &protocol.CompletionParams{
+			TextDocumentPositionParams: protocol.TextDocumentPositionParams{TextDocument: protocol.TextDocumentIdentifier{URI: manifestURI}, Position: flowPos},
+		})
+		if err != nil {
+			t.Fatalf("Completion(flow rulesets #%d): %v", idx, err)
+		}
+		if _, ok := findCompletionItemByLabel(flowComp.(protocol.CompletionItemSlice), "org:MSG_PASCAL"); !ok {
+			t.Fatalf("expected org:MSG_PASCAL from multi-line flow rulesets #%d, got %+v", idx, flowComp)
+		}
 	}
 }

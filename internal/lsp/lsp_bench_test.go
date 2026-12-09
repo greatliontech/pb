@@ -30,10 +30,8 @@ export message Order {
 
 	sb.WriteFiles(b, map[string]string{
 		"pb.yaml": `module: example.com/acme/app
-lint:
-  rulesets:
-    - alias: r
-      path: ./rules
+rulesets:
+  r: ./rules
 `,
 		"rules/style.rules.yaml": `celEnv: 1
 rules:

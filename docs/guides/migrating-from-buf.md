@@ -106,11 +106,9 @@ root: proto
 deps:
   github.com/bufbuild/protovalidate/proto/protovalidate: v0.10.0
   github.com/googleapis/googleapis: v0.0.0-20260115120000-0123456789ab
+rulesets:
+  buf: github.com/greatliontech/buf-rules@v0.3.0
 lint:
-  rulesets:
-    - path: github.com/greatliontech/buf-rules
-      version: v0.3.0
-      alias: buf
   enable:
     - buf:STANDARD
   params:
@@ -118,10 +116,6 @@ lint:
       suffix: _UNKNOWN
 breaking:
   against: main
-  rulesets:
-    - path: github.com/greatliontech/buf-rules
-      version: v0.3.0
-      alias: buf
   enable:
     - buf:FILE
   params:
@@ -157,21 +151,15 @@ root: proto
 deps:
   github.com/bufbuild/protovalidate/proto/protovalidate: v0.10.0
   github.com/googleapis/googleapis: v0.0.0-20260115120000-0123456789ab
+rulesets:
+  buf: github.com/greatliontech/buf-rules@v0.3.0
 lint:
-  rulesets:
-    - path: github.com/greatliontech/buf-rules
-      version: v0.3.0
-      alias: buf
   enable:
     - buf:STANDARD
   params:
     buf:ENUM_ZERO_VALUE_SUFFIX:
       suffix: _UNKNOWN
 breaking:
-  rulesets:
-    - path: github.com/greatliontech/buf-rules
-      version: v0.3.0
-      alias: buf
   enable:
     - buf:FILE
   params:
@@ -309,11 +297,9 @@ root: proto
 deps:
   github.com/bufbuild/protovalidate/proto/protovalidate: v0.10.0
   github.com/googleapis/googleapis: v0.0.0-20260115120000-0123456789ab
+rulesets:
+  pb: github.com/greatliontech/pb-rules@v0.1.1
 lint:
-  rulesets:
-    - path: github.com/greatliontech/pb-rules
-      version: v0.1.1
-      alias: pb
   enable:
     - pb:EDITIONS
     - pb:STRUCTURE
@@ -325,10 +311,6 @@ lint:
       suffix: _UNKNOWN
 breaking:
   against: main
-  rulesets:
-    - path: github.com/greatliontech/pb-rules
-      version: v0.1.1
-      alias: pb
   enable:
     - pb:SOURCE
   params:

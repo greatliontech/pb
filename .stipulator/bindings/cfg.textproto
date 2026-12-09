@@ -43,8 +43,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-cfg-manifest-schema"
-  content_hash: "26364a7596796228d40f4dd1ecda2c1b5e6c28cb8e419f641d57d5b22f7fe7f9"
-  source_hash: "cee2f171f47c6c11bb313be67c9657718efe28d7f09ae569e371e3f6231aebec"
+  content_hash: "d4ed2f22348710e363e71b44adb159ad604f2e04b64fecd57491bf941157e20e"
+  source_hash: "46d1bf980b9304716d5b909e6f0a38078e53f536f7ed09065fbc704619c3bd19"
   backend: "go"
   symbol: "github.com/greatliontech/pb/internal/config.ParseManifest"
   role: BINDING_ROLE_IMPLEMENTS
@@ -53,8 +53,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-cfg-manifest-schema"
-  content_hash: "26364a7596796228d40f4dd1ecda2c1b5e6c28cb8e419f641d57d5b22f7fe7f9"
-  source_hash: "cee2f171f47c6c11bb313be67c9657718efe28d7f09ae569e371e3f6231aebec"
+  content_hash: "d4ed2f22348710e363e71b44adb159ad604f2e04b64fecd57491bf941157e20e"
+  source_hash: "46d1bf980b9304716d5b909e6f0a38078e53f536f7ed09065fbc704619c3bd19"
   backend: "go"
   symbol: "github.com/greatliontech/pb/internal/config.TestManifestSchemaAndTrustKeyValidation"
   role: BINDING_ROLE_TESTS
@@ -63,8 +63,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-cfg-external-projection"
-  content_hash: "cebf97cf565b030cb180feea78d46815901286b16159e80ff29ee630c1e35a92"
-  source_hash: "29e39241fe72f0e8319810fd3b55113b49f1645cef24900ab438ae5dd1d0e58e"
+  content_hash: "0ec83594b2c3e6181d805e68e90da8d5067a0d3bafed3f0ea1066bc33550491c"
+  source_hash: "2ff328a9a52080ec322c7f47cd9301c84c0a77ef81ce82ae10d0636137952ca8"
   backend: "go"
   symbol: "github.com/greatliontech/pb/internal/config.ParseExternalManifest"
   role: BINDING_ROLE_IMPLEMENTS
@@ -73,8 +73,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-cfg-external-projection"
-  content_hash: "cebf97cf565b030cb180feea78d46815901286b16159e80ff29ee630c1e35a92"
-  source_hash: "29e39241fe72f0e8319810fd3b55113b49f1645cef24900ab438ae5dd1d0e58e"
+  content_hash: "0ec83594b2c3e6181d805e68e90da8d5067a0d3bafed3f0ea1066bc33550491c"
+  source_hash: "2ff328a9a52080ec322c7f47cd9301c84c0a77ef81ce82ae10d0636137952ca8"
   backend: "go"
   symbol: "github.com/greatliontech/pb/internal/config.TestExternalManifestProjection"
   role: BINDING_ROLE_TESTS
@@ -183,8 +183,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-cfg-manifest-schema"
-  content_hash: "26364a7596796228d40f4dd1ecda2c1b5e6c28cb8e419f641d57d5b22f7fe7f9"
-  source_hash: "cee2f171f47c6c11bb313be67c9657718efe28d7f09ae569e371e3f6231aebec"
+  content_hash: "d4ed2f22348710e363e71b44adb159ad604f2e04b64fecd57491bf941157e20e"
+  source_hash: "46d1bf980b9304716d5b909e6f0a38078e53f536f7ed09065fbc704619c3bd19"
   backend: "go"
   symbol: "github.com/greatliontech/pb/internal/config.TestJSONSchemasStructureAndParserParity"
   role: BINDING_ROLE_TESTS

@@ -1036,6 +1036,7 @@ func manifestHasEmittedKeys(m *Manifest) bool {
 		(m.Root != "" && m.Root != ".") ||
 		len(m.Deps) > 0 ||
 		len(m.Replace) > 0 ||
+		len(m.Rulesets) > 0 ||
 		m.Lint != nil ||
 		m.Breaking != nil ||
 		m.Generate != nil ||
@@ -1084,6 +1085,7 @@ func emitManifestWithPrev(m, prev *Manifest, doc *ast.MappingNode, ann *yamlAnn)
 		})
 	}
 	emitReplaceMap(e, idx["replace"], m.Replace, ann)
+	emitRulesetsMap(e, idx["rulesets"], m.Rulesets, ann)
 	emitLint(e, idx["lint"], m.Lint, ann)
 	emitBreaking(e, idx["breaking"], m.Breaking, ann)
 	var prevGen *GenerateConfig
@@ -1110,6 +1112,24 @@ func emitReplaceMap(e *yamlEmitter, kv *ast.MappingValueNode, rep map[string]Rep
 	e.mapping("replace", ann.kvOf(kv), func() {
 		for _, k := range keys {
 			e.scalar(k, rep[k].String(), ann.kvOf(sub[k]))
+		}
+	})
+}
+
+func emitRulesetsMap(e *yamlEmitter, kv *ast.MappingValueNode, rs map[string]RulesetTarget, ann *yamlAnn) {
+	if len(rs) == 0 {
+		e.carry(ann.kvOf(kv))
+		return
+	}
+	sub := indexMapping(kvMapping(kv))
+	keys := make([]string, 0, len(rs))
+	for k := range rs {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+	e.mapping("rulesets", ann.kvOf(kv), func() {
+		for _, k := range keys {
+			e.scalar(k, rs[k].String(), ann.kvOf(sub[k]))
 		}
 	})
 }
@@ -1165,7 +1185,6 @@ func emitCheckBody(
 	e *yamlEmitter,
 	sub map[string]*ast.MappingValueNode,
 	inputs []InputSpec,
-	rs []RulesetImport,
 	enable []string,
 	hasEnable bool,
 	exclude []string,
@@ -1175,7 +1194,6 @@ func emitCheckBody(
 	ann *yamlAnn,
 ) {
 	emitInputSpecs(e, sub["inputs"], inputs, ann)
-	emitRulesetImports(e, "rulesets", sub["rulesets"], rs, ann)
 	if hasEnable {
 		emitSortedStrings(e, "enable", enable, sub["enable"], ann, true)
 	} else {
@@ -1285,7 +1303,7 @@ func emitLint(e *yamlEmitter, kv *ast.MappingValueNode, lc *LintConfig, ann *yam
 	}
 	sub := indexMapping(mp)
 	e.mapping("lint", ann.kvOf(kv), func() {
-		emitCheckBody(e, sub, lc.Inputs, lc.Rulesets, lc.Enable, lc.HasEnable, lc.Exclude, lc.Severity, lc.Params, lc.Ignore, ann)
+		emitCheckBody(e, sub, lc.Inputs, lc.Enable, lc.HasEnable, lc.Exclude, lc.Severity, lc.Params, lc.Ignore, ann)
 		if lc.DisallowCommentIgnores {
 			e.literal("disallow_comment_ignores", "true", ann.kvOf(sub["disallow_comment_ignores"]))
 		} else {
@@ -1317,7 +1335,7 @@ func emitBreaking(e *yamlEmitter, kv *ast.MappingValueNode, bc *BreakingConfig, 
 		} else {
 			e.carry(ann.kvOf(sub["against"]))
 		}
-		emitCheckBody(e, sub, bc.Inputs, bc.Rulesets, bc.Enable, bc.HasEnable, bc.Exclude, bc.Severity, bc.Params, bc.Ignore, ann)
+		emitCheckBody(e, sub, bc.Inputs, bc.Enable, bc.HasEnable, bc.Exclude, bc.Severity, bc.Params, bc.Ignore, ann)
 	})
 }
 

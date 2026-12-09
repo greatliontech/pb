@@ -3,8 +3,8 @@
 
 bindings {
   requirement_id: "REQ-rule-ruleset-loading"
-  content_hash: "f6c2bc353e09e6bc0802a3e2f02eccbc914b955e4144022a14ca86f6b3b2627e"
-  source_hash: "0bafa1d3595ab477be17d9a15504bf6aca63ff56b223f5debaf3e7b1cfd05e34"
+  content_hash: "482cbfe1953ceff8fdb078308bad23fe7aa2c7002a2830a97fa0e293e3db83ee"
+  source_hash: "b1b0c7bd694bb42ce025b35e052d24640a02e75740070f8606a60cfb802f565a"
   backend: "go"
   symbol: "github.com/greatliontech/pb/internal/check.BuildRulesetFromFiles"
   role: BINDING_ROLE_IMPLEMENTS
@@ -13,8 +13,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-rule-ruleset-loading"
-  content_hash: "f6c2bc353e09e6bc0802a3e2f02eccbc914b955e4144022a14ca86f6b3b2627e"
-  source_hash: "0bafa1d3595ab477be17d9a15504bf6aca63ff56b223f5debaf3e7b1cfd05e34"
+  content_hash: "482cbfe1953ceff8fdb078308bad23fe7aa2c7002a2830a97fa0e293e3db83ee"
+  source_hash: "b1b0c7bd694bb42ce025b35e052d24640a02e75740070f8606a60cfb802f565a"
   backend: "go"
   symbol: "github.com/greatliontech/pb/internal/check.LoadRulesets"
   role: BINDING_ROLE_IMPLEMENTS
@@ -23,8 +23,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-rule-ruleset-loading"
-  content_hash: "f6c2bc353e09e6bc0802a3e2f02eccbc914b955e4144022a14ca86f6b3b2627e"
-  source_hash: "0bafa1d3595ab477be17d9a15504bf6aca63ff56b223f5debaf3e7b1cfd05e34"
+  content_hash: "482cbfe1953ceff8fdb078308bad23fe7aa2c7002a2830a97fa0e293e3db83ee"
+  source_hash: "b1b0c7bd694bb42ce025b35e052d24640a02e75740070f8606a60cfb802f565a"
   backend: "go"
   symbol: "github.com/greatliontech/pb/internal/check.TestRulesetLoadingExternalCacheProvenanceAndMVSIndependence"
   role: BINDING_ROLE_TESTS
@@ -33,8 +33,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-rule-ruleset-loading"
-  content_hash: "f6c2bc353e09e6bc0802a3e2f02eccbc914b955e4144022a14ca86f6b3b2627e"
-  source_hash: "0bafa1d3595ab477be17d9a15504bf6aca63ff56b223f5debaf3e7b1cfd05e34"
+  content_hash: "482cbfe1953ceff8fdb078308bad23fe7aa2c7002a2830a97fa0e293e3db83ee"
+  source_hash: "b1b0c7bd694bb42ce025b35e052d24640a02e75740070f8606a60cfb802f565a"
   backend: "go"
   symbol: "github.com/greatliontech/pb/internal/check.TestBufCorpusLintAndBreaking"
   role: BINDING_ROLE_TESTS
@@ -43,8 +43,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-rule-ruleset-loading"
-  content_hash: "f6c2bc353e09e6bc0802a3e2f02eccbc914b955e4144022a14ca86f6b3b2627e"
-  source_hash: "0bafa1d3595ab477be17d9a15504bf6aca63ff56b223f5debaf3e7b1cfd05e34"
+  content_hash: "482cbfe1953ceff8fdb078308bad23fe7aa2c7002a2830a97fa0e293e3db83ee"
+  source_hash: "b1b0c7bd694bb42ce025b35e052d24640a02e75740070f8606a60cfb802f565a"
   backend: "go"
   symbol: "github.com/greatliontech/pb/internal/check.TestLockedRulesetDriftExternalRootAndPinSliceIsolation"
   role: BINDING_ROLE_TESTS
@@ -449,4 +449,14 @@ bindings {
   symbol: "github.com/greatliontech/pb/internal/check.TestPbTestExternalRulesDirMapParamsWantFixedAndEmptyPairedRules"
   role: BINDING_ROLE_TESTS
   shape_hash: "7fff4be1b99a7b90b1bab0d57bf14c699294d3fdc3143d94aac2318b69cc5b93"
+}
+
+bindings {
+  requirement_id: "REQ-rule-ruleset-loading"
+  content_hash: "482cbfe1953ceff8fdb078308bad23fe7aa2c7002a2830a97fa0e293e3db83ee"
+  source_hash: "b1b0c7bd694bb42ce025b35e052d24640a02e75740070f8606a60cfb802f565a"
+  backend: "go"
+  symbol: "github.com/greatliontech/pb/internal/check.TestTopLevelRulesetsWithoutLintOrBreakingSections"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "47a89e4ac2074df38f4bd38061ad82be95f7f58a6c782aa7860ec7df0f1dbcc1"
 }

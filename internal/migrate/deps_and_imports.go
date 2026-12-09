@@ -476,7 +476,7 @@ func resolveDeps(ctx context.Context, d discovery, src *bufSource, lock *bufLock
 		if pinnedBy[Ruleset] != "" {
 			from = "--dep"
 		}
-		facts = append(facts, mapped(rulesetFactSource, "rulesets: path "+Ruleset+" version "+rv+" alias "+rulesetAlias+" ("+from+")"))
+		facts = append(facts, mapped(rulesetFactSource, "rulesets."+rulesetAlias+": "+Ruleset+"@"+rv+" ("+from+")"))
 	}
 
 	return append(facts, lockFacts...), nil

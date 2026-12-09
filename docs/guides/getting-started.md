@@ -134,21 +134,15 @@ pb dep tidy
 ```yaml title="pb.yaml"
 module: github.com/acme/orders
 root: proto
+rulesets:
+  pb: github.com/greatliontech/pb-rules@v0.1.1
 lint:
-  rulesets:
-    - path: github.com/greatliontech/pb-rules
-      version: v0.1.1
-      alias: pb
   enable:
     - pb:EDITIONS
     - pb:STRUCTURE
     - pb:STYLE
 breaking:
   against: main
-  rulesets:
-    - path: github.com/greatliontech/pb-rules
-      version: v0.1.1
-      alias: pb
   enable:
     - pb:SOURCE
 ```
@@ -163,7 +157,7 @@ git add . && git commit -m "Initial orders schema"
 pb check
 ```
 
-To add a project-local auto-fixing rule right beside your schema, drop a `*.rules.yaml` file in `./rules` and wire `path: ./rules` under `lint.rulesets` in `pb.yaml` (add `local:FIELD_LOWER_SNAKE` to `lint.enable` whenever `enable` is set, and add `pb:FIELD_LOWER_SNAKE_CASE` to `lint.exclude` if you replace `pb:STYLE`'s built-in field-casing quick-fix so the two fixes do not overlap on the same field span; see the full walkthrough with `pb test` in [Lint, Breaking & Custom Rules](lint-breaking-and-rules.md)):
+To add a project-local auto-fixing rule right beside your schema, drop a `*.rules.yaml` file in `./rules` and add `local: ./rules` under `rulesets` in `pb.yaml` (add `local:FIELD_LOWER_SNAKE` to `lint.enable` whenever `enable` is set, and add `pb:FIELD_LOWER_SNAKE_CASE` to `lint.exclude` if you replace `pb:STYLE`'s built-in field-casing quick-fix so the two fixes do not overlap on the same field span; see the full walkthrough with `pb test` in [Lint, Breaking & Custom Rules](lint-breaking-and-rules.md)):
 
 ```yaml title="rules/local_fix.rules.yaml"
 celEnv: 1
@@ -182,13 +176,10 @@ rules:
 ```yaml title="pb.yaml"
 module: github.com/acme/orders
 root: proto
+rulesets:
+  local: ./rules
+  pb: github.com/greatliontech/pb-rules@v0.1.1
 lint:
-  rulesets:
-    - path: ./rules
-      alias: local
-    - path: github.com/greatliontech/pb-rules
-      version: v0.1.1
-      alias: pb
   enable:
     - local:FIELD_LOWER_SNAKE
     - pb:EDITIONS

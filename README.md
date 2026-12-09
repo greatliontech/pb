@@ -27,21 +27,15 @@ module: github.com/acme/weather
 root: proto
 deps:
   github.com/googleapis/googleapis: v0.0.0-20260115120000-0123456789ab
+rulesets:
+  pb: github.com/greatliontech/pb-rules@v0.1.1
 lint:
-  rulesets:
-    - path: github.com/greatliontech/pb-rules
-      version: v0.1.1
-      alias: pb
   enable:
     - pb:EDITIONS
     - pb:STRUCTURE
     - pb:STYLE
 breaking:
   against: main
-  rulesets:
-    - path: github.com/greatliontech/pb-rules
-      version: v0.1.1
-      alias: pb
   enable:
     - pb:SOURCE
   params:

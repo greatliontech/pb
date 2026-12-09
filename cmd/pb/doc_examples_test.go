@@ -443,7 +443,7 @@ message Money {
 		if err := os.WriteFile(filepath.Join(fixDir, "rules", "local_fix.rules.yaml"), []byte(localFixRules), 0o644); err != nil {
 			t.Fatal(err)
 		}
-		if err := os.WriteFile(filepath.Join(fixDir, "pb.yaml"), []byte("module: github.com/acme/fix\nroot: proto\nlint:\n  rulesets:\n    - path: ./rules\n      alias: local\n"), 0o644); err != nil {
+		if err := os.WriteFile(filepath.Join(fixDir, "pb.yaml"), []byte("module: github.com/acme/fix\nroot: proto\nrulesets:\n  local: ./rules\n"), 0o644); err != nil {
 			t.Fatal(err)
 		}
 		badProto := filepath.Join(fixDir, "proto", "acme", "v1", "bad.proto")

@@ -399,14 +399,8 @@ func TestDefaultTargetsStreamsAndExitCodes(t *testing.T) {
 	}
 
 	_ = os.WriteFile(filepath.Join(modDir, "pb.yaml"), []byte(`module: github.com/acme/enclosing
-lint:
-  rulesets:
-    - alias: r
-      path: ./rules
-breaking:
-  rulesets:
-    - alias: r
-      path: ./rules
+rulesets:
+  r: ./rules
 `), 0o644)
 	_ = os.WriteFile(filepath.Join(rulesDir, "r.rules.yaml"), []byte(`celEnv: 1
 rules:
@@ -549,7 +543,7 @@ cases:
 	_ = os.WriteFile(filepath.Join(incRoot, "shared.proto"), []byte("syntax = \"proto3\";\npackage shared.v1;\nmessage Shared {}\n"), 0o644)
 	_ = os.WriteFile(filepath.Join(mfDir, "leaf.proto"), []byte("syntax = \"proto3\";\npackage leaf.v1;\nimport \"shared.proto\";\nmessage BadMsg { shared.v1.Shared s = 1; }\n"), 0o644)
 	cfgFile := filepath.Join(baseTmp, "external_cfg.yaml")
-	_ = os.WriteFile(cfgFile, fmt.Appendf(nil, "lint:\n  rulesets:\n    - alias: r\n      path: %s\n", filepath.ToSlash(rulesDir)), 0o644)
+	_ = os.WriteFile(cfgFile, fmt.Appendf(nil, "rulesets:\n  r: %s\n", filepath.ToSlash(rulesDir)), 0o644)
 
 	mfLint := execCLI(t, mfDir, baseEnv, "", nil, nil,
 		"lint", "-I", mfDir, "--include", incRoot, "--config", cfgFile)
@@ -773,11 +767,8 @@ message Req {
 	strictCfg := filepath.Join(baseTmp, "strict_trust.yaml")
 	_ = os.WriteFile(strictCfg, []byte(`trust:
   posture: require-provenance
-lint:
-  rulesets:
-    - alias: u
-      path: example.com/rules/unsigned
-      version: v0.1.0
+rulesets:
+  u: example.com/rules/unsigned@v0.1.0
 `), 0o644)
 	resStrict := execCLI(t, filepath.Join(wsDir, "common"), envMap, "", clientOpts, nil, "lint", "--config", strictCfg)
 	if resStrict.code == 0 {
@@ -935,15 +926,10 @@ replace:
 trust:
   posture: allow-unsigned
   allow_local: true
-lint:
-  rulesets:
-    - alias: r
-      path: ./rules
+rulesets:
+  r: ./rules
 breaking:
   against: example.com/acme/custom@v1.0.0
-  rulesets:
-    - alias: r
-      path: ./rules
 generate:
   plugins:
     - local: [%q]
@@ -1076,17 +1062,10 @@ rules: []
   example.com/rules/redirected: example.com/rules/remote@v1.0.0
 trust:
   posture: allow-unsigned
-lint:
-  rulesets:
-    - alias: r
-      path: example.com/rules/redirected
-      version: v1.0.0
+rulesets:
+  r: example.com/rules/redirected@v1.0.0
 breaking:
   against: example.com/acme/custom@v1.0.0
-  rulesets:
-    - alias: r
-      path: example.com/rules/redirected
-      version: v1.0.0
 `, filepath.ToSlash(localDepDir)),
 		// Owned `*.rules.yaml` inside `<policyDir>` importing `example.com/rules/suiteonly@v1.0.0`:
 		// `verifyProjectLockedRulesets` MUST scan `<policyDir>` even when `LoadWorld` runs in `ModeManifestFree`!
@@ -1143,11 +1122,8 @@ rules: []
   example.com/rules/redirected: example.com/rules/remote@v1.0.0
 trust:
   posture: allow-unsigned
-lint:
-  rulesets:
-    - alias: r
-      path: example.com/rules/redirected
-      version: v1.0.0
+rulesets:
+  r: example.com/rules/redirected@v1.0.0
 `, filepath.ToSlash(localDepDir)),
 		"allow-unsigned", "require-provenance", 1,
 	)

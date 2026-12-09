@@ -2440,7 +2440,7 @@ func runLintPass(ctx context.Context, world *schema.World, opts LintOptions) (*R
 			OfflineOnly:          opts.OfflineOnly,
 			UpdateLock:           opts.UpdateLock,
 			Getenv:               opts.Getenv,
-		}, lintCfg.Rulesets)
+		}, u.manifest.RulesetImports())
 		if rErr != nil {
 			return nil, nil, nil, rErr
 		}
@@ -2662,7 +2662,7 @@ func runBreakingUnit(
 		OfflineOnly:          opts.OfflineOnly,
 		UpdateLock:           opts.UpdateLock,
 		Getenv:               opts.Getenv,
-	}, brkCfg.Rulesets)
+	}, u.manifest.RulesetImports())
 	if rErr != nil {
 		return nil, rErr
 	}

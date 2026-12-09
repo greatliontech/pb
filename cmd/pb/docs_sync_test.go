@@ -393,10 +393,6 @@ func checkManifestRuleSelection(m *config.Manifest, pbRS, bufRS *check.Ruleset) 
 		hasOtherImports := false
 		for _, imp := range imports {
 			declaredAliases[imp.Alias] = true
-			_, hasReplace := m.Replace[imp.Path]
-			if !config.IsLocalOrAbsPath(imp.Path) && imp.Version == "" && m.Module != imp.Path && !hasReplace {
-				problems = append(problems, string(kind)+".rulesets["+strconv.Quote(imp.Path)+"] is missing required version")
-			}
 			switch {
 			case imp.Path == "github.com/greatliontech/pb-rules" && pbRS != nil:
 				imported = append(imported, &check.ImportedRuleset{
@@ -541,8 +537,15 @@ func checkManifestRuleSelection(m *config.Manifest, pbRS, bufRS *check.Ruleset) 
 		}
 	}
 
+	imports := m.RulesetImports()
+	for _, imp := range imports {
+		_, hasReplace := m.Replace[imp.Path]
+		if !config.IsLocalOrAbsPath(imp.Path) && imp.Version == "" && m.Module != imp.Path && !hasReplace {
+			problems = append(problems, "rulesets["+strconv.Quote(imp.Alias)+"] ("+strconv.Quote(imp.Path)+") is missing required version")
+		}
+	}
 	if m.Lint != nil {
-		checkSection(check.KindLint, m.Lint.Rulesets, check.SelectionConfig{
+		checkSection(check.KindLint, imports, check.SelectionConfig{
 			Enable:    m.Lint.Enable,
 			HasEnable: m.Lint.HasEnable,
 			Exclude:   m.Lint.Exclude,
@@ -551,13 +554,16 @@ func checkManifestRuleSelection(m *config.Manifest, pbRS, bufRS *check.Ruleset) 
 		}, m.Lint.Ignore)
 	}
 	if m.Breaking != nil {
-		checkSection(check.KindBreaking, m.Breaking.Rulesets, check.SelectionConfig{
+		checkSection(check.KindBreaking, imports, check.SelectionConfig{
 			Enable:    m.Breaking.Enable,
 			HasEnable: m.Breaking.HasEnable,
 			Exclude:   m.Breaking.Exclude,
 			Severity:  m.Breaking.Severity,
 			Params:    m.Breaking.Params,
 		}, m.Breaking.Ignore)
+	}
+	if m.Lint == nil && m.Breaking == nil && len(imports) > 0 {
+		checkSection(check.KindLint, imports, check.SelectionConfig{}, nil)
 	}
 	return problems
 }
@@ -585,11 +591,9 @@ func TestCheckManifestRuleSelection(t *testing.T) {
 	// 1. Inert severity on unselected rule.
 	if probs := checkManifestRuleSelection(mustParse(t, `
 module: github.com/acme/orders
+rulesets:
+  buf: github.com/greatliontech/buf-rules@v0.3.0
 lint:
-  rulesets:
-    - path: github.com/greatliontech/buf-rules
-      version: v0.3.0
-      alias: buf
   enable:
     - buf:STANDARD
   severity:
@@ -601,11 +605,9 @@ lint:
 	// 2. Inert tag-keyed params when the only rule owning that param is excluded.
 	if probs := checkManifestRuleSelection(mustParse(t, `
 module: github.com/acme/orders
+rulesets:
+  buf: github.com/greatliontech/buf-rules@v0.3.0
 lint:
-  rulesets:
-    - path: github.com/greatliontech/buf-rules
-      version: v0.3.0
-      alias: buf
   enable:
     - buf:STANDARD
   exclude:
@@ -627,28 +629,28 @@ lint:
 		t.Fatal("expected SelectRules error when rulesets is omitted with non-empty enable")
 	}
 
-	// 4. Missing `version` on external `buf-rules` import.
+	// 4. Missing `version` on external `buf-rules` import (reported once even when both lint and breaking are configured).
 	if probs := checkManifestRuleSelection(mustParse(t, `
 module: github.com/acme/orders
+rulesets:
+  buf: github.com/greatliontech/buf-rules
 lint:
-  rulesets:
-    - path: github.com/greatliontech/buf-rules
-      alias: buf
+  enable:
+    - buf:STANDARD
+breaking:
+  enable:
+    - buf:FILE
 `), pbRS, bufRS); len(probs) != 1 || !strings.Contains(probs[0], "missing required version") {
-		t.Fatalf("expected missing version error, got %v", probs)
+		t.Fatalf("expected single missing version error, got %v", probs)
 	}
 
 	// 5. Ambiguous bare selector in `ignore[].rules` across two imported ruleset aliases.
 	if probs := checkManifestRuleSelection(mustParse(t, `
 module: github.com/acme/orders
+rulesets:
+  buf: github.com/greatliontech/buf-rules@v0.3.0
+  buf2: github.com/greatliontech/buf-rules@v0.3.0
 lint:
-  rulesets:
-    - path: github.com/greatliontech/buf-rules
-      version: v0.3.0
-      alias: buf
-    - path: github.com/greatliontech/buf-rules
-      version: v0.3.0
-      alias: buf2
   enable:
     - buf:STANDARD
   ignore:
@@ -663,13 +665,10 @@ lint:
 	// 6. Mixed `buf-rules` + local `./rules` import still catches inert `buf:*` severity and preserves `ignore[<idx>]` indices!
 	if probs := checkManifestRuleSelection(mustParse(t, `
 module: github.com/acme/orders
+rulesets:
+  acme: ./rules
+  buf: github.com/greatliontech/buf-rules@v0.3.0
 lint:
-  rulesets:
-    - path: ./rules
-      alias: acme
-    - path: github.com/greatliontech/buf-rules
-      version: v0.3.0
-      alias: buf
   enable:
     - acme:SERVICE_DOC_REQUIRED
     - buf:STANDARD
@@ -691,11 +690,9 @@ lint:
 	// 7. Native `pb-rules` catches inert severity and inert tag-keyed params (including when excluded).
 	if probs := checkManifestRuleSelection(mustParse(t, `
 module: github.com/acme/orders
+rulesets:
+  pb: github.com/greatliontech/pb-rules@v0.1.1
 lint:
-  rulesets:
-    - path: github.com/greatliontech/pb-rules
-      version: v0.1.1
-      alias: pb
   enable:
     - pb:EDITIONS
     - pb:STYLE
@@ -710,18 +707,14 @@ lint:
 		t.Fatalf("expected pb-rules inert severity and param errors, got %v", probs)
 	}
 
-	// 8. Combined `pb-rules` + `buf-rules` in the same section validates qualified selectors cleanly
+	// 8. Combined `pb-rules` + `buf-rules` in the same manifest validates qualified selectors cleanly
 	//    and catches ambiguous bare selectors.
 	if probs := checkManifestRuleSelection(mustParse(t, `
 module: github.com/acme/orders
+rulesets:
+  buf: github.com/greatliontech/buf-rules@v0.3.0
+  pb: github.com/greatliontech/pb-rules@v0.1.1
 lint:
-  rulesets:
-    - path: github.com/greatliontech/pb-rules
-      version: v0.1.1
-      alias: pb
-    - path: github.com/greatliontech/buf-rules
-      version: v0.3.0
-      alias: buf
   enable:
     - pb:EDITIONS
     - buf:STANDARD
@@ -730,14 +723,10 @@ lint:
 	}
 	if probs := checkManifestRuleSelection(mustParse(t, `
 module: github.com/acme/orders
+rulesets:
+  buf: github.com/greatliontech/buf-rules@v0.3.0
+  pb: github.com/greatliontech/pb-rules@v0.1.1
 lint:
-  rulesets:
-    - path: github.com/greatliontech/pb-rules
-      version: v0.1.1
-      alias: pb
-    - path: github.com/greatliontech/buf-rules
-      version: v0.3.0
-      alias: buf
   enable:
     - pb:STYLE
     - buf:STANDARD
@@ -753,16 +742,11 @@ lint:
 	// 9. Mixed local `./rules` + `pb-rules` + `buf-rules` catches undeclared aliases and bare ambiguity under hasOtherImports.
 	probs := checkManifestRuleSelection(mustParse(t, `
 module: github.com/acme/orders
+rulesets:
+  acme: ./rules
+  buf: github.com/greatliontech/buf-rules@v0.3.0
+  pb: github.com/greatliontech/pb-rules@v0.1.1
 lint:
-  rulesets:
-    - path: ./rules
-      alias: acme
-    - path: github.com/greatliontech/pb-rules
-      version: v0.1.1
-      alias: pb
-    - path: github.com/greatliontech/buf-rules
-      version: v0.3.0
-      alias: buf
   enable:
     - acme:CUSTOM
     - pbb:STYLE
@@ -786,16 +770,11 @@ lint:
 	// 10. Mixed local `./rules` + `pb-rules` + `buf-rules` also catches ambiguous bare selectors in `enable` and `exclude` before early return.
 	bareProbs := checkManifestRuleSelection(mustParse(t, `
 module: github.com/acme/orders
+rulesets:
+  acme: ./rules
+  buf: github.com/greatliontech/buf-rules@v0.3.0
+  pb: github.com/greatliontech/pb-rules@v0.1.1
 lint:
-  rulesets:
-    - path: ./rules
-      alias: acme
-    - path: github.com/greatliontech/pb-rules
-      version: v0.1.1
-      alias: pb
-    - path: github.com/greatliontech/buf-rules
-      version: v0.3.0
-      alias: buf
   enable:
     - FIELD_LOWER_SNAKE_CASE
   exclude:

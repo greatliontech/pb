@@ -176,6 +176,27 @@ func GenManifest() *rapid.Generator[*config.Manifest] {
 				}
 			}
 		}
+		if rapid.Bool().Draw(rt, "hasRulesets") {
+			rs := map[string]config.RulesetTarget{}
+			if rapid.Bool().Draw(rt, "hasLocalRuleset") {
+				rs["local"] = config.RulesetTarget{
+					Path: rapid.SampledFrom([]string{"./rules", "./rules@v1", "../shared", "."}).Draw(rt, "localRSPath"),
+				}
+			}
+			if rapid.Bool().Draw(rt, "hasExtRuleset") {
+				rs["ext"] = config.RulesetTarget{
+					Path:    "github.com/acme/rules",
+					Version: rapid.SampledFrom([]string{"v1.0.0", "v0.1.0-rc.1", ""}).Draw(rt, "extRSVer"),
+				}
+			}
+			if rapid.Bool().Draw(rt, "hasKeywordAliasRuleset") {
+				kw := rapid.SampledFrom([]string{"no", "on", "true", "null"}).Draw(rt, "kwAlias")
+				rs[kw] = config.RulesetTarget{Path: "./kw_rules"}
+			}
+			if len(rs) > 0 {
+				m.Rulesets = rs
+			}
+		}
 		if rapid.Bool().Draw(rt, "hasLint") {
 			lc := &config.LintConfig{
 				DisallowCommentIgnores: rapid.Bool().Draw(rt, "disallowCmt"),
@@ -198,12 +219,6 @@ func GenManifest() *rapid.Generator[*config.Manifest] {
 						"limit": {Kind: config.ParamInt, Int: int64(rapid.IntRange(1, 64).Draw(rt, "limit"))},
 						"label": {Kind: config.ParamString, Str: rapid.SampledFrom([]string{"strict", "relaxed"}).Draw(rt, "label")},
 					},
-				}
-			}
-			if rapid.Bool().Draw(rt, "hasLintRulesets") {
-				lc.Rulesets = []config.RulesetImport{
-					{Alias: "local", Path: "./rules"},
-					{Alias: "ext", Path: "github.com/acme/rules", Version: "v1.0.0"},
 				}
 			}
 			if rapid.Bool().Draw(rt, "hasLintIgnore") {
@@ -791,7 +806,7 @@ type Universe struct {
 	CrossMemberImp  bool                   // true when member A imports member B in pb.work mode
 	LocalReplaced   map[int]UniverseModVer // Mod index -> local directory replacement module
 	VersionReplaced map[int]ModuleSpec     // Mod index -> forked <altPath>@<ver> replacement module
-	RulesetImport   int                    // Mod index used in lint.rulesets (-1 if none)
+	RulesetImport   int                    // Mod index used in rulesets (-1 if none)
 	StaleExtraDeps  map[string]string      // unimported/stale initial deps in pb.yaml to verify pruning
 	NestedBoundary  bool                   // true when a nested non-member sub-module with its own pb.yaml exists
 }

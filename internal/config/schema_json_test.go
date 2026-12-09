@@ -324,7 +324,7 @@ func TestJSONSchemasStructureAndParserParity(t *testing.T) {
 	cfgSchema := loadJSONSchema(t, "pb.config.schema.json")
 
 	// 1. Verify top-level key sets match internal/config's exact schemas.
-	if got, want := sortedPropertyKeys(pbSchema), []string{"breaking", "deps", "generate", "lint", "module", "replace", "root", "trust"}; !slices.Equal(got, want) {
+	if got, want := sortedPropertyKeys(pbSchema), []string{"breaking", "deps", "generate", "lint", "module", "replace", "root", "rulesets", "trust"}; !slices.Equal(got, want) {
 		t.Fatalf("pb.schema.json root keys = %v, want %v", got, want)
 	}
 	if got, want := sortedPropertyKeys(workSchema), []string{"replace", "trust", "use"}; !slices.Equal(got, want) {
@@ -390,13 +390,17 @@ trust:
 
 		moreValidManifests := []string{
 			`module: github.com/acme/payments
-lint:
-  rulesets:
-    - path: ./rules
-      alias: local_rules
-    - path: github.com/acme/rules
-      version: v1.0.0
-      alias: remote_rules
+rulesets:
+  local_rules: ./rules
+  at_local: ./rules@v1
+  parent_rules: ../shared
+  dot_rules: .
+  abs_rules: /opt/pb/rules
+  win_rules: C:/pb/rules
+  remote_rules: github.com/acme/rules@v1.0.0
+  pre_rules: github.com/acme/rules@v0.1.0-rc.1
+  pseudo_rules: github.com/acme/rules@v0.0.0-20260101000000-abcdef012345
+  ws_rules: github.com/acme/ws_rules
 generate:
   plugins:
     - ref: localhost/protoc-gen-go:dev
@@ -416,6 +420,9 @@ trust:
     - prefix: ghcr.io/acme/
       issuer: https://token.actions.githubusercontent.com
       san: https://github.com/acme/*
+`,
+			`module: github.com/acme/payments
+rulesets: {}
 `,
 		}
 		for _, vm := range moreValidManifests {
@@ -474,18 +481,54 @@ generate:
 `,
 			},
 			{
-				name: "local_ruleset_with_version_rejected",
+				name: "removed_lint_rulesets_rejected",
 				yml: `module: github.com/acme/payments
 lint:
   rulesets:
     - path: ./rules
-      version: v1.0.0
       alias: r
 `,
 			},
 			{
+				name: "removed_breaking_rulesets_rejected",
+				yml: `module: github.com/acme/payments
+breaking:
+  rulesets:
+    - path: ./rules
+      alias: r
+`,
+			},
+			{
+				name: "invalid_ruleset_alias_rejected",
+				yml:  "module: github.com/acme/payments\nrulesets:\n  1bad: ./rules\n",
+			},
+			{
+				name: "hyphen_ruleset_alias_rejected",
+				yml:  "module: github.com/acme/payments\nrulesets:\n  my-rules: ./rules\n",
+			},
+			{
+				name: "bare_relative_ruleset_path_rejected",
+				yml:  "module: github.com/acme/payments\nrulesets:\n  r: rules\n",
+			},
+			{
+				name: "latest_query_ruleset_rejected",
+				yml:  "module: github.com/acme/payments\nrulesets:\n  r: github.com/acme/rules@latest\n",
+			},
+			{
+				name: "invalid_ruleset_version_rejected",
+				yml:  "module: github.com/acme/payments\nrulesets:\n  r: github.com/acme/rules@notsemver\n",
+			},
+			{
+				name: "ruleset_list_rejected",
+				yml:  "module: github.com/acme/payments\nrulesets:\n  - ./rules\n",
+			},
+			{
 				name: "backslash_ruleset_path_rejected",
-				yml:  "module: github.com/acme/payments\nlint:\n  rulesets:\n    - path: \"bad\\\\path\"\n      alias: r\n",
+				yml:  "module: github.com/acme/payments\nrulesets:\n  r: \"./bad\\\\path\"\n",
+			},
+			{
+				name: "win_backslash_ruleset_path_rejected",
+				yml:  "module: github.com/acme/payments\nrulesets:\n  r: \"C:\\\\pb\\\\rules\"\n",
 			},
 			{
 				name: "plugin_ref_uppercase_rejected",

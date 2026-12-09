@@ -67,17 +67,14 @@ trust:
   posture: allow-unsigned
   allow_local: true
 
+rulesets:
+  std: ./rules
+
 lint:
-  rulesets:
-    - alias: std
-      path: ./rules
   disallow_comment_ignores: false
 
 breaking:
   against: main
-  rulesets:
-    - alias: std
-      path: ./rules
 
 generate:
   overrides:

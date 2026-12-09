@@ -290,13 +290,11 @@ func TestTidyDifferentialMVSAndReachabilityRapid(t *testing.T) {
 			primaryDeps = nil
 		}
 
-		var lintCfg *config.LintConfig
+		var rulesets map[string]config.RulesetTarget
 		if u.RulesetImport >= 0 {
 			rsMod := u.Mods[u.RulesetImport]
-			lintCfg = &config.LintConfig{
-				Rulesets: []config.RulesetImport{
-					{Alias: "ext_rs", Path: rsMod.Path, Version: rsMod.Versions[0].Spec.Version},
-				},
+			rulesets = map[string]config.RulesetTarget{
+				"ext_rs": {Path: rsMod.Path, Version: rsMod.Versions[0].Spec.Version},
 			}
 		}
 
@@ -308,10 +306,10 @@ func TestTidyDifferentialMVSAndReachabilityRapid(t *testing.T) {
 				Replace: replaceMap,
 			})
 			sb.WriteManifest(rt, "app", &config.Manifest{
-				Module: "github.com/acme/app",
-				Root:   u.RootSubdir,
-				Deps:   primaryDeps,
-				Lint:   lintCfg,
+				Module:   "github.com/acme/app",
+				Root:     u.RootSubdir,
+				Deps:     primaryDeps,
+				Rulesets: rulesets,
 			})
 			secDeps := make(map[string]string)
 			for _, idx := range u.SecondaryImps {
@@ -333,11 +331,11 @@ func TestTidyDifferentialMVSAndReachabilityRapid(t *testing.T) {
 			writeProtoForMember("peer/peer/v1/peer.proto", "peer.v1", "PeerMsg", u.SecondaryImps, false)
 		} else {
 			sb.WriteManifest(rt, ".", &config.Manifest{
-				Module:  "github.com/acme/standalone",
-				Root:    u.RootSubdir,
-				Deps:    primaryDeps,
-				Replace: replaceMap,
-				Lint:    lintCfg,
+				Module:   "github.com/acme/standalone",
+				Root:     u.RootSubdir,
+				Deps:     primaryDeps,
+				Replace:  replaceMap,
+				Rulesets: rulesets,
 			})
 			protoPrefix := ""
 			if u.RootSubdir != "." {

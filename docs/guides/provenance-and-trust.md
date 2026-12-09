@@ -91,19 +91,14 @@ In a `pb.work` workspace, `pb.work`'s `trust` block governs the entire workspace
 
 ```yaml title="pb.yaml"
 module: github.com/acme/payments
+rulesets:
+  buf: github.com/greatliontech/buf-rules@v0.3.0
+  pb: github.com/greatliontech/pb-rules@v0.1.1
 lint:
-  rulesets:
-    - path: github.com/greatliontech/pb-rules
-      version: v0.1.1
-      alias: pb
   enable:
     - pb:STYLE
 breaking:
   against: main
-  rulesets:
-    - path: github.com/greatliontech/buf-rules
-      version: v0.3.0
-      alias: buf
   enable:
     - buf:FILE
 trust:
@@ -188,7 +183,7 @@ pb dep verify
 
 | Trust Boundary | Enforcement & Isolation |
 | :--- | :--- |
-| **External modules & rulesets** | Only `{module, root, deps}` are projected from dependency `pb.yaml` files (`replace`, `lint`, `breaking`, `generate`, and `trust` are discarded). Archives are bounded (`<= 500 MiB`) and validated against path traversal, Windows-illegal names, and Unicode case-folding collisions; symlinks (`120000`), gitlinks (`160000`), and executable bits are hashed strictly for Git tree-hash fidelity and never materialized on disk. |
+| **External modules & rulesets** | Only `{module, root, deps}` are projected from dependency `pb.yaml` files (`replace`, `rulesets`, `lint`, `breaking`, `generate`, and `trust` are discarded). Archives are bounded (`<= 500 MiB`) and validated against path traversal, Windows-illegal names, and Unicode case-folding collisions; symlinks (`120000`), gitlinks (`160000`), and executable bits are hashed strictly for Git tree-hash fidelity and never materialized on disk. |
 | **Untrusted CEL rules (`celEnv: 1`)** | Zero filesystem, network, clock, or environment-variable access; isolated descriptor registry; recursion forbidden across user `functions`; deterministic dynamic cost ceiling (`1,000,000 + 10,000 * N_declarations`). |
 | **Codegen plugins (`sandbox`)** | OCI plugins execute inside an isolated image rootfs (hiding `$HOME` and host source trees) with network denied, ambient environment and host credentials scrubbed, hardcoded resource bounds (`2m` wall-clock, `2 GiB` memory, `120s` CPU, `256` processes/threads), configurable `trust.min_tier` (`OS` or `Strong`), and outputs confined to `out` via `os.Root` atomic commits. Opt-in `local` plugins run with network denied, scrubbed env, an empty temp working directory, and the same resource bounds, but without a container rootfs (on Linux — both `OS` and `Strong` tiers — and macOS they have no host filesystem isolation and can read/write user-accessible files; on Windows AppContainer limits access to the executable directory, temp working directory, and system files). |
 | **Credentials & transport** | Repository files (`pb.yaml`, `pb.work`, `pb.lock`) never embed tokens or transport URLs. `.netrc` matches exact hosts only (`default` ignored); Git credential helpers are read strictly from protected user/system configs (never repo `.git/config`) over `https://` only; SSH host keys always fail closed against `known_hosts`. `pb` collects zero telemetry and performs zero update checks. |

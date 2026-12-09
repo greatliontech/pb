@@ -319,18 +319,9 @@ func forkOnlyReplacementTargets(proj completionProject, eff map[string]config.Re
 		for modPath := range m.Deps {
 			declared[modPath] = true
 		}
-		if m.Lint != nil {
-			for _, r := range m.Lint.Rulesets {
-				if r.Path != "" && !config.IsLocalOrAbsPath(r.Path) {
-					declared[r.Path] = true
-				}
-			}
-		}
-		if m.Breaking != nil {
-			for _, r := range m.Breaking.Rulesets {
-				if r.Path != "" && !config.IsLocalOrAbsPath(r.Path) {
-					declared[r.Path] = true
-				}
+		for _, r := range m.RulesetImports() {
+			if r.Path != "" && !config.IsLocalOrAbsPath(r.Path) {
+				declared[r.Path] = true
 			}
 		}
 	}
@@ -1092,19 +1083,11 @@ func completeDepUpdate(env *cliEnv) cobra.CompletionFunc {
 				}
 				add(modPath, fmt.Sprintf("module dependency (%s)", ver))
 			}
-			addRulesets := func(rs []config.RulesetImport) {
-				for _, r := range rs {
-					if r.Path == "" || config.IsLocalOrAbsPath(r.Path) || owned[r.Path] || isDirReplaced(r.Path) {
-						continue
-					}
-					add(r.Path, "external ruleset"+formatOptVer(r.Version))
+			for _, r := range m.RulesetImports() {
+				if r.Path == "" || config.IsLocalOrAbsPath(r.Path) || owned[r.Path] || isDirReplaced(r.Path) {
+					continue
 				}
-			}
-			if m.Lint != nil {
-				addRulesets(m.Lint.Rulesets)
-			}
-			if m.Breaking != nil {
-				addRulesets(m.Breaking.Rulesets)
+				add(r.Path, "external ruleset"+formatOptVer(r.Version))
 			}
 		}
 		if proj.lock != nil {

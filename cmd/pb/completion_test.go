@@ -238,13 +238,9 @@ deps:
 replace:
   github.com/acme/forked: github.com/acme/forked-v2@v0.2.0
   github.com/acme/localdep: ./vendor/localdep
-lint:
-  rulesets:
-    - path: github.com/greatliontech/pb-rules
-      version: v0.1.1
-      alias: pb
-    - path: ./rules
-      alias: local
+rulesets:
+  local: ./rules
+  pb: github.com/greatliontech/pb-rules@v0.1.1
 generate:
   plugins:
     - ref: ghcr.io/greatliontech/pb-plugins/protocolbuffers/go:v1.36.11
@@ -528,11 +524,8 @@ generate:
 replace:
   github.com/acme/trans: github.com/acme/trans@v0.9.1
   github.com/acme/rules: github.com/acme/rules-fork@v1.0.0
-lint:
-  rulesets:
-    - path: github.com/acme/rules
-      version: v1.0.0
-      alias: r
+rulesets:
+  r: github.com/acme/rules@v1.0.0
 `,
 	})
 	sumT := sha256.Sum256([]byte("trans"))
@@ -691,10 +684,8 @@ func TestCompletionConvertTypeAndTestRule(t *testing.T) {
 	pbtest.WriteFilesIn(t, projDir, map[string]string{
 		"pb.yaml": `module: github.com/acme/orders
 root: proto
-lint:
-  rulesets:
-    - path: ./rules
-      alias: acme
+rulesets:
+  acme: ./rules
 `,
 		"proto/acme/orders/v1/order.proto": `edition = "2023";
 package acme.orders.v1;

@@ -46,11 +46,9 @@ deps:
   github.com/googleapis/googleapis: v0.0.0-20260115120000-0123456789ab
 replace:
   github.com/acme/common: ../common
+rulesets:
+  buf: github.com/greatliontech/buf-rules@v0.3.0
 lint:
-  rulesets:
-    - path: github.com/greatliontech/buf-rules
-      version: v0.3.0
-      alias: buf
   enable:
     - buf:COMMENT_MESSAGE
     - buf:STANDARD
@@ -70,10 +68,6 @@ lint:
         - buf:PACKAGE_VERSION_SUFFIX
 breaking:
   against: pinned
-  rulesets:
-    - path: github.com/greatliontech/buf-rules
-      version: v0.3.0
-      alias: buf
   enable:
     - buf:FILE
 generate:
@@ -124,13 +118,14 @@ trust:
 | `root` | `string` | `"."` | Clean forward-slash relative subdirectory holding the module's `.proto` root (`proto`, `api/proto`, etc.). Permitted only when `module` is set; omitted on canonical emission when `"."`. |
 | `deps` | `map<modulePath, semver>` | `{}` | Direct `.proto` module requirements (`vMAJOR.MINOR.PATCH[-PRERELEASE]` or canonical pseudo-version). Reconciled via Pure Minimal Version Selection (MVS). |
 | `replace` | `map<modulePath, string>` | `{}` | Root-only dependency substitutions mapping `<module-path>` to either a local directory (`./...`, `../...`, `/...`) or `<module-path>@<version>`. Ignored when `pb.yaml` is loaded as an external dependency. |
-| `lint` | `object` | — | Lint inputs, ruleset imports, rule selection, severities, typed rule parameters, and suppressions. |
-| `breaking` | `object` | — | Breaking-change baseline (`against`), inputs, ruleset imports, rule selection, severities, parameters, and suppressions. |
+| `rulesets` | `map<alias, string>` | `{}` | Imported CEL rulesets shared across `lint` and `breaking`, mapping an alias (`^[A-Za-z][A-Za-z0-9_]*$`) to a local/absolute directory (`./rules`, `../shared`), an unversioned workspace/replaced module path, or a version-pinned external module (`<module-path>@<version>`). External rulesets are pinned independently under `pb.lock` `rulesets` (including transitive `*.rules.yaml` `imports`). |
+| `lint` | `object` | — | Lint inputs, rule selection, severities, typed rule parameters, and suppressions. |
+| `breaking` | `object` | — | Breaking-change baseline (`against`), inputs, rule selection, severities, parameters, and suppressions. |
 | `generate` | `object` | — | Unified code generation inputs, file-option overrides, OCI/`local` plugin invocations, and named `jobs`. |
 | `trust` | `object` | — | Cryptographic provenance posture, `allow_local` gate, `min_tier` sandbox floor, and longest-prefix `modules` / `plugins` rules. |
 
 > [!NOTE]
-> When `pb` loads `pb.yaml` from an external dependency or `module@version` replacement, it projects **only** `{module, root, deps}` and ignores `{replace, lint, breaking, generate, trust}`, preventing transitive dependencies from injecting replacements, check configuration, generation jobs, or trust-policy overrides into consumers.
+> When `pb` loads `pb.yaml` from an external dependency or `module@version` replacement, it projects **only** `{module, root, deps}` and ignores `{replace, rulesets, lint, breaking, generate, trust}`, preventing transitive dependencies from injecting replacements, rulesets, check configuration, generation jobs, or trust-policy overrides into consumers.
 
 ---
 
@@ -173,7 +168,6 @@ generate:
 | :--- | :--- | :--- | :--- |
 | `against` | `breaking` | `string` | Default baseline reference (`pinned`, `<module>@<version>`, `<repo>.git#<ref>`, local Git rev like `main`, local dir, or `.binpb` path); overridden by `--against`. |
 | `inputs` | `lint`, `breaking` | `InputSpec[]` | Explicit target schema population (defaults to owned module `.proto` files). |
-| `rulesets` | `lint`, `breaking` | `RulesetImport[]` | Imported rulesets (`[{path, version?, alias}]`). `path` is either a local/absolute directory (`./rules`, `../shared`; `version` forbidden) or a module path (`github.com/greatliontech/pb-rules`, `github.com/greatliontech/buf-rules`). `version` is required for external modules except when `path` matches the enclosing module, a workspace member, or an active `replace` entry (external rulesets are pinned independently under `pb.lock` `rulesets`, including transitive `*.rules.yaml` `imports`). `alias` matches `^[A-Za-z][A-Za-z0-9_]*$`. |
 | `enable` | `lint`, `breaking` | `string[]` | Enabled rule/tag selectors (`<alias>:<ID>`, `<alias>:<TAG>`, or unambiguous bare `<ID>` / `<TAG>`). Defaults to all imported rules of that kind when omitted. |
 | `exclude` | `lint`, `breaking` | `string[]` | Non-empty list of rule/tag selectors subtracted from `enable`. |
 | `severity` | `lint`, `breaking` | `map<selector, "error"\|"warning">` | Override effective diagnostic severity per rule or tag selector (`error` causes exit `1`; `warning` prints without failing). |
@@ -349,7 +343,7 @@ trust:
 
 JSON Schema: [`schemas/pb.work.schema.json`](../../schemas/pb.work.schema.json)
 
-`pb.work` composes multiple local modules or consumer projects under a single MVS build list and a single root `pb.lock`. It never declares `.proto` files, `deps`, `lint`, `breaking`, or `generate` directly.
+`pb.work` composes multiple local modules or consumer projects under a single MVS build list and a single root `pb.lock`. It never declares `.proto` files, `deps`, `rulesets`, `lint`, `breaking`, or `generate` directly.
 
 ```yaml title="pb.work"
 # yaml-language-server: $schema=https://greatliontech.github.io/pb/schemas/pb.work.schema.json
@@ -490,7 +484,7 @@ rules:
 | Key | Parent | Type | Required | Description |
 | :--- | :--- | :--- | :--- | :--- |
 | `celEnv` | root | `1` | Yes | Unquoted integer `1`. |
-| `imports` | root | `RulesetImport[]` | No | Imported helper rulesets (`[{path, version?, alias}]`) exposing `<alias>.<fn>(...)` functions. |
+| `imports` | root | `RulesetImport[]` | No | Imported helper rulesets (`[{` `path`, `version`?, `alias` `}]`) exposing `<alias>.<fn>(...)` functions. |
 | `functions` | root | `FunctionSpec[]` | No | Reusable non-recursive typed CEL functions declaring `name`, optional `params` (`name`, `type`), `returns`, and `cel`. |
 | `rules` | root | `RuleSpec[]` | Yes | List of `lint` and `breaking` rule definitions. |
 | `id` | `rules[]` | `string` | Yes | Unique rule identifier (no whitespace or `:`). |

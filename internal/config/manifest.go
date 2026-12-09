@@ -61,6 +61,43 @@ type InputSpec struct {
 	Files         []string
 }
 
+// RulesetTarget represents a top-level `pb.yaml` `rulesets` map value: a local
+// directory path (`./rules`), an unversioned workspace/replaced module path
+// (`github.com/acme/rules`), or a version-pinned external module
+// (`github.com/greatliontech/pb-rules@v0.1.1`).
+type RulesetTarget struct {
+	Path    string
+	Version string // omitted for local directory or workspace/replaced module
+}
+
+// String formats the ruleset target in its canonical `pb.yaml` form.
+func (r RulesetTarget) String() string {
+	if r.Version != "" {
+		return r.Path + "@" + r.Version
+	}
+	return r.Path
+}
+
+func parseRulesetTarget(raw, where string) (RulesetTarget, error) {
+	if IsLocalOrAbsPath(raw) {
+		if err := validateLocalOrAbsDir(raw); err != nil {
+			return RulesetTarget{}, fmt.Errorf("%w: %s: %v", ErrInvalidSchema, where, err)
+		}
+		return RulesetTarget{Path: raw}, nil
+	}
+	mod, ver, hasAt := strings.Cut(raw, "@")
+	if err := ValidateModulePath(mod); err != nil {
+		return RulesetTarget{}, fmt.Errorf("%w: %s: %v", ErrInvalidSchema, where, err)
+	}
+	if hasAt {
+		if err := ValidateVersionString(ver); err != nil {
+			return RulesetTarget{}, fmt.Errorf("%w: %s: %v", ErrInvalidSchema, where, err)
+		}
+		return RulesetTarget{Path: mod, Version: ver}, nil
+	}
+	return RulesetTarget{Path: mod}, nil
+}
+
 // RulesetImport imports an external or local ruleset under an alias.
 type RulesetImport struct {
 	Path    string
@@ -77,7 +114,6 @@ type IgnoreEntry struct {
 // LintConfig configures `lint` inside `pb.yaml`.
 type LintConfig struct {
 	Inputs                 []InputSpec
-	Rulesets               []RulesetImport
 	Enable                 []string
 	HasEnable              bool // distinguishes omitted enable from explicit `enable: []`
 	Exclude                []string
@@ -91,7 +127,6 @@ type LintConfig struct {
 type BreakingConfig struct {
 	Against   string
 	Inputs    []InputSpec
-	Rulesets  []RulesetImport
 	Enable    []string
 	HasEnable bool
 	Exclude   []string
@@ -177,10 +212,34 @@ type Manifest struct {
 	Root     string // normalized to "." when omitted
 	Deps     map[string]string
 	Replace  map[string]ReplaceTarget
+	Rulesets map[string]RulesetTarget
 	Lint     *LintConfig
 	Breaking *BreakingConfig
 	Generate *GenerateConfig
 	Trust    *TrustConfig
+}
+
+// RulesetImports returns the manifest's declared top-level rulesets in
+// deterministic lexical alias order as `[]RulesetImport`.
+func (m *Manifest) RulesetImports() []RulesetImport {
+	if m == nil || len(m.Rulesets) == 0 {
+		return nil
+	}
+	aliases := make([]string, 0, len(m.Rulesets))
+	for a := range m.Rulesets {
+		aliases = append(aliases, a)
+	}
+	slices.Sort(aliases)
+	out := make([]RulesetImport, len(aliases))
+	for i, a := range aliases {
+		t := m.Rulesets[a]
+		out[i] = RulesetImport{
+			Alias:   a,
+			Path:    t.Path,
+			Version: t.Version,
+		}
+	}
+	return out
 }
 
 // ForEachInputSpec visits every declared InputSpec across `lint.inputs`,
@@ -326,6 +385,14 @@ func ParseManifestWithDoc(data []byte) (*Manifest, *ast.MappingNode, error) {
 				return err
 			}
 			m.Replace = rep
+			return nil
+		}},
+		Field{Name: "rulesets", Read: func(n ast.Node) error {
+			rs, err := parseRulesetsMap(n, "rulesets")
+			if err != nil {
+				return err
+			}
+			m.Rulesets = rs
 			return nil
 		}},
 		Field{Name: "lint", Read: func(n ast.Node) error {
@@ -697,6 +764,30 @@ func parseIgnoreList(n ast.Node, where string) ([]IgnoreEntry, error) {
 	return out, nil
 }
 
+func parseRulesetsMap(n ast.Node, where string) (map[string]RulesetTarget, error) {
+	mp, ok := n.(*ast.MappingNode)
+	if !ok {
+		return nil, fmt.Errorf("%w: %s must be a mapping", ErrInvalidSchema, where)
+	}
+	out := make(map[string]RulesetTarget, len(mp.Values))
+	for _, kv := range mp.Values {
+		alias := kv.Key.(*ast.StringNode).Value
+		if !isValidAlias(alias) {
+			return nil, fmt.Errorf("%w: %s: alias %q must start with an ASCII letter followed by [A-Za-z0-9_]", ErrInvalidSchema, where, alias)
+		}
+		raw, err := SingleLine(kv.Value, where+"."+alias)
+		if err != nil {
+			return nil, err
+		}
+		target, err := parseRulesetTarget(raw, where+"."+alias)
+		if err != nil {
+			return nil, err
+		}
+		out[alias] = target
+	}
+	return out, nil
+}
+
 func parseLintConfig(n ast.Node) (*LintConfig, error) {
 	lc := &LintConfig{}
 	err := WalkMapping(n, "lint", nil,
@@ -706,14 +797,6 @@ func parseLintConfig(n ast.Node) (*LintConfig, error) {
 				return err
 			}
 			lc.Inputs = in
-			return nil
-		}},
-		Field{Name: "rulesets", Read: func(v ast.Node) error {
-			rs, err := parseRulesetImports(v, "lint.rulesets")
-			if err != nil {
-				return err
-			}
-			lc.Rulesets = rs
 			return nil
 		}},
 		Field{Name: "enable", Read: func(v ast.Node) error {
@@ -788,14 +871,6 @@ func parseBreakingConfig(n ast.Node) (*BreakingConfig, error) {
 				return err
 			}
 			bc.Inputs = in
-			return nil
-		}},
-		Field{Name: "rulesets", Read: func(v ast.Node) error {
-			rs, err := parseRulesetImports(v, "breaking.rulesets")
-			if err != nil {
-				return err
-			}
-			bc.Rulesets = rs
 			return nil
 		}},
 		Field{Name: "enable", Read: func(v ast.Node) error {
@@ -1365,6 +1440,29 @@ func FormatManifest(m *Manifest) ([]byte, error) {
 }
 
 func validateManifestParams(m *Manifest) error {
+	for _, alias := range slices.Sorted(maps.Keys(m.Rulesets)) {
+		target := m.Rulesets[alias]
+		if !isValidAlias(alias) {
+			return fmt.Errorf("%w: rulesets: alias %q must start with an ASCII letter followed by [A-Za-z0-9_]", ErrInvalidSchema, alias)
+		}
+		if IsLocalOrAbsPath(target.Path) {
+			if target.Version != "" {
+				return fmt.Errorf("%w: rulesets.%s: local directory ruleset %q must not specify version", ErrInvalidSchema, alias, target.Path)
+			}
+			if err := validateLocalOrAbsDir(target.Path); err != nil {
+				return fmt.Errorf("%w: rulesets.%s: %v", ErrInvalidSchema, alias, err)
+			}
+		} else {
+			if err := ValidateModulePath(target.Path); err != nil {
+				return fmt.Errorf("%w: rulesets.%s: %v", ErrInvalidSchema, alias, err)
+			}
+			if target.Version != "" {
+				if err := ValidateVersionString(target.Version); err != nil {
+					return fmt.Errorf("%w: rulesets.%s: %v", ErrInvalidSchema, alias, err)
+				}
+			}
+		}
+	}
 	if m.Lint != nil {
 		if err := validateParamsMapValues(m.Lint.Params, "lint.params"); err != nil {
 			return err
@@ -1390,13 +1488,13 @@ func validateParamsMapValues(params map[string]map[string]ParamValue, where stri
 }
 
 func isEmptyLintConfig(lc *LintConfig) bool {
-	return len(lc.Inputs) == 0 && len(lc.Rulesets) == 0 && !lc.HasEnable &&
+	return len(lc.Inputs) == 0 && !lc.HasEnable &&
 		len(lc.Exclude) == 0 && len(lc.Severity) == 0 && len(lc.Params) == 0 &&
 		len(lc.Ignore) == 0 && !lc.DisallowCommentIgnores
 }
 
 func isEmptyBreakingConfig(bc *BreakingConfig) bool {
-	return bc.Against == "" && len(bc.Inputs) == 0 && len(bc.Rulesets) == 0 && !bc.HasEnable &&
+	return bc.Against == "" && len(bc.Inputs) == 0 && !bc.HasEnable &&
 		len(bc.Exclude) == 0 && len(bc.Severity) == 0 && len(bc.Params) == 0 &&
 		len(bc.Ignore) == 0
 }

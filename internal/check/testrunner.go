@@ -496,7 +496,7 @@ func discoverTestRoots(ctx context.Context, opts TestOptions, rulesOnly bool, ma
 			return nil, nil, err
 		}
 
-		// Also discover local directory rulesets declared in `lint.rulesets` / `breaking.rulesets`
+		// Also discover local directory rulesets declared in top-level `rulesets`
 		// (e.g. `./rules` outside `root: proto`).
 		addManifestLocalRulesets := func(imps []config.RulesetImport) error {
 			for _, imp := range imps {
@@ -523,15 +523,8 @@ func discoverTestRoots(ctx context.Context, opts TestOptions, rulesOnly bool, ma
 			return nil
 		}
 		if effectiveManifest != nil {
-			if effectiveManifest.Lint != nil {
-				if err := addManifestLocalRulesets(effectiveManifest.Lint.Rulesets); err != nil {
-					return nil, nil, err
-				}
-			}
-			if effectiveManifest.Breaking != nil {
-				if err := addManifestLocalRulesets(effectiveManifest.Breaking.Rulesets); err != nil {
-					return nil, nil, err
-				}
+			if err := addManifestLocalRulesets(effectiveManifest.RulesetImports()); err != nil {
+				return nil, nil, err
 			}
 		}
 

@@ -855,7 +855,7 @@ func TidyProject(ctx context.Context, opts TidyOptions) (*config.LockFile, error
 		}
 	}
 
-	// Resolve and pin all reachable external `rulesets` (`lint`, `breaking`, and transitive `*.rules.yaml` `imports`).
+	// Resolve and pin all reachable external `rulesets` (top-level `rulesets` and transitive `*.rules.yaml` `imports`).
 	type rsNode struct {
 		path    string
 		version string
@@ -892,15 +892,8 @@ func TidyProject(ctx context.Context, opts TidyOptions) (*config.LockFile, error
 	}
 
 	for _, u := range units {
-		if u.manifest.Lint != nil {
-			for _, rs := range u.manifest.Lint.Rulesets {
-				enqueueRS(rs, u.manifestDir)
-			}
-		}
-		if u.manifest.Breaking != nil {
-			for _, rs := range u.manifest.Breaking.Rulesets {
-				enqueueRS(rs, u.manifestDir)
-			}
+		for _, rs := range u.manifest.RulesetImports() {
+			enqueueRS(rs, u.manifestDir)
 		}
 		// Also scan owned `*.rules.yaml` files inside `<manifestDir>/<root>` (excluding nested declared local
 		// ruleset directories) and standalone `*.rules.yaml` files in `manifestDir` outside `<root>` (`REQ-mod-minimal-deps`, parity with `check`).
