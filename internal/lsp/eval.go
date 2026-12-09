@@ -1603,7 +1603,7 @@ func (s *Server) compileEntriesForDiagnostics(
 							Range:    rng,
 							Severity: protocol.DiagnosticSeverityError,
 							Source:   protocol.NewOptional("pb compile"),
-							Message:  protocol.String(fmt.Sprintf("unsatisfied import %q: no root or dependency provides this file", impStr)),
+							Message:  protocol.String(fmt.Sprintf("unsatisfied import %q: no root or dependency provides this file%s", impStr, schema.FormatUnsatisfiedImportHint(impStr))),
 						},
 						projectRoot: world.RootDir,
 					})

@@ -210,3 +210,23 @@ bindings {
   role: BINDING_ROLE_IMPLEMENTS
   shape_hash: "1abdbf470eecd65b4c321472e5b94d7da70945d34c95b5251c2356b95c3445c9"
 }
+
+bindings {
+  requirement_id: "REQ-cfg-canonical-emission"
+  content_hash: "595f54106822f95b241ec965f61dd8f6abb6c86d40d3209d782f027d9680b907"
+  source_hash: "4ac879096ca1057ef0f27ca454df88600b113dd06928578e190c6af4cb76a103"
+  backend: "go"
+  symbol: "github.com/greatliontech/pb/internal/config.FormatManifestWithSource"
+  role: BINDING_ROLE_IMPLEMENTS
+  shape_hash: "f5d2e3ee812c0761173f423a34adc7a0b41a5cd68858b9e23220616df38f264f"
+}
+
+bindings {
+  requirement_id: "REQ-cfg-canonical-emission"
+  content_hash: "595f54106822f95b241ec965f61dd8f6abb6c86d40d3209d782f027d9680b907"
+  source_hash: "4ac879096ca1057ef0f27ca454df88600b113dd06928578e190c6af4cb76a103"
+  backend: "go"
+  symbol: "github.com/greatliontech/pb/internal/config.TestFormatManifestWithSourcePreservesComments"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "868653bb14be8106f1d79c4c4460e9c21a319f6369fd79a3ee3329f9666cc9a3"
+}

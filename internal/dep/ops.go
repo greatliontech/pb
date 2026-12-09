@@ -70,6 +70,39 @@ func InitManifest(ctx context.Context, dir, explicitModule string, getenv func(s
 	return modPath, nil
 }
 
+// writeUpdatedManifest atomically rewrites an existing `pb.yaml` manifest while
+// preserving YAML `#` comments and file permissions (failing closed on symlinks
+// or non-regular targets).
+func writeUpdatedManifest(manifestPath string, m *config.Manifest) error {
+	var prevSrc []byte
+	existed := false
+	st, err := os.Lstat(manifestPath)
+	if err == nil {
+		if st.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("%w: %s", config.ErrSymlinkTarget, manifestPath)
+		}
+		if st.IsDir() || !st.Mode().IsRegular() {
+			return fmt.Errorf("%w: %s", config.ErrNotRegularFile, manifestPath)
+		}
+		raw, rErr := os.ReadFile(manifestPath)
+		if rErr != nil {
+			return rErr
+		}
+		prevSrc = raw
+		existed = true
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	formatted, err := config.FormatManifestWithSource(m, prevSrc)
+	if err != nil {
+		return err
+	}
+	if existed {
+		return config.WriteAtomicExistingRegularFile(manifestPath, formatted, 0)
+	}
+	return config.WriteAtomicRegularFileMkdir(manifestPath, formatted, 0o644)
+}
+
 func resolveEnvAndLayout(opts Options) (*fetch.BootstrappedEnv, *config.ProjectLayout, func(string) string, string, error) {
 	getenv := opts.Getenv
 	workDir := opts.WorkingDir
@@ -340,11 +373,7 @@ func Get(ctx context.Context, opts Options, args []string) error {
 		minDeps = nil
 	}
 	targetManifest.Deps = minDeps
-	formatted, err := config.FormatManifest(targetManifest)
-	if err != nil {
-		return err
-	}
-	if err := config.WriteAtomicRegularFileMkdir(targetManifestPath, formatted, 0o644); err != nil {
+	if err := writeUpdatedManifest(targetManifestPath, targetManifest); err != nil {
 		return err
 	}
 
@@ -522,11 +551,7 @@ func Update(ctx context.Context, opts Options, args []string) error {
 				}
 			}
 			if changed {
-				formatted, fErr := config.FormatManifest(u.manifest)
-				if fErr != nil {
-					return fErr
-				}
-				if wErr := config.WriteAtomicRegularFileMkdir(u.manifestPath, formatted, 0o644); wErr != nil {
+				if wErr := writeUpdatedManifest(u.manifestPath, u.manifest); wErr != nil {
 					return wErr
 				}
 			}
@@ -652,11 +677,7 @@ func Update(ctx context.Context, opts Options, args []string) error {
 					updateRS(u.manifest.Breaking.Rulesets)
 				}
 				if changed {
-					formatted, fErr := config.FormatManifest(u.manifest)
-					if fErr != nil {
-						return fErr
-					}
-					if wErr := config.WriteAtomicRegularFileMkdir(u.manifestPath, formatted, 0o644); wErr != nil {
+					if wErr := writeUpdatedManifest(u.manifestPath, u.manifest); wErr != nil {
 						return wErr
 					}
 				}

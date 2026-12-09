@@ -5688,3 +5688,42 @@ func TestLSPNewNilGetenvHonorsAmbientCacheAndTrustedRoot(t *testing.T) {
 		t.Fatalf("expected lsp.New(Getenv: nil) to honor PBCACHE=%q and materialize wkt: %v", customCache, statErr)
 	}
 }
+
+func TestLSPUnsatisfiedWellKnownImportIncludesDepGetHint(t *testing.T) {
+	tmp := t.TempDir()
+	pbtest.WriteFilesIn(t, tmp, map[string]string{
+		"pb.yaml": "module: github.com/acme/lsphint\n",
+		"api/v1/pay.proto": `syntax = "proto3";
+package api.v1;
+import "google/type/money.proto";
+message Pay { google.type.Money amount = 1; }
+`,
+	})
+	sess := startSession(t, lsp.Options{})
+	defer sess.cleanShutdown(t)
+
+	if _, err := sess.peer.Initialize(sess.ctx, &protocol.InitializeParams{
+		WorkspaceFoldersInitializeParams: protocol.WorkspaceFoldersInitializeParams{
+			WorkspaceFolders: protocol.NewNullable([]protocol.WorkspaceFolder{{URI: fileURI(tmp), Name: "lsphint"}}),
+		},
+	}); err != nil {
+		t.Fatalf("Initialize: %v", err)
+	}
+	if err := sess.peer.Initialized(sess.ctx, &protocol.InitializedParams{}); err != nil {
+		t.Fatalf("Initialized: %v", err)
+	}
+	sess.waitEval(t)
+
+	protoURI := fileURI(filepath.Join(tmp, "api/v1/pay.proto"))
+	diags := sess.client.diagsFor(protoURI)
+	foundHint := false
+	for _, d := range diags {
+		if strings.Contains(fmt.Sprint(d.Message), "try: pb dep get github.com/googleapis/googleapis@latest") {
+			foundHint = true
+			break
+		}
+	}
+	if !foundHint {
+		t.Fatalf("expected LSP unsatisfied import diagnostic to include googleapis hint, got %#v", diags)
+	}
+}

@@ -1287,7 +1287,7 @@ rules:
 			sec, ok := commandSection(cliDoc, cmdPath)
 			if !ok {
 				t.Errorf("docs/reference/cli.md is missing heading section for `%s`", cmdPath)
-			} else if c.Runnable() {
+			} else if c.Runnable() && !c.HasSubCommands() {
 				localFlags := parseCommandLocalFlags(c)
 				knownLong := map[string]bool{"help": true}
 				for _, f := range localFlags {

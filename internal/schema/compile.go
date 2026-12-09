@@ -77,11 +77,11 @@ func (e *UnsatisfiedImportError) Error() string {
 			b.WriteString("; ")
 		}
 		if u.Module != "" {
-			fmt.Fprintf(&b, "%s: module %s: file %s imports %q, which no root or module satisfies",
-				ErrUnsatisfiedImport, u.Module, u.File, u.Import)
+			fmt.Fprintf(&b, "%s: module %s: file %s imports %q, which no root or module satisfies%s",
+				ErrUnsatisfiedImport, u.Module, u.File, u.Import, FormatUnsatisfiedImportHint(u.Import))
 		} else {
-			fmt.Fprintf(&b, "%s: file %s imports %q, which no root or module satisfies",
-				ErrUnsatisfiedImport, u.File, u.Import)
+			fmt.Fprintf(&b, "%s: file %s imports %q, which no root or module satisfies%s",
+				ErrUnsatisfiedImport, u.File, u.Import, FormatUnsatisfiedImportHint(u.Import))
 		}
 	}
 	return b.String()

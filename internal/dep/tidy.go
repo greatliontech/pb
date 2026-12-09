@@ -411,15 +411,16 @@ func TidyProject(ctx context.Context, opts TidyOptions) (*config.LockFile, error
 			if len(deadDepErrs) > 0 {
 				deadPaths := slices.Sorted(maps.Keys(deadDepErrs))
 				fmtParts := make([]string, 0, len(deadPaths))
-				args := make([]any, 0, 1+len(deadPaths))
+				args := make([]any, 0, 1+len(deadPaths)+1)
 				args = append(args, imp)
 				for _, dp := range deadPaths {
 					fmtParts = append(fmtParts, dp+": %w")
 					args = append(args, deadDepErrs[dp])
 				}
-				return "", false, false, fmt.Errorf("unsatisfied import %q (while resolving "+strings.Join(fmtParts, "; ")+")", args...)
+				args = append(args, schema.FormatUnsatisfiedImportHint(imp))
+				return "", false, false, fmt.Errorf("unsatisfied import %q (while resolving "+strings.Join(fmtParts, "; ")+")%s", args...)
 			}
-			return "", false, false, fmt.Errorf("unsatisfied import %q", imp)
+			return "", false, false, fmt.Errorf("unsatisfied import %q%s", imp, schema.FormatUnsatisfiedImportHint(imp))
 		}
 		if len(providers) > 1 {
 			return "", false, false, fmt.Errorf("ambiguous import %q provided by %s", imp, strings.Join(providers, ", "))
@@ -795,11 +796,7 @@ func TidyProject(ctx context.Context, opts TidyOptions) (*config.LockFile, error
 					return nil, fmt.Errorf("%w: %s deps are out of date (--locked forbids manifest drift)", fetch.ErrLockedDrift, u.manifestPath)
 				}
 				u.manifest.Deps = minDeps
-				formatted, fErr := config.FormatManifest(u.manifest)
-				if fErr != nil {
-					return nil, fErr
-				}
-				if wErr := config.WriteAtomicRegularFileMkdir(u.manifestPath, formatted, 0o644); wErr != nil {
+				if wErr := writeUpdatedManifest(u.manifestPath, u.manifest); wErr != nil {
 					return nil, wErr
 				}
 			}
@@ -848,11 +845,10 @@ func TidyProject(ctx context.Context, opts TidyOptions) (*config.LockFile, error
 				continue
 			}
 			if pruneGenerateOverrides(u.manifest.Generate, activeBuildMods) {
-				formatted, fErr := config.FormatManifest(u.manifest)
-				if fErr != nil {
-					return nil, fErr
+				if opts.Locked {
+					return nil, fmt.Errorf("%w: %s generate overrides are out of date (--locked forbids manifest drift)", fetch.ErrLockedDrift, u.manifestPath)
 				}
-				if wErr := config.WriteAtomicRegularFileMkdir(u.manifestPath, formatted, 0o644); wErr != nil {
+				if wErr := writeUpdatedManifest(u.manifestPath, u.manifest); wErr != nil {
 					return nil, wErr
 				}
 			}

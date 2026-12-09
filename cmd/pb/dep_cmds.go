@@ -18,6 +18,9 @@ offline cryptographic provenance verification.`,
 		Example: `  pb dep get github.com/googleapis/googleapis@latest
   pb dep tidy
   pb dep verify`,
+		Args:              cobra.NoArgs,
+		ValidArgsFunction: cobra.NoFileCompletions,
+		RunE:              helpOnlyRunE,
 	}
 	cmd.AddCommand(
 		depGetCmd(env),

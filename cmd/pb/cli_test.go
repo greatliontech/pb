@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -17,6 +18,7 @@ import (
 	"github.com/greatliontech/lsp/jsonrpc2"
 	"github.com/greatliontech/lsp/protocol"
 	"github.com/greatliontech/ocifs"
+	"github.com/spf13/cobra"
 
 	"github.com/greatliontech/pb/internal/config"
 	"github.com/greatliontech/pb/internal/fetch"
@@ -1392,6 +1394,63 @@ generate:
 		res := execCLI(t, sb.WorkDir, envMap, "", nil, nil, tc.args...)
 		if res.code == 0 || !strings.Contains(res.stderr, tc.wantSub) {
 			t.Fatalf("%s (%v): want non-zero with %q in stderr, got code=%d stderr=%q", tc.name, tc.args, tc.wantSub, res.code, res.stderr)
+		}
+	}
+}
+
+func TestRootVersionFlagsAndStrictParentCommands(t *testing.T) {
+	sb := pbtest.NewSandbox(t)
+	envMap := sb.EnvMap()
+
+	wantVer := execCLI(t, sb.WorkDir, envMap, "", nil, nil, "version")
+	if wantVer.code != 0 || !strings.HasPrefix(wantVer.stdout, "pb ") {
+		t.Fatalf("pb version: code=%d stdout=%q stderr=%q", wantVer.code, wantVer.stdout, wantVer.stderr)
+	}
+	for _, flag := range []string{"--version", "-v"} {
+		res := execCLI(t, sb.WorkDir, envMap, "", nil, nil, flag)
+		if res.code != 0 || res.stdout != wantVer.stdout || res.stderr != "" {
+			t.Fatalf("pb %s: got code=%d stdout=%q stderr=%q, want stdout=%q", flag, res.code, res.stdout, res.stderr, wantVer.stdout)
+		}
+	}
+
+	// Bare parent commands still print help and exit 0.
+	for _, parent := range []string{"dep", "plugin"} {
+		res := execCLI(t, sb.WorkDir, envMap, "", nil, nil, parent)
+		if res.code != 0 || !strings.Contains(res.stdout, "Available Commands:") {
+			t.Fatalf("pb %s: want exit 0 with help, got code=%d stdout=%q stderr=%q", parent, res.code, res.stdout, res.stderr)
+		}
+	}
+
+	// Unknown subcommands on root and parent commands must fail closed with non-zero exit.
+	for _, tc := range []struct {
+		args    []string
+		wantSub string
+	}{
+		{args: []string{"bogus"}, wantSub: `unknown command "bogus" for "pb"`},
+		{args: []string{"dep", "add", "github.com/googleapis/googleapis"}, wantSub: `unknown command "add" for "pb dep"`},
+		{args: []string{"plugin", "bogus"}, wantSub: `unknown command "bogus" for "pb plugin"`},
+	} {
+		res := execCLI(t, sb.WorkDir, envMap, "", nil, nil, tc.args...)
+		if res.code == 0 || !strings.Contains(res.stderr, tc.wantSub) {
+			t.Fatalf("pb %v: want non-zero with %q in stderr, got code=%d stdout=%q stderr=%q", tc.args, tc.wantSub, res.code, res.stdout, res.stderr)
+		}
+	}
+
+	// Completion on parent commands lists subcommands cleanly and suppresses file completion after unknown args.
+	for _, tc := range []struct {
+		parent  string
+		wantSub string
+	}{
+		{parent: "dep", wantSub: "tidy"},
+		{parent: "plugin", wantSub: "build"},
+	} {
+		compSub := runComplete(t, sb.WorkDir, envMap, nil, nil, tc.parent, "")
+		if compSub.directive != cobra.ShellCompDirectiveNoFileComp || !slices.Contains(compSub.values, tc.wantSub) {
+			t.Fatalf("pb __complete %s \"\": directive=%v values=%v, want NoFileComp containing %q", tc.parent, compSub.directive, compSub.values, tc.wantSub)
+		}
+		compBogus := runComplete(t, sb.WorkDir, envMap, nil, nil, tc.parent, "bogus", "")
+		if compBogus.directive != cobra.ShellCompDirectiveNoFileComp || len(compBogus.values) != 0 {
+			t.Fatalf("pb __complete %s bogus \"\": directive=%v values=%v, want NoFileComp with 0 values", tc.parent, compBogus.directive, compBogus.values)
 		}
 	}
 }

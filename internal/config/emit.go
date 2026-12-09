@@ -998,9 +998,64 @@ func FormatManifestSource(src []byte) ([]byte, error) {
 	return out, nil
 }
 
+// FormatManifestWithSource formats `m` canonically while preserving YAML `#`
+// comments from `prevSrc` on surviving keys and entries. When `prevSrc` is empty
+// or contains no comments, it delegates directly to `FormatManifest`.
+func FormatManifestWithSource(m *Manifest, prevSrc []byte) ([]byte, error) {
+	if len(prevSrc) == 0 || bytes.IndexByte(prevSrc, '#') < 0 {
+		return FormatManifest(m)
+	}
+	if m == nil {
+		return nil, fmt.Errorf("%w: nil manifest", ErrInvalidSchema)
+	}
+	if err := validateManifestParams(m); err != nil {
+		return nil, err
+	}
+	prevM, doc, err := ParseManifestWithDoc(prevSrc)
+	if err != nil {
+		return nil, err
+	}
+	norm := *m
+	if norm.Root == "" {
+		norm.Root = "."
+	}
+	ann := buildYAMLAnnotations(prevSrc, doc)
+	out := emitManifestWithPrev(&norm, prevM, doc, ann)
+	out2, err := FormatManifestSource(out)
+	if err != nil {
+		return nil, err
+	}
+	if !bytes.Equal(out, out2) {
+		return nil, fmt.Errorf("%w: manifest emission is not idempotent", ErrInvalidSchema)
+	}
+	return out, nil
+}
+
+func manifestHasEmittedKeys(m *Manifest) bool {
+	return m.Module != "" ||
+		(m.Root != "" && m.Root != ".") ||
+		len(m.Deps) > 0 ||
+		len(m.Replace) > 0 ||
+		m.Lint != nil ||
+		m.Breaking != nil ||
+		m.Generate != nil ||
+		m.Trust != nil
+}
+
 func emitManifest(m *Manifest, doc *ast.MappingNode, ann *yamlAnn) []byte {
+	return emitManifestWithPrev(m, m, doc, ann)
+}
+
+func emitManifestWithPrev(m, prev *Manifest, doc *ast.MappingNode, ann *yamlAnn) []byte {
 	idx := indexMapping(doc)
 	e := newYAMLEmitter()
+
+	// When an empty `{}` or comments-only `prevSrc` gains top-level keys, carry
+	// document-level header/inline comments onto the first emitted key (`e.finish`
+	// only emits `ann.docHead`/`ann.docInline` when the output itself remains empty).
+	if ann != nil && (doc == nil || len(doc.Values) == 0) && manifestHasEmittedKeys(m) {
+		e.carry(nodeComments{head: ann.docHead, inline: ann.docInline})
+	}
 
 	if m.Module != "" {
 		e.scalar("module", m.Module, ann.kvOf(idx["module"]))
@@ -1031,7 +1086,11 @@ func emitManifest(m *Manifest, doc *ast.MappingNode, ann *yamlAnn) []byte {
 	emitReplaceMap(e, idx["replace"], m.Replace, ann)
 	emitLint(e, idx["lint"], m.Lint, ann)
 	emitBreaking(e, idx["breaking"], m.Breaking, ann)
-	emitGenerate(e, idx["generate"], m.Generate, ann)
+	var prevGen *GenerateConfig
+	if prev != nil {
+		prevGen = prev.Generate
+	}
+	emitGenerate(e, idx["generate"], m.Generate, prevGen, ann)
 	emitTrust(e, idx["trust"], m.Trust, ann)
 
 	return e.finish(ann)
@@ -1183,24 +1242,24 @@ func emitCheckBody(
 					rawItem = seq.Values[i]
 				}
 				itemNC := ann.seqElemAt(seq, i)
-				if rawItem == nil {
-					e.mapItem(itemNC, func() {
-						emitSortedStrings(e, "paths", ig.Paths, nil, ann, false)
-						emitSortedStrings(e, "rules", ig.Rules, nil, ann, false)
-					})
-				} else if itemMap, isMap := rawItem.(*ast.MappingNode); isMap {
+				if itemMap, isMap := rawItem.(*ast.MappingNode); isMap {
 					iidx := indexMapping(itemMap)
 					e.mapItem(itemNC, func() {
 						emitSortedStrings(e, "paths", ig.Paths, iidx["paths"], ann, false)
 						emitSortedStrings(e, "rules", ig.Rules, iidx["rules"], ann, false)
 					})
-				} else {
+				} else if rawItem != nil && len(ig.Paths) == 1 && len(ig.Rules) == 0 {
 					elemNC := nodeComments{inline: itemNC.inline}
 					itemNC.inline = ""
 					e.mapItem(itemNC, func() {
 						e.sequenceHeader("paths", nodeComments{}, func() {
 							e.scalarItem(Spell(ig.Paths[0]), elemNC)
 						})
+					})
+				} else {
+					e.mapItem(itemNC, func() {
+						emitSortedStrings(e, "paths", ig.Paths, nil, ann, false)
+						emitSortedStrings(e, "rules", ig.Rules, nil, ann, false)
 					})
 				}
 			}
@@ -1266,7 +1325,94 @@ func isEmptyGenerateJob(job *GenerateJob) bool {
 	return len(job.Inputs) == 0 && !job.Clean && len(job.Plugins) == 0 && len(job.Overrides) == 0
 }
 
-func emitGenerateJobBody(e *yamlEmitter, sub map[string]*ast.MappingValueNode, job *GenerateJob, ann *yamlAnn) {
+func overrideSpecEqual(a, b OverrideSpec) bool {
+	return overrideSpecEqualExceptIgnored(a, b) && slices.Equal(a.Except, b.Except)
+}
+
+func overrideSpecEqualExceptIgnored(a, b OverrideSpec) bool {
+	return a.Module == b.Module &&
+		a.Option == b.Option &&
+		a.Preserve == b.Preserve &&
+		a.HasValue == b.HasValue &&
+		a.Value == b.Value &&
+		a.CEL == b.CEL &&
+		slices.Equal(a.Files, b.Files)
+}
+
+func isOrderedSubsequence(sub, full []string) bool {
+	if len(sub) > len(full) {
+		return false
+	}
+	j := 0
+	for _, s := range sub {
+		for j < len(full) && full[j] != s {
+			j++
+		}
+		if j >= len(full) {
+			return false
+		}
+		j++
+	}
+	return true
+}
+
+func matchOverrideIndices(cur, prev []OverrideSpec, seqLen int) []int {
+	idx := make([]int, len(cur))
+	for i := range idx {
+		idx[i] = -1
+	}
+	used := make([]bool, len(prev))
+	for i, ov := range cur {
+		for j, pov := range prev {
+			if j < seqLen && !used[j] && overrideSpecEqual(ov, pov) {
+				used[j] = true
+				idx[i] = j
+				break
+			}
+		}
+	}
+	for i, ov := range cur {
+		if idx[i] >= 0 {
+			continue
+		}
+		for j, pov := range prev {
+			if j < seqLen && !used[j] && overrideSpecEqualExceptIgnored(ov, pov) && isOrderedSubsequence(ov.Except, pov.Except) {
+				used[j] = true
+				idx[i] = j
+				break
+			}
+		}
+	}
+	return idx
+}
+
+func emitMatchedOrderedStrings(e *yamlEmitter, key string, vals, prevVals []string, kv *ast.MappingValueNode, ann *yamlAnn) {
+	if len(vals) == 0 {
+		e.carry(ann.kvOf(kv))
+		return
+	}
+	seq := kvSequence(kv)
+	if seq == nil || len(prevVals) == 0 {
+		emitOrderedStrings(e, key, vals, kv, ann)
+		return
+	}
+	used := make([]bool, len(prevVals))
+	e.sequenceHeader(key, ann.kvOf(kv), func() {
+		for _, v := range vals {
+			var nc nodeComments
+			for j, pv := range prevVals {
+				if j < len(seq.Values) && !used[j] && pv == v {
+					used[j] = true
+					nc = ann.seqElemAt(seq, j)
+					break
+				}
+			}
+			e.scalarItem(Spell(v), nc)
+		}
+	})
+}
+
+func emitGenerateJobBody(e *yamlEmitter, sub map[string]*ast.MappingValueNode, job, prevJob *GenerateJob, ann *yamlAnn) {
 	emitInputSpecs(e, sub["inputs"], job.Inputs, ann)
 	if job.Clean {
 		e.literal("clean", "true", ann.kvOf(sub["clean"]))
@@ -1313,17 +1459,36 @@ func emitGenerateJobBody(e *yamlEmitter, sub map[string]*ast.MappingValueNode, j
 	} else {
 		okv := sub["overrides"]
 		seq := kvSequence(okv)
+		var prevOverrides []OverrideSpec
+		if prevJob != nil {
+			prevOverrides = prevJob.Overrides
+		}
+		seqLen := 0
+		if seq != nil {
+			seqLen = len(seq.Values)
+		}
+		ovIdx := matchOverrideIndices(job.Overrides, prevOverrides, seqLen)
 		e.sequenceHeader("overrides", ann.kvOf(okv), func() {
 			for i, ov := range job.Overrides {
-				osub := indexMapping(seqMappingAt(seq, i))
-				e.mapItem(ann.seqElemAt(seq, i), func() {
+				srcIdx := ovIdx[i]
+				var osub map[string]*ast.MappingValueNode
+				var elemNC nodeComments
+				var prevExcept []string
+				if srcIdx >= 0 {
+					osub = indexMapping(seqMappingAt(seq, srcIdx))
+					elemNC = ann.seqElemAt(seq, srcIdx)
+					if srcIdx < len(prevOverrides) {
+						prevExcept = prevOverrides[srcIdx].Except
+					}
+				}
+				e.mapItem(elemNC, func() {
 					emitOrderedStrings(e, "files", ov.Files, osub["files"], ann)
 					if ov.Module != "" {
 						e.scalar("module", ov.Module, ann.kvOf(osub["module"]))
 					} else {
 						e.carry(ann.kvOf(osub["module"]))
 					}
-					emitOrderedStrings(e, "except", ov.Except, osub["except"], ann)
+					emitMatchedOrderedStrings(e, "except", ov.Except, prevExcept, osub["except"], ann)
 					e.scalar("option", ov.Option, ann.kvOf(osub["option"]))
 					if ov.Preserve {
 						e.literal("preserve", "true", ann.kvOf(osub["preserve"]))
@@ -1342,7 +1507,7 @@ func emitGenerateJobBody(e *yamlEmitter, sub map[string]*ast.MappingValueNode, j
 	}
 }
 
-func emitGenerate(e *yamlEmitter, kv *ast.MappingValueNode, gc *GenerateConfig, ann *yamlAnn) {
+func emitGenerate(e *yamlEmitter, kv *ast.MappingValueNode, gc, prevGC *GenerateConfig, ann *yamlAnn) {
 	if gc == nil {
 		e.carry(ann.kvOf(kv))
 		return
@@ -1359,8 +1524,12 @@ func emitGenerate(e *yamlEmitter, kv *ast.MappingValueNode, gc *GenerateConfig, 
 		return
 	}
 	sub := indexMapping(mp)
+	var prevDefaultJob *GenerateJob
+	if prevGC != nil {
+		prevDefaultJob = &prevGC.GenerateJob
+	}
 	e.mapping("generate", ann.kvOf(kv), func() {
-		emitGenerateJobBody(e, sub, &gc.GenerateJob, ann)
+		emitGenerateJobBody(e, sub, &gc.GenerateJob, prevDefaultJob, ann)
 		if len(gc.Jobs) == 0 {
 			e.carry(ann.kvOf(sub["jobs"]))
 			return
@@ -1388,8 +1557,14 @@ func emitGenerate(e *yamlEmitter, kv *ast.MappingValueNode, gc *GenerateConfig, 
 					continue
 				}
 				nsub := indexMapping(nmp)
+				var prevNamedJob *GenerateJob
+				if prevGC != nil {
+					if pj, ok := prevGC.Jobs[name]; ok {
+						prevNamedJob = &pj
+					}
+				}
 				e.mapping(name, nnc, func() {
-					emitGenerateJobBody(e, nsub, &job, ann)
+					emitGenerateJobBody(e, nsub, &job, prevNamedJob, ann)
 				})
 			}
 		})

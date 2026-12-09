@@ -404,6 +404,9 @@ container daemon and publish them to OCI registries with immutable tag protectio
 		Example: `  pb plugin build --out ./dist/oci --entrypoint /protoc-gen-acme --executable protoc-gen-acme \
     --platform linux/amd64=./dist/linux_amd64 --platform darwin/arm64=./dist/darwin_arm64
   pb plugin push ghcr.io/acme/protoc-gen-acme:v1.0.0 --from ./dist/oci`,
+		Args:              cobra.NoArgs,
+		ValidArgsFunction: cobra.NoFileCompletions,
+		RunE:              helpOnlyRunE,
 	}
 	cmd.AddCommand(pluginBuildCmd(env), pluginPushCmd(env))
 	return cmd

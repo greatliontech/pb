@@ -2098,3 +2098,66 @@ func TestLinkCombinedInputsReportsStructuredUnsatisfiedImports(t *testing.T) {
 		t.Fatalf("mixed unsatisfied imports = %+v, want %+v", mixedUErr.Imports, wantMixed)
 	}
 }
+
+func TestUnsatisfiedImportWellKnownHints(t *testing.T) {
+	cases := []struct {
+		imp     string
+		wantMod string
+	}{
+		{"google/type/money.proto", "github.com/googleapis/googleapis"},
+		{"google/api/annotations.proto", "github.com/googleapis/googleapis"},
+		{"google/rpc/status.proto", "github.com/googleapis/googleapis"},
+		{"google/longrunning/operations.proto", "github.com/googleapis/googleapis"},
+		{"buf/validate/validate.proto", "github.com/bufbuild/protovalidate/proto/protovalidate"},
+		{"validate/validate.proto", "github.com/bufbuild/protoc-gen-validate"},
+		{"cel/expr/syntax.proto", "github.com/google/cel-spec/proto"},
+		{"protoc-gen-openapiv2/options/annotations.proto", "github.com/grpc-ecosystem/grpc-gateway"},
+		{"grpc/health/v1/health.proto", "github.com/grpc/grpc-proto"},
+		{"opentelemetry/proto/trace/v1/trace.proto", "github.com/open-telemetry/opentelemetry-proto"},
+		{"opencensus/proto/trace/v1/trace.proto", "github.com/census-instrumentation/opencensus-proto/src"},
+		{"io/prometheus/client/metrics.proto", "github.com/prometheus/client_model"},
+		{"xds/core/v3/resource.proto", "github.com/cncf/xds"},
+		{"udpa/annotations/status.proto", "github.com/cncf/xds"},
+		{"envoy/api/v2/core/base.proto", "github.com/envoyproxy/envoy/api"},
+		// Negative controls: embedded WKTs, boundary non-matches, custom paths.
+		{"", ""},
+		{"google/protobuf/timestamp.proto", ""},
+		{"google/apix/foo.proto", ""},
+		{"validate/other.proto", ""},
+		{"acme/v1/foo.proto", ""},
+	}
+	for _, tc := range cases {
+		got, ok := SuggestModuleForImport(tc.imp)
+		if (tc.wantMod != "") != ok || got != tc.wantMod {
+			t.Errorf("SuggestModuleForImport(%q) = (%q, %v), want (%q, %v)", tc.imp, got, ok, tc.wantMod, tc.wantMod != "")
+		}
+		for _, modName := range []string{"", "github.com/acme/mod"} {
+			errMsg := (&UnsatisfiedImportError{
+				Imports: []UnsatisfiedImport{{Module: modName, File: "a.proto", Import: tc.imp}},
+			}).Error()
+			wantHint := "try: pb dep get " + tc.wantMod + "@latest"
+			if tc.wantMod != "" && !strings.Contains(errMsg, wantHint) {
+				t.Errorf("UnsatisfiedImportError(mod=%q, imp=%q) missing hint %q: %s", modName, tc.imp, wantHint, errMsg)
+			}
+			if tc.wantMod == "" && strings.Contains(errMsg, "try: pb dep get") {
+				t.Errorf("UnsatisfiedImportError(mod=%q, imp=%q) unexpectedly included hint: %s", modName, tc.imp, errMsg)
+			}
+		}
+	}
+
+	// Verify wellKnownImportPrefixes entries are pairwise prefix-free so lookup order cannot shadow.
+	for i := range wellKnownImportPrefixes {
+		for j := range wellKnownImportPrefixes {
+			if i == j {
+				continue
+			}
+			a, b := wellKnownImportPrefixes[i], wellKnownImportPrefixes[j]
+			if a.isDir && strings.HasPrefix(b.prefix, a.prefix) {
+				t.Errorf("wellKnownImportPrefixes[%d] (%q) shadows [%d] (%q)", i, a.prefix, j, b.prefix)
+			}
+			if !a.isDir && !b.isDir && a.prefix == b.prefix {
+				t.Errorf("duplicate exact wellKnownImportPrefixes entry %q", a.prefix)
+			}
+		}
+	}
+}

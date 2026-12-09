@@ -18,7 +18,7 @@
 pb <command> [subcommand] [flags] [arguments...]
 ```
 
-Every command accepts `-h` / `--help` to print usage, flag descriptions, and copy-pastable examples.
+Every command accepts `-h` / `--help` to print usage, flag descriptions, and copy-pastable examples. Pass `pb --version` / `pb -v` (or `pb version`) to print the installed binary version.
 
 ---
 
@@ -586,12 +586,14 @@ pb clean --plugincache
 
 ```text
 pb version
+pb --version
 ```
 
-Print `pb <version>` to `stdout`.
+Print `pb <version>` to `stdout` (also available via the root version flag).
 
 ```sh
 pb version
+pb --version
 ```
 
 ---

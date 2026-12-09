@@ -143,7 +143,9 @@ flags, PB* environment variables, and <UserConfigDir>/pb/config.yaml.`,
   pb generate`,
 		SilenceUsage:  true,
 		SilenceErrors: true,
+		Version:       resolvedVersion(),
 	}
+	root.SetVersionTemplate("pb {{.Version}}\n")
 
 	root.AddCommand(
 		initCmd(env),
@@ -372,6 +374,10 @@ with passive offline snapshot evaluation.`,
 	cmd.Flags().StringVar(&configPath, "config", "", "explicit pb.yaml configuration file")
 	registerWorldFlagCompletions(cmd)
 	return cmd
+}
+
+func helpOnlyRunE(c *cobra.Command, _ []string) error {
+	return c.Help()
 }
 
 func versionCmd() *cobra.Command {

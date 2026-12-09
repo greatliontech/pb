@@ -1033,3 +1033,272 @@ func TestLoadAndFallbackMachineSettingsNilGetenvHonorsAmbientEnv(t *testing.T) {
 		t.Fatalf("FallbackMachineSettingsPreservingTrustedRoot(nil) KeyTrustedRoot = %+v (%v), want %q", fbTR, err, envRoot)
 	}
 }
+
+func TestFormatManifestWithSourcePreservesComments(t *testing.T) {
+	prevSrc := []byte(`# yaml-language-server: $schema=https://greatliontech.github.io/pb/schemas/pb.schema.json
+# top module doc
+module: github.com/acme/orders # inline module
+
+# dependencies section
+deps:
+  # keep this dep
+  github.com/acme/keep: v1.0.0 # keep inline
+  # drop this dead dep
+  github.com/acme/dead: v0.1.0 # drop inline
+
+# lint policy
+lint:
+  exclude:
+    # legacy rpc name
+    - pb:RPC_REQUEST_STANDARD_NAME
+
+generate:
+  plugins:
+    # go codegen plugin
+    - ref: ghcr.io/acme/protoc-gen-go:v1.0.0
+      out: gen
+  overrides:
+    # pruned dead module override
+    - files:
+        - "**"
+      module: github.com/acme/dead
+      option: go_package
+      value: example.com/dead
+    # surviving override
+    - files:
+        - "**"
+      option: go_package
+      value: example.com/orders # surviving inline
+`)
+	m, err := config.ParseManifest(prevSrc)
+	if err != nil {
+		t.Fatalf("ParseManifest: %v", err)
+	}
+	delete(m.Deps, "github.com/acme/dead")
+	m.Deps["github.com/acme/keep"] = "v1.2.0"
+	m.Deps["github.com/acme/added"] = "v0.5.0"
+	m.Generate.Overrides = m.Generate.Overrides[1:]
+
+	got, err := config.FormatManifestWithSource(m, prevSrc)
+	if err != nil {
+		t.Fatalf("FormatManifestWithSource: %v", err)
+	}
+	gotStr := string(got)
+	for _, want := range []string{
+		"# yaml-language-server: $schema=https://greatliontech.github.io/pb/schemas/pb.schema.json",
+		"# top module doc",
+		"module: github.com/acme/orders # inline module",
+		"# dependencies section",
+		"# keep this dep",
+		"github.com/acme/keep: v1.2.0 # keep inline",
+		"github.com/acme/added: v0.5.0",
+		"# lint policy",
+		"# legacy rpc name",
+		"# surviving override",
+		"value: example.com/orders # surviving inline",
+	} {
+		if !strings.Contains(gotStr, want) {
+			t.Errorf("missing expected snippet %q in output:\n%s", want, gotStr)
+		}
+	}
+	for _, forbid := range []string{
+		"github.com/acme/dead",
+		"# drop this dead dep",
+		"# drop inline",
+		"# pruned dead module override",
+	} {
+		if strings.Contains(gotStr, forbid) {
+			t.Errorf("unexpected dropped snippet %q in output:\n%s", forbid, gotStr)
+		}
+	}
+	// Output must be canonical under `FormatManifestSource` (`pb fmt --check`).
+	canon, err := config.FormatManifestSource(got)
+	if err != nil {
+		t.Fatalf("FormatManifestSource(got): %v", err)
+	}
+	if !bytes.Equal(got, canon) {
+		t.Fatalf("FormatManifestWithSource output not canonical:\n--- got ---\n%s\n--- canon ---\n%s", got, canon)
+	}
+
+	// Emptying deps when deps was the first key must still carry the top-of-file $schema comment,
+	// and re-populating that empty `{}` or comments-only manifest must preserve `$schema` too.
+	consumerPrev := []byte(`# yaml-language-server: $schema=https://greatliontech.github.io/pb/schemas/pb.schema.json
+deps:
+  github.com/acme/dead: v1.0.0
+`)
+	cm, err := config.ParseManifest(consumerPrev)
+	if err != nil {
+		t.Fatalf("ParseManifest(consumer): %v", err)
+	}
+	cm.Deps = nil
+	cGot, err := config.FormatManifestWithSource(cm, consumerPrev)
+	if err != nil {
+		t.Fatalf("FormatManifestWithSource(consumer empty): %v", err)
+	}
+	if !strings.Contains(string(cGot), "# yaml-language-server: $schema=") {
+		t.Fatalf("lost $schema comment when deps emptied:\n%s", cGot)
+	}
+	// Re-adding deps on top of empty `{}` with `$schema` (and inline comment on `{}`) preserves both.
+	cm.Deps = map[string]string{"github.com/acme/readded": "v1.0.0"}
+	cReadded, err := config.FormatManifestWithSource(cm, cGot)
+	if err != nil {
+		t.Fatalf("FormatManifestWithSource(empty {} -> non-empty): %v", err)
+	}
+	if !strings.Contains(string(cReadded), "# yaml-language-server: $schema=") || !strings.Contains(string(cReadded), "github.com/acme/readded: v1.0.0") {
+		t.Fatalf("lost $schema when empty {} became non-empty:\n%s", cReadded)
+	}
+	emptyInlinePrev := []byte("# yaml-language-server: $schema=https://greatliontech.github.io/pb/schemas/pb.schema.json\n{} # empty note\n")
+	cInlineReadded, err := config.FormatManifestWithSource(cm, emptyInlinePrev)
+	if err != nil {
+		t.Fatalf("FormatManifestWithSource(empty {} inline -> non-empty): %v", err)
+	}
+	if !strings.Contains(string(cInlineReadded), "# yaml-language-server: $schema=") || !strings.Contains(string(cInlineReadded), "# empty note") {
+		t.Fatalf("lost $schema or inline note when empty {} became non-empty:\n%s", cInlineReadded)
+	}
+	// Comments-only manifest becoming non-empty also preserves top-of-file comments.
+	commentsOnlyPrev := []byte("# yaml-language-server: $schema=https://greatliontech.github.io/pb/schemas/pb.schema.json\n# standalone note\n")
+	cFromComments, err := config.FormatManifestWithSource(cm, commentsOnlyPrev)
+	if err != nil {
+		t.Fatalf("FormatManifestWithSource(comments-only -> non-empty): %v", err)
+	}
+	if !strings.Contains(string(cFromComments), "# yaml-language-server: $schema=") || !strings.Contains(string(cFromComments), "# standalone note") {
+		t.Fatalf("lost comments when comments-only manifest became non-empty:\n%s", cFromComments)
+	}
+
+	// Simultaneous override pruning + `except` entry pruning keeps surviving comments accurately.
+	exceptPrev := []byte(`module: github.com/acme/exc
+generate:
+  plugins:
+    - ref: ghcr.io/acme/protoc-gen-go:v1.0.0
+      out: gen
+  overrides:
+    # dead module override
+    - files:
+        - "**"
+      module: github.com/acme/dead
+      option: go_package
+      value: example.com/dead
+    # global go_package override
+    - files:
+        - "**"
+      except:
+        # dead exclusion
+        - github.com/acme/dead # dead exc inline
+        # live exclusion
+        - github.com/acme/live # live exc inline
+      option: go_package
+      value: example.com/exc
+`)
+	em, err := config.ParseManifest(exceptPrev)
+	if err != nil {
+		t.Fatalf("ParseManifest(exceptPrev): %v", err)
+	}
+	em.Generate.Overrides = em.Generate.Overrides[1:]
+	em.Generate.Overrides[0].Except = []string{"github.com/acme/live"}
+	eGot, err := config.FormatManifestWithSource(em, exceptPrev)
+	if err != nil {
+		t.Fatalf("FormatManifestWithSource(except pruning): %v", err)
+	}
+	eStr := string(eGot)
+	for _, want := range []string{"# global go_package override", "# live exclusion", "- github.com/acme/live # live exc inline"} {
+		if !strings.Contains(eStr, want) {
+			t.Errorf("except-pruned output missing %q:\n%s", want, eStr)
+		}
+	}
+	for _, forbid := range []string{"# dead module override", "# dead exclusion", "# dead exc inline"} {
+		if strings.Contains(eStr, forbid) {
+			t.Errorf("except-pruned output retained dropped %q:\n%s", forbid, eStr)
+		}
+	}
+
+	// Reordering equal-length overrides moves each override's comments with its own spec,
+	// and replacing an override drops unrelated comments rather than misattributing by index.
+	reorderPrev := []byte(`module: github.com/acme/reord
+generate:
+  plugins:
+    - ref: ghcr.io/acme/protoc-gen-go:v1.0.0
+      out: gen
+  overrides:
+    # first comment
+    - files:
+        - a/**
+      option: go_package
+      value: example.com/a
+    # second comment
+    - files:
+        - b/**
+      option: go_package
+      value: example.com/b
+`)
+	rm, err := config.ParseManifest(reorderPrev)
+	if err != nil {
+		t.Fatalf("ParseManifest(reorderPrev): %v", err)
+	}
+	rm.Generate.Overrides[0], rm.Generate.Overrides[1] = rm.Generate.Overrides[1], rm.Generate.Overrides[0]
+	rGot, err := config.FormatManifestWithSource(rm, reorderPrev)
+	if err != nil {
+		t.Fatalf("FormatManifestWithSource(reorder): %v", err)
+	}
+	rStr := string(rGot)
+	idxSecond := strings.Index(rStr, "# second comment")
+	idxB := strings.Index(rStr, "b/**")
+	idxFirst := strings.Index(rStr, "# first comment")
+	idxA := strings.Index(rStr, "a/**")
+	if idxSecond < 0 || idxB <= idxSecond || idxFirst <= idxB || idxA <= idxFirst {
+		t.Fatalf("reordered equal-length overrides misattributed comments:\n%s", rStr)
+	}
+	rm.Generate.Overrides[0].Value = "example.com/replaced"
+	repGot, err := config.FormatManifestWithSource(rm, reorderPrev)
+	if err != nil {
+		t.Fatalf("FormatManifestWithSource(replace equal-len): %v", err)
+	}
+	if strings.Contains(string(repGot), "# second comment") || !strings.Contains(string(repGot), "# first comment") {
+		t.Fatalf("replaced equal-length override misattributed comments:\n%s", repGot)
+	}
+
+	// Adding deps from scratch preserves comments on surrounding sections.
+	noDepsPrev := []byte("# header\nmodule: github.com/acme/new\n# lint note\nlint:\n  exclude:\n    - pb:X\n")
+	nm, err := config.ParseManifest(noDepsPrev)
+	if err != nil {
+		t.Fatalf("ParseManifest(noDeps): %v", err)
+	}
+	nm.Deps = map[string]string{"github.com/acme/dep": "v1.0.0"}
+	nGot, err := config.FormatManifestWithSource(nm, noDepsPrev)
+	if err != nil {
+		t.Fatalf("FormatManifestWithSource(add deps): %v", err)
+	}
+	if !strings.Contains(string(nGot), "# header") || !strings.Contains(string(nGot), "# lint note") || !strings.Contains(string(nGot), "github.com/acme/dep: v1.0.0") {
+		t.Fatalf("unexpected add-deps output:\n%s", nGot)
+	}
+
+	// Mutating a shorthand ignore entry in `m` must neither silently drop Rules/extra Paths nor panic on empty Paths.
+	shorthandIgnorePrev := []byte("# header\nmodule: github.com/acme/ig\nlint:\n  ignore:\n    # legacy dir\n    - legacy/** # inline\n")
+	igm, err := config.ParseManifest(shorthandIgnorePrev)
+	if err != nil {
+		t.Fatalf("ParseManifest(shorthandIgnorePrev): %v", err)
+	}
+	igm.Lint.Ignore[0].Paths = append(igm.Lint.Ignore[0].Paths, "vendor/**")
+	igm.Lint.Ignore[0].Rules = []string{"pb:PACKAGE_VERSION_SUFFIX"}
+	igOut, err := config.FormatManifestWithSource(igm, shorthandIgnorePrev)
+	if err != nil {
+		t.Fatalf("FormatManifestWithSource(mutated shorthand ignore): %v", err)
+	}
+	igStr := string(igOut)
+	for _, want := range []string{"# header", "# legacy dir", "legacy/**", "vendor/**", "pb:PACKAGE_VERSION_SUFFIX"} {
+		if !strings.Contains(igStr, want) {
+			t.Errorf("mutated shorthand ignore missing %q:\n%s", want, igStr)
+		}
+	}
+	igm.Lint.Ignore[0].Paths = nil
+	if _, err := config.FormatManifestWithSource(igm, shorthandIgnorePrev); !errors.Is(err, config.ErrInvalidSchema) {
+		t.Fatalf("FormatManifestWithSource(empty ignore paths) = %v, want ErrInvalidSchema", err)
+	}
+
+	// Negative controls: nil manifest and invalid prevSrc fail closed.
+	if _, err := config.FormatManifestWithSource(nil, prevSrc); err == nil {
+		t.Fatal("FormatManifestWithSource(nil, prevSrc) succeeded")
+	}
+	if _, err := config.FormatManifestWithSource(m, []byte("# comment\nunknown_key: 1\n")); err == nil {
+		t.Fatal("FormatManifestWithSource with invalid prevSrc succeeded")
+	}
+}

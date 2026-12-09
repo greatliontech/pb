@@ -1671,3 +1671,263 @@ lint:
 		t.Fatalf("expected owned workspace module error on targeted Update, got %v", err)
 	}
 }
+
+func TestDepGetTidyUpdatePreserveCommentsAndImportHint(t *testing.T) {
+	ctx := context.Background()
+	proxy := pbtest.NewProxyServer(t,
+		pbtest.ModuleSpec{
+			Path:    "example.com/m/a",
+			Version: "v1.0.0",
+			Files: map[string]string{
+				"a/v1/a.proto": "syntax = \"proto3\";\npackage a.v1;\nmessage A {}\n",
+			},
+		},
+		pbtest.ModuleSpec{
+			Path:    "example.com/m/a",
+			Version: "v1.1.0",
+			Files: map[string]string{
+				"a/v1/a.proto": "syntax = \"proto3\";\npackage a.v1;\nmessage A { string v = 1; }\n",
+			},
+		},
+		pbtest.ModuleSpec{
+			Path:    "example.com/m/unused",
+			Version: "v1.0.0",
+			Files: map[string]string{
+				"u/v1/u.proto": "syntax = \"proto3\";\npackage u.v1;\nmessage U {}\n",
+			},
+		},
+	)
+	clientOpts := pbtest.NewProxyChain(t, true, proxy)
+
+	sb := pbtest.NewSandbox(t)
+	sb.WriteFiles(t, map[string]string{
+		"pb.yaml": `# yaml-language-server: $schema=https://greatliontech.github.io/pb/schemas/pb.schema.json
+# service manifest
+module: example.com/acme/app
+# keep lint comments
+lint:
+  exclude:
+    # legacy exception
+    - pb:RPC_REQUEST_STANDARD_NAME
+`,
+		"app/v1/app.proto": `syntax = "proto3";
+package app.v1;
+import "a/v1/a.proto";
+message App { a.v1.A a = 1; }
+`,
+	})
+	opts := Options{
+		WorkingDir:    sb.WorkDir,
+		CacheDir:      sb.CacheDir,
+		Cache:         sb.Cache,
+		ClientOptions: clientOpts,
+		Getenv:        sb.Getenv,
+	}
+
+	assertComments := func(stage string) {
+		t.Helper()
+		raw, err := os.ReadFile(filepath.Join(sb.WorkDir, "pb.yaml"))
+		if err != nil {
+			t.Fatalf("%s: read pb.yaml: %v", stage, err)
+		}
+		for _, want := range []string{
+			"# yaml-language-server: $schema=",
+			"# service manifest",
+			"# keep lint comments",
+			"# legacy exception",
+		} {
+			if !strings.Contains(string(raw), want) {
+				t.Fatalf("%s: lost comment %q in pb.yaml:\n%s", stage, want, raw)
+			}
+		}
+	}
+
+	// 1. `dep get` preserves comments and custom file mode while adding deps.
+	manifestPath := filepath.Join(sb.WorkDir, "pb.yaml")
+	if runtime.GOOS != "windows" {
+		if err := os.Chmod(manifestPath, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := Get(ctx, opts, []string{"example.com/m/a@v1.0.0", "example.com/m/unused@v1.0.0"}); err != nil {
+		t.Fatalf("Get: %v", err)
+	}
+	assertComments("after Get")
+	if runtime.GOOS != "windows" {
+		st, err := os.Stat(manifestPath)
+		if err != nil || st.Mode().Perm() != 0o600 {
+			t.Fatalf("after Get: mode = %o (%v), want 0600", st.Mode().Perm(), err)
+		}
+	}
+
+	// 2. Untargeted and targeted `dep update` preserve comments while advancing versions.
+	if err := Update(ctx, opts, nil); err != nil {
+		t.Fatalf("Update(nil): %v", err)
+	}
+	assertComments("after untargeted Update")
+	m, _ := sb.ReadManifest(t, ".")
+	if m.Deps["example.com/m/a"] != "v1.1.0" {
+		t.Fatalf("untargeted Update did not advance example.com/m/a: got %q", m.Deps["example.com/m/a"])
+	}
+	if err := Update(ctx, opts, []string{"example.com/m/a@v1.0.0"}); err != nil {
+		t.Fatalf("Update(targeted): %v", err)
+	}
+	assertComments("after targeted Update")
+	if err := Update(ctx, opts, []string{"example.com/m/a"}); err != nil {
+		t.Fatalf("Update(targeted latest): %v", err)
+	}
+	assertComments("after targeted Update latest")
+
+	// 3. `dep tidy` preserves comments while pruning unused dep.
+	if _, err := TidyProject(ctx, TidyOptions{
+		WorkingDir:    sb.WorkDir,
+		CacheDir:      sb.CacheDir,
+		Cache:         sb.Cache,
+		ClientOptions: clientOpts,
+		Getenv:        sb.Getenv,
+	}); err != nil {
+		t.Fatalf("TidyProject: %v", err)
+	}
+	assertComments("after Tidy")
+	m, _ = sb.ReadManifest(t, ".")
+	if _, hasUnused := m.Deps["example.com/m/unused"]; hasUnused {
+		t.Fatalf("TidyProject did not prune unused dep: %+v", m.Deps)
+	}
+
+	// 4. `writeUpdatedManifest` refuses symbolic link targets cleanly.
+	if runtime.GOOS != "windows" {
+		symDir := t.TempDir()
+		realFile := filepath.Join(symDir, "real.yaml")
+		linkFile := filepath.Join(symDir, "pb.yaml")
+		if err := os.WriteFile(realFile, []byte("module: example.com/acme/sym\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(realFile, linkFile); err != nil {
+			t.Fatal(err)
+		}
+		if err := writeUpdatedManifest(linkFile, &config.Manifest{Module: "example.com/acme/sym"}); !errors.Is(err, config.ErrSymlinkTarget) {
+			t.Fatalf("writeUpdatedManifest(symlink) = %v, want ErrSymlinkTarget", err)
+		}
+	}
+
+	// 5. `PruneUnreachableOverrides` honors `--locked` and preserves surviving comments when unlocked.
+	sbOv := pbtest.NewSandbox(t)
+	sbOv.WriteFiles(t, map[string]string{
+		"pb.yaml": `# header
+module: example.com/acme/ov
+deps:
+  example.com/m/a: v1.0.0
+generate:
+  plugins:
+    - local: protoc-gen-go
+      out: gen
+  overrides:
+    # dead override
+    - files:
+        - "**"
+      module: example.com/m/unused
+      option: go_package
+      value: example.com/unused
+    # keep override
+    - files:
+        - "**"
+      except:
+        # drop except
+        - example.com/m/unused
+        # keep except
+        - example.com/m/a
+      option: go_package
+      value: example.com/ov
+`,
+		"app/v1/app.proto": "syntax = \"proto3\";\npackage app.v1;\nimport \"a/v1/a.proto\";\nmessage App { a.v1.A a = 1; }\n",
+	})
+	if _, err := TidyProject(ctx, TidyOptions{
+		WorkingDir:    sbOv.WorkDir,
+		CacheDir:      sbOv.CacheDir,
+		Cache:         sbOv.Cache,
+		ClientOptions: clientOpts,
+		Getenv:        sbOv.Getenv,
+	}); err != nil {
+		t.Fatalf("initial TidyProject(ov): %v", err)
+	}
+	if _, err := TidyProject(ctx, TidyOptions{
+		WorkingDir:                sbOv.WorkDir,
+		CacheDir:                  sbOv.CacheDir,
+		Cache:                     sbOv.Cache,
+		ClientOptions:             clientOpts,
+		PruneUnreachableOverrides: true,
+		Locked:                    true,
+		Getenv:                    sbOv.Getenv,
+	}); !errors.Is(err, fetch.ErrLockedDrift) {
+		t.Fatalf("PruneUnreachableOverrides with Locked=true: got %v, want ErrLockedDrift", err)
+	}
+	if _, err := TidyProject(ctx, TidyOptions{
+		WorkingDir:                sbOv.WorkDir,
+		CacheDir:                  sbOv.CacheDir,
+		Cache:                     sbOv.Cache,
+		ClientOptions:             clientOpts,
+		PruneUnreachableOverrides: true,
+		Getenv:                    sbOv.Getenv,
+	}); err != nil {
+		t.Fatalf("PruneUnreachableOverrides: %v", err)
+	}
+	ovRaw, err := os.ReadFile(filepath.Join(sbOv.WorkDir, "pb.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"# header", "# keep override", "# keep except", "- example.com/m/a"} {
+		if !strings.Contains(string(ovRaw), want) {
+			t.Fatalf("PruneUnreachableOverrides lost %q:\n%s", want, ovRaw)
+		}
+	}
+	for _, forbid := range []string{"# dead override", "# drop except"} {
+		if strings.Contains(string(ovRaw), forbid) {
+			t.Fatalf("PruneUnreachableOverrides kept dropped %q:\n%s", forbid, ovRaw)
+		}
+	}
+
+	// 6. Unsatisfied well-known import suggests `pb dep get <module>@latest` (both plain and alongside deadDepErrs).
+	sbHint := pbtest.NewSandbox(t)
+	sbHint.WriteFiles(t, map[string]string{
+		"pb.yaml": "module: example.com/acme/hint\n",
+		"h/v1/h.proto": `syntax = "proto3";
+package h.v1;
+import "google/type/money.proto";
+message H { google.type.Money m = 1; }
+`,
+	})
+	_, err = TidyProject(ctx, TidyOptions{
+		WorkingDir:    sbHint.WorkDir,
+		CacheDir:      sbHint.CacheDir,
+		Cache:         sbHint.Cache,
+		ClientOptions: clientOpts,
+		Getenv:        sbHint.Getenv,
+	})
+	if err == nil || !strings.Contains(err.Error(), "try: pb dep get github.com/googleapis/googleapis@latest") {
+		t.Fatalf("expected actionable googleapis hint on unsatisfied import, got %v", err)
+	}
+	sbDeadHint := pbtest.NewSandbox(t)
+	sbDeadHint.WriteFiles(t, map[string]string{
+		"pb.yaml": "module: example.com/acme/deadhint\ndeps:\n  example.com/m/nonexistent: v1.0.0\n",
+		"h/v1/h.proto": `syntax = "proto3";
+package h.v1;
+import "google/type/money.proto";
+message H { google.type.Money m = 1; }
+`,
+	})
+	_, deadErr := TidyProject(ctx, TidyOptions{
+		WorkingDir:    sbDeadHint.WorkDir,
+		CacheDir:      sbDeadHint.CacheDir,
+		Cache:         sbDeadHint.Cache,
+		ClientOptions: clientOpts,
+		Getenv:        sbDeadHint.Getenv,
+	})
+	if deadErr == nil ||
+		!strings.Contains(deadErr.Error(), "example.com/m/nonexistent") ||
+		!strings.Contains(deadErr.Error(), "try: pb dep get github.com/googleapis/googleapis@latest") {
+		t.Fatalf("expected deadDepErrs attribution + googleapis hint, got %v", deadErr)
+	}
+	if !errors.Is(deadErr, fetch.ErrVersionNotFound) && !errors.Is(deadErr, fetch.ErrOriginNotFound) {
+		t.Fatalf("expected deadDepErrs error to preserve wrapped fetch sentinel, got %v", deadErr)
+	}
+}

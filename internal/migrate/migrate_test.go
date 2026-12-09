@@ -2000,3 +2000,24 @@ func TestOriginPathIgnoresAmbientGitDirHookEnv(t *testing.T) {
 		t.Fatalf("OriginPath under GIT_DIR=.git failed: got (%q, %v)", gotPath, err)
 	}
 }
+
+func TestWellKnownImportHintModulesSyncWithMigrateCatalog(t *testing.T) {
+	known := make(map[string]bool, len(Dependencies))
+	for _, entry := range Dependencies {
+		if entry.Path != "" {
+			known[entry.Path] = true
+		}
+	}
+	hinted := make(map[string]bool)
+	for _, modPath := range schema.WellKnownImportHintModules() {
+		hinted[modPath] = true
+		if !known[modPath] {
+			t.Errorf("schema.WellKnownImportHintModules references %q which is absent from migrate.Dependencies", modPath)
+		}
+	}
+	for modPath := range known {
+		if !hinted[modPath] {
+			t.Errorf("migrate.Dependencies module %q is missing from schema.WellKnownImportHintModules", modPath)
+		}
+	}
+}
