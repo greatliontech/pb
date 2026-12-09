@@ -2,6 +2,7 @@ package schema
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -270,6 +271,25 @@ func (o *Overlay) WalkRegularFiles(
 	rootAbsDir string,
 	skipSubdir func(absSubdir, relSlash string) (bool, error),
 ) (map[string]OverlayFile, error) {
+	return o.WalkRegularFilesContext(context.Background(), rootAbsDir, skipSubdir, nil)
+}
+
+// WalkRegularFilesContext walks regular files beneath `rootAbsDir` honoring `ctx`
+// cancellation, skipping subdirectories per `skipSubdir`, and reading disk file
+// bytes only when `shouldRead` is nil or returns true (leaving `Data` nil for
+// unread files while preserving their paths in the returned map).
+func (o *Overlay) WalkRegularFilesContext(
+	ctx context.Context,
+	rootAbsDir string,
+	skipSubdir func(absSubdir, relSlash string) (bool, error),
+	shouldRead func(relSlash string, info fs.FileInfo) bool,
+) (map[string]OverlayFile, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	cleanRoot, err := cleanAbsDirPath(rootAbsDir)
 	if err != nil {
 		return nil, err
@@ -300,6 +320,9 @@ func (o *Overlay) WalkRegularFiles(
 
 	if rootInfo, stErr := os.Stat(cleanRoot); stErr == nil && rootInfo.IsDir() {
 		wErr := filepath.WalkDir(cleanRoot, func(p string, d fs.DirEntry, err error) error {
+			if cErr := ctx.Err(); cErr != nil {
+				return cErr
+			}
 			if err != nil {
 				return err
 			}
@@ -320,29 +343,38 @@ func (o *Overlay) WalkRegularFiles(
 			if !d.Type().IsRegular() {
 				return nil
 			}
+			rel, rErr := filepath.Rel(cleanRoot, cleanP)
+			if rErr != nil {
+				return rErr
+			}
+			relSlash := filepath.ToSlash(rel)
 			if o != nil {
 				if ent, overridden := o.entries[cleanP]; overridden {
 					if ent.deleted {
 						return nil
 					}
-					rel, rErr := filepath.Rel(cleanRoot, cleanP)
-					if rErr != nil {
-						return rErr
+					var data []byte
+					if shouldRead == nil || shouldRead(relSlash, nil) {
+						data = slices.Clone(ent.data)
 					}
-					relSlash := filepath.ToSlash(rel)
-					out[relSlash] = OverlayFile{RelSlash: relSlash, HostPath: cleanP, Data: slices.Clone(ent.data)}
+					out[relSlash] = OverlayFile{RelSlash: relSlash, HostPath: cleanP, Data: data}
 					return nil
 				}
 			}
-			rel, rErr := filepath.Rel(cleanRoot, cleanP)
-			if rErr != nil {
-				return rErr
+			if shouldRead != nil {
+				info, iErr := d.Info()
+				if iErr != nil {
+					return iErr
+				}
+				if !shouldRead(relSlash, info) {
+					out[relSlash] = OverlayFile{RelSlash: relSlash, HostPath: cleanP}
+					return nil
+				}
 			}
 			raw, readErr := os.ReadFile(cleanP)
 			if readErr != nil {
 				return readErr
 			}
-			relSlash := filepath.ToSlash(rel)
 			out[relSlash] = OverlayFile{RelSlash: relSlash, HostPath: cleanP, Data: raw}
 			return nil
 		})
@@ -364,6 +396,9 @@ func (o *Overlay) WalkRegularFiles(
 		}
 		slices.Sort(keys)
 		for _, k := range keys {
+			if cErr := ctx.Err(); cErr != nil {
+				return nil, cErr
+			}
 			ent := o.entries[k]
 			if ent.deleted {
 				continue
@@ -393,7 +428,11 @@ func (o *Overlay) WalkRegularFiles(
 			if skipped {
 				continue
 			}
-			out[relSlash] = OverlayFile{RelSlash: relSlash, HostPath: k, Data: slices.Clone(ent.data)}
+			var data []byte
+			if shouldRead == nil || shouldRead(relSlash, nil) {
+				data = slices.Clone(ent.data)
+			}
+			out[relSlash] = OverlayFile{RelSlash: relSlash, HostPath: k, Data: data}
 		}
 	}
 

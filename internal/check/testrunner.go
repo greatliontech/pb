@@ -104,7 +104,7 @@ type discoveredTestRoot struct {
 // paired with local `*.rules.yaml` files under the target (`REQ-rule-test-runner`), returning
 // `ErrTestFailure` when any unexpected, missing, mislocated, or mis-fixed diagnostic occurs.
 func RunTests(ctx context.Context, opts TestOptions) (*TestSummary, error) {
-	roots, world, err := discoverTestRoots(ctx, opts)
+	roots, world, err := discoverTestRoots(ctx, opts, false, 0)
 	if err != nil {
 		return nil, err
 	}
@@ -266,38 +266,123 @@ func RunTests(ctx context.Context, opts TestOptions) (*TestSummary, error) {
 	return summary, nil
 }
 
-func discoverTestRoots(ctx context.Context, opts TestOptions) ([]discoveredTestRoot, *schema.World, error) {
-	world := opts.World
-	if world == nil {
-		// When explicit target files/dirs are passed outside a `pb.yaml` project, `LoadWorld` handles both
-		// project discovery and manifest-free fallback cleanly.
-		var worldTargets []string
-		for _, t := range opts.Targets {
-			if strings.HasSuffix(t, ".test.yaml") {
-				worldTargets = append(worldTargets, filepath.Dir(t))
-			} else {
-				worldTargets = append(worldTargets, t)
+const maxCompletionRuleFileBytes = 4 << 20 // 4 MiB
+
+// TestRuleSummary identifies one local rule discovered for `pb test --rule` completion.
+type TestRuleSummary struct {
+	ID     string
+	Kind   string
+	Target string
+}
+
+// ListTestRuleIDs discovers local `*.rules.yaml` files using the same root
+// discovery rules as `RunTests` (`discoverTestRoots`), strictly offline without
+// fetching external dependencies or evaluating CEL, and returns sorted unique
+// rule summaries. Parse errors in individual rule files are skipped so valid
+// sibling files still produce completions.
+func ListTestRuleIDs(ctx context.Context, opts TestOptions) ([]TestRuleSummary, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	opts.OfflineOnly = true
+	opts.Locked = false
+	if opts.World == nil {
+		world, err := loadTestWorld(ctx, opts, true, maxCompletionRuleFileBytes)
+		if err != nil {
+			return nil, err
+		}
+		opts.World = world
+	}
+	roots, _, err := discoverTestRoots(ctx, opts, true, maxCompletionRuleFileBytes)
+	if err != nil {
+		return nil, err
+	}
+	byID := make(map[string]TestRuleSummary)
+	for _, root := range roots {
+		for _, rel := range slices.Sorted(maps.Keys(root.ruleFiles)) {
+			if ctx.Err() != nil {
+				break
+			}
+			rf, pErr := config.ParseRuleFile(root.ruleFiles[rel])
+			if pErr != nil {
+				continue
+			}
+			for _, r := range rf.Rules {
+				if r.ID == "" {
+					continue
+				}
+				if _, exists := byID[r.ID]; !exists {
+					byID[r.ID] = TestRuleSummary{
+						ID:     r.ID,
+						Kind:   r.Kind,
+						Target: r.Target,
+					}
+				}
 			}
 		}
+	}
+	out := make([]TestRuleSummary, 0, len(byID))
+	for _, id := range slices.Sorted(maps.Keys(byID)) {
+		out = append(out, byID[id])
+	}
+	return out, nil
+}
+
+func loadTestWorld(ctx context.Context, opts TestOptions, skipExternalDeps bool, maxFileBytes int64) (*schema.World, error) {
+	// When explicit target files/dirs are passed outside a `pb.yaml` project, `LoadWorld` handles both
+	// project discovery and manifest-free fallback cleanly.
+	var worldTargets []string
+	for _, t := range opts.Targets {
+		if strings.HasSuffix(t, ".test.yaml") {
+			worldTargets = append(worldTargets, filepath.Dir(t))
+		} else {
+			worldTargets = append(worldTargets, t)
+		}
+	}
+	return schema.LoadWorld(ctx, schema.WorldOptions{
+		WorkingDir:        opts.WorkingDir,
+		IncludeDirs:       opts.IncludeDirs,
+		ForceManifestFree: opts.ForceManifestFree,
+		ConfigOverride:    opts.ConfigOverride,
+		ConfigDir:         opts.ConfigDir,
+		Targets:           worldTargets,
+		Overlay:           opts.Overlay,
+		Cache:             opts.Cache,
+		Client:            opts.Client,
+		ClientOptions:     opts.ClientOptions,
+		TrustedRoot:       opts.TrustedRoot,
+		Locked:            opts.Locked,
+		OfflineOnly:       opts.OfflineOnly,
+		SkipExternalDeps:  skipExternalDeps,
+		MaxFileBytes:      maxFileBytes,
+		Getenv:            opts.Getenv,
+	})
+}
+
+func discoverTestRoots(ctx context.Context, opts TestOptions, rulesOnly bool, maxFileBytes int64) ([]discoveredTestRoot, *schema.World, error) {
+	world := opts.World
+	if world == nil {
 		var err error
-		world, err = schema.LoadWorld(ctx, schema.WorldOptions{
-			WorkingDir:        opts.WorkingDir,
-			IncludeDirs:       opts.IncludeDirs,
-			ForceManifestFree: opts.ForceManifestFree,
-			ConfigOverride:    opts.ConfigOverride,
-			ConfigDir:         opts.ConfigDir,
-			Targets:           worldTargets,
-			Overlay:           opts.Overlay,
-			Cache:             opts.Cache,
-			Client:            opts.Client,
-			ClientOptions:     opts.ClientOptions,
-			TrustedRoot:       opts.TrustedRoot,
-			Locked:            opts.Locked,
-			OfflineOnly:       opts.OfflineOnly,
-			Getenv:            opts.Getenv,
-		})
+		world, err = loadTestWorld(ctx, opts, false, maxFileBytes)
 		if err != nil {
 			return nil, nil, err
+		}
+	}
+
+	var shouldRead func(relSlash string, info fs.FileInfo) bool
+	if rulesOnly {
+		shouldRead = func(relSlash string, info fs.FileInfo) bool {
+			leaf := relSlash
+			if idx := strings.LastIndexByte(relSlash, '/'); idx >= 0 {
+				leaf = relSlash[idx+1:]
+			}
+			if !config.IsRuleFileName(leaf) {
+				return false
+			}
+			if maxFileBytes > 0 && info != nil && info.Size() > maxFileBytes {
+				return false
+			}
+			return true
 		}
 	}
 
@@ -305,6 +390,9 @@ func discoverTestRoots(ctx context.Context, opts TestOptions) ([]discoveredTestR
 	seenInc := make(map[string]bool)
 
 	addWalkedRoot := func(label, moduleDir, incDir string, perFileBaseDir bool, preloadRules map[string][]byte, skipFn func(absSubdir, relSlash string) (bool, error)) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		incClean := filepath.Clean(incDir)
 		if eval, eErr := config.EvalExistingPath(incClean); eErr == nil {
 			incClean = eval
@@ -324,7 +412,7 @@ func discoverTestRoots(ctx context.Context, opts TestOptions) ([]discoveredTestR
 		}
 		seenInc[incClean] = true
 
-		walked, err := opts.Overlay.WalkRegularFiles(incClean, func(absSubdir, relSlash string) (bool, error) {
+		walked, err := opts.Overlay.WalkRegularFilesContext(ctx, incClean, func(absSubdir, relSlash string) (bool, error) {
 			b := filepath.Base(absSubdir)
 			if b == ".git" || b == "@v" {
 				return true, nil
@@ -333,7 +421,7 @@ func discoverTestRoots(ctx context.Context, opts TestOptions) ([]discoveredTestR
 				return skipFn(absSubdir, relSlash)
 			}
 			return false, nil
-		})
+		}, shouldRead)
 		if err != nil {
 			return err
 		}
@@ -343,7 +431,7 @@ func discoverTestRoots(ctx context.Context, opts TestOptions) ([]discoveredTestR
 			rules[k] = v
 		}
 		for rel, f := range walked {
-			if config.IsRuleFileName(rel) {
+			if config.IsRuleFileName(rel) && f.Data != nil {
 				rules[rel] = f.Data
 			}
 		}

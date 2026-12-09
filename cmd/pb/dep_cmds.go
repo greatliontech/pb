@@ -57,7 +57,8 @@ rulesets, and OCI plugins, and write a pruned, canonical pb.lock.`,
 
   # Verify in CI that pb.yaml and pb.lock need no changes
   pb dep tidy --locked`,
-		Args: cobra.NoArgs,
+		Args:              cobra.NoArgs,
+		ValidArgsFunction: cobra.NoFileCompletions,
 		RunE: func(c *cobra.Command, _ []string) error {
 			mc, err := env.loadMachineContext()
 			if err != nil {
@@ -90,7 +91,8 @@ func depDownloadCmd(env *cliEnv) *cobra.Command {
 declared in pb.yaml and pb.lock without pruning unused dependencies from pb.yaml.`,
 		Example: `  # Warm the local cache in CI before offline steps
   pb dep download --locked`,
-		Args: cobra.NoArgs,
+		Args:              cobra.NoArgs,
+		ValidArgsFunction: cobra.NoFileCompletions,
 		RunE: func(c *cobra.Command, _ []string) error {
 			mc, err := env.loadMachineContext()
 			if err != nil {
@@ -122,8 +124,9 @@ func depVerifyCmd(env *cliEnv) *cobra.Command {
 		Long: `Recompute archive digests, Git Merkle tree bindings, and cryptographic
 provenance offline across all cached modules, rulesets, and OCI plugins pinned
 in pb.lock against the active trust policy and trusted root.`,
-		Example: "  pb dep verify",
-		Args:    cobra.NoArgs,
+		Example:           "  pb dep verify",
+		Args:              cobra.NoArgs,
+		ValidArgsFunction: cobra.NoFileCompletions,
 		RunE: func(c *cobra.Command, _ []string) error {
 			mc, err := env.loadMachineContext()
 			if err != nil {
@@ -146,7 +149,8 @@ func depGraphCmd(env *cliEnv) *cobra.Command {
 		Long:  "Print all resolved MVS module requirement edges (<from> <to>@<version>) in deterministic lexical order.",
 		Example: `  pb dep graph
   pb dep graph --locked`,
-		Args: cobra.NoArgs,
+		Args:              cobra.NoArgs,
+		ValidArgsFunction: cobra.NoFileCompletions,
 		RunE: func(c *cobra.Command, _ []string) error {
 			mc, err := env.loadMachineContext()
 			if err != nil {
@@ -178,8 +182,9 @@ func depWhyCmd(env *cliEnv) *cobra.Command {
 		Use:     "why <module-path>",
 		Short:   "Print the shortest dependency chain requiring <module-path>",
 		Long:    "Explain why <module-path> is present in the resolved MVS build list by printing the shortest requirement chain from an owned root module.",
-		Example: `  pb dep why github.com/googleapis/googleapis`,
-		Args:    cobra.ExactArgs(1),
+		Example:           `  pb dep why github.com/googleapis/googleapis`,
+		Args:              cobra.ExactArgs(1),
+		ValidArgsFunction: completeDepWhy(env),
 		RunE: func(c *cobra.Command, args []string) error {
 			mc, err := env.loadMachineContext()
 			if err != nil {
@@ -216,7 +221,8 @@ and update pb.lock.`,
 
   # Remove a dependency
   pb dep get github.com/acme/legacy@none`,
-		Args: cobra.MinimumNArgs(1),
+		Args:              cobra.MinimumNArgs(1),
+		ValidArgsFunction: completeDepGet(env),
 		RunE: func(c *cobra.Command, args []string) error {
 			mc, err := env.loadMachineContext()
 			if err != nil {
@@ -239,6 +245,7 @@ re-resolve a named OCI plugin tag (<registry>/<repo>:<tag>) in pb.lock.`,
 
   # Refresh a mutable OCI plugin tag pin explicitly in pb.lock
   pb dep update ghcr.io/acme/protoc-gen-go:v1.36.0`,
+		ValidArgsFunction: completeDepUpdate(env),
 		RunE: func(c *cobra.Command, args []string) error {
 			mc, err := env.loadMachineContext()
 			if err != nil {

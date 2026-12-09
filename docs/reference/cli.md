@@ -33,7 +33,7 @@ When positional `[targets...]` (or `[paths...]` on `pb fmt`) are omitted:
 | `pb fmt` | `.` (the current working directory subtree; walks `.proto`, `pb.yaml`, `pb.work`, `*.rules.yaml`, and `*.test.yaml`, formatting machine `pb/config.yaml` only when named explicitly) |
 | `pb build`, `pb generate`, `pb lint`, `pb breaking`, `pb check`, `pb test`, `pb export <dir>`, `pb ls-files` | Enclosing module when inside a `pb.yaml` module; all declared `use` members when invoked at a `pb.work` workspace root; `.` resolved under `-I` / `--include` roots in manifest-free mode |
 
-When explicit `[targets...]` are supplied, each target may be a `.proto` file path, a directory subtree, or (in a `pb.work` workspace) a member module path or relative directory.
+When explicit `[targets...]` are supplied, each target may be a `.proto` file path, a directory subtree, or (in a `pb.work` workspace) a member directory.
 
 ### Standard Streams and Exit Codes
 
@@ -603,6 +603,8 @@ pb completion <bash|zsh|fish|powershell>
 ```
 
 Generate a shell tab-completion script for `bash`, `zsh`, `fish`, or `powershell` on `stdout`.
+
+Completions run strictly offline (`0` network I/O) and provide context-aware suggestions for enum flag values (diagnostic formats, payload encodings, runners, pull policies, target platforms), typed file and directory arguments, `pb.work` workspace targets, `pb.yaml` jobs and OCI plugin references, `pb dep` and `pb export` module targets, local Git branches and tags, local `*.rules.yaml` rule IDs, and Protobuf message types.
 
 ```sh
 source <(pb completion bash)

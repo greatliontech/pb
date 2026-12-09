@@ -263,7 +263,8 @@ remote URL and relative worktree subdirectory. Fails if pb.yaml already exists.`
 
   # Initialize with an explicit module path
   pb init github.com/acme/orders`,
-		Args: cobra.MaximumNArgs(1),
+		Args:              cobra.MaximumNArgs(1),
+		ValidArgsFunction: completeInitModule(env, true),
 		RunE: func(c *cobra.Command, args []string) error {
 			wd, err := env.effectiveWorkDir()
 			if err != nil {
@@ -296,7 +297,8 @@ holds and cache lockfiles. Cleans both caches when neither flag is specified.`,
 
   # Evict only cached OCI plugin images and signature carriers
   pb clean --plugincache`,
-		Args: cobra.NoArgs,
+		Args:              cobra.NoArgs,
+		ValidArgsFunction: cobra.NoFileCompletions,
 		RunE: func(c *cobra.Command, _ []string) error {
 			mc, err := env.loadMachineContext()
 			if err != nil {
@@ -331,7 +333,8 @@ with passive offline snapshot evaluation.`,
 
   # Launch with explicit manifest-free include roots
   pb lsp -I proto -I third_party`,
-		Args: cobra.NoArgs,
+		Args:              cobra.NoArgs,
+		ValidArgsFunction: cobra.NoFileCompletions,
 		RunE: func(c *cobra.Command, _ []string) error {
 			wd, err := env.effectiveWorkDir()
 			if err != nil {
@@ -367,16 +370,18 @@ with passive offline snapshot evaluation.`,
 	}
 	cmd.Flags().StringArrayVarP(&includeDirs, "include", "I", nil, "manifest-free include root directory (repeatable)")
 	cmd.Flags().StringVar(&configPath, "config", "", "explicit pb.yaml configuration file")
+	registerWorldFlagCompletions(cmd)
 	return cmd
 }
 
 func versionCmd() *cobra.Command {
 	return &cobra.Command{
-		Use:     "version",
-		Short:   "Print the pb version",
-		Long:    "Print the installed pb binary version to stdout.",
-		Example: "  pb version",
-		Args:    cobra.NoArgs,
+		Use:               "version",
+		Short:             "Print the pb version",
+		Long:              "Print the installed pb binary version to stdout.",
+		Example:           "  pb version",
+		Args:              cobra.NoArgs,
+		ValidArgsFunction: cobra.NoFileCompletions,
 		RunE: func(c *cobra.Command, _ []string) error {
 			_, err := fmt.Fprintf(c.OutOrStdout(), "pb %s\n", resolvedVersion())
 			return err
@@ -394,14 +399,14 @@ func completionCmd() *cobra.Command {
 
   # Load bash completions in the current session
   source <(pb completion bash)`,
-		ValidArgs: []string{"bash", "zsh", "fish", "powershell"},
-		Args:      cobra.ExactArgs(1),
+		Args:              cobra.ExactArgs(1),
+		ValidArgsFunction: completeCompletionShell,
 		RunE: func(c *cobra.Command, args []string) error {
 			root := c.Root()
 			out := c.OutOrStdout()
 			switch args[0] {
 			case "bash":
-				return root.GenBashCompletionV2(out, true)
+				return writeBashCompletion(root, out)
 			case "zsh":
 				return root.GenZshCompletion(out)
 			case "fish":

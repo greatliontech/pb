@@ -78,6 +78,7 @@ rule quick-fixes atomically in place.`,
   # Apply deterministic quick-fixes and emit JSON findings in CI
   pb lint --fix
   pb lint --locked --format json`,
+		ValidArgsFunction: completeWorkspaceTargets(env, []string{"proto"}),
 		RunE: func(c *cobra.Command, args []string) error {
 			if outFormat != "" && outFormat != "text" && outFormat != "json" {
 				return fmt.Errorf("invalid --format %q (expected text or json)", outFormat)
@@ -115,6 +116,8 @@ rule quick-fixes atomically in place.`,
 	cmd.Flags().StringArrayVarP(&includeDirs, "include", "I", nil, "manifest-free include root directory (repeatable)")
 	cmd.Flags().StringVar(&configPath, "config", "", "explicit pb.yaml configuration file")
 	cmd.Flags().BoolVar(&locked, "locked", false, "fail if pb.lock is missing or out of date")
+	registerFormatFlagCompletion(cmd)
+	registerWorldFlagCompletions(cmd)
 	return cmd
 }
 
@@ -137,6 +140,7 @@ version recorded in pb.lock).`,
 
   # Check against a remote repository tag in shallow CI clones
   pb breaking --locked --against https://github.com/acme/orders.git#v1.2.0`,
+		ValidArgsFunction: completeWorkspaceTargets(env, []string{"proto"}),
 		RunE: func(c *cobra.Command, args []string) error {
 			if outFormat != "" && outFormat != "text" && outFormat != "json" {
 				return fmt.Errorf("invalid --format %q (expected text or json)", outFormat)
@@ -174,6 +178,9 @@ version recorded in pb.lock).`,
 	cmd.Flags().StringArrayVarP(&includeDirs, "include", "I", nil, "manifest-free include root directory (repeatable)")
 	cmd.Flags().StringVar(&configPath, "config", "", "explicit pb.yaml configuration file")
 	cmd.Flags().BoolVar(&locked, "locked", false, "fail if pb.lock is missing or out of date")
+	registerAgainstFlagCompletion(cmd, env)
+	registerFormatFlagCompletion(cmd)
+	registerWorldFlagCompletions(cmd)
 	return cmd
 }
 
@@ -192,6 +199,7 @@ configured — breaking-change checks in a single unified pass.`,
 
   # Gate CI with lockfile verification and explicit baseline
   pb check --locked --against origin/main`,
+		ValidArgsFunction: completeWorkspaceTargets(env, []string{"proto"}),
 		RunE: func(c *cobra.Command, args []string) error {
 			if outFormat != "" && outFormat != "text" && outFormat != "json" {
 				return fmt.Errorf("invalid --format %q (expected text or json)", outFormat)
@@ -229,6 +237,9 @@ configured — breaking-change checks in a single unified pass.`,
 	cmd.Flags().StringArrayVarP(&includeDirs, "include", "I", nil, "manifest-free include root directory (repeatable)")
 	cmd.Flags().StringVar(&configPath, "config", "", "explicit pb.yaml configuration file")
 	cmd.Flags().BoolVar(&locked, "locked", false, "fail if pb.lock is missing or out of date")
+	registerAgainstFlagCompletion(cmd, env)
+	registerFormatFlagCompletion(cmd)
+	registerWorldFlagCompletions(cmd)
 	return cmd
 }
 
@@ -248,6 +259,7 @@ local *.rules.yaml files.`,
 
   # Run tests for a single rule ID inside rules/
   pb test --rule ENUM_ZERO_UNSPECIFIED ./rules`,
+		ValidArgsFunction: completeWorkspaceTargets(env, []string{"proto", "yaml"}),
 		RunE: func(c *cobra.Command, args []string) error {
 			mc, err := env.loadMachineContext()
 			if err != nil {
@@ -285,6 +297,8 @@ local *.rules.yaml files.`,
 	cmd.Flags().StringArrayVarP(&includeDirs, "include", "I", nil, "manifest-free include root directory (repeatable)")
 	cmd.Flags().StringVar(&configPath, "config", "", "explicit pb.yaml configuration file")
 	cmd.Flags().BoolVar(&locked, "locked", false, "fail if pb.lock is missing or out of date")
+	_ = cmd.RegisterFlagCompletionFunc("rule", completeTestRule(env))
+	registerWorldFlagCompletions(cmd)
 	return cmd
 }
 
@@ -315,6 +329,7 @@ lexical order.`,
 
   # Test a local plugin build without modifying pb.lock
   pb generate --plugin-override ghcr.io/acme/protoc-gen-go:v1.0.0=./bin/protoc-gen-go`,
+		ValidArgsFunction: completeWorkspaceTargets(env, []string{"proto"}),
 		RunE: func(c *cobra.Command, args []string) error {
 			mc, err := env.loadMachineContext()
 			if err != nil {
@@ -372,6 +387,11 @@ lexical order.`,
 	cmd.Flags().StringArrayVarP(&includeDirs, "include", "I", nil, "manifest-free include root directory (repeatable)")
 	cmd.Flags().StringVar(&configPath, "config", "", "explicit pb.yaml configuration file")
 	cmd.Flags().BoolVar(&locked, "locked", false, "fail if pb.lock is missing or out of date")
+	_ = cmd.RegisterFlagCompletionFunc("job", completeGenerateJob(env))
+	_ = cmd.RegisterFlagCompletionFunc("plugin-override", completeGeneratePluginOverride(env))
+	_ = cmd.RegisterFlagCompletionFunc("runner", staticCompletionFunc(runnerCompletions))
+	_ = cmd.RegisterFlagCompletionFunc("plugin-pull", staticCompletionFunc(pluginPullCompletions))
+	registerWorldFlagCompletions(cmd)
 	return cmd
 }
 
@@ -433,7 +453,8 @@ images) into a bit-for-bit reproducible multi-platform OCI Image Layout at
     --executable protoc-gen-acme \
     --platform linux/amd64=./dist/linux_amd64 \
     --platform darwin/arm64=./dist/darwin_arm64`,
-		Args: cobra.NoArgs,
+		Args:              cobra.NoArgs,
+		ValidArgsFunction: cobra.NoFileCompletions,
 		RunE: func(c *cobra.Command, _ []string) error {
 			wd, err := env.effectiveWorkDir()
 			if err != nil {
@@ -469,6 +490,8 @@ images) into a bit-for-bit reproducible multi-platform OCI Image Layout at
 	cmd.Flags().StringArrayVar(&rawPlatforms, "platform", nil, "<os>/<arch>=<rootfs-dir> platform entry (repeatable)")
 	cmd.Flags().StringArrayVar(&rawBases, "base", nil, "<os>/<arch>=<repo>@sha256:<hex> optional base image (repeatable)")
 	_ = cmd.MarkFlagRequired("out")
+	_ = cmd.MarkFlagDirname("out")
+	registerPlatformFlagCompletions(cmd, env)
 	return cmd
 }
 
@@ -492,7 +515,8 @@ an existing tag pointing to a different digest unless --force is given.`,
     --entrypoint /protoc-gen-acme \
     --executable protoc-gen-acme \
     --platform linux/amd64=./dist/linux_amd64`,
-		Args: cobra.ExactArgs(1),
+		Args:              cobra.ExactArgs(1),
+		ValidArgsFunction: completePluginPushRef(env),
 		RunE: func(c *cobra.Command, args []string) error {
 			wd, err := env.effectiveWorkDir()
 			if err != nil {
@@ -533,5 +557,7 @@ an existing tag pointing to a different digest unless --force is given.`,
 	cmd.Flags().StringArrayVar(&rawPlatforms, "platform", nil, "<os>/<arch>=<rootfs-dir> platform entry (repeatable)")
 	cmd.Flags().StringArrayVar(&rawBases, "base", nil, "<os>/<arch>=<repo>@sha256:<hex> optional base image (repeatable)")
 	cmd.Flags().BoolVar(&force, "force", false, "overwrite existing remote tag even when pointing to a different digest")
+	_ = cmd.MarkFlagDirname("from")
+	registerPlatformFlagCompletions(cmd, env)
 	return cmd
 }

@@ -106,9 +106,10 @@ type WorldOptions struct {
 	ClientOptions     *fetch.ClientOptions // optional template options cloned per world with TrustConfig + Replacements
 	TrustedRoot       *provenance.TrustedRoot
 	Getenv            func(string) string
-	Locked            bool // --locked: fail closed if pb.lock is missing or out of date
-	OfflineOnly       bool // pb lsp mode: never fetch unpinned modules over network or mutate pb.lock
-	SkipExternalDeps  bool // pb ls-files mode: load owned/include roots only without MVS/network
+	Locked            bool  // --locked: fail closed if pb.lock is missing or out of date
+	OfflineOnly       bool  // pb lsp mode: never fetch unpinned modules over network or mutate pb.lock
+	SkipExternalDeps  bool  // pb ls-files mode: load owned/include roots only without MVS/network
+	MaxFileBytes      int64 // optional per-file read limit during local tree walks (0 = unlimited)
 }
 
 // DiscoverWithOverlay performs upward project discovery (`REQ-cfg-discovery`) over `overlay` + disk,
@@ -287,7 +288,7 @@ func loadManifestFreeWorld(ctx context.Context, absWorkDir string, opts WorldOpt
 	}
 
 	for _, sp := range specs {
-		src, err := loadIncludeRootSource(sp.absDir, sp.label, opts.Overlay)
+		src, err := loadIncludeRootSource(ctx, sp.absDir, sp.label, opts.Overlay, opts.MaxFileBytes)
 		if err != nil {
 			return nil, err
 		}
@@ -329,11 +330,13 @@ func loadManifestFreeWorld(ctx context.Context, absWorkDir string, opts WorldOpt
 	return w, nil
 }
 
-func loadIncludeRootSource(absDir, label string, overlay *Overlay) (ModuleSource, error) {
+func loadIncludeRootSource(ctx context.Context, absDir, label string, overlay *Overlay, maxFileBytes int64) (ModuleSource, error) {
 	tree, _, err := ScanModuleTree(absDir, ScanOptions{
+		Context:       ctx,
 		RootSubdir:    ".",
 		CollectProtos: true,
 		SkipAtV:       true,
+		MaxFileBytes:  maxFileBytes,
 		Overlay:       overlay,
 	})
 	if err != nil {
@@ -352,7 +355,7 @@ func loadIncludeRootSource(absDir, label string, overlay *Overlay) (ModuleSource
 	}, nil
 }
 
-func loadOwnedModuleSource(moduleDir, relDir string, m *config.Manifest, overlay *Overlay) (ModuleSource, error) {
+func loadOwnedModuleSource(ctx context.Context, moduleDir, relDir string, m *config.Manifest, overlay *Overlay, maxFileBytes int64) (ModuleSource, error) {
 	normRoot, err := config.ValidateRootSubdir(m.Root)
 	if err != nil {
 		return ModuleSource{}, err
@@ -366,12 +369,14 @@ func loadOwnedModuleSource(moduleDir, relDir string, m *config.Manifest, overlay
 		modLabel = "module " + m.Module
 	}
 	tree, includeDir, err := ScanModuleTree(moduleDir, ScanOptions{
+		Context:             ctx,
 		RootSubdir:          normRoot,
 		DeclaredManifest:    isDeclaredModule,
 		SkipNestedManifests: !isDeclaredModule,
 		ValidatePaths:       isDeclaredModule,
 		CollectProtos:       isDeclaredModule,
 		SkipAtV:             true,
+		MaxFileBytes:        maxFileBytes,
 		ModuleLabel:         modLabel,
 		Overlay:             overlay,
 	})
@@ -469,7 +474,7 @@ func loadProjectWorld(ctx context.Context, absWorkDir string, layout *config.Pro
 
 	for _, mm := range members {
 		memberDir := filepath.Join(layout.RootDir, filepath.FromSlash(mm.UseDir))
-		src, lErr := loadOwnedModuleSource(memberDir, mm.UseDir, mm.Manifest, opts.Overlay)
+		src, lErr := loadOwnedModuleSource(ctx, memberDir, mm.UseDir, mm.Manifest, opts.Overlay, opts.MaxFileBytes)
 		if lErr != nil {
 			return nil, lErr
 		}

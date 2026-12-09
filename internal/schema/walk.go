@@ -2,6 +2,7 @@ package schema
 
 import (
 	"cmp"
+	"context"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -25,6 +26,7 @@ type ScannedTree struct {
 
 // ScanOptions configures `ScanModuleTree`.
 type ScanOptions struct {
+	Context             context.Context // optional cancellation context for filesystem walks
 	RootSubdir          string
 	DeclaredManifest    bool // fail with mod.ErrNestedManifest on any nested pb.yaml / PB.YAML
 	SkipNestedManifests bool // when !DeclaredManifest, skip subdirectories containing pb.yaml
@@ -32,6 +34,7 @@ type ScanOptions struct {
 	CollectProtos       bool // populate ProtoFiles / ProtoHostPath (excluding embedded WKTs)
 	SkipAtV             bool // skip `@v` cache subdirectories
 	AllowMissingDir     bool // return empty ScannedTree if `<moduleDir>/<RootSubdir>` does not exist
+	MaxFileBytes        int64 // optional per-file byte limit (0 = unlimited; oversized files are skipped)
 	ModuleLabel         string
 	Overlay             *Overlay
 }
@@ -71,7 +74,23 @@ func ScanModuleTree(moduleDir string, opts ScanOptions) (*ScannedTree, string, e
 		}
 	}
 
-	walked, err := opts.Overlay.WalkRegularFiles(includeDir, func(absSubdir, relSlash string) (bool, error) {
+	shouldRead := func(relSlash string, info fs.FileInfo) bool {
+		leaf := relSlash
+		if idx := strings.LastIndexByte(relSlash, '/'); idx >= 0 {
+			leaf = relSlash[idx+1:]
+		}
+		want := (opts.CollectProtos && config.IsProtoFileName(leaf) && !IsWellKnownImport(relSlash)) ||
+			config.IsRuleFileName(leaf)
+		if !want {
+			return false
+		}
+		if opts.MaxFileBytes > 0 && info != nil && info.Size() > opts.MaxFileBytes {
+			return false
+		}
+		return true
+	}
+
+	walked, err := opts.Overlay.WalkRegularFilesContext(opts.Context, includeDir, func(absSubdir, relSlash string) (bool, error) {
 		base := filepath.Base(absSubdir)
 		if base == ".git" || (opts.SkipAtV && base == "@v") {
 			return true, nil
@@ -101,7 +120,7 @@ func ScanModuleTree(moduleDir string, opts ScanOptions) (*ScannedTree, string, e
 			}
 		}
 		return false, nil
-	})
+	}, shouldRead)
 	if err != nil {
 		return nil, "", err
 	}
@@ -133,12 +152,15 @@ func ScanModuleTree(moduleDir string, opts ScanOptions) (*ScannedTree, string, e
 		}
 		switch {
 		case opts.CollectProtos && config.IsProtoFileName(leaf):
-			if IsWellKnownImport(relSlash) {
+			if IsWellKnownImport(relSlash) || (opts.MaxFileBytes > 0 && f.Data == nil) {
 				continue
 			}
 			protos[relSlash] = f.Data
 			protoHosts[relSlash] = f.HostPath
 		case config.IsRuleFileName(leaf):
+			if opts.MaxFileBytes > 0 && f.Data == nil {
+				continue
+			}
 			rules[relSlash] = f.Data
 			ruleHosts[relSlash] = f.HostPath
 		}
@@ -386,7 +408,7 @@ func DiscoverExtraModuleRuleFiles(
 		coveredLocalDirs[d] = true
 	}
 
-	walked, err := overlay.WalkRegularFiles(modClean, func(absSubdir, _ string) (bool, error) {
+	walked, err := overlay.WalkRegularFilesContext(context.Background(), modClean, func(absSubdir, _ string) (bool, error) {
 		b := filepath.Base(absSubdir)
 		if b == ".git" || b == "@v" {
 			return true, nil
@@ -404,6 +426,8 @@ func DiscoverExtraModuleRuleFiles(
 			return false, sErr
 		}
 		return hasSub || subSym, nil
+	}, func(relSlash string, _ fs.FileInfo) bool {
+		return config.IsRuleFileName(relSlash)
 	})
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {

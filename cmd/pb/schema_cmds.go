@@ -26,6 +26,7 @@ binary FileDescriptorSet written to -o / --output ('-' for stdout).`,
 
   # Compile manifest-free .proto files retaining source-retention options
   pb build -I proto --retain-options -o api.binpb`,
+		ValidArgsFunction: completeWorkspaceTargets(env, []string{"proto"}),
 		RunE: func(c *cobra.Command, args []string) error {
 			mc, err := env.loadMachineContext()
 			if err != nil {
@@ -54,6 +55,8 @@ binary FileDescriptorSet written to -o / --output ('-' for stdout).`,
 	cmd.Flags().StringArrayVarP(&includeDirs, "include", "I", nil, "manifest-free include root directory (repeatable)")
 	cmd.Flags().StringVar(&configPath, "config", "", "explicit pb.yaml configuration file")
 	cmd.Flags().BoolVar(&locked, "locked", false, "fail if pb.lock is missing or out of date")
+	_ = cmd.MarkFlagFilename("output", "binpb")
+	registerWorldFlagCompletions(cmd)
 	return cmd
 }
 
@@ -73,7 +76,8 @@ owned and build-list dependency .proto files when --all is set).`,
 
   # Export all non-WKT files across owned and dependency modules excluding googleapis
   pb export ../exported-proto --all --exclude github.com/googleapis/googleapis`,
-		Args: cobra.MinimumNArgs(1),
+		Args:              cobra.MinimumNArgs(1),
+		ValidArgsFunction: completeExportArgs(env),
 		RunE: func(c *cobra.Command, args []string) error {
 			mc, err := env.loadMachineContext()
 			if err != nil {
@@ -98,6 +102,8 @@ owned and build-list dependency .proto files when --all is set).`,
 	cmd.Flags().StringArrayVarP(&includeDirs, "include", "I", nil, "manifest-free include root directory (repeatable)")
 	cmd.Flags().StringVar(&configPath, "config", "", "explicit pb.yaml configuration file")
 	cmd.Flags().BoolVar(&locked, "locked", false, "fail if pb.lock is missing or out of date")
+	_ = cmd.RegisterFlagCompletionFunc("exclude", completeExportExclude(env))
+	registerWorldFlagCompletions(cmd)
 	return cmd
 }
 
@@ -117,6 +123,7 @@ descriptor registry compiled from the active project or --descriptor-set.`,
 
   # Convert binary payload to JSON using a pre-compiled FileDescriptorSet
   pb convert --descriptor-set api.binpb --type acme.orders.v1.Order --from bin --to json --input order.bin`,
+		ValidArgsFunction: completeConvertArgs(env),
 		RunE: func(c *cobra.Command, args []string) error {
 			var wo schema.WorldOptions
 			if descriptorSet != "" && strings.TrimSpace(configPath) == "" {
@@ -170,6 +177,11 @@ descriptor registry compiled from the active project or --descriptor-set.`,
 	_ = cmd.MarkFlagRequired("type")
 	_ = cmd.MarkFlagRequired("from")
 	_ = cmd.MarkFlagRequired("to")
+	_ = cmd.RegisterFlagCompletionFunc("type", completeConvertType(env))
+	_ = cmd.RegisterFlagCompletionFunc("from", staticCompletionFunc(payloadEncodingCompletions))
+	_ = cmd.RegisterFlagCompletionFunc("to", staticCompletionFunc(payloadEncodingCompletions))
+	_ = cmd.MarkFlagFilename("descriptor-set", "binpb")
+	registerWorldFlagCompletions(cmd)
 	return cmd
 }
 
@@ -184,6 +196,7 @@ func lsFilesCmd(env *cliEnv) *cobra.Command {
 		Long:  "List all owned .proto files in the target module, workspace, or include root in deterministic lexical order.",
 		Example: `  pb ls-files
   pb ls-files proto/acme/v1`,
+		ValidArgsFunction: completeWorkspaceTargets(env, []string{"proto"}),
 		RunE: func(c *cobra.Command, args []string) error {
 			mc, err := env.loadMachineContext()
 			if err != nil {
@@ -203,6 +216,7 @@ func lsFilesCmd(env *cliEnv) *cobra.Command {
 	cmd.Flags().StringArrayVarP(&includeDirs, "include", "I", nil, "manifest-free include root directory (repeatable)")
 	cmd.Flags().StringVar(&configPath, "config", "", "explicit pb.yaml configuration file")
 	cmd.Flags().BoolVar(&locked, "locked", false, "fail if pb.lock is missing or out of date")
+	registerWorldFlagCompletions(cmd)
 	return cmd
 }
 
@@ -224,6 +238,7 @@ into one zero-configuration canonical form while preserving all comments.`,
 
   # Format stdin as pb.yaml to stdout
   pb fmt --stdin-name pb.yaml - < pb.yaml`,
+		ValidArgsFunction: completeFmtArgs,
 		RunE: func(c *cobra.Command, args []string) error {
 			wd, err := env.effectiveWorkDir()
 			if err != nil {
@@ -246,5 +261,6 @@ into one zero-configuration canonical form while preserving all comments.`,
 	cmd.Flags().BoolVar(&exitCode, "exit-code", false, "exit 1 if any target file is not canonically formatted")
 	cmd.Flags().BoolVar(&checkFlag, "check", false, "alias for --exit-code")
 	cmd.Flags().StringVar(&stdinName, "stdin-name", "", "logical filename when formatting '-' from stdin")
+	_ = cmd.RegisterFlagCompletionFunc("stdin-name", staticCompletionFunc(stdinNameCompletions))
 	return cmd
 }

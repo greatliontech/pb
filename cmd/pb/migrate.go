@@ -31,7 +31,8 @@ pb dep tidy runs automatically to pin pb.lock. Exits 0 when every fact maps, or
   pb migrate --dir proto \
     --dep buf.build/acme/common=github.com/acme/common@v1.4.0 \
     --plugin buf.build/acme/custom=ghcr.io/acme/protoc-gen-custom:v1.0.0`,
-		Args: cobra.NoArgs,
+		Args:              cobra.NoArgs,
+		ValidArgsFunction: cobra.NoFileCompletions,
 		RunE: func(c *cobra.Command, _ []string) error {
 			wd, err := env.effectiveWorkDir()
 			if err != nil {
@@ -76,5 +77,9 @@ pb dep tidy runs automatically to pin pb.lock. Exits 0 when every fact maps, or
 	cmd.Flags().StringArrayVar(&plugins, "plugin", nil, "<bsr>=<ref>: override BSR plugin mapping (repeatable)")
 	cmd.Flags().BoolVar(&noRewriteComments, "no-rewrite-comments", false, "do not rewrite // buf:lint:ignore comments to // pb:ignore")
 	cmd.Flags().BoolVar(&removeBuf, "remove-buf", false, "delete Buf configuration files when migration and tidy succeed with zero unmapped facts")
+	_ = cmd.MarkFlagDirname("dir")
+	_ = cmd.RegisterFlagCompletionFunc("module", completeInitModule(env, false))
+	_ = cmd.RegisterFlagCompletionFunc("dep", cobra.NoFileCompletions)
+	_ = cmd.RegisterFlagCompletionFunc("plugin", cobra.NoFileCompletions)
 	return cmd
 }

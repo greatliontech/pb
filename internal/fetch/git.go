@@ -24,6 +24,7 @@ import (
 	"github.com/greatliontech/git-go/lib/opt"
 	"github.com/greatliontech/git-go/object"
 	"github.com/greatliontech/git-go/object/signature"
+	"github.com/greatliontech/git-go/reference"
 	"github.com/greatliontech/git-go/revision"
 	"github.com/greatliontech/git-go/transport"
 	tssh "github.com/greatliontech/git-go/transport/ssh"
@@ -1576,6 +1577,107 @@ func ResolveGitDiscoveryOptions(ctx context.Context, getenv func(string) string)
 	opts.LiteralCeilingDirs = de.LiteralCeilingDirs
 	opts.AcrossFilesystem = de.AcrossFilesystem
 	return opts, nil
+}
+
+// LocalGitRef describes one local Git reference discovered offline via `git-go`.
+type LocalGitRef struct {
+	Name string
+	Kind string // "branch", "tag", or "remote branch"
+}
+
+var errLocalRefLimit = errors.New("local ref limit reached")
+
+// ListLocalGitRefs discovers the enclosing local Git repository for `dir` and
+// enumerates local branches, tags, and remote tracking branches strictly offline
+// via `git-go` (never invoking host `git` or the network). Results are capped at
+// `limit` (defaulting to 512 when <= 0), prioritized as branches, tags, then
+// remote tracking branches, and deduplicated by display name.
+func ListLocalGitRefs(ctx context.Context, dir string, getenv func(string) string, limit int) (refs []LocalGitRef, hasHEAD bool, err error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if limit <= 0 {
+		limit = 512
+	}
+	absDir, err := config.EvalExistingPath(dir)
+	if err != nil {
+		return nil, false, err
+	}
+	discOpts, err := ResolveGitDiscoveryOptions(ctx, getenv)
+	if err != nil {
+		return nil, false, err
+	}
+	layout, err := git.Discover(ctx, absDir, discOpts)
+	if err != nil {
+		return nil, false, err
+	}
+	repo, err := layout.Open(ctx, gitdir.DefaultOpenOptions())
+	if err != nil {
+		return nil, false, err
+	}
+	defer func() { _ = gitdir.Close(repo) }()
+
+	refStore := repo.References()
+	if refStore == nil {
+		return nil, false, nil
+	}
+	if headRes, hErr := reference.Resolve(ctx, refStore, reference.MustNewName("HEAD")); hErr == nil && !headRes.Unborn && headRes.ID.IsSet() {
+		hasHEAD = true
+	}
+
+	seen := make(map[string]bool)
+	scanPrefix := func(prefix, kind string, skipRemoteHEAD bool) error {
+		if len(refs) >= limit {
+			return nil
+		}
+		scanErr := refStore.Each(ctx, prefix, func(r reference.Ref) error {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if r.Broken {
+				return nil
+			}
+			short, ok := strings.CutPrefix(r.Name, prefix)
+			if !ok || short == "" {
+				return nil
+			}
+			if skipRemoteHEAD && strings.HasSuffix(short, "/HEAD") {
+				return nil
+			}
+			if seen[short] {
+				return nil
+			}
+			seen[short] = true
+			refs = append(refs, LocalGitRef{Name: short, Kind: kind})
+			if len(refs) >= limit {
+				return errLocalRefLimit
+			}
+			return nil
+		})
+		if errors.Is(scanErr, errLocalRefLimit) {
+			return nil
+		}
+		return scanErr
+	}
+
+	for _, spec := range []struct {
+		prefix         string
+		kind           string
+		skipRemoteHEAD bool
+	}{
+		{"refs/heads/", "branch", false},
+		{"refs/tags/", "tag", false},
+		{"refs/remotes/", "remote branch", true},
+	} {
+		if sErr := scanPrefix(spec.prefix, spec.kind, spec.skipRemoteHEAD); sErr != nil {
+			if ctx.Err() != nil {
+				return refs, hasHEAD, ctx.Err()
+			}
+			// Degrade gracefully across corrupt/unreadable ref namespaces.
+			continue
+		}
+	}
+	return refs, hasHEAD, nil
 }
 
 // DefaultSSHCarrier constructs an in-process SSH `transport.Carrier` combining the

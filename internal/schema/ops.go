@@ -819,15 +819,33 @@ func fileDeclaresMessage(filename string, raw []byte, fqn string) (bool, error) 
 }
 
 func inspectProtoForConvert(filename string, raw []byte, wantFQN string) (declaresTarget bool, hasMsgOrExtend bool, err error) {
-	tree := syntax.Parse(raw, syntax.Options{File: filename})
-	if diags := tree.ProtoDiagnostics(); len(diags) > 0 {
-		errMsgs := make([]string, len(diags))
-		li := tree.LineIndex()
-		for i, d := range diags {
-			pos, _ := li.OffsetToPos(d.Span.Start)
-			errMsgs[i] = fmt.Sprintf("%s: %s", span.FormatLocation(filename, pos), d.Message)
+	hasMsgOrExtend, err = walkProtoMessages(filename, raw, true, func(full string) {
+		if full == wantFQN {
+			declaresTarget = true
 		}
-		return false, false, errors.New(strings.Join(errMsgs, "; "))
+	})
+	if err != nil {
+		return false, false, err
+	}
+	return declaresTarget, hasMsgOrExtend, nil
+}
+
+// walkProtoMessages parses `raw` with `protoc-go/syntax` and invokes `onMessage`
+// for every declared message/group fully-qualified name in `filename`. When
+// `strictDiag` is true, any syntax diagnostic aborts with an error; when false
+// (e.g. best-effort offline shell completion), recovered declarations are still walked.
+func walkProtoMessages(filename string, raw []byte, strictDiag bool, onMessage func(fqn string)) (hasMsgOrExtend bool, err error) {
+	tree := syntax.Parse(raw, syntax.Options{File: filename})
+	if strictDiag {
+		if diags := tree.ProtoDiagnostics(); len(diags) > 0 {
+			errMsgs := make([]string, len(diags))
+			li := tree.LineIndex()
+			for i, d := range diags {
+				pos, _ := li.OffsetToPos(d.Span.Start)
+				errMsgs[i] = fmt.Sprintf("%s: %s", span.FormatLocation(filename, pos), d.Message)
+			}
+			return false, errors.New(strings.Join(errMsgs, "; "))
+		}
 	}
 
 	fv := tree.View()
@@ -854,8 +872,8 @@ func inspectProtoForConvert(filename string, raw []byte, wantFQN string) (declar
 				md, _ := syntax.CastMessageDecl(ch)
 				if nm, ok := md.NameToken(); ok && nm.Text() != "" {
 					full := joinName(prefix, nm.Text())
-					if full == wantFQN {
-						declaresTarget = true
+					if onMessage != nil {
+						onMessage(full)
 					}
 					walkContainer(full, ch)
 				}
@@ -864,8 +882,8 @@ func inspectProtoForConvert(filename string, raw []byte, wantFQN string) (declar
 				gd, _ := syntax.CastGroupDecl(ch)
 				if nm, ok := gd.NameToken(); ok && nm.Text() != "" {
 					full := joinName(prefix, nm.Text())
-					if full == wantFQN {
-						declaresTarget = true
+					if onMessage != nil {
+						onMessage(full)
 					}
 					walkContainer(full, ch)
 				}
@@ -881,8 +899,8 @@ func inspectProtoForConvert(filename string, raw []byte, wantFQN string) (declar
 						gd, _ := syntax.CastGroupDecl(ech)
 						if nm, ok := gd.NameToken(); ok && nm.Text() != "" {
 							full := joinName(prefix, nm.Text())
-							if full == wantFQN {
-								declaresTarget = true
+							if onMessage != nil {
+								onMessage(full)
 							}
 							walkContainer(full, ech)
 						}
@@ -892,7 +910,167 @@ func inspectProtoForConvert(filename string, raw []byte, wantFQN string) (declar
 		}
 	}
 	walkContainer(pkg, fv.Node())
-	return declaresTarget, hasMsgOrExtend, nil
+	return hasMsgOrExtend, nil
+}
+
+// ListMessageNamesOptions configures offline Protobuf message FQN discovery
+// (used by CLI completion for `pb convert --type`).
+type ListMessageNamesOptions struct {
+	World         WorldOptions
+	Targets       []string
+	DescriptorSet string
+	IncludeWKT    bool
+}
+
+const (
+	maxCompletionDescriptorSetBytes = 64 << 20 // 64 MiB
+	maxCompletionSourceFileBytes    = 4 << 20  // 4 MiB
+)
+
+// ListMessageNames returns sorted, unique fully-qualified message names
+// discovered strictly offline from `--descriptor-set` (if non-empty) or from
+// local owned `.proto` files via `protoc-go/syntax` without fetching external
+// dependencies or invoking the network.
+func ListMessageNames(ctx context.Context, opts ListMessageNamesOptions) ([]string, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	seen := make(map[string]bool)
+	add := func(fqn string) {
+		if fqn != "" {
+			seen[fqn] = true
+		}
+	}
+
+	if ds := strings.TrimSpace(opts.DescriptorSet); ds != "" {
+		dsPath := ds
+		if !filepath.IsAbs(dsPath) {
+			wd := opts.World.WorkingDir
+			if wd == "" {
+				var err error
+				wd, err = os.Getwd()
+				if err != nil {
+					return nil, err
+				}
+			}
+			dsPath = filepath.Join(wd, dsPath)
+		}
+		st, err := os.Stat(dsPath)
+		if err != nil {
+			return nil, err
+		}
+		if !st.Mode().IsRegular() || st.Size() > maxCompletionDescriptorSetBytes {
+			return nil, fmt.Errorf("descriptor set %s must be a regular file within size limit", ds)
+		}
+		f, err := os.Open(dsPath)
+		if err != nil {
+			return nil, err
+		}
+		defer func() { _ = f.Close() }()
+		info, err := f.Stat()
+		if err != nil {
+			return nil, err
+		}
+		if !info.Mode().IsRegular() || info.Size() > maxCompletionDescriptorSetBytes {
+			return nil, fmt.Errorf("descriptor set %s must be a regular file within size limit", ds)
+		}
+		raw, err := io.ReadAll(io.LimitReader(f, maxCompletionDescriptorSetBytes+1))
+		if err != nil {
+			return nil, err
+		}
+		if int64(len(raw)) > maxCompletionDescriptorSetBytes {
+			return nil, fmt.Errorf("descriptor set %s exceeds size limit", ds)
+		}
+		fds, err := UnmarshalIsolatedDescriptorSet(raw)
+		if err != nil {
+			return nil, err
+		}
+		var walkDesc func(prefix string, msgs []*descriptorpb.DescriptorProto)
+		walkDesc = func(prefix string, msgs []*descriptorpb.DescriptorProto) {
+			for _, m := range msgs {
+				if m == nil || m.GetName() == "" || m.GetOptions().GetMapEntry() {
+					continue
+				}
+				full := m.GetName()
+				if prefix != "" {
+					full = prefix + "." + full
+				}
+				add(full)
+				walkDesc(full, m.GetNestedType())
+			}
+		}
+		for _, fd := range fds.GetFile() {
+			if fd == nil {
+				continue
+			}
+			walkDesc(fd.GetPackage(), fd.GetMessageType())
+		}
+	} else {
+		wo := opts.World
+		wo.SkipExternalDeps = true
+		wo.OfflineOnly = true
+		if wo.MaxFileBytes <= 0 {
+			wo.MaxFileBytes = maxCompletionSourceFileBytes
+		}
+		if len(wo.Targets) == 0 && len(opts.Targets) > 0 && len(wo.IncludeDirs) == 0 {
+			wo.Targets = opts.Targets
+		}
+		if w, err := LoadWorld(ctx, wo); err == nil {
+			var selectedHost map[string]bool
+			var selectedImp map[string]bool
+			if len(opts.Targets) > 0 {
+				if sel, sErr := w.selectTargets(opts.Targets, true); sErr == nil && len(sel) > 0 {
+					selectedHost = make(map[string]bool, len(sel))
+					selectedImp = make(map[string]bool, len(sel))
+					for _, st := range sel {
+						if st.hostPath != "" {
+							selectedHost[filepath.Clean(st.hostPath)] = true
+						}
+						if st.importPath != "" {
+							selectedImp[st.importPath] = true
+						}
+					}
+				}
+			}
+			sources := w.activeOwnedSources()
+			if len(selectedHost) > 0 || len(selectedImp) > 0 {
+				sources = nil
+				for _, s := range w.Sources {
+					if s.IsOwned() {
+						sources = append(sources, s)
+					}
+				}
+			}
+			for _, s := range sources {
+				for _, imp := range s.SortedProtos() {
+					if ctx.Err() != nil {
+						break
+					}
+					if len(selectedHost) > 0 || len(selectedImp) > 0 {
+						hp := filepath.Clean(s.ProtoHostPath[imp])
+						if !selectedHost[hp] && !selectedImp[imp] {
+							continue
+						}
+					}
+					_, _ = walkProtoMessages(imp, s.ProtoFiles[imp], false, add)
+				}
+			}
+		}
+		if opts.IncludeWKT {
+			for _, wp := range WellKnownPaths() {
+				if raw, ok := wellKnownBytes(wp); ok {
+					_, _ = walkProtoMessages(wp, raw, false, add)
+				}
+			}
+		}
+	}
+
+	out := make([]string, 0, len(seen))
+	for fqn := range seen {
+		out = append(out, fqn)
+	}
+	slices.Sort(out)
+	return out, nil
 }
 
 func inspectAndNormalizeUnknownFields(m protoreflect.Message, resolver TypeResolver, allowUnknown bool) error {
