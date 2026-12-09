@@ -7,9 +7,9 @@ require (
 	github.com/goccy/go-yaml v1.19.2
 	github.com/google/go-containerregistry v0.22.0
 	github.com/greatliontech/git-go v0.1.1
-	github.com/greatliontech/glob v0.3.1
-	github.com/greatliontech/lsp v0.2.1
-	github.com/greatliontech/ocifs v0.15.0
+	github.com/greatliontech/glob v0.3.2
+	github.com/greatliontech/lsp v0.2.2
+	github.com/greatliontech/ocifs v0.15.1
 	github.com/greatliontech/protoc-go v0.5.1
 	github.com/greatliontech/provenance v0.1.2
 	github.com/greatliontech/sandbox v0.10.2
