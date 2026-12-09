@@ -71,6 +71,25 @@ The 20 standard `google/protobuf/*.proto` files resolve exclusively from `pb`'s 
 - **Bare `reserved` names**: Edition `2023+` bare identifiers (`reserved foo, bar;`) compile and format canonically.
 - **Language feature overrides**: `generate.overrides` supports nested parenthesized extension paths such as `features.(pb.go).api_level` (for example enabling the Go Opaque API across a module without importing `go_features.proto` in every `.proto` file).
 
+```protobuf title="acme/orders/v1/order.proto"
+edition = "2024";
+
+package acme.orders.v1;
+
+import option "google/protobuf/go_features.proto";
+
+option features.(pb.go).api_level = API_OPAQUE;
+
+export message Order {
+  reserved legacy_code;
+  string order_id = 1;
+}
+
+local enum InternalAuditFlag {
+  INTERNAL_AUDIT_FLAG_UNSPECIFIED = 0;
+}
+```
+
 ---
 
 ## 4. Git Module Paths, Tags & Why There Is No `/v2` Suffix
@@ -91,7 +110,15 @@ github.com/acme/platform/apis/common  -> repo: github.com/acme/platform, subpath
 
 ## 5. Pure Minimal Version Selection (MVS), `PBCACHE` & `--locked`
 
-- **Deterministic MVS**: Given the `deps` floors declared in your root `pb.yaml` (or `pb.work` members) and transitive `pb.yaml` manifests, `pb` selects the **minimum** version of each module that satisfies every reachable `>=` floor under SemVer total order (including 3-form pseudo-versions for untagged commits). There is no SAT solver, no lockfile-dependent version drift, and no "latest available today" surprise during builds. External rulesets are resolved and pinned separately under `pb.lock` `rulesets` (outside the `.proto` MVS graph).
+- **Deterministic MVS**: Given the `deps` floors declared in your root `pb.yaml` (or `pb.work` members) and transitive `pb.yaml` manifests, `pb` selects the **minimum** version of each module that satisfies every reachable `>=` floor under SemVer total order (including 3-form pseudo-versions for untagged commits). There is no SAT solver, no lockfile-dependent version drift, and no "latest available today" surprise during builds. External rulesets are resolved and pinned separately under `pb.lock` `rulesets` (outside the `.proto` MVS graph):
+
+```text
+github.com/acme/orders
+├── github.com/acme/billing@v1.0.0 ──▶ github.com/acme/common@v1.2.0
+└── github.com/acme/shipping@v1.0.0 ─▶ github.com/acme/common@v1.4.0
+────────────────────────────────────────────────────────────────────
+MVS build list: billing@v1.0.0, shipping@v1.0.0, common@v1.4.0
+```
 - **Content-addressed `PBCACHE`**: Downloaded module archives, rulesets, verified provenance envelopes/bundles, and extracted OCI plugin layers live in a process-safe content-addressed local cache (`$XDG_CACHE_HOME/pb`, `~/Library/Caches/pb`, or `%LocalAppData%\pb`, overridable via `PBCACHE`).
 - **Fail-closed CI with `--locked`**: Passing `--locked` to `pb dep tidy`, `pb check`, `pb generate`, `pb build`, or `pb test` guarantees zero silent lockfile mutations — failing immediately if `pb.lock` is missing, stale relative to `pb.yaml` / `pb.work`, or missing any digest/provenance pin.
 - **Offline LSP (`pb lsp`)**: Your editor never triggers unexpected background network fetches or mutates `pb.lock`; `pb lsp` compiles open unsaved editor overlays purely against `PBCACHE` and surfaces explicit Quick Fix actions (`pb.dep.tidy` / `pb.dep.download`) when a new dependency needs fetching.

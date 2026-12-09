@@ -6,35 +6,19 @@ This guide walks through installing `pb`, initializing a Protocol Buffers Editio
 
 ## 1. Install `pb`
 
-Download a pre-built static binary (`pb-linux-amd64`, `pb-linux-arm64`, `pb-darwin-amd64`, `pb-darwin-arm64`, `pb-windows-amd64.exe`, or `pb-windows-arm64.exe`) from [GitHub Releases](https://github.com/greatliontech/pb/releases) and verify `checksums.txt` with its keyless Sigstore `cosign` bundle (`checksums.txt.sigstore.json`):
+Install the static binary with Homebrew or Go:
 
 ```sh
-cosign verify-blob \
-  --bundle checksums.txt.sigstore.json \
-  --certificate-oidc-issuer https://token.actions.githubusercontent.com \
-  --certificate-identity https://github.com/greatliontech/pb/.github/workflows/create-release.yaml@refs/heads/main \
-  checksums.txt
-sha256sum -c --ignore-missing checksums.txt
-# macOS: shasum -a 256 -c --ignore-missing checksums.txt
-```
+# macOS / Linux (Homebrew — also installs shell completions)
+brew install greatliontech/tap/pb
 
-Or build from source with Go:
-
-```sh
+# Or from source with Go
 go install github.com/greatliontech/pb/cmd/pb@latest
+
 pb version
 ```
 
-Or pin `pb` per repository with Go's `tool` directive (`Go 1.27.4+`, inside an existing Go module; pass `GOWORK=off` if using a `go.work` workspace) using a separate `tools.mod` so `pb`'s dependencies stay out of your `go.mod` (commit `tools.mod` and `tools.sum` alongside `go.mod`):
-
-```sh
-# First-time setup (no-op if tools.mod already exists)
-test -f tools.mod || printf 'module tools\n' > tools.mod
-go get -modfile=tools.mod -tool github.com/greatliontech/pb/cmd/pb@latest
-go tool -modfile=tools.mod pb version
-```
-
-From a local `pb` checkout, `task install` builds `./cmd/pb` into `~/.local/bin/pb` and installs `zsh` completions. Generate completions for other shells with `pb completion {bash|zsh|fish|powershell}` (see [Editors & CI](editors-and-ci.md)).
+For verified [GitHub Releases](https://github.com/greatliontech/pb/releases) (`cosign verify-blob`), per-repository `go tool -modfile=tools.mod` pinning, the distroless GHCR container image (`ghcr.io/greatliontech/pb`), and GitHub Actions (`greatliontech/pb-action@v0`), see [`README.md#install`](../../README.md#install). Generate shell completions manually with `pb completion {bash|zsh|fish|powershell}` (see [Editors & CI](editors-and-ci.md)).
 
 ---
 
@@ -115,7 +99,27 @@ pb dep get github.com/bufbuild/protovalidate/proto/protovalidate@latest
 pb dep verify
 ```
 
-Once your `.proto` files import declarations from that dependency (for example `import "buf/validate/validate.proto";`), run `pb dep tidy` to reconcile `pb.yaml` `deps` to the minimal set of imported modules under Minimal Version Selection (MVS) and prune unused pins from `pb.lock`:
+Import and use the dependency in `proto/acme/orders/v1/order.proto` **before** running `pb dep tidy` — otherwise `pb dep tidy` prunes unimported dependencies from `pb.yaml` and `pb.lock`:
+
+```diff
+--- a/proto/acme/orders/v1/order.proto
++++ b/proto/acme/orders/v1/order.proto
+@@ -2,9 +2,10 @@
+ 
+ package acme.orders.v1;
+ 
++import "buf/validate/validate.proto";
+ import "google/protobuf/timestamp.proto";
+ 
+ message Order {
+-  string order_id = 1;
++  string order_id = 1 [(buf.validate.field).string.min_len = 1];
+   int64 total_cents = 2;
+   google.protobuf.Timestamp created_at = 3;
+ }
+```
+
+Then run `pb dep tidy` to reconcile `pb.yaml` `deps` to the minimal set of imported modules under Minimal Version Selection (MVS) and prune unused pins from `pb.lock`:
 
 ```sh
 pb dep tidy
@@ -159,7 +163,7 @@ git add . && git commit -m "Initial orders schema"
 pb check
 ```
 
-To add a project-local auto-fixing rule right beside your schema, drop a `*.rules.yaml` file in `./rules`, register `- path: ./rules` (`alias: local`) under `lint.rulesets`, and add `local:FIELD_LOWER_SNAKE` to `lint.enable` when `enable` is set (see the full walkthrough with `pb test` in [Lint, Breaking & Custom Rules](lint-breaking-and-rules.md)):
+To add a project-local auto-fixing rule right beside your schema, drop a `*.rules.yaml` file in `./rules` and wire `path: ./rules` under `lint.rulesets` in `pb.yaml` (add `local:FIELD_LOWER_SNAKE` to `lint.enable` whenever `enable` is set, and add `pb:FIELD_LOWER_SNAKE_CASE` to `lint.exclude` if you replace `pb:STYLE`'s built-in field-casing quick-fix so the two fixes do not overlap on the same field span; see the full walkthrough with `pb test` in [Lint, Breaking & Custom Rules](lint-breaking-and-rules.md)):
 
 ```yaml title="rules/local_fix.rules.yaml"
 celEnv: 1
@@ -173,6 +177,25 @@ rules:
       cel: "\"field \" + field.name + \" must be lower_snake_case\""
     fix:
       replacement_cel: case(field.name, "snake")
+```
+
+```yaml title="pb.yaml"
+module: github.com/acme/orders
+root: proto
+lint:
+  rulesets:
+    - path: ./rules
+      alias: local
+    - path: github.com/greatliontech/pb-rules
+      version: v0.1.1
+      alias: pb
+  enable:
+    - local:FIELD_LOWER_SNAKE
+    - pb:EDITIONS
+    - pb:STRUCTURE
+    - pb:STYLE
+  exclude:
+    - pb:FIELD_LOWER_SNAKE_CASE
 ```
 
 > [!TIP]

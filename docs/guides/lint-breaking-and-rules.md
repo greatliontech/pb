@@ -91,9 +91,9 @@ Typed `params` supported on `pb-rules`:
 
 ### Buf-Migration Compatibility (`buf-rules`)
 
-Teams migrating existing Buf configurations (or running `pb migrate`) can import [`github.com/greatliontech/buf-rules@v0.3.0`](https://github.com/greatliontech/buf-rules), a thin compatibility adapter over `pb-rules@v0.1.1` preserving all **113 Buf rule IDs**, tags (`buf:MINIMAL`, `buf:BASIC`, `buf:STANDARD`, `buf:COMMENTS`, `buf:UNARY_RPC`; `buf:FILE`, `buf:PACKAGE`, `buf:WIRE_JSON`, `buf:WIRE`), opt-in rules (`buf:IMPORT_NO_WEAK`, `buf:STABLE_PACKAGE_NO_IMPORT_UNSTABLE`, `buf:FIELD_SAME_CTYPE`, `buf:FIELD_SAME_LABEL`, `buf:FILE_SAME_JAVA_STRING_CHECK_UTF8`, `buf:MESSAGE_SAME_MESSAGE_SET_WIRE_FORMAT`), and typed `params` (`suffix`, `allow_empty`, `allow_same`, `allow_empty_requests`, `allow_empty_responses`, `ignore_unstable_packages`).
+Teams migrating existing Buf configurations (or running `pb migrate`) can import [`github.com/greatliontech/buf-rules@v0.3.0`](https://github.com/greatliontech/buf-rules), a thin compatibility adapter over `pb-rules@v0.1.1` preserving all **113 Buf rule IDs**, category tags (`buf:MINIMAL`, `buf:BASIC`, `buf:STANDARD`, `buf:COMMENTS`, `buf:UNARY_RPC`; `buf:FILE`, `buf:PACKAGE`, `buf:WIRE_JSON`, `buf:WIRE`), opt-in rules, and typed `params`.
 
-Because `buf-rules@v0.3.0` imports `github.com/greatliontech/pb-rules@v0.1.1` for its shared CEL helper predicates, `pb dep tidy` automatically pins **both** `buf-rules@v0.3.0` and transitive `pb-rules@v0.1.1` in `pb.lock` under `rulesets:`. See [Migrating from Buf](migrating-from-buf.md) for a step-by-step graduation path from `buf-rules` to `pb-rules`.
+Because `buf-rules@v0.3.0` imports `github.com/greatliontech/pb-rules@v0.1.1` for shared CEL helpers, `pb dep tidy` automatically pins **both** `buf-rules@v0.3.0` and transitive `pb-rules@v0.1.1` in `pb.lock` under `rulesets:`. See [Migrating from Buf](migrating-from-buf.md#6-graduating-from-buf-rules-to-pb-rules) for the category/rule mapping and graduation path from `buf-rules` to `pb-rules`.
 
 ### Choosing Breaking Baselines (`--against`)
 
@@ -110,7 +110,29 @@ Because `buf-rules@v0.3.0` imports `github.com/greatliontech/pb-rules@v0.1.1` fo
 
 ## 2. Suppressing Findings (`ignore` & `// pb:ignore`)
 
-Prefer path-scoped `ignore` entries in `pb.yaml` for legacy directories, or attach a leading `// pb:ignore <RULE> [reason]` comment directly above a declaration:
+`lint.ignore` and `breaking.ignore` accept **either bare scalar glob shorthand** (`- acme/legacy/**`, which `pb fmt` canonicalizes to `- paths: [acme/legacy/**]`) **or a `{paths, rules?}` object** (scoping the waiver to specific rules). Set `lint.disallow_comment_ignores: true` when policy requires all waivers to be reviewed centrally in `pb.yaml`:
+
+```yaml title="ignore/pb.yaml"
+module: github.com/acme/orders
+root: proto
+lint:
+  rulesets:
+    - path: github.com/greatliontech/pb-rules
+      version: v0.1.1
+      alias: pb
+  enable:
+    - pb:STYLE
+  ignore:
+    - paths:
+        - acme/legacy/**
+    - paths:
+        - acme/orders/v1/compat.proto
+      rules:
+        - pb:FIELD_LOWER_SNAKE_CASE
+  disallow_comment_ignores: true
+```
+
+When `disallow_comment_ignores` is omitted (the default), you can also attach one or more leading `// pb:ignore <RULE> [reason]` line comments directly above a declaration:
 
 ```protobuf title="proto/acme/orders/v1/legacy.proto"
 syntax = "proto3";
@@ -123,18 +145,64 @@ message LegacyOrder {
 }
 ```
 
-Set `lint.disallow_comment_ignores: true` in `pb.yaml` when organization policy requires all waivers to be reviewed centrally in `pb.yaml`.
-
 ---
 
 ## 3. Authoring Custom `*.rules.yaml` Rules
 
 Custom `*.rules.yaml` files are authored in `celEnv: 1`:
-- **`pb lint` and `pb breaking`** evaluate only rulesets explicitly imported in `pb.yaml` under `lint.rulesets` / `breaking.rulesets` (for example `path: ./rules` with `alias: acme` — note that `path: .` on a `root: proto` module resolves inside `proto/`, so rules in `./rules` outside `proto/` use `path: ./rules`).
-- **Sharing helpers via `imports`**: Multiple sibling `*.rules.yaml` files in the same ruleset may repeat identical `imports` entries (`path`, `version`, `alias`) cleanly (for example importing `github.com/greatliontech/pb-rules@v0.1.1` as `core` across separate lint and breaking files to reuse its 91 exported helpers).
+- **`pb lint` and `pb breaking`** evaluate only rulesets explicitly imported in `pb.yaml` under `lint.rulesets` / `breaking.rulesets` (note that `path: .` on a `root: proto` module resolves inside `proto/`, so rules in `./rules` outside `proto/` use `path: ./rules`).
+- **Sharing helpers via `imports`**: Any `*.rules.yaml` file (or multiple sibling files repeating the same import) can import local helper directories or external rulesets like `github.com/greatliontech/pb-rules@v0.1.1` to reuse exported functions via `<alias>.<fn>(...)`.
 - **`pb test`** discovers `*.rules.yaml` files directly from the target directory tree without requiring `pb.yaml` `rulesets` imports.
 
-Each rule's `cel` expression returns `true` when the declaration conforms and `false` to emit a diagnostic:
+Wire a project-local `./rules` directory alongside `pb-rules` in `pb.yaml`:
+
+```yaml title="local-rules/pb.yaml"
+module: github.com/acme/orders
+root: proto
+lint:
+  rulesets:
+    - path: ./rules
+      alias: acme
+    - path: github.com/greatliontech/pb-rules
+      version: v0.1.1
+      alias: pb
+  enable:
+    - acme:DOCS
+    - acme:NAMING
+    - pb:EDITIONS
+    - pb:STYLE
+breaking:
+  against: main
+  rulesets:
+    - path: ./rules
+      alias: acme
+    - path: github.com/greatliontech/pb-rules
+      version: v0.1.1
+      alias: pb
+  enable:
+    - acme:ORG
+    - acme:WIRE
+    - pb:SOURCE
+```
+
+Each rule's `cel` expression returns `true` when the declaration conforms and `false` to emit a diagnostic (`message` accepts either a static string or `{cel: <expr>}`):
+
+```yaml title="rules/org_helpers.rules.yaml"
+celEnv: 1
+imports:
+  - path: github.com/greatliontech/pb-rules
+    version: v0.1.1
+    alias: core
+rules:
+  - id: STABLE_GO_PACKAGE_IMMUTABLE
+    kind: breaking
+    target: file
+    severity: error
+    tags:
+      - ORG
+    cel: old == null || !core.stablePackage(old.package) || core.fileSameOption(old, new, "go_package")
+    message: stable package files cannot change option go_package
+```
 
 ```yaml title="rules/acme.rules.yaml"
 # yaml-language-server: $schema=https://greatliontech.github.io/pb/schemas/pb.rules.schema.json
@@ -248,10 +316,10 @@ cases:
         base: true
 ```
 
-For quick single-file `lint` rule assertions, add an inline `*_test.proto` fixture with `// rules:` and `// want` comments:
+For quick single-file `lint` rule assertions, add an inline `*_test.proto` fixture with `// pb:test rules:` and `// want` comments:
 
 ```protobuf title="rules/acme_test.proto"
-// rules: MESSAGE_PASCAL
+// pb:test rules: MESSAGE_PASCAL
 edition = "2023";
 
 package acme.v1;
@@ -270,4 +338,47 @@ pb test --rule MESSAGE_PASCAL ./rules
 
 ## 5. Publishing a Shared Organization Ruleset
 
-To share custom governance rules across every repository in your organization, place `pb.yaml` (`module: github.com/acme/proto-rules`), your `*.rules.yaml` files (optionally importing `github.com/greatliontech/pb-rules@v0.1.1` to reuse its 91 helpers), and your `*.test.yaml` / `*_test.proto` suites in a Git repository, verify with `pb fmt --check && pb test`, and tag `v0.1.0`. Downstream repositories import `github.com/acme/proto-rules` alongside `pb-rules` in `lint.rulesets` and `breaking.rulesets`, pinned by digest and provenance in `pb.lock`.
+To share custom governance rules across every repository in your organization, publish a standard Git repository containing `pb.yaml` and your `*.rules.yaml` / `*.test.yaml` files:
+
+```text
+github.com/acme/proto-rules/
+├── pb.yaml
+├── lint/
+│   ├── org.rules.yaml
+│   └── org.test.yaml
+└── breaking/
+    ├── org.rules.yaml
+    └── org.test.yaml
+```
+
+```yaml title="org-rules/pb.yaml"
+module: github.com/acme/proto-rules
+```
+
+Validate and tag a signed release:
+
+```sh
+pb fmt --check -d
+pb test
+git tag -s v0.1.0 -m "Release v0.1.0"
+git push origin v0.1.0
+```
+
+Downstream repositories import `github.com/acme/proto-rules` alongside `pb-rules` (pinned by archive digest and Git provenance in `pb.lock`):
+
+```yaml title="downstream/pb.yaml"
+module: github.com/acme/orders
+root: proto
+lint:
+  rulesets:
+    - path: github.com/acme/proto-rules
+      version: v0.1.0
+      alias: acme
+    - path: github.com/greatliontech/pb-rules
+      version: v0.1.1
+      alias: pb
+  enable:
+    - acme:ORG
+    - pb:EDITIONS
+    - pb:STYLE
+```

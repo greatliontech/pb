@@ -1,6 +1,6 @@
 # `pb`
 
-`pb` is a self-contained Protocol Buffers toolchain in a single static binary — compiler, decentralized Git module manager, CEL rule engine, sandboxed OCI code generator, canonical formatter, Buf migrator, and LSP 3.18 language server.
+`pb` is a self-contained Protocol Buffers toolchain in a single static binary — compiler, decentralized Git module manager, CEL rule engine, sandboxed OCI code generator, canonical formatter, and LSP 3.18 language server.
 
 Zero `protoc`, zero host `git`, zero central registry account, and zero container daemon required for native multi-platform plugins.
 
@@ -75,11 +75,45 @@ pb generate               # run verified OCI plugins inside the native OS sandbo
 
 ---
 
+## Security & Supply-Chain Trust
+
+`pb` verifies dependencies, rulesets, and code-generation plugins **100% offline** (zero Rekor, Fulcio, or keyserver network calls at verification time) and isolates every plugin execution inside a native OS sandbox:
+
+| Pillar | Guarantee |
+| :--- | :--- |
+| **Offline Git provenance** | Verifies Sigstore keyless OIDC (`gitsign` offline Rekor mode with embedded Fulcio X.509/PKIX proofs), OpenSSH, and OpenPGP signatures on tags and commits (`sha1` & `sha256`), mathematically bound to the archive's Git Merkle tree (`PBTRUSTEDROOT` supported for private Sigstore roots). |
+| **Offline OCI plugin provenance** | Pins multi-platform OCI plugin manifest-list `sha256` digests and verifies attached OCI 1.1 Sigstore keyless bundles or static PEM PKIX public keys offline from cached carriers. |
+| **No-downgrade `pb.lock` holds** | Records verified provenance alongside every digest and refuses silent transitions to `none`, a different OIDC identity or key fingerprint, or a re-tagged OCI digest unless explicitly authorized with `pb dep update <target>`. |
+| **Native OS / namespace sandbox** | Runs OCI and `local` plugins with network access denied, ambient environment and host credentials scrubbed, bounded CPU/memory/PID limits, atomic `os.Root` commits, and enforceable `trust.min_tier` (`OS` or `Strong` Linux userns + seccomp). |
+
+```yaml title="trust/pb.yaml"
+module: github.com/acme/weather
+trust:
+  posture: require-provenance
+  min_tier: Strong
+  modules:
+    - prefix: github.com/greatliontech/pb-rules
+      posture: require-provenance
+    - prefix: github.com/acme/
+      posture: require-provenance
+    - prefix: github.com/googleapis/googleapis
+      posture: allow-unsigned
+  plugins:
+    - prefix: ghcr.io/greatliontech/pb-plugins/
+      posture: require-provenance
+      issuer: https://token.actions.githubusercontent.com
+      san: https://github.com/greatliontech/pb-plugins/.github/workflows/publish.yaml@refs/heads/main
+```
+
+See [Supply-Chain Provenance & Trust Policy](docs/guides/provenance-and-trust.md) for signing workflows, SSH/OpenPGP/PKIX key pinning, private Sigstore roots, and the full threat model.
+
+---
+
 ## Install
 
-### Pre-built Binary or Go Toolchain
+### 1. GitHub Releases (Static Binary + Keyless `cosign`)
 
-Download a static binary (`pb-<os>-<arch>`) from [GitHub Releases](https://github.com/greatliontech/pb/releases) and verify `checksums.txt` (signed keyless with Sigstore `cosign` in `checksums.txt.sigstore.json`):
+Download `pb-<os>-<arch>[.exe]` (`{linux, darwin, windows} × {amd64, arm64}`) from [GitHub Releases](https://github.com/greatliontech/pb/releases) and verify `checksums.txt` against its keyless Sigstore bundle (`checksums.txt.sigstore.json`):
 
 ```sh
 cosign verify-blob \
@@ -91,22 +125,50 @@ sha256sum -c --ignore-missing checksums.txt
 # macOS: shasum -a 256 -c --ignore-missing checksums.txt
 ```
 
-Or install from source with Go:
+### 2. Homebrew (macOS & Linux)
+
+```sh
+brew install greatliontech/tap/pb
+```
+
+Installs the static binary and shell completions (`bash`, `zsh`, `fish`).
+
+### 3. Go Toolchain (`go install`)
 
 ```sh
 go install github.com/greatliontech/pb/cmd/pb@latest
 ```
 
-Or pin `pb` per repository with Go's `tool` directive (`Go 1.27.4+`, inside an existing Go module; pass `GOWORK=off` if using a `go.work` workspace) using a dedicated `tools.mod` so `pb`'s dependencies stay out of your `go.mod` (commit `tools.mod` and `tools.sum` alongside `go.mod`):
+### 4. Per-Repository Go `tool` (`tools.mod`)
+
+Pin `pb` per repository without adding its dependencies to `go.mod` (`Go 1.27.4+`; pass `GOWORK=off` inside a `go.work` workspace) and commit `tools.mod` + `tools.sum`:
 
 ```sh
-# First-time setup (no-op if tools.mod already exists)
 test -f tools.mod || printf 'module tools\n' > tools.mod
 go get -modfile=tools.mod -tool github.com/greatliontech/pb/cmd/pb@latest
 go tool -modfile=tools.mod pb version
 ```
 
-From a local checkout, `task install` builds `~/.local/bin/pb` and installs `zsh` completions.
+### 5. Container Image (GHCR Distroless OCI)
+
+Multi-arch (`linux/amd64`, `linux/arm64`) keyless-signed distroless `nonroot` (`65532`) image with entrypoint `/pb` and **no `/bin/sh`** (do not use as a shell-assuming CI job `image:`):
+
+```sh
+# Verify keyless Sigstore signature on ghcr.io/greatliontech/pb
+cosign verify \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+  --certificate-identity https://github.com/greatliontech/pb/.github/workflows/create-release.yaml@refs/heads/main \
+  ghcr.io/greatliontech/pb:latest
+
+# Run pb directly against the current workspace
+docker run --rm -v "$PWD:/work" -w /work ghcr.io/greatliontech/pb:latest check --locked
+```
+
+Or copy the static binary into a multi-stage `Dockerfile`:
+
+```dockerfile
+COPY --from=ghcr.io/greatliontech/pb:latest /pb /usr/local/bin/pb
+```
 
 ### GitHub Actions
 

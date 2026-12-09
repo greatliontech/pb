@@ -18,12 +18,16 @@ The `<host>` must be a lowercase DNS hostname with at least two dot-separated la
 
 When resolving a module path directly to its canonical HTTPS Git repository URL and repository-relative `<subpath>`, `pb` applies three rules in strict order:
 
-1. **Explicit `.git` segment**: If a path segment ends in `.git` (for example `git.corp.internal/team/monorepo.git/apis/orders`), that segment explicitly splits the repository URL (`https://git.corp.internal/team/monorepo.git`) from `<subpath>` (`apis/orders`) without any HTTP probing.
-2. **Vanity HTTPS meta tag (`?pb-get=1`)**: Unless the module path matches a configured `PBSSH` / `ssh:` rule (which skips HTTPS probing), `pb` issues `GET https://<module-path>?pb-get=1` (bounded HTTPS-only redirects, zero cookies) and inspects only the parsed HTML `<head>` for:
-   ```html
-   <meta name="pb-import" content="<prefix> git <https-repo-url>">
+1. **Explicit `.git` segment**: If a path segment ends in `.git`, that segment explicitly splits the repository URL from `<subpath>` without any HTTP probing (ideal for nested GitLab groups or firewalled hosts):
+   ```sh
+   # Splits into repo https://gitlab.corp.internal/org/team/monorepo.git + subpath apis/orders
+   pb dep get gitlab.corp.internal/org/team/monorepo.git/apis/orders@v1.0.0
    ```
-   When multiple meta tags match, the longest segment-exact `<prefix>` wins.
+2. **Vanity HTTPS meta tag (`?pb-get=1`)**: Unless the module path matches a configured `PBSSH` / `ssh:` rule (which skips HTTPS probing), `pb` issues `GET https://<module-path>?pb-get=1` (bounded HTTPS-only redirects, zero cookies) and inspects only the parsed HTML `<head>` (longest segment-exact `<prefix>` wins):
+   ```html
+   <!-- Served at https://proto.acme.dev/orders?pb-get=1 (resolves proto.acme.dev/orders/v1 -> subpath v1) -->
+   <meta name="pb-import" content="proto.acme.dev/orders git https://github.com/acme/orders.git">
+   ```
 3. **`ls-remote` prefix probing**: Otherwise, `pb` probes path prefixes in increasing segment length via in-process `git-go` `ls-remote` (never probing the bare hostname) and picks the first answering repository.
 
 ### Single-Module Repositories (`pb.yaml` + `pb.lock`)
@@ -43,11 +47,43 @@ Because `root: api/proto` anchors `.proto` import paths relative to `<repo>/api/
 
 When one repository publishes multiple independently versioned modules (`apis/common/pb.yaml` with `module: github.com/acme/platform/apis/common`), Git tags for each subdirectory module follow `<subpath>/vMAJOR.MINOR.PATCH` (for example `apis/common/v1.3.0`), while root modules use `vMAJOR.MINOR.PATCH` (`v1.3.0`, `v2.0.0`). If both `<subpath>/vX.Y.Z` and a repository-level `vX.Y.Z` tag point to commits containing `<subpath>/pb.yaml`, resolution fails closed.
 
-Unlike Go modules, `pb` module paths **never** append `/v2`..`/vN` suffixes across major versions: `github.com/acme/payments` remains `github.com/acme/payments` at `v2.x.y` (any `/v2` segment in a `pb` module path denotes a literal `v2/` directory in Git).
+Major versions (`v2+`) never append `/v2` suffixes to module paths — see [How `pb` Works](concepts.md#4-git-module-paths-tags--why-there-is-no-v2-suffix).
 
 ### Consuming Raw `.proto` Git Repositories (Root or Subpath)
 
-Upstream Git repositories do **not** need a `pb.yaml` file to be consumed by `pb`: when a fetched Git tag or commit has no `pb.yaml` at `<subpath>` (for example root repo `github.com/googleapis/googleapis`, or a subdirectory such as `github.com/bufbuild/protovalidate/proto/protovalidate`), `pb` reads repository-level `vX.Y.Z` tags (or pseudo-versions), synthesizes an isolated module using `<subpath>` (or `.` for the repo root) as its include root with zero transitive `deps`, and records its `h1:` archive digest and Git provenance in `pb.lock` (omitting `modfile`). If `<subpath>` does not exist in the target commit, resolution fails.
+Upstream Git repositories do **not** need a `pb.yaml` file to be consumed by `pb`: when a fetched tag or commit has no `pb.yaml` at `<subpath>`, `pb` reads repository-level `vX.Y.Z` tags (or pseudo-versions), synthesizes an isolated module using `<subpath>` (or `.` for the repo root) as its include root with zero transitive `deps`, and pins its `h1:` archive digest and Git provenance in `pb.lock` (omitting `modfile`). If `<subpath>` does not exist in the target commit, resolution fails.
+
+```sh
+# Raw root repository (untagged default branch -> canonical pseudo-version)
+pb dep get github.com/googleapis/googleapis@main
+
+# Raw subdirectory inside an upstream repo (uses repo tag v0.10.0, root = proto/protovalidate)
+pb dep get github.com/bufbuild/protovalidate/proto/protovalidate@v0.10.0
+```
+
+Resulting `pb.yaml` and `.proto` imports:
+
+```yaml title="raw/pb.yaml"
+module: github.com/acme/orders
+root: proto
+deps:
+  github.com/bufbuild/protovalidate/proto/protovalidate: v0.10.0
+  github.com/googleapis/googleapis: v0.0.0-20260115120000-0123456789ab
+```
+
+```protobuf title="proto/acme/orders/v1/order.proto"
+edition = "2023";
+
+package acme.orders.v1;
+
+import "buf/validate/validate.proto";
+import "google/type/money.proto";
+
+message Order {
+  string order_id = 1 [(buf.validate.field).string.min_len = 1];
+  google.type.Money total = 2;
+}
+```
 
 ---
 
@@ -106,15 +142,40 @@ replace:
   github.com/acme/foo: github.com/myfork/foo@v1.4.1
 ```
 
+Each member in `use:` carries its own `pb.yaml` — either a schema-owning module or a `.proto`-less consumer service:
+
+```yaml title="apis/orders/pb.yaml"
+module: github.com/acme/platform/apis/orders
+deps:
+  github.com/acme/platform/apis/common: v1.3.0
+```
+
+```yaml title="services/checkout/pb.yaml"
+deps:
+  github.com/acme/platform/apis/orders: v1.0.0
+generate:
+  inputs:
+    - module: github.com/acme/platform/apis/orders
+  clean: true
+  plugins:
+    - ref: ghcr.io/greatliontech/pb-plugins/protocolbuffers/go:v1.36.12
+      out: gen/go
+      opt: paths=source_relative
+```
+
+Choose between `pb.work` and `replace` based on ownership and lockfile expectations:
+
+| Mechanism | Pinned in `pb.lock`? | Owned by `lint` / `generate`? | Best For |
+| :--- | :--- | :--- | :--- |
+| **`pb.work` (`use:`)** | Sibling sources are live; external deps share one root `pb.lock` | Yes (all `use:` members) | Co-developing sibling modules & consumer services in one monorepo |
+| **Local `replace` (`./...`, `../...`, `/...`)** | No (read directly from `<dir>/<root>` on disk) | No (treated as dependency) | Testing an unpublished checkout outside the workspace without touching `pb.lock` |
+| **Remote fork `replace` (`<mod>@<ver>`)** | Yes (digest + provenance pinned under replacement coordinate) | No (treated as dependency) | Temporarily patching an upstream dependency from a tagged Git fork |
+
 Key workspace and `replace` invariants:
 
 1. **One shared MVS build list and one root `pb.lock`**: `pb.lock` lives solely beside `pb.work` (never inside member directories).
-2. **Sibling modules win at local source**: Workspace `use` members automatically satisfy imports of their `module` paths across all sibling members without network fetches, while `pb dep tidy` still records minimal `deps` floors in each member's `pb.yaml` so members publish cleanly as standalone modules.
-3. **`.proto`-less consumer members**: `services/checkout/pb.yaml` can omit `module:` entirely and declare `generate.inputs: [{module: github.com/acme/platform/apis/orders}]` to generate service stubs directly from workspace siblings or external `deps`.
-4. **Root-only `replace` (local directory or remote fork)**:
-   - **Local directory** (`./...`, `../...`, `/...`): Supplies `<dir>/<root>` directly from disk without entering `pb.lock` or becoming an owned `lint`/`generate` target.
-   - **Pinned remote fork** (`<module-path>@<version>`): Accepts a fork whose `pb.yaml` declares either the replaced path (`github.com/acme/foo`) or the replacement path (`github.com/myfork/foo`), while pinning and verifying digests and provenance in `pb.lock` under the replacement source coordinate.
-   - `pb.work` `replace` overrides member `pb.yaml` `replace` entries (conflicting member entries without a `pb.work` override fail closed); external dependencies' `replace` directives are always ignored; self-replacement of an active root/workspace module is rejected.
+2. **Sibling modules win at local source**: Workspace `use` members satisfy imports of their `module` paths across all sibling members without network fetches, while `pb dep tidy` still records minimal `deps` floors in each member's `pb.yaml` so members publish cleanly as standalone modules.
+3. **Root-only `replace` precedence**: `pb.work` `replace` overrides member `pb.yaml` `replace` entries (conflicting member entries without a `pb.work` override fail closed); remote-fork replacements accept a fork declaring either the replaced or replacement module path; external dependencies' `replace` directives are always ignored; self-replacement of an active root/workspace module is rejected.
 
 ---
 

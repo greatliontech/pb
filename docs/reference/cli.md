@@ -204,8 +204,24 @@ Compare current `.proto` schemas against a baseline schema (`--against` or `brea
 | `--locked` | — | `bool` | `false` | Fail if `pb.lock` is missing or out of date. |
 
 ```sh
+# 1. Pre-compiled .binpb descriptor set
+pb breaking --against ./baseline.binpb
+
+# 2. Exact module version pinned in pb.lock
+pb breaking --against pinned
+
+# 3. Remote module release (fetched & provenance-verified)
+pb breaking --against github.com/acme/orders@v1.2.0
+
+# 4. Local sibling checkout directory
+pb breaking --against ../orders-v1
+
+# 5. Remote Git ref (shallow-clone friendly; optional ,subdir=<rel>)
+pb breaking --locked --against https://github.com/acme/orders.git#main
+pb breaking --locked --against https://github.com/acme/monorepo.git#main,subdir=apis/orders
+
+# 6. Local Git revision
 pb breaking --against main
-pb breaking --locked --against https://github.com/acme/orders.git#v1.2.0
 ```
 
 ---
@@ -267,7 +283,7 @@ pb fmt --stdin-name pb.yaml - < pb.yaml
 pb test [flags] [targets...]
 ```
 
-Discover and execute declarative `*_test.proto` inline-expectation fixtures (`// rules:` + `// want ...`) and `*.test.yaml` rule test suites paired with local `*.rules.yaml` files under the target. Prints `ok	<N> passed` to `stdout` on success, or detailed mismatch diagnostics to `stderr` with exit status `1`.
+Discover and execute declarative `*_test.proto` inline-expectation fixtures (`// pb:test rules:` + `// want ...`) and `*.test.yaml` rule test suites paired with local `*.rules.yaml` files under the target. Prints `ok	<N> passed` to `stdout` on success, or detailed mismatch diagnostics to `stderr` with exit status `1`.
 
 | Flag | Short | Type | Default | Description |
 | :--- | :--- | :--- | :--- | :--- |
@@ -398,6 +414,11 @@ Scan owned `.proto` imports across the project or workspace, resolve missing mod
 | :--- | :--- | :--- | :--- |
 | `--locked` | `bool` | `false` | Fail without mutating disk if `pb.yaml` or `pb.lock` would change. |
 
+```sh
+pb dep tidy
+pb dep tidy --locked
+```
+
 #### `pb dep download`
 
 ```text
@@ -410,6 +431,10 @@ Download and verify all declared modules, external rulesets, and OCI plugins int
 | :--- | :--- | :--- | :--- |
 | `--locked` | `bool` | `false` | Fail if `pb.lock` is missing or out of date. |
 
+```sh
+pb dep download --locked
+```
+
 #### `pb dep verify`
 
 ```text
@@ -417,6 +442,10 @@ pb dep verify
 ```
 
 Verify offline (`0` network I/O) every cached module archive `h1:` digest, `pb.yaml` `modfile` digest, Git Merkle tree binding, OCI plugin image digest, and cryptographic provenance carrier against `pb.lock`, the active `trust` policy, and the Sigstore `trusted_root.json`. Prints `all dependencies verified` on success.
+
+```sh
+pb dep verify
+```
 
 #### `pb dep graph`
 
@@ -430,6 +459,11 @@ Print all resolved MVS module requirement edges (`<from> <to>@<version>`) to `st
 | :--- | :--- | :--- | :--- |
 | `--locked` | `bool` | `false` | Fail if `pb.lock` is missing or out of date. |
 
+```sh
+pb dep graph
+pb dep graph --locked
+```
+
 #### `pb dep why`
 
 ```text
@@ -441,6 +475,11 @@ Print the shortest dependency chain from an owned root module to `<module-path>`
 | Flag | Type | Default | Description |
 | :--- | :--- | :--- | :--- |
 | `--locked` | `bool` | `false` | Fail if `pb.lock` is missing or out of date. |
+
+```sh
+pb dep why github.com/acme/common
+pb dep why --locked github.com/googleapis/googleapis
+```
 
 ---
 
@@ -464,6 +503,14 @@ Assemble per-platform rootfs directories (and optional digest-pinned `--base` im
 | `--platform <os>/<arch>=<dir>` | `string[]` | `[]` | Per-platform rootfs directory mapping (repeatable). |
 | `--base <os>/<arch>=<repo>@sha256:<hex>` | `string[]` | `[]` | Optional digest-pinned base image per platform (repeatable). |
 
+```sh
+pb plugin build --out dist/oci \
+  --entrypoint /protoc-gen-acme \
+  --executable protoc-gen-acme \
+  --platform linux/amd64=dist/linux_amd64 \
+  --platform darwin/arm64=dist/darwin_arm64
+```
+
 #### `pb plugin push`
 
 ```text
@@ -481,6 +528,11 @@ Build and push a multi-platform OCI plugin image index (or push an existing OCI 
 | `--base <os>/<arch>=<repo>@sha256:<hex>` | `string[]` | `[]` | Optional digest-pinned base image per platform (repeatable). |
 | `--force` | `bool` | `false` | Overwrite an existing remote tag even when pointing to a different digest. |
 
+```sh
+pb plugin push ghcr.io/acme/protoc-gen-acme:v1.0.0 --from dist/oci
+pb plugin push ghcr.io/acme/protoc-gen-acme:v1.0.0 --from dist/oci --force
+```
+
 ---
 
 ### `pb lsp`
@@ -489,14 +541,17 @@ Build and push a multi-platform OCI plugin image index (or push an existing OCI 
 pb lsp [flags]
 ```
 
-Start `pb`'s Language Server Protocol 3.18 server over `stdio` (`Content-Length`-framed JSON-RPC 2.0). Passive evaluation operates strictly offline (`OfflineOnly: true`) over cached dependencies, `.binpb` `descriptor_set` inputs, and live editor buffer overlays without mutating project files or `pb.lock` behind the user's back; explicit `pb.dep.tidy` and `pb.dep.download` commands reconcile dependencies on user invocation.
-
-Supports `.proto`, `pb.yaml`, `pb.work`, `*.rules.yaml`, `*.test.yaml`, and machine `pb/config.yaml` (live diagnostics, go-to-definition including materialized read-only `file://` dependency paths under `PBCACHE`, find-references, document highlights, selection ranges, hover, auto-import and textformat option aggregate completions, dynamic YAML rule/`FileOptions` completions, semantic tokens, cross-file rename, rule quick-fix, missing-import, and organize-imports code actions, `pb test` CodeLens, folding ranges, and document formatting).
+Start `pb`'s offline Language Server Protocol 3.18 server over `stdio` (`Content-Length`-framed JSON-RPC 2.0) serving `.proto`, `pb.yaml`, `pb.work`, `pb.lock`, `*.rules.yaml`, `*.test.yaml`, and `pb/config.yaml`. Passive evaluation reads only cached dependencies and live editor buffers without mutating `pb.lock`; see [Editor Integration (`pb lsp`)](../guides/editors-and-ci.md#1-language-server-pb-lsp) for the full feature table and editor configs.
 
 | Flag | Short | Type | Default | Description |
 | :--- | :--- | :--- | :--- | :--- |
 | `--include <dir>` | `-I` | `string[]` | `[]` | Manifest-free include root directory (repeatable). |
 | `--config <path>` | — | `string` | `""` | Explicit `pb.yaml` configuration file. |
+
+```sh
+pb lsp
+pb lsp -I ./proto
+```
 
 ---
 
@@ -513,6 +568,12 @@ Evict cached module archives/WKTs and/or OCI plugin images and provenance carrie
 | `--modcache` | `bool` | `false` | Clean only the module and Well-Known Types cache. |
 | `--plugincache` | `bool` | `false` | Clean only the OCI plugin and provenance carrier cache. |
 
+```sh
+pb clean
+pb clean --modcache
+pb clean --plugincache
+```
+
 ---
 
 ### `pb version`
@@ -523,6 +584,10 @@ pb version
 
 Print `pb <version>` to `stdout`.
 
+```sh
+pb version
+```
+
 ---
 
 ### `pb completion`
@@ -532,6 +597,11 @@ pb completion <bash|zsh|fish|powershell>
 ```
 
 Generate a shell tab-completion script for `bash`, `zsh`, `fish`, or `powershell` on `stdout`.
+
+```sh
+source <(pb completion bash)
+pb completion zsh > ~/.local/share/zsh/site-functions/_pb
+```
 
 ---
 
@@ -558,6 +628,14 @@ Machine-scoped settings never appear in `pb.yaml` or `pb.work` (keeping reposito
 | `PBSSH` | `ssh` | — | `""` | Comma-separated `<glob>[=[<user>@]<host>[:<port>]]` rules routing matching module paths over SSH Git transport (`git-upload-pack`), skipping `?pb-get=1` HTTPS discovery, and optionally overriding the SSH user, hostname, or port (e.g. `github.com/acme/*=ssh.github.com:443`). |
 | `PBRUNNER` | `runner` | `--runner` | `auto` | Plugin execution backend: `auto` (native OS sandbox first, container fallback when needed), `native`, `docker`, or `podman`. |
 | `PBPLUGINPULL` | `plugin_pull` | `--plugin-pull` | `if-not-present` | OCI plugin image pull policy: `if-not-present`, `always`, or `never` (strictly offline cache lookup). |
+
+```sh
+# Example: corporate proxy + private SSH override + strictly offline generation
+export PBPROXY="https://pb-proxy.corp.internal,direct"
+export PBNOPROXY="github.com/acme/*,git.corp.internal/*"
+export PBSSH="github.com/acme/*=ssh.github.com:443"
+PBPROXY=off PBPLUGINPULL=never PBRUNNER=native pb generate --locked
+```
 
 ### Ambient Git, SSH, and OCI Registry Credential Environment Variables
 

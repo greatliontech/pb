@@ -8,19 +8,13 @@
 
 Passive evaluation runs strictly offline and read-only over cached dependencies, `.binpb` `descriptor_set` inputs, and unsaved in-memory editor buffers (falling back to the last compiling snapshot of an unmodified document when an edit elsewhere temporarily breaks compilation):
 
-- **`.proto`** (`proto2`, `proto3`, and Editions `2023`..`2026`):
-  - Live syntax, type, and `celEnv: 1` lint diagnostics (exact `pb lint` parity)
-  - Go-to-definition (including jumping into read-only materialized `PBCACHE` dependency `.proto` files and embedded WKTs), find-references, `documentSymbol` outline, and `workspace/symbol` search
-  - Single-file `read`/`write` document highlights, inner-to-outer selection ranges, and folding ranges
-  - Hover documentation with wire field numbers, types, deprecation tags, and resolved Editions `FeatureSet` details
-  - Context-aware completions with `gopls`-style auto-import `additionalTextEdits` across unimported messages, enums, services, WKTs, and custom options, plus descriptor-driven `{ ... }` / `< ... >` / `[...]` / `[ext]` / `[type.googleapis.com/...]` textformat option aggregates
-  - Semantic tokens, safe cross-file **symbol and package rename** (refusing to edit read-only external dependencies or introduce declaration collisions)
-  - Quick Fix code actions (`fix.replacement_cel`, `// pb:ignore <RULE>` suppression insertion, missing `import "..."` insertion, unused-import removal, automatic next available field-number assignment) and canonical `pb fmt` formatting
-- **`pb.yaml`, `pb.work`, `pb.lock`, `*.rules.yaml`, `*.test.yaml`, and `pb/config.yaml`**:
-  - Live strict-YAML, schema, and `pb.lock` diagnostics, plus `celEnv: 1` compile/type diagnostics on `*.rules.yaml` and `pb.yaml` `generate.overrides[].cel`
-  - Context-aware key, enum, and `celEnv: 1` variable/helper completions (including inside `generate.overrides[].cel`), plus dynamic `lint`/`breaking` rule ID & tag completions, `*.test.yaml` rule completions, and `generate.overrides[].option` `FileOptions` completions
-  - Explicit `pb.dep.tidy` / `pb.dep.download` Quick Fix commands on `unpinned` diagnostics *(note: these commands mutate files on disk and read saved files, so save modified `pb.yaml` and `.proto` buffers first)*
-  - `pb test` CodeLens (`Run rule tests` / `Run test <ID>`, read-only over live buffer overlays) and canonical `pb fmt` formatting (excluding `pb.lock`)
+| Feature Area | `.proto` (`proto2`, `proto3`, Editions `2023`–`2026`) & `pb` YAML Support |
+| :--- | :--- |
+| **Diagnostics & lint** | Live syntax, type, and `celEnv: 1` lint diagnostics (`pb lint` parity) on `.proto`; strict-YAML, JSON Schema, `pb.lock`, and `celEnv: 1` compile/type diagnostics on `pb.yaml`, `pb.work`, `*.rules.yaml`, `*.test.yaml`, and `pb/config.yaml`. |
+| **Navigation & outline** | Go-to-definition (including read-only materialized `PBCACHE` dependency `.proto` files and embedded WKTs), find-references, `documentSymbol`, `workspace/symbol`, document highlights, selection ranges, and folding ranges. |
+| **Hover & completions** | Wire numbers, deprecation, and resolved Editions `FeatureSet` hover; auto-import `additionalTextEdits` and descriptor-driven `{ ... }` / `[ext]` / `[type.googleapis.com/...]` option aggregate completions on `.proto`; dynamic rule ID/tag, `FileOptions`, and `celEnv: 1` helper completions on YAML. |
+| **Refactoring & Quick Fixes** | Semantic tokens, safe cross-file symbol & package rename; rule `fix.replacement_cel`, `// pb:ignore <RULE>`, missing/unused import, and next-field-number actions; explicit `pb.dep.tidy` / `pb.dep.download` Quick Fixes on `unpinned` diagnostics *(save modified files first)*. |
+| **Testing & formatting** | Read-only `pb test` CodeLens (`Run rule tests` / `Run test <ID>`) over live buffers; canonical `pb fmt` document formatting across `.proto` and all `pb` YAML files except `pb.lock`. |
 
 ### Official Editor Extensions
 
@@ -81,15 +75,7 @@ Because `pb lsp` speaks standard LSP 3.18 over `stdio`, any LSP-capable editor w
 
 ### JSON Schemas for YAML Tooling
 
-Draft 2020-12 JSON Schemas for `yaml-language-server` and IDEs ship in [`schemas/`](../../schemas) and are hosted at `https://greatliontech.github.io/pb/schemas/`:
-
-- [`schemas/pb.schema.json`](../../schemas/pb.schema.json) (`pb.yaml`)
-- [`schemas/pb.work.schema.json`](../../schemas/pb.work.schema.json) (`pb.work`)
-- [`schemas/pb.rules.schema.json`](../../schemas/pb.rules.schema.json) (`*.rules.yaml`)
-- [`schemas/pb.test.schema.json`](../../schemas/pb.test.schema.json) (`*.test.yaml`)
-- [`schemas/pb.config.schema.json`](../../schemas/pb.config.schema.json) (`pb/config.yaml`)
-
-Add `# yaml-language-server: $schema=https://greatliontech.github.io/pb/schemas/pb.schema.json` at the top of `pb.yaml` (preserved across `pb fmt -w`).
+Add `# yaml-language-server: $schema=https://greatliontech.github.io/pb/schemas/pb.schema.json` at the top of `pb.yaml` (preserved across `pb fmt -w`). See [Editor JSON Schemas](../README.md#editor-json-schemas) for all 5 schema URLs and [Configuration Reference](../reference/configuration.md#editor-json-schema-setup) for workspace `yaml.schemas` mappings.
 
 ---
 
@@ -262,10 +248,4 @@ proto-check:
     - pb check --locked --against "https://gitlab-ci-token:${CI_JOB_TOKEN}@${CI_SERVER_HOST}/${CI_PROJECT_PATH}.git#${CI_DEFAULT_BRANCH}"
 ```
 
-### Shallow Clones Without Full Git History
-
-Whenever your CI runner checks out with `fetch-depth: 1`, pass a remote Git baseline URL to `pb check` / `pb breaking` so `pb` fetches only the baseline tree in-process (add `,subdir=<rel>` for subdirectory modules in monorepos):
-
-```sh
-pb check --locked --against https://github.com/acme/orders.git#main
-```
+For subdirectory modules in shallow clones (`fetch-depth: 1`), append `,subdir=<rel>` to the remote `.git#<ref>` baseline — see [Troubleshooting](troubleshooting.md#pb-breaking-fails-in-a-shallow-ci-clone-fetch-depth-1).

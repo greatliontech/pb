@@ -42,7 +42,29 @@ Downstream consumers can enforce `require-provenance` on your Git modules when t
   GITSIGN_REKOR_MODE=offline git -c gitsign.rekorMode=offline tag -s v1.3.0 -m "Release v1.3.0"
   git push origin v1.3.0
   ```
-  If you release with [`greatliontech/semrel-action@v0`](https://github.com/greatliontech/semrel-action) (`v0.1.1+`), set `sign-tag: gitsign` alongside `id-token: write` (`sign-tag` defaults to `none`), and offline Rekor mode is configured automatically.
+  In GitHub Actions, [`greatliontech/semrel-action@v0`](https://github.com/greatliontech/semrel-action) (`v0.1.1+`) configures offline Rekor mode automatically when `sign-tag: gitsign` is paired with `id-token: write` (`sign-tag` defaults to `none`):
+  ```yaml title=".github/workflows/release.yml"
+  name: Release
+  on:
+    push:
+      branches: [main]
+  permissions:
+    contents: write
+    id-token: write
+  jobs:
+    release:
+      runs-on: ubuntu-latest
+      steps:
+        - uses: actions/checkout@v7
+          with:
+            fetch-depth: 0
+            fetch-tags: true
+        - uses: greatliontech/semrel-action@v0
+          with:
+            release: true
+            sign-tag: gitsign
+            release-token: ${{ secrets.GITHUB_TOKEN }}
+  ```
 
 ### Signing OCI Plugin Images (`pb plugin` + `cosign`)
 
@@ -50,10 +72,13 @@ Downstream consumers can enforce `require-provenance` on your Git modules when t
 
 ```sh
 REF=$(pb plugin push ghcr.io/acme/protoc-gen-acme:v1.0.0 --from dist/oci)
-cosign sign --yes "${REF}"
-```
 
-Use `id-token: write` in CI for keyless Sigstore OIDC, or pass `--key` for PKIX public-key verification (`trust.plugins[].keys`).
+# Keyless Sigstore OIDC (in CI with id-token: write)
+cosign sign --yes "${REF}"
+
+# Or static PKIX keypair (verified via trust.plugins[].keys)
+cosign sign --key cosign.key "${REF}"
+```
 
 ---
 
@@ -109,19 +134,31 @@ trust:
       posture: require-provenance
       issuer: https://token.actions.githubusercontent.com
       san: https://github.com/greatliontech/pb-plugins/.github/workflows/publish.yaml@refs/heads/main
+    # Internal OCI plugin signed with a static PKIX public key (`cosign sign --key`; YAML `|-` block input is canonicalized by `pb fmt`)
+    - prefix: ghcr.io/acme/protoc-gen-acme
+      posture: require-provenance
+      keys:
+        - "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAAAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=\n-----END PUBLIC KEY-----"
 ```
 
 ### Policy Evaluation Rules
 
-- **Longest-Prefix Match**: `trust.modules` (governing both `deps` modules and external `rulesets`) and `trust.plugins` select the rule with the longest matching `prefix`, falling back to `trust.posture` (`allow-unsigned` by default).
-- **Default Module OIDC Derivation**: When a `trust.modules` rule enforces `require-provenance` without explicit `{issuer, san}` or `keys`, `pb` automatically requires canonical GitHub Actions (`https://github.com/<owner>/<repo>/.github/workflows/*@refs/**`) or GitLab CI (`https://gitlab.com/<ns>/<proj>//.gitlab-ci.yml@refs/**`) OIDC workflow provenance matching the module's origin repository.
-- **Explicit Plugin Identity Required**: OCI image names do not imply a single source repository, so every `trust.plugins` rule with `require-provenance` **must** specify either `{issuer, san}` or PEM SPKI `keys` (`-----BEGIN PUBLIC KEY-----`). Under the default `allow-unsigned` posture (without an explicit `trust.plugins` rule naming `{issuer, san}` or `keys`), OCI plugins record `provenance: none` in `pb.lock` even when signed in the registry.
+| Rule | Behavior |
+| :--- | :--- |
+| **Precedence** | `trust.modules` (governing both `deps` modules and external `rulesets`) and `trust.plugins` select the longest matching `prefix`, falling back to `trust.posture` (`allow-unsigned` default). |
+| **Default Git OIDC identity** | A `trust.modules` rule with `require-provenance` and no explicit `{issuer, san}` or `keys` automatically requires canonical GitHub Actions (`https://github.com/<owner>/<repo>/.github/workflows/*@refs/**`) or GitLab CI (`https://gitlab.com/<ns>/<proj>//.gitlab-ci.yml@refs/**`) workflow provenance matching the origin repository. |
+| **Explicit OCI plugin identity** | OCI image names have no implicit source repository, so every `trust.plugins` rule with `require-provenance` **must** specify `{issuer, san}` or PEM SPKI `keys` (`-----BEGIN PUBLIC KEY-----`). Under default `allow-unsigned` without a matching rule, OCI plugins record `provenance: none` even when signed in the registry. |
+| **Key kinds** | `trust.modules[].keys` accepts OpenSSH public-key lines and armored `PGP PUBLIC KEY BLOCK`s; `trust.plugins[].keys` accepts PEM `PUBLIC KEY` SPKI blocks. Cross-kind or fingerprint-only entries are rejected at config parse time. |
 
 ---
 
 ## 4. Private Sigstore Instances (`PBTRUSTEDROOT`)
 
 Organizations running private Sigstore deployments (Fulcio + Rekor + TSA) can point `pb` to their TUF `trusted_root.json` via `PBTRUSTEDROOT` or `trusted_root` in `pb/config.yaml`:
+
+```sh
+PBTRUSTEDROOT=/etc/pb/corp-trusted-root.json pb dep verify
+```
 
 ```yaml title="pb/config.yaml"
 trusted_root: /etc/pb/corp-trusted-root.json
@@ -133,7 +170,14 @@ If `PBTRUSTEDROOT` / `trusted_root` is configured and unreadable or malformed, `
 
 ## 5. Lockfile No-Downgrade Protection & `pb dep verify`
 
-`pb.lock` records verified provenance facts (`git-signed-tag`, `git-signed-commit`, `git-pinned-key`, `image-signature`, `image-pinned-key`, or `none`) alongside every digest. Unlocked reconciliation (`pb dep tidy` / `pb dep download`) upgrades a previously unsigned (`none`) pin in place when valid provenance becomes available for the identical digest, while `pb` refuses any silent transition from verified provenance to `none`, to a different OIDC identity or key fingerprint, or to a re-tagged OCI digest unless explicitly authorized with `pb dep update <target>`.
+`pb.lock` records verified provenance facts (`git-signed-tag`, `git-signed-commit`, `git-pinned-key`, `image-signature`, `image-pinned-key`, or `none`) alongside every digest and enforces no-downgrade holds on every reconciliation and read:
+
+| Existing `pb.lock` Pin | Incoming Artifact / Provenance | `pb dep tidy` / `download` | `pb dep update <target>` |
+| :--- | :--- | :--- | :--- |
+| `provenance: none` | Verified provenance on **identical** digest | Allowed (upgrades pin in place) | Allowed |
+| Verified provenance | `provenance: none` (unsigned) | **Blocked** (downgrade refused) | Allowed if permitted by `trust` |
+| Verified identity/key `A` | Different OIDC `{issuer, san}` or key `B` | **Blocked** (identity change refused) | Allowed (explicit rotation) |
+| Pinned Git object / OCI digest `X` | Different signed Git object or re-tagged OCI digest `Y` | **Blocked** (silent re-tag refused) | Allowed (explicit rotation) |
 
 Re-verify every cached module, ruleset, and OCI plugin offline at any time:
 
@@ -147,10 +191,12 @@ pb dep verify
 
 `pb` isolates untrusted external inputs across four explicit trust boundaries:
 
-1. **External Module & Ruleset Archives (`{module, root, deps}` projection)**: Dependency `pb.yaml` files cannot inject `replace`, `lint`, `breaking`, `generate`, or `trust` directives. Module ZIP entries are bounded (`<= 500 MiB`), validated against path traversal, Windows-illegal characters, and Unicode case-folding collisions; symlinks (`120000`), gitlinks (`160000`), and executable bits are hashed solely for Git tree-hash fidelity and are never followed or materialized onto disk.
-2. **Untrusted CEL Rules (`celEnv: 1`)**: Rule evaluation has zero filesystem, network, clock, or environment-variable access, runs in an isolated descriptor registry, forbids recursion across user `functions`, and enforces a deterministic dynamic cost ceiling (`1,000,000 + 10,000 * N_declarations`).
-3. **Code-Generation Plugins (`sandbox` / hardened containers)**: OCI and `local` plugins execute with network access denied, ambient environment variables and host credentials scrubbed, `$HOME` and source trees hidden, bounded CPU/memory/wall-clock/PID limits, and outputs confined to `out` via `os.Root` atomic commits.
-4. **Credentials & Transport**: Repository files (`pb.yaml`, `pb.work`, `pb.lock`) never embed tokens or transport URLs. `.netrc` lookups match exact hosts (`default` ignored); Git credential helpers are read strictly from protected user/system Git configs (never repository-local `.git/config`) and never invoked over cleartext HTTP; SSH host keys always fail closed against `known_hosts`.
+| Trust Boundary | Enforcement & Isolation |
+| :--- | :--- |
+| **External modules & rulesets** | Only `{module, root, deps}` are projected from dependency `pb.yaml` files (`replace`, `lint`, `breaking`, `generate`, and `trust` are discarded). Archives are bounded (`<= 500 MiB`) and validated against path traversal, Windows-illegal names, and Unicode case-folding collisions; symlinks (`120000`), gitlinks (`160000`), and executable bits are hashed strictly for Git tree-hash fidelity and never materialized on disk. |
+| **Untrusted CEL rules (`celEnv: 1`)** | Zero filesystem, network, clock, or environment-variable access; isolated descriptor registry; recursion forbidden across user `functions`; deterministic dynamic cost ceiling (`1,000,000 + 10,000 * N_declarations`). |
+| **Codegen plugins (`sandbox`)** | OCI and `local` plugins execute with network denied, ambient environment and host credentials scrubbed, `$HOME` and source trees hidden, bounded CPU/memory/wall-clock/PID limits, configurable `trust.min_tier` (`OS` or `Strong`), and outputs confined to `out` via `os.Root` atomic commits. |
+| **Credentials & transport** | Repository files (`pb.yaml`, `pb.work`, `pb.lock`) never embed tokens or transport URLs. `.netrc` matches exact hosts only (`default` ignored); Git credential helpers are read strictly from protected user/system configs (never repo `.git/config`) over `https://` only; SSH host keys always fail closed against `known_hosts`. |
 
 **Out of scope / residual risks**: Under default `trust.posture: allow-unsigned`, a first-time pin trusts the initial origin fetch (TOFU) until verified provenance is required; a compromised upstream signing key or CI workflow matching your configured `{issuer, san}` can still sign malicious schemas or plugin code (mitigated for plugins by the OS sandbox and for schemas by `pb.lock` diff review).
 

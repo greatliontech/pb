@@ -1,6 +1,6 @@
 # `pb` Documentation
 
-`pb` is a self-contained Protocol Buffers compiler, dependency manager, CEL rule engine, sandboxed code generator, formatter, Buf migrator, and LSP 3.18 language server shipped as a single static binary.
+`pb` is a self-contained Protocol Buffers compiler, decentralized Git dependency manager, CEL rule engine, sandboxed OCI code generator, formatter, and LSP 3.18 language server shipped as a single static binary.
 
 ---
 
@@ -27,9 +27,9 @@ Task-oriented guides and copy-pasteable recipes for schema authors and service c
 
 ## Security, Private Infrastructure & Tooling
 
-Supply-chain verification, enterprise Git/OCI auth, editor setup, CI automation, and troubleshooting:
+Offline supply-chain provenance (Git Merkle-bound Sigstore/OpenSSH/OpenPGP signatures, digest-pinned OCI plugin Sigstore/PKIX verification, no-downgrade `pb.lock` holds, and networkless OS/namespace plugin sandboxing), enterprise Git/OCI auth, editor setup, CI automation, and troubleshooting:
 
-- **[Supply-Chain Provenance & Trust Policy](guides/provenance-and-trust.md)** — Threat model & trust boundaries, signing Git tags/commits (`gitsign` offline Rekor mode / `semrel-action@v0` / SSH / PGP) and OCI plugins (`cosign`), enforcing offline `trust:` policies for `pb-rules`, `buf-rules`, and `pb-plugins`, `PBTRUSTEDROOT`, Git Merkle tree binding, and `pb.lock` no-downgrade holds.
+- **[Supply-Chain Provenance & Trust Policy](guides/provenance-and-trust.md)** — Offline verification architecture, signing Git tags/commits (`gitsign` offline Rekor mode / `semrel-action@v0` / SSH / OpenPGP) and OCI plugins (`cosign` keyless or PKIX `--key`), `trust:` policy & `min_tier`, `PBTRUSTEDROOT`, `pb.lock` no-downgrade transitions, and the threat model.
 - **[Private Origins, Proxies & OCI Registries](guides/private-origins-and-registries.md)** — Private Git over HTTPS (`.netrc`, Git `credential.helper`, `~/.git-credentials`) and SSH (`PBSSH` host/user/port routing + merged Unix/Windows SSH agent & key auth), corporate proxies (`PBPROXY`, `PBNOPROXY`, stateless proxy wire protocol), `PBPLUGINPULL` / `--plugin-pull`, air-gapped CI, and private OCI registries.
 - **[Editor Integration (`pb lsp`) & CI Pipelines](guides/editors-and-ci.md)** — Full `pb lsp` feature inventory, VS Code (`vscode-pb`), Neovim (`pb.nvim`), JetBrains (`intellij-pb`), Helix, Emacs (`eglot`), and Zed setup, JSON Schemas, shell completions, local `pre-commit` hooks, GitHub Actions (`pb-action@v0`), scheduled `pb dep update` PRs, and GitLab CI pipelines.
 - **[Troubleshooting](guides/troubleshooting.md)** — Practical diagnoses and fixes for AppArmor `unprivileged_userns`, `pb.lock` downgrade refusals, duplicate import providers, unreferenced `pb.work` siblings, `clean: true` overlaps, `pb migrate` re-runs, overlapping quick-fix edits, `gitsign` offline Rekor proofs, shallow clones, SSH custom ports, and LSP quick-fixes.

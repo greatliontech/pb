@@ -146,6 +146,24 @@ Each entry in `inputs` selects **exactly one** source (`module`, `path`, or `des
 
 When `module` is set at the top of `pb.yaml` and `inputs` is omitted, `lint`, `breaking`, and `generate` default to the enclosing module's owned `.proto` files. When `module` is omitted (a `.proto`-less consumer manifest), `generate.inputs` (or `generate.jobs.<name>.inputs`) is required.
 
+```yaml title="inputs/pb.yaml"
+deps:
+  github.com/acme/orders: v1.4.0
+generate:
+  inputs:
+    - module: github.com/acme/orders
+      files:
+        - acme/orders/v1/*.proto
+    - path: extra/proto
+      files:
+        - acme/extra/v1/*.proto
+    - descriptor_set: vendor/partner-api.binpb
+  plugins:
+    - ref: ghcr.io/greatliontech/pb-plugins/protocolbuffers/go:v1.36.12
+      out: gen/go
+      opt: paths=source_relative
+```
+
 ---
 
 ### `lint` and `breaking` Sections
@@ -159,12 +177,24 @@ When `module` is set at the top of `pb.yaml` and `inputs` is omitted, `lint`, `b
 | `exclude` | `lint`, `breaking` | `string[]` | Non-empty list of rule/tag selectors subtracted from `enable`. |
 | `severity` | `lint`, `breaking` | `map<selector, "error"\|"warning">` | Override effective diagnostic severity per rule or tag selector (`error` causes exit `1`; `warning` prints without failing). |
 | `params` | `lint`, `breaking` | `map<selector, map<param, value>>` | Typed rule parameter overrides keyed by `<alias>:<ID>`, `<alias>:<TAG>`, or bare `<ID>` / `<TAG>`. Exact rule-ID keys take precedence over tag keys. |
-| `ignore` | `lint`, `breaking` | `(string \| {paths, rules?})[]` | Suppress findings on matching import-path globs globally (scalar glob string) or via `{` `paths`: `["legacy/**"]`, `rules`: `["buf:FIELD_LOWER_SNAKE_CASE"]` `}` mappings. |
+| `ignore` | `lint`, `breaking` | `(string \| {paths, rules?})[]` | Suppress findings on matching import-path globs globally — accepting either scalar glob shorthand (`- legacy/**`, normalized to `- paths: [legacy/**]` by `pb fmt`) or `{` `paths`: `["internal/**"]`, `rules`: `["buf:PACKAGE_VERSION_SUFFIX"]` `}` mappings (`rules` optional). |
 | `disallow_comment_ignores` | `lint` | `bool` | When `true`, ignore inline `// pb:ignore <RULE>` source comments so only `lint.ignore` in `pb.yaml` can suppress findings. |
 
 #### Inline Source Suppressions (`// pb:ignore`)
 
-Unless `lint.disallow_comment_ignores: true` is set, a line comment `// pb:ignore <RULE> [reason]` on the flagged declaration's line or in its contiguous leading `//` comment block suppresses matching `lint` and non-`[base]` `breaking` findings (`<alias>:<ID>`, `<alias>:<TAG>`, or unambiguous bare `<ID>` / `<TAG>`). Suppress multiple rules on one declaration with multiple `// pb:ignore <RULE>` comment lines. Directives inside `/* ... */` block comments or string literals are ignored, and ambiguous bare `<RULE>` selectors fail closed.
+Unless `lint.disallow_comment_ignores: true` is set, a line comment `// pb:ignore <RULE> [reason]` on the flagged declaration's line or in its contiguous leading `//` comment block suppresses matching `lint` and non-`[base]` `breaking` findings (`<alias>:<ID>`, `<alias>:<TAG>`, or unambiguous bare `<ID>` / `<TAG>`). Suppress multiple rules on one declaration by stacking multiple `// pb:ignore <RULE>` comment lines. Directives inside `/* ... */` block comments or string literals are ignored, and ambiguous bare `<RULE>` selectors fail closed.
+
+```protobuf title="legacy.proto"
+syntax = "proto3";
+
+package acme.legacy.v1;
+
+enum OrderStatus {
+  // pb:ignore pb:ENUM_VALUE_PREFIX legacy wire name
+  // pb:ignore pb:ENUM_ZERO_VALUE_SUFFIX preserved for existing JSON clients
+  UNKNOWN = 0;
+}
+```
 
 ---
 
@@ -189,11 +219,43 @@ Each plugin entry specifies **exactly one** of `ref` or `local`, plus required `
 | `ref` | `string` | 1 of 2 | Lowercase OCI plugin image reference `<registry>/<repo>:<tag>` (`localhost`, `<host>:<port>`, or dotted DNS `<host>`; explicit `:<tag>` required; `@digest` and Docker Hub single-segment `docker.io/ubuntu:tag` short names are forbidden because `pb.lock` pins digests). |
 | `local` | `string \| string[]` | 1 of 2 | Host plugin executable or `[cmd, arg1, ...]` argv vector. Requires `trust.allow_local: true`; still runs inside `sandbox` with network denied and resource bounds enforced, and never writes `pb.lock` pins. |
 | `out` | `string` | Yes | Clean relative output directory (`gen/go`, `.`, etc.). Confined via `os.Root` and committed atomically after all plugins succeed. |
-| `opt` | `string \| bool \| number \| (string \| bool \| number)[]` | No | Plugin `parameter` option scalar or non-empty list of option scalars joined with `,` in declaration order (e.g. `opt: paths=source_relative` or `opt: [paths=source_relative, Mfoo.proto=bar]`). |
+| `opt` | `string \| bool \| number \| (string \| bool \| number)[]` | No | Plugin `parameter` option: accepts **either a single scalar** (`opt: paths=source_relative`) **or a non-empty list of scalars** joined with `,` in declaration order (e.g. `opt: [paths=source_relative, default_api_level=API_OPAQUE]`). |
 | `files` | `string[]` | No | Non-empty list of path globs restricting `file_to_generate` for this plugin. |
 | `include_imports` | `bool` | No | Include transitive non-WKT imports in `file_to_generate`. |
 | `include_wkt` | `bool` | No | Include Google Well-Known Types in `file_to_generate` (requires `include_imports: true`). |
 | `clean` | `bool` | No | Additive per-plugin `out` directory clean toggle (`effectiveClean = job.clean || plugin.clean`; setting `false` does not disable a job-level `clean: true`). |
+
+```yaml title="plugins/pb.yaml"
+module: github.com/acme/orders
+root: proto
+generate:
+  plugins:
+    # Scalar `opt`, per-plugin `files` filter, and additive per-plugin `clean`
+    - ref: ghcr.io/greatliontech/pb-plugins/protocolbuffers/go:v1.36.12
+      out: gen/go
+      opt: paths=source_relative
+      files:
+        - acme/orders/v1/*.proto
+      clean: true
+    # List `opt` (joined with `,`), plus transitive imports and embedded WKTs
+    - ref: ghcr.io/greatliontech/pb-plugins/bufbuild/es:v2.16.0
+      out: gen/ts
+      opt:
+        - target=ts
+        - import_extension=none
+      include_imports: true
+      include_wkt: true
+    # Local host plugins (scalar command or argv list; require trust.allow_local: true)
+    - local: protoc-gen-custom
+      out: gen/custom
+    - local:
+        - python3
+        - tools/protoc_gen_docs.py
+      out: gen/docs
+trust:
+  posture: allow-unsigned
+  allow_local: true
+```
 
 #### `generate.overrides[]` (`OverrideSpec`)
 
@@ -208,6 +270,30 @@ Overrides mutate `google.protobuf.FileOptions` — scalar/enum fields (`go_packa
 | `preserve` | `true` | 1 of 3 | Restore the `.proto`-authored option value over narrower paths after a broader override earlier in the list. |
 | `value` | `string \| bool \| number` | 1 of 3 | Exact literal scalar or enum assignment. |
 | `cel` | `string` | 1 of 3 | Bounded-cost `celEnv: 1` expression evaluated over `file` (`FileDescriptorProto`), returning a compatible scalar or `optional_type(<T>)` where `optional.none()` leaves the file's option untouched. |
+
+```yaml title="overrides/pb.yaml"
+module: github.com/acme/orders
+root: proto
+generate:
+  plugins:
+    - ref: ghcr.io/greatliontech/pb-plugins/protocolbuffers/go:v1.36.12
+      out: gen/go
+      opt: paths=source_relative
+  overrides:
+    - files:
+        - "**/*.proto"
+      module: github.com/acme/orders
+      option: go_package
+      cel: "dir(file) != \"\" ? optional.of(\"github.com/acme/orders/gen/go/\" + dir(file)) : optional.none()"
+    - files:
+        - "**/*.proto"
+      option: features.(pb.go).api_level
+      value: API_OPAQUE
+    - files:
+        - acme/orders/v1/legacy.proto
+      option: go_package
+      preserve: true
+```
 
 ---
 
@@ -233,6 +319,27 @@ Overrides mutate `google.protobuf.FileOptions` — scalar/enum fields (`go_packa
 
 > [!IMPORTANT]
 > When a `trust.modules` rule enforces `require-provenance` without explicit `{issuer, san}` or `keys`, `pb` derives the default OIDC workflow identity from canonical GitHub (`https://github.com/<owner>/<repo>/.github/workflows/*@refs/**`) or GitLab (`https://gitlab.com/<ns>/<proj>//.gitlab-ci.yml@refs/**`) origin URLs. OCI plugin references have no implicit default OIDC identity: every `trust.plugins` rule with `require-provenance` **must** declare `{issuer, san}` or `keys`.
+
+Pinned public-key verification (OpenSSH key in `trust.modules[].keys`, PEM PKIX `PUBLIC KEY` SPKI block in `trust.plugins[].keys` — multiline YAML `|-` block scalars are accepted on input and normalized to quoted `\n` strings by `pb fmt`):
+
+```yaml title="trust-keys/pb.yaml"
+module: github.com/acme/orders
+trust:
+  posture: require-provenance
+  min_tier: Strong
+  modules:
+    - prefix: git.corp.internal/platform/
+      posture: require-provenance
+      keys:
+        - ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAILM+H8J1q5h3vX4u9J7kL2mN8pQ1rS4tU6vW8xY0zA1B
+    - prefix: github.com/googleapis/googleapis
+      posture: allow-unsigned
+  plugins:
+    - prefix: ghcr.io/acme/protoc-gen-acme
+      posture: require-provenance
+      keys:
+        - "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAAAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=\n-----END PUBLIC KEY-----"
+```
 
 ---
 
@@ -286,6 +393,10 @@ modules:
       identity:
         issuer: https://token.actions.githubusercontent.com
         san: https://github.com/acme/common/.github/workflows/release.yml@refs/tags/v1.2.0
+  - path: github.com/googleapis/googleapis
+    version: v0.0.0-20260115120000-0123456789ab
+    digest: h1:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=
+    provenance: none
 rulesets:
   - path: github.com/greatliontech/buf-rules
     version: v0.3.0
@@ -467,7 +578,7 @@ cases:
 | `rules` | root, `cases[]` | `string[]` | Default or per-case enabled rule/tag selectors (defaults to rules declared in the stem-paired `<stem>.rules.yaml` file when omitted). |
 | `cases` | root | `TestCase[]` | Non-empty list of isolated lint or breaking test cases (`name` required). |
 | `name` | `cases[]` | `string` | Case name reported in `pb test` output. |
-| `params` | `cases[]` | `object` | Flat `{<param>: <val>}` map (when exactly 1 rule selector is enabled) or nested `{<selector>: {<param>: <val>}}` map. |
+| `params` | `cases[]` | `object` | Flat `{<param>: <val>}` map when 1 rule selector is enabled (e.g. `{suffix: _UNKNOWN}`), or nested `{<selector>: {<param>: <val>}}` map across multiple rules (e.g. `{ENUM_ZERO_SUFFIX: {suffix: _UNKNOWN}}`). |
 | `severity` | `cases[]` | `map<selector, "error"\|"warning">` | Per-case severity overrides. |
 | `files`, `deps_files` | `cases[]` (lint) | `map<protoPath, string>` | Checked (`files`, non-empty) and imported dependency (`deps_files`) `.proto` sources for a `lint` case (mutually exclusive with `old_*` / `new_*`). Keys must be clean `<stem>.proto` paths. |
 | `old_files`, `old_deps_files`, `new_files`, `new_deps_files` | `cases[]` (breaking) | `map<protoPath, string>` | Baseline and candidate `.proto` sources for a `breaking` case (`{}` allowed for added/deleted file sets; mutually exclusive with `files` / `deps_files`). |
@@ -476,10 +587,10 @@ cases:
 
 ### Inline `.proto` Test Fixtures (`*_test.proto`)
 
-`*_test.proto` files test `lint` rules directly in `.proto` syntax using header `// rules: <ID>[, <ID>...]` comments and inline `// want [error|warning] <RULE>[@<col>[-<endCol>]][: <message>]` comments on the target line (or `// want ... @0` for file-level line-`0` diagnostics):
+`*_test.proto` files test `lint` rules directly in `.proto` syntax using header `// pb:test rules: <ID>[, <ID>...]` comments and inline `// want [error|warning] <RULE>[@<col>[-<endCol>]][: <message>]` comments on the target line (or `// want [error|warning] <RULE>@0` for file-level line-`0` diagnostics):
 
 ```protobuf title="status_test.proto"
-// rules: ENUM_ZERO_SUFFIX
+// pb:test rules: ENUM_ZERO_SUFFIX
 syntax = "proto3";
 
 package acme.v1;

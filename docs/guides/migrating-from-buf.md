@@ -20,10 +20,7 @@ When `buf.yaml` lives inside a subdirectory (for example `proto/buf.yaml`):
 pb migrate --dir proto --remove-buf
 ```
 
-`pb migrate` prints every translated fact (`<buf key> -> <pb form>`) and flags anything requiring an explicit mapping (`<buf key> !! <reason>`).
-
-> [!IMPORTANT]
-> **Re-running after inspecting output:** `pb migrate` writes `pb.yaml` (and `pb.work` / `pb.lock` when tidy succeeds, plus in-place `// buf:lint:ignore` comment rewrites) on the first run even when unmapped `!!` lines are reported, and refuses to overwrite existing `pb.yaml` / `pb.work` files on a second run (`--remove-buf` keeps `buf.*` intact whenever any `!!` line remains). If you run `pb migrate` without `--remove-buf` first and it reports zero `!!` lines, remove your Buf files with `git rm --ignore-unmatch buf.yaml buf.work.yaml buf.lock buf.gen*.yaml`. If you need to re-run `pb migrate` with additional `--dep` / `--plugin` flags, delete or revert the generated `pb.yaml` / `pb.work` / `pb.lock` files (and `git checkout -- '*.proto'` if comments were rewritten) first.
+`pb migrate` prints every translated fact (`<buf key> -> <pb form>`) and flags anything requiring an explicit mapping (`<buf key> !! <reason>`). Because `pb migrate` writes `pb.yaml` on the first run and refuses to overwrite existing `pb.*` files on re-runs, see [Troubleshooting — Buf Migration](troubleshooting.md#buf-migration-pb-migrate) if you need to re-run with `--dep` / `--plugin` flags or handle `MANIFEST_UNKNOWN`, `modules[].excludes`, or `PROTOVALIDATE` items.
 
 Verify the migrated build:
 
@@ -53,9 +50,8 @@ pb generate --locked
 
 ### Notable Differences & Unmapped (`!!`) Features
 
-- **Pinned old BSR plugin tags stay verbatim**: `pb migrate` preserves explicit `:vX.Y.Z` tags from `buf.gen.yaml` instead of silently upgrading them. If your `buf.gen.yaml` references an older historical tag not published in `pb-plugins`, `pb dep tidy` reports `MANIFEST_UNKNOWN` — bump the tag in `pb.yaml` to a published `pb-plugins` version (or supply `--plugin <bsr>=<ref>`).
-- **`PROTOVALIDATE` lint rules (non-goal)**: `pb` does not embed the `protovalidate` runtime/CEL expression validator (see [Non-Goals](concepts.md)). Any `buf.yaml` `PROTOVALIDATE` category/rule reference is reported as an explicit `!!` line rather than silently dropped.
-- **`modules[].excludes`**: `pb` enforces a strict 1:1 bijection between `<root>`-relative files and `.proto` import paths, so excluded subtrees are reported explicitly (`!!`); either narrow `lint.inputs` / `generate.inputs` with `files:` globs or move unrelated `.proto` files out of `root`.
+- **Pinned old BSR plugin tags stay verbatim**: `pb migrate` preserves explicit `:vX.Y.Z` tags from `buf.gen.yaml` without silently upgrading them (bump any unavailable historical tag if `pb dep tidy` reports `MANIFEST_UNKNOWN`).
+- **Non-goals (`PROTOVALIDATE`, `modules[].excludes`)**: Reported explicitly as `!!` lines rather than silently dropped — see [Troubleshooting — Buf Migration](troubleshooting.md#buf-migration-pb-migrate) for exact remediation steps.
 
 ---
 
@@ -293,17 +289,73 @@ jobs:
 
 ## 6. Graduating from `buf-rules` to `pb-rules`
 
-`buf-rules` guarantees day-one rule parity during migration. Once your repository is settled on `pb` (and especially when adopting Protobuf Editions `2023`–`2026`), you can optionally graduate to native [`github.com/greatliontech/pb-rules@v0.1.1`](https://github.com/greatliontech/pb-rules) to gain the 12 deterministic `--fix` rules in `pb:STYLE`, resolved Editions feature checks (`pb:EDITIONS`), and a single-pin lockfile without legacy language-option rules:
+`buf-rules` guarantees day-one rule parity during migration. Once your repository is settled on `pb` (especially when adopting Protobuf Editions `2023`–`2026`), graduate to native [`github.com/greatliontech/pb-rules@v0.1.1`](https://github.com/greatliontech/pb-rules) to gain 12 deterministic `--fix` rules in `pb:STYLE`, resolved Editions checks (`pb:EDITIONS`), and a single-pin lockfile:
 
-1. **Swap `rulesets` entries in `pb.yaml`** from `github.com/greatliontech/buf-rules@v0.3.0` (`alias: buf`) to `github.com/greatliontech/pb-rules@v0.1.1` (`alias: pb`).
-2. **Map category tags**:
-   - `buf:STANDARD` -> `pb:STYLE` + `pb:STRUCTURE` *(plus `pb:EDITIONS` once `.proto` files use Editions, or exclude `pb:EDITION_REQUIRED` during incremental `proto3` -> Editions conversion)*
-   - `buf:COMMENTS` -> `pb:DOCS`
-   - `buf:PACKAGE` / `buf:FILE` -> `pb:SOURCE` *(package-scoped; if you still need per-file language-option stability such as `go_package`, add a tiny local `*.rules.yaml` importing `pb-rules` helpers like `core.fileSameOption`)*
-   - `buf:WIRE_JSON` -> `pb:WIRE_JSON` and `buf:WIRE` -> `pb:WIRE`
-3. **Update `pb.yaml` selectors and inline `// pb:ignore buf:<ID>` comments before running `pb lint --fix`**: Replace `buf:` prefixes with `pb:` across `exclude`, `severity`, `params`, `ignore`, and `.proto` `// pb:ignore` comments, dropping any removed legacy language-option rules (`FILE_SAME_*` / `PACKAGE_SAME_*`) and applying the two renamed ID patterns (`buf:FIELD_NOT_REQUIRED` → `pb:FIELD_NO_LEGACY_REQUIRED`, and `buf:PACKAGE_{MESSAGE,ENUM,SERVICE,EXTENSION}_NO_DELETE` → `pb:{MESSAGE,ENUM,SERVICE,EXTENSION}_NO_DELETE` — see [`buf-rules` graduation notes](https://github.com/greatliontech/buf-rules#graduating-from-buf-rules-to-pb-rules)).
-4. **Reconcile & verify**:
-   ```sh
-   pb dep tidy
-   pb check --locked
-   ```
+| `buf-rules` Selector / Rule ID | `pb-rules` Equivalent | Notes |
+| :--- | :--- | :--- |
+| `buf:STANDARD` *(or `BASIC`, `MINIMAL`)* | `pb:STYLE`, `pb:STRUCTURE`, `pb:EDITIONS` | Exclude `pb:EDITION_REQUIRED` during incremental `proto3` → Editions migration. |
+| `buf:COMMENTS` | `pb:DOCS` | Leading doc-comment rules on all declaration kinds. |
+| `buf:FILE` / `buf:PACKAGE` | `pb:SOURCE` | Package-scoped source compatibility (allows moving declarations between files in the same package). |
+| `buf:WIRE_JSON` / `buf:WIRE` | `pb:WIRE_JSON` / `pb:WIRE` | Identical wire and ProtoJSON compatibility guarantees. |
+| `buf:FIELD_NOT_REQUIRED` | `pb:FIELD_NO_LEGACY_REQUIRED` | Renamed rule ID (update `exclude`, `severity`, and `// pb:ignore` comments). |
+| `buf:PACKAGE_{MESSAGE,ENUM,SERVICE,EXTENSION}_NO_DELETE` | `pb:{MESSAGE,ENUM,SERVICE,EXTENSION}_NO_DELETE` | Package-scoped deletion rules without the `PACKAGE_` prefix. |
+| `buf:FILE_SAME_*` / `buf:PACKAGE_SAME_*` *(language options)* | *(removed)* | If you still need per-file `go_package` stability, add a 1-rule local `*.rules.yaml` calling `core.fileSameOption` (see [Lint, Breaking & Custom Rules](lint-breaking-and-rules.md#3-authoring-custom-rulesyaml-rules)). |
+
+Graduated `pb.yaml` (replaces `buf-rules` in the Before & After example above; update any inline `// pb:ignore buf:<ID>` comments to `pb:<ID>` before running `pb lint --fix`):
+
+```yaml title="graduated/pb.yaml"
+module: github.com/acme/orders
+root: proto
+deps:
+  github.com/bufbuild/protovalidate/proto/protovalidate: v0.10.0
+  github.com/googleapis/googleapis: v0.0.0-20260115120000-0123456789ab
+lint:
+  rulesets:
+    - path: github.com/greatliontech/pb-rules
+      version: v0.1.1
+      alias: pb
+  enable:
+    - pb:EDITIONS
+    - pb:STRUCTURE
+    - pb:STYLE
+  exclude:
+    - pb:EDITION_REQUIRED
+  params:
+    pb:ENUM_ZERO_VALUE_SUFFIX:
+      suffix: _UNKNOWN
+breaking:
+  against: main
+  rulesets:
+    - path: github.com/greatliontech/pb-rules
+      version: v0.1.1
+      alias: pb
+  enable:
+    - pb:SOURCE
+  params:
+    pb:SOURCE:
+      ignore_unstable_packages: true
+generate:
+  clean: true
+  plugins:
+    - ref: ghcr.io/greatliontech/pb-plugins/protocolbuffers/go:v1.36.12
+      out: gen/go
+      opt: paths=source_relative
+    - ref: ghcr.io/greatliontech/pb-plugins/connectrpc/go:v1.21.0
+      out: gen/go
+      opt: paths=source_relative
+  overrides:
+    - files:
+        - "**"
+      except:
+        - github.com/googleapis/googleapis
+      option: go_package
+      cel: "\"github.com/acme/orders/gen/go/\" + dir(file)"
+```
+
+Reconcile `pb.lock` and verify:
+
+```sh
+pb dep tidy
+pb lint --fix
+pb check --locked
+```

@@ -183,6 +183,17 @@ If two findings produce overlapping byte edits in the same file, or if a patched
 
 ```yaml title="naming.rules.yaml"
 celEnv: 1
+imports:
+  - path: github.com/greatliontech/pb-rules
+    version: v0.1.1
+    alias: core
+functions:
+  - name: hasLeadingDoc
+    params:
+      - name: d
+        type: google.protobuf.DescriptorProto
+    returns: bool
+    cel: comments(d)["leading"].trim() != ""
 rules:
   - id: MESSAGE_PASCAL_CASE
     kind: lint
@@ -195,6 +206,41 @@ rules:
       cel: "\"message \" + message.name + \" must use PascalCase (\" + case(message.name, \"pascal\") + \")\""
     fix:
       replacement_cel: case(message.name, "pascal")
+  - id: STABLE_MESSAGE_DOC_REQUIRED
+    kind: lint
+    target: message
+    severity: warning
+    tags:
+      - DOCS
+    cel: "!core.stablePackage(file.package) || hasLeadingDoc(message)"
+    message: messages in stable packages must have a leading doc comment
+  - id: NO_LEGACY_REQUIRED_FIELD
+    kind: lint
+    target: field
+    severity: error
+    tags:
+      - EDITIONS
+    cel: features(field).field_presence != 3
+    message:
+      cel: "\"field \" + field.name + \" must not use LEGACY_REQUIRED presence\""
+  - id: NO_DEPRECATED_FIELDS_WITHOUT_DOC
+    kind: lint
+    target: field
+    severity: warning
+    tags:
+      - DOCS
+    cel: "!(\"deprecated\" in options(field) && bool(options(field)[\"deprecated\"])) || comments(field)[\"leading\"].trim() != \"\""
+    message:
+      cel: "\"deprecated field \" + field.name + \" must explain its replacement in a leading comment\""
+  - id: NO_PACKAGE_CYCLES
+    kind: lint
+    target: set
+    severity: error
+    tags:
+      - STRUCTURE
+    cel: packageCycles(files).size() == 0
+    message:
+      cel: "\"cyclic package imports detected: \" + packageCycles(files).map(c, c.join(\" -> \")).join(\"; \")"
   - id: FIELD_NO_DELETE
     kind: breaking
     target: field

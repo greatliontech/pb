@@ -8,9 +8,12 @@ Quick diagnoses and fixes for the most common errors and sharp edges encountered
 
 ### `unknown command "mod"` (`pb mod init` vs. `pb init`)
 
-`pb` has no `mod` subcommand group:
-- Initialize a manifest with **`pb init [<module-path>]`**.
-- Manage dependencies with **`pb dep {get,update,tidy,download,verify,graph,why}`**.
+`pb` has no `mod` subcommand group — initialize manifests with `pb init` and manage dependencies with `pb dep`:
+
+```sh
+pb init github.com/acme/orders
+pb dep tidy
+```
 
 ### `pb build -o /dev/null` rejected (`invalid output target`)
 
@@ -30,11 +33,19 @@ mkdir -p build && pb build -o build/orders.binpb
 
 ### `pb fmt foo.proto` prints a filename instead of formatted source
 
-With no `-w`, `-d`, or `--check` flag, `pb fmt <path>` prints the path of each file that differs from canonical form. Only `pb fmt -` (`stdin`, paired with `--stdin-name` for YAML) writes formatted bytes to `stdout`.
+With no `-w`, `-d`, or `--check` flag, `pb fmt <path>` prints the path of each file that differs from canonical form. Write in place with `-w`, or stream formatted output from `stdin`:
+
+```sh
+pb fmt -w foo.proto
+pb fmt --stdin-name foo.proto - < foo.proto
+```
 
 ### `pb fmt` fails with symlink error or rejects `pb.lock`
 
-- **Symlinks (`refusing to overwrite symbolic link`)**: `pb fmt` refuses symlinks encountered while walking target directories (even in read-only `--check` mode) so it cannot be tricked into rewriting outside paths. Pass explicit non-symlink subdirectories (for example `pb fmt --check proto pb.yaml`) if your repo contains testdata or Bazel symlinks.
+- **Symlinks (`refusing to overwrite symbolic link`)**: `pb fmt` refuses symlinks encountered while walking target directories (even in `--check` mode). Target explicit non-symlink paths instead:
+  ```sh
+  pb fmt --check proto pb.yaml
+  ```
 - **`pb.lock`**: `pb.lock` is generated canonically by `pb dep {tidy,get,update,download}` and is intentionally rejected by `pb fmt`.
 
 ---
@@ -43,15 +54,40 @@ With no `-w`, `-d`, or `--check` flag, `pb fmt <path>` prints the path of each f
 
 ### Unreferenced sibling `pb.yaml` under `pb.work`
 
-When an ancestor `pb.work` exists, `pb` walks upward to that workspace root and **fails closed** if your working directory sits inside a sibling `pb.yaml` directory not listed in `pb.work`'s `use:` list, or outside all `use:` members. Similarly, if `pb.work` and `pb.yaml` coexist in the same directory, `.` must appear in `use:`. Add the directory to `pb.work` `use:`, or pass `-I` / `--config` explicitly for an isolated run.
+When an ancestor `pb.work` exists, `pb` walks upward to that workspace root and **fails closed** if your working directory sits inside a sibling `pb.yaml` directory not listed in `pb.work`'s `use:` list (or when `pb.work` and `pb.yaml` coexist in `.` without `.` in `use:`). Register the directory in `pb.work` (or pass `--config` / `-I` for an isolated run):
+
+```yaml title="pb.work"
+use:
+  - .
+  - apis/orders
+```
+
+```sh
+# Or run outside workspace discovery
+pb check --config ./sandbox/pb.yaml
+```
 
 ### Duplicate `.proto` import providers (`ambiguous import`)
 
-`pb` never resolves colliding `.proto` import paths silently by declaration order — neither across modules/workspace members nor across multiple `-I` roots. Two roots supplying the same logical path (such as `google/api/http.proto` appearing in both `google/` and a vendored `preview/` copy of `googleapis`) fail with an ambiguous-import error naming every provider. Scope your target directories (e.g., `pb build google grafeas`), set `root:` cleanly, or remove the duplicate copy.
+`pb` never resolves colliding `.proto` import paths silently by declaration order — neither across modules/workspace members nor across multiple `-I` roots. Two roots supplying the same logical path (such as `google/api/http.proto` appearing in both `google/` and a vendored `preview/` copy of `googleapis`) fail with an ambiguous-import error naming every provider. Scope your target directories, anchor `root:` cleanly, or remove the duplicate copy:
+
+```sh
+pb build google grafeas
+```
 
 ### `pb dep get <module>@<older>` refused (blocked downgrade)
 
-Under pure MVS, `pb dep get` lowers or prunes your owned `deps` floors above `<older>`, but refuses with the shortest blocking dependency chain if an **external** transitive dependency still requires a higher version. Inspect the chain with `pb dep why <module>`, update or remove the blocking parent dependency, or override temporarily with `replace:`.
+Under pure MVS, `pb dep get` lowers or prunes your owned `deps` floors above `<older>`, but refuses with the shortest blocking dependency chain if an **external** transitive dependency still requires a higher version. Inspect the chain with `pb dep why`, update the blocking parent, or override temporarily with `replace:`:
+
+```sh
+pb dep why github.com/acme/common
+```
+
+```yaml title="replace/pb.yaml"
+module: github.com/acme/orders
+replace:
+  github.com/acme/common: github.com/acme/common@v1.2.0
+```
 
 ### `pb.lock` provenance or digest downgrade refused
 
@@ -99,18 +135,43 @@ ssh-keyscan -p 2222 git.corp.internal >> ~/.ssh/known_hosts
 
 Recent Linux distributions restrict unprivileged user namespaces via AppArmor (`kernel.apparmor_restrict_unprivileged_userns=1`):
 - Under the default `trust.min_tier: OS` and `--runner auto`, statically linked OCI plugins drop cleanly to **Landlock + seccomp** (`OS` tier) without needing user namespaces or Docker.
-- Plugins that require a full `/` rootfs (dynamic libc, Node, Python, JVM) automatically fall back to hardened `docker` or `podman` (`--network=none --read-only --cap-drop=ALL --security-opt=no-new-privileges`) when available.
-- If `trust.min_tier: Strong` or `--runner native` is forced on a restricted host, enable unprivileged user namespaces for `pb` (for example via an AppArmor profile, or `sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0` in ephemeral CI runners) or use `--runner docker` / `podman`.
+- Plugins requiring a full `/` rootfs (dynamic libc, Node, Python, JVM) automatically fall back to hardened `docker` or `podman` (`--network=none --read-only --cap-drop=ALL --security-opt=no-new-privileges`) when available.
+- If `trust.min_tier: Strong` or `--runner native` is forced on a restricted host, either enable user namespaces on ephemeral CI runners or run via Docker/Podman:
+
+```sh
+# Ephemeral CI runner: permit unprivileged user namespaces for Strong tier
+sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+
+# Or execute via hardened Docker/Podman container
+pb generate --runner docker
+```
 
 ### `clean: true` rejected or deleted hand-written files
 
-- **Refused overlap**: `pb` blocks `clean: true` if an `out:` directory is `.`, equals or overlaps a module/resolution root, overlaps an input `path:` subtree or contains a `descriptor_set:` `.binpb` file (including across sibling jobs or workspace members), traverses a symlink, overlaps an uncleaned sibling plugin's `out:` directory within the same job, or overlaps any sibling job/workspace unit's `out:` directory in a multi-job (`--job`/`--all-jobs`) or workspace run.
-- **`plugins[].clean: false` does not disable job-level `clean: true`**: The effective flag is additive (`job.clean || plugin.clean`). Move `clean: true` onto individual plugin entries when only some outputs should be wiped.
-- **Hand-written files inside `out:`**: `pb` protects `.proto`, `pb.yaml`, `pb.work`, `pb.lock`, `*.rules.yaml`, `*.test.yaml`, and declared `descriptor_set` / `path` inputs — it does **not** protect hand-written target-language files like `doc.go`, `go.mod`, `lib.rs`, or `index.ts`. Always point `clean: true` at a dedicated generated-only directory (such as `gen/go` or `src/gen`).
+- **Refused overlap**: `pb` blocks `clean: true` if an `out:` directory is `.`, equals or overlaps a module/resolution root, overlaps an input `path:` subtree or contains a `descriptor_set:` `.binpb` file, traverses a symlink, or overlaps an uncleaned sibling plugin/job `out:` directory.
+- **`plugins[].clean: false` does not disable job-level `clean: true`**: The effective flag is additive (`job.clean || plugin.clean`). Move `clean: true` onto individual plugin entries pointing at dedicated generated-only directories (never directories holding hand-written `doc.go`, `lib.rs`, or `index.ts`):
+
+```yaml title="clean/pb.yaml"
+module: github.com/acme/orders
+root: proto
+generate:
+  plugins:
+    - ref: ghcr.io/greatliontech/pb-plugins/protocolbuffers/go:v1.36.12
+      out: gen/go
+      opt: paths=source_relative
+      clean: true
+    - ref: ghcr.io/greatliontech/pb-plugins/community/sudorandom-connect-openapi:v0.28.0
+      out: docs/openapi
+```
 
 ### Bare `pb generate` fails when only `generate.jobs.*` exist
 
-When `pb.yaml` defines named jobs under `generate.jobs` with no top-level `generate.plugins`, run `pb generate --job <name>` (repeatable) or `pb generate --all-jobs`.
+When `pb.yaml` defines named jobs under `generate.jobs` with no top-level `generate.plugins`, select one or more jobs explicitly:
+
+```sh
+pb generate --job web-sdk
+pb generate --all-jobs
+```
 
 ---
 
@@ -118,7 +179,24 @@ When `pb.yaml` defines named jobs under `generate.jobs` with no top-level `gener
 
 ### `pb lint` succeeds immediately with zero checks
 
-`pb` has zero hardcoded rules. Verify your `pb.yaml` lists at least one ruleset under `lint.rulesets` (unimported local `*.rules.yaml` files are ignored by `pb lint`; `pb test` discovers them directly). Note that on a `root: proto` module, `path: .` refers to `proto/`, so rules outside `proto/` must use `path: ./rules`.
+`pb` has zero hardcoded rules (and unimported local `*.rules.yaml` files are ignored by `pb lint`; on a `root: proto` module, `path: .` refers to `proto/`, so rules outside `proto/` must use `path: ./rules`). Import at least one ruleset in `pb.yaml`:
+
+```yaml title="lint/pb.yaml"
+module: github.com/acme/orders
+root: proto
+lint:
+  rulesets:
+    - path: ./rules
+      alias: local
+    - path: github.com/greatliontech/pb-rules
+      version: v0.1.1
+      alias: pb
+  enable:
+    - local:CUSTOM_RULE
+    - pb:EDITIONS
+    - pb:STRUCTURE
+    - pb:STYLE
+```
 
 ### `pb lint --fix` fails with `overlapping quick-fix edits`
 
@@ -132,10 +210,6 @@ Local branch names like `main` are absent or truncated in shallow clones. Pass a
 pb breaking --locked --against https://github.com/acme/orders.git#main
 pb breaking --locked --against https://github.com/acme/monorepo.git#main,subdir=api
 ```
-
-### `pb breaking` on a sparse/partial clone does not fail on unrelated subtrees
-
-`pb` scopes historical Git baseline tree reads strictly to the active manifest, workspace `use` members, `replace` roots, `-I` roots, and configured `inputs`, avoiding unrelated promisor blobs (such as `contrib/` in large monorepos). If a missing promisor object lives *inside* the active module subtree, fetch that subtree or use a remote `.git#<ref>` baseline.
 
 ---
 
@@ -154,11 +228,37 @@ Or use [`greatliontech/semrel-action@v0`](https://github.com/greatliontech/semre
 
 ### OCI plugin shows `provenance: none` in `pb.lock` even though it is signed
 
-Under `trust.posture: allow-unsigned` with no matching `trust.plugins` rule, OCI plugins record `provenance: none` because OCI image names have no implicit source-repo OIDC identity. Add an explicit `trust.plugins` rule naming `{issuer, san}` (or `keys:`) and re-run `pb dep tidy` to upgrade the pin in place to `image-signature` (or `image-pinned-key` for `keys:`) — see [Provenance & Trust](provenance-and-trust.md).
+Under `trust.posture: allow-unsigned` with no matching `trust.plugins` rule, OCI plugins record `provenance: none` because OCI image names have no implicit source-repo OIDC identity. Add an explicit `trust.plugins` rule naming `{issuer, san}` (or `keys:`) and re-run `pb dep tidy` to upgrade the pin in place to `image-signature` (or `image-pinned-key`):
+
+```yaml title="oci-trust/pb.yaml"
+module: github.com/acme/orders
+trust:
+  posture: allow-unsigned
+  plugins:
+    - prefix: ghcr.io/greatliontech/pb-plugins/
+      posture: require-provenance
+      issuer: https://token.actions.githubusercontent.com
+      san: https://github.com/greatliontech/pb-plugins/.github/workflows/publish.yaml@refs/heads/main
+```
+
+```sh
+pb dep tidy
+```
 
 ### `buf-rules@v0.3.0` fails under `trust.posture: require-provenance`
 
-`buf-rules@v0.3.0` transitively imports `github.com/greatliontech/pb-rules@v0.1.1`. Allow or pin **both** `github.com/greatliontech/buf-rules` and `github.com/greatliontech/pb-rules` in `trust.modules` (both tags are keyless-signed in offline Rekor mode by their `create-release.yaml` workflow).
+`buf-rules@v0.3.0` transitively imports `github.com/greatliontech/pb-rules@v0.1.1`. Include **both** `github.com/greatliontech/buf-rules` and `github.com/greatliontech/pb-rules` in `trust.modules` (both tags are keyless-signed in offline Rekor mode by their `create-release.yaml` workflow):
+
+```yaml title="buf-rules-trust/pb.yaml"
+module: github.com/acme/orders
+trust:
+  posture: require-provenance
+  modules:
+    - prefix: github.com/greatliontech/buf-rules
+      posture: require-provenance
+    - prefix: github.com/greatliontech/pb-rules
+      posture: require-provenance
+```
 
 ---
 
@@ -166,9 +266,18 @@ Under `trust.posture: allow-unsigned` with no matching `trust.plugins` rule, OCI
 
 ### Re-running `pb migrate --remove-buf` fails with `already exists`
 
-`pb migrate` writes `pb.yaml` (and `pb.work` / `pb.lock` and rewritten `// pb:ignore` comments) on the **first** run even when unmapped `!!` items cause exit code `1`. Re-running refuses to overwrite existing `pb.*` files. Either:
-- Revert/remove the generated `pb.*` files (`rm -f pb.yaml pb.work pb.lock` and `git checkout -- '*.proto'` if comments were rewritten) before re-running with `--dep` / `--plugin` / `--remove-buf`, **or**
-- Edit the generated `pb.yaml` directly, run `pb dep tidy`, and remove `buf.*` with `git rm --ignore-unmatch buf.yaml buf.work.yaml buf.lock buf.gen*.yaml`.
+`pb migrate` writes `pb.yaml` (and `pb.work` / `pb.lock` and rewritten `// pb:ignore` comments) on the **first** run even when unmapped `!!` items cause exit code `1`. Re-running refuses to overwrite existing `pb.*` files. Either revert and re-run with explicit `--dep` / `--plugin` mappings, or edit `pb.yaml` directly and remove `buf.*`:
+
+```sh
+# Option A: clean generated files and re-run with explicit mappings
+rm -f pb.yaml pb.work pb.lock
+git checkout -- '*.proto'
+pb migrate --dep buf.build/acme/common=github.com/acme/common@v1.4.0 --remove-buf
+
+# Option B: finish editing pb.yaml directly
+pb dep tidy
+git rm --ignore-unmatch buf.yaml buf.work.yaml buf.lock buf.gen*.yaml
+```
 
 ### Migrated OCI plugin returns `MANIFEST_UNKNOWN`
 

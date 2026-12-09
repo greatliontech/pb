@@ -54,15 +54,50 @@ generate:
 
 ## 2. Canonical Formatting (`pb fmt`)
 
-`pb fmt` enforces a single zero-configuration, idempotent canonical layout across `.proto` (`proto2`, `proto3`, and Editions `2023`–`2026`) and `pb` YAML files (`pb.yaml`, `pb.work`, `*.rules.yaml`, `*.test.yaml`, and explicit `pb/config.yaml` paths; `pb.lock` is rejected because `pb dep` manages it):
+`pb fmt` enforces one zero-configuration, idempotent canonical layout across `.proto` (`proto2`, `proto3`, and Editions `2023`–`2026`) and `pb` YAML files (`pb.yaml`, `pb.work`, `*.rules.yaml`, `*.test.yaml`, and explicit `pb/config.yaml` paths; `pb.lock` is rejected because `pb dep` manages it). It preserves all `//` and `/* ... */` comments, normalizes to UTF-8 / `\n` / 2-space indentation, sorts and deduplicates `import` blocks (regular imports before `import option`), converts `<...>` option aggregates to `{...}`, and removes stray empty `;` statements.
 
-- **File headers**: Strips leading UTF-8 BOMs and bare `;` empty statements; pins top-of-file detached preamble comment paragraphs above four single-blank-line-separated sections: `syntax`/`edition`, `package`, stably sorted contiguous `import` declarations (non-option imports before `import option`, ordered by path then `public` < plain < `weak`, deduplicating exact uncommented imports), and file-level `option` statements in source order.
-- **Declarations & expressions**: `export`/`local` modifiers with one space before `message`/`enum`; `map<K, V> name = N;`; groups without trailing `;`; Edition `2023+` bare `reserved a, b;`; `rpc Name(In) returns (Out);` (preserving `;` vs `{}` on uncommented RPCs); inline `{}` and `[]` when empty and comment-free; raw numeric and single-token string spellings preserved (adjacent compound string literals broken one token per `+2`-indented line); single compact option inline and multi-option or commented `[...]` lists across indented lines without trailing commas; `<...>` aggregate option literals normalized to `{...}` with explicit `:` and no `,`/`;` separators.
-- **Whitespace & comments**: UTF-8 with `\n` endings (single trailing `\n`, `""` for comment-free empty files), 2-space indentation, zero trailing spaces, at most one consecutive blank line, and complete `//` and `/* ... */` comment preservation.
+**Before `pb fmt`:**
+
+```text
+edition="2024";;
+package  acme.orders.v1 ;
+import option "google/protobuf/go_features.proto";
+import "google/protobuf/timestamp.proto";
+import "google/protobuf/any.proto";
+message Order {
+  // Primary identifier
+  string order_id=1 [deprecated = true, (acme.v1.meta) = <tier: "gold", active: true>];
+  map<string,int64>  tags = 2;
+}
+```
+
+**After `pb fmt -w`:**
+
+```protobuf title="proto/acme/orders/v1/order.proto"
+edition = "2024";
+
+package acme.orders.v1;
+
+import "google/protobuf/any.proto";
+import "google/protobuf/timestamp.proto";
+import option "google/protobuf/go_features.proto";
+
+message Order {
+  // Primary identifier
+  string order_id = 1 [
+    deprecated = true,
+    (acme.v1.meta) = {
+      tier: "gold"
+      active: true
+    }
+  ];
+  map<string, int64> tags = 2;
+}
+```
 
 ```sh
-pb fmt -w                                   # rewrite unformatted files atomically in place
-pb fmt --check -d                           # exit 1 with unified diff if any file differs
+pb fmt -w                                     # rewrite unformatted files atomically in place
+pb fmt --check -d                             # exit 1 with unified diff if any file differs
 pb fmt --stdin-name order.proto - < in.proto  # format stdin as .proto to stdout
 pb fmt --stdin-name pb.yaml - < pb.yaml       # format stdin as pb.yaml to stdout
 ```
