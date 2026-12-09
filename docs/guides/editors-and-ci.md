@@ -4,9 +4,9 @@
 
 ## 1. Language Server (`pb lsp`)
 
-`pb` embeds a full LSP 3.18 server (`pb lsp`) over `stdio` with zero external daemons. A single `pb lsp` process dynamically serves **multi-folder workspaces** (`workspaceFolders`), **monorepos** containing multiple independent `pb.yaml` or `pb.work` roots, and **manifest-free `-I` directories**, negotiating position encoding in **`utf-8` > `utf-32` > `utf-16`** order.
+`pb` embeds a full LSP 3.18 server (`pb lsp`) over `stdio` with zero external daemons. A single `pb lsp` process dynamically serves **multi-folder workspaces** (`workspaceFolders`), **monorepos** containing multiple independent `pb.yaml` or `pb.work` roots, and **manifest-free `.proto` directories** (with or without `-I` flags), negotiating position encoding in **`utf-8` > `utf-32` > `utf-16`** order.
 
-Passive evaluation runs strictly offline and read-only over cached dependencies, `.binpb` `descriptor_set` inputs, and unsaved in-memory editor buffers (falling back to the last compiling snapshot of an unmodified document when an edit elsewhere temporarily breaks compilation):
+Passive evaluation runs strictly offline and read-only over cached dependencies, `.binpb` `descriptor_set` inputs, and unsaved in-memory editor buffers — preventing surprise background network calls, credential prompts, or silent `pb.lock` edits while typing (falling back to the last compiling snapshot of an unmodified document when an edit elsewhere temporarily breaks compilation):
 
 | Feature Area | `.proto` (`proto2`, `proto3`, Editions `2023`–`2026`) & `pb` YAML Support |
 | :--- | :--- |

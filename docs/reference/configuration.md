@@ -25,7 +25,7 @@ Every `pb` YAML file (`pb.yaml`, `pb.work`, `pb.lock`, `*.rules.yaml`, `*.test.y
 
 ## Project Discovery
 
-Starting from the working directory (unless `-I` / `--include` or `--config` overrides discovery), `pb` walks upward to locate the active resolution root:
+Starting from the working directory (unless `-I` / `--include` or `--config` overrides discovery), `pb` walks upward through **all** ancestor directories up to the filesystem root `/` (it does not stop at `.git`, and there is no `PBWORK=off` override) to locate the active resolution root:
 
 1. **Workspace (`pb.work`)**: If an ancestor contains `pb.work`, that directory is the resolution root (owning `pb.lock`), provided the starting directory is either the workspace root itself or inside a declared `use` member. Unreferenced sibling `pb.yaml` directories beneath `pb.work` fail closed. If `pb.work` and `pb.yaml` share a directory, `.` must appear in `pb.work`'s `use` list.
 2. **Standalone project (`pb.yaml`)**: Absent an enclosing `pb.work`, the nearest ancestor containing `pb.yaml` is the resolution root (owning `pb.lock`).
@@ -102,6 +102,7 @@ generate:
           opt: paths=source_relative
 trust:
   posture: require-provenance
+  # Linux userns or explicit --runner docker|podman only; omit (default OS) in cross-platform repos
   min_tier: Strong
   modules:
     - prefix: github.com/acme/
@@ -217,7 +218,7 @@ Each plugin entry specifies **exactly one** of `ref` or `local`, plus required `
 | Key | Type | Required | Description |
 | :--- | :--- | :--- | :--- |
 | `ref` | `string` | 1 of 2 | Lowercase OCI plugin image reference `<registry>/<repo>:<tag>` (`localhost`, `<host>:<port>`, or dotted DNS `<host>`; explicit `:<tag>` required; `@digest` and Docker Hub single-segment `docker.io/ubuntu:tag` short names are forbidden because `pb.lock` pins digests). |
-| `local` | `string \| string[]` | 1 of 2 | Host plugin executable or `[cmd, arg1, ...]` argv vector. Requires `trust.allow_local: true`; still runs inside `sandbox` with network denied and resource bounds enforced, and never writes `pb.lock` pins. |
+| `local` | `string \| string[]` | 1 of 2 | Host plugin executable or `[cmd, arg1, ...]` argv vector. Requires `trust.allow_local: true`; runs inside `sandbox` with network denied, scrubbed env, an empty temp working directory (only `argv[0]` resolves relative to the manifest directory; pass flags or absolute paths in `argv[1:]`), and resource bounds enforced (without a container rootfs), and never writes `pb.lock` pins. |
 | `out` | `string` | Yes | Clean relative output directory (`gen/go`, `.`, etc.). Confined via `os.Root` and committed atomically after all plugins succeed. |
 | `opt` | `string \| bool \| number \| (string \| bool \| number)[]` | No | Plugin `parameter` option: accepts **either a single scalar** (`opt: paths=source_relative`) **or a non-empty list of scalars** joined with `,` in declaration order (e.g. `opt: [paths=source_relative, default_api_level=API_OPAQUE]`). |
 | `files` | `string[]` | No | Non-empty list of path globs restricting `file_to_generate` for this plugin. |
@@ -249,8 +250,8 @@ generate:
     - local: protoc-gen-custom
       out: gen/custom
     - local:
-        - python3
-        - tools/protoc_gen_docs.py
+        - ./tools/protoc-gen-docs
+        - --format=md
       out: gen/docs
 trust:
   posture: allow-unsigned
@@ -259,7 +260,7 @@ trust:
 
 #### `generate.overrides[]` (`OverrideSpec`)
 
-Overrides mutate `google.protobuf.FileOptions` — scalar/enum fields (`go_package`, `java_package`, `java_multiple_files`, `csharp_namespace`, `ruby_package`, `objc_class_prefix`, `php_namespace`, `swift_prefix`, etc.), dotted singular message subfield chains (`features.field_presence`, `features.enum_type`), custom `FileOptions` extensions (`(<ext.fqn>)` or `(<ext.fqn>).<subfield>`), and nested extension paths (`features.(pb.go).api_level`, resolving embedded `google/protobuf/*_features.proto` extensions automatically) — in declaration order over non-WKT descriptors. Each entry requires `files`, `option`, and **exactly one** of `preserve`, `value`, or `cel`:
+Overrides mutate `google.protobuf.FileOptions` strictly **in memory during `pb generate`** (`.proto` files on disk are never edited, and `pb build` / `pb lint` / `pb breaking` always see the raw `.proto` options) — covering scalar/enum fields (`go_package`, `java_package`, `java_multiple_files`, `csharp_namespace`, `ruby_package`, `objc_class_prefix`, `php_namespace`, `swift_prefix`, etc.), dotted singular message subfield chains (`features.field_presence`, `features.enum_type`), custom `FileOptions` extensions (`(<ext.fqn>)` or `(<ext.fqn>).<subfield>`), and nested extension paths (`features.(pb.go).api_level`, resolving embedded `google/protobuf/*_features.proto` extensions automatically) — in declaration order over non-WKT descriptors. Each entry requires `files`, `option`, and **exactly one** of `preserve`, `value`, or `cel`:
 
 | Key | Type | Required | Description |
 | :--- | :--- | :--- | :--- |
@@ -303,7 +304,7 @@ generate:
 | :--- | :--- | :--- | :--- |
 | `posture` | `"allow-unsigned" \| "require-provenance"` | `"allow-unsigned"` | Default provenance posture when no prefix rule matches. |
 | `allow_local` | `bool` | `false` | Permit `local` host plugin commands in `generate.plugins`. |
-| `min_tier` | `"OS" \| "Strong"` | `"OS"` | Minimum native `sandbox` isolation tier (`Strong` requires Linux user namespaces + seccomp; `OS` admits Linux Landlock + seccomp, macOS Seatbelt, or Windows AppContainer + Job Object). |
+| `min_tier` | `"OS" \| "Strong"` | `"OS"` | Minimum native `sandbox` isolation tier (`Strong` requires Linux user namespaces + seccomp or explicit `--runner docker\|podman`, failing closed without auto-fallback on macOS/Windows/userns-restricted Linux; keep default `OS` in cross-platform repos). |
 | `modules` | `ModuleTrustRule[]` | `[]` | Longest-prefix trust rules governing both `.proto` `modules` and external `rulesets`. |
 | `plugins` | `PluginTrustRule[]` | `[]` | Longest-prefix trust rules governing `oci` `plugins`. |
 
@@ -318,7 +319,7 @@ generate:
 | `keys` | `string[]` | No | Non-empty list of full public keys (OpenSSH `ssh-ed25519 ...` lines or armored `PGP PUBLIC KEY BLOCK`s in `trust.modules`; PEM `PUBLIC KEY` SPKI blocks in `trust.plugins`). Mutually exclusive with `{issuer, san}`. |
 
 > [!IMPORTANT]
-> When a `trust.modules` rule enforces `require-provenance` without explicit `{issuer, san}` or `keys`, `pb` derives the default OIDC workflow identity from canonical GitHub (`https://github.com/<owner>/<repo>/.github/workflows/*@refs/**`) or GitLab (`https://gitlab.com/<ns>/<proj>//.gitlab-ci.yml@refs/**`) origin URLs. OCI plugin references have no implicit default OIDC identity: every `trust.plugins` rule with `require-provenance` **must** declare `{issuer, san}` or `keys`.
+> When no explicit `{issuer, san}` or `keys` is configured for a GitHub or GitLab module — including with no `trust.modules` entry and under default `allow-unsigned` — `pb` derives the default OIDC workflow identity from canonical GitHub (`https://github.com/<owner>/<repo>/.github/workflows/*@refs/**`) or GitLab (`https://gitlab.com/<ns>/<proj>//.gitlab-ci.yml@refs/**`) origin URLs. OCI plugin references have no implicit default OIDC identity: every `trust.plugins` rule with `require-provenance` **must** declare `{issuer, san}` or `keys`.
 
 Pinned public-key verification (OpenSSH key in `trust.modules[].keys`, PEM PKIX `PUBLIC KEY` SPKI block in `trust.plugins[].keys` — multiline YAML `|-` block scalars are accepted on input and normalized to quoted `\n` strings by `pb fmt`):
 
@@ -326,6 +327,7 @@ Pinned public-key verification (OpenSSH key in `trust.modules[].keys`, PEM PKIX 
 module: github.com/acme/orders
 trust:
   posture: require-provenance
+  # Linux userns or explicit --runner docker|podman only; omit (default OS) in cross-platform repos
   min_tier: Strong
   modules:
     - prefix: git.corp.internal/platform/

@@ -54,16 +54,16 @@ Across all four modes, duplicate non-WKT providers fail closed with an ambiguous
 
 ### Embedded Well-Known Types (20 Files)
 
-The 20 standard `google/protobuf/*.proto` files resolve exclusively from `pb`'s embedded toolchain bundle first and can never be shadowed, overridden by dependencies, or flagged as ambiguous:
+The 20 standard `google/protobuf/*.proto` files resolve exclusively from `pb`'s embedded toolchain bundle first and can never be shadowed, overridden by dependencies, or flagged as ambiguous (and never require `deps` or `trust` rules). Third-party Google APIs (`google/api/*`, `google/rpc/*`, `google/type/*`) are **not** standard Well-Known Types — add them via `pb dep get github.com/googleapis/googleapis@main`:
 
 - Core types: `any.proto`, `api.proto`, `descriptor.proto`, `duration.proto`, `empty.proto`, `field_mask.proto`, `source_context.proto`, `struct.proto`, `timestamp.proto`, `type.proto`, `wrappers.proto`, `compiler/plugin.proto`
-- Editions feature & language option schemas: `c_sharp_features.proto`, `cpp_features.proto`, `cpp_file_options.proto`, `cpp_options.proto`, `go_features.proto`, `java_features.proto`, `json_enumvalue_options.proto`, `json_options.proto`
+- Editions feature & language option schemas: `c_sharp_features.proto`, `cpp_features.proto`, `cpp_file_options.proto`, `cpp_options.proto`, `go_features.proto` (defines `(pb.go)` Go features), `java_features.proto`, `json_enumvalue_options.proto`, `json_options.proto`
 
 ---
 
 ## 3. Protobuf Editions (`2023`–`2026`)
 
-`pb` natively compiles, formats, lints, checks breaking changes, generates code, and serves LSP intelligence for `proto2`, `proto3`, and **Protobuf Editions `2023`, `2024`, and `2026`**:
+`pb` natively compiles, formats, lints, checks breaking changes, generates code, and serves LSP intelligence for `proto2`, `proto3`, and **Protobuf Editions `2023`, `2024`, and `2026`** in the same repository (existing `proto2`/`proto3` schemas work unchanged; under `pb-rules`, `proto3` repos using `pb:EDITIONS` should add `pb:EDITION_REQUIRED` to `lint.exclude`, while `proto2` repos should omit `pb:EDITIONS`):
 
 - **Resolved `features(desc)` in CEL rules**: Instead of brittle `syntax == "proto3"` heuristics, `celEnv: 1` exposes resolved effective `FeatureSet` values (`field_presence`, `enum_type`, `repeated_field_encoding`, `utf8_validation`, `message_encoding`, `json_format`, plus custom language features like `(pb.go).api_level`). Upgrading a file from `proto2` or `proto3` to `edition = "2023"` with equivalent features produces zero false-positive breaking errors in `pb-rules`.
 - **Edition 2024+ `import option`**: `import option "google/protobuf/go_features.proto";` dependencies are tracked in topological descriptor closures, formatted cleanly after regular imports in `pb fmt`, included in `pb dep tidy` import reconciliation, and preserved across `pb migrate` sibling import rewriting.
@@ -119,8 +119,8 @@ github.com/acme/orders
 ────────────────────────────────────────────────────────────────────
 MVS build list: billing@v1.0.0, shipping@v1.0.0, common@v1.4.0
 ```
-- **Content-addressed `PBCACHE`**: Downloaded module archives, rulesets, verified provenance envelopes/bundles, and extracted OCI plugin layers live in a process-safe content-addressed local cache (`$XDG_CACHE_HOME/pb`, `~/Library/Caches/pb`, or `%LocalAppData%\pb`, overridable via `PBCACHE`).
-- **Fail-closed CI with `--locked`**: Passing `--locked` to `pb dep tidy`, `pb check`, `pb generate`, `pb build`, or `pb test` guarantees zero silent lockfile mutations — failing immediately if `pb.lock` is missing, stale relative to `pb.yaml` / `pb.work`, or missing any digest/provenance pin.
+- **Content-addressed `PBCACHE` & committed `pb.lock`**: Downloaded module archives, rulesets, verified provenance envelopes/bundles, and extracted OCI plugin layers live in a process-safe content-addressed local cache (`$XDG_CACHE_HOME/pb`, `~/Library/Caches/pb`, or `%LocalAppData%\pb`, overridable via `PBCACHE`). Commit `pb.lock` to Git alongside `pb.yaml` (and `pb.work`).
+- **Network behavior & `--locked` ≠ offline**: `pb` collects zero telemetry and performs zero update checks. Passing `--locked` forbids `pb.lock` drift or mutation, but on a cold `PBCACHE` commands still download pinned digests over the network; combine `--locked` with `PBPROXY=off PBPLUGINPULL=never` to block all module, ruleset, and OCI plugin fetches (for strictly air-gapped `breaking`/`check` runs, also use a local Git ref, `pinned`, local directory, or `.binpb` baseline instead of a remote `.git#<ref>` URL). Without `--locked`, `pb build`/`export`/`convert`/`test`/`dep graph`/`dep why` auto-fetch uncached dependencies into `PBCACHE` without writing `pb.lock`; `pb lint`/`breaking`/`check` write/update `pb.lock` when loading external rulesets, and `pb generate` writes/updates `pb.lock` for any external modules, rulesets, or OCI plugins (unless `--config` is passed). Strictly offline commands (`0` network I/O always): `pb init`, `pb fmt`, `pb ls-files`, `pb dep verify` (requires warm cache), `pb lsp` *(passive evaluation; explicit `pb.dep.tidy` / `pb.dep.download` Code Actions fetch on demand)*, `pb clean`, `pb version`, `pb completion`, `pb convert --descriptor-set`, and `pb plugin build` without `--base`.
 - **Offline LSP (`pb lsp`)**: Your editor never triggers unexpected background network fetches or mutates `pb.lock`; `pb lsp` compiles open unsaved editor overlays purely against `PBCACHE` and surfaces explicit Quick Fix actions (`pb.dep.tidy` / `pb.dep.download`) when a new dependency needs fetching.
 
 ---

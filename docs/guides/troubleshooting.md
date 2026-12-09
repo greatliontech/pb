@@ -54,7 +54,7 @@ pb fmt --stdin-name foo.proto - < foo.proto
 
 ### Unreferenced sibling `pb.yaml` under `pb.work`
 
-When an ancestor `pb.work` exists, `pb` walks upward to that workspace root and **fails closed** if your working directory sits inside a sibling `pb.yaml` directory not listed in `pb.work`'s `use:` list (or when `pb.work` and `pb.yaml` coexist in `.` without `.` in `use:`). Register the directory in `pb.work` (or pass `--config` / `-I` for an isolated run):
+When an ancestor `pb.work` exists (discovery walks all the way to the filesystem root `/` and does not stop at `.git`, with no `PBWORK=off` toggle), `pb` walks upward to that workspace root and **fails closed** if your working directory sits inside a sibling `pb.yaml` directory not listed in `pb.work`'s `use:` list (or when `pb.work` and `pb.yaml` coexist in `.` without `.` in `use:`). Register the directory in `pb.work` (or pass `--config` / `-I` for an isolated run):
 
 ```yaml title="pb.work"
 use:
@@ -245,9 +245,9 @@ trust:
 pb dep tidy
 ```
 
-### `buf-rules@v0.3.0` fails under `trust.posture: require-provenance`
+### `buf-rules@v0.3.0` fails under custom `trust.modules` rules
 
-`buf-rules@v0.3.0` transitively imports `github.com/greatliontech/pb-rules@v0.1.1`. Include **both** `github.com/greatliontech/buf-rules` and `github.com/greatliontech/pb-rules` in `trust.modules` (both tags are keyless-signed in offline Rekor mode by their `create-release.yaml` workflow):
+`buf-rules@v0.3.0` transitively imports `github.com/greatliontech/pb-rules@v0.1.1`. On standard `github.com` with top-level `trust.posture: require-provenance`, both tags verify automatically via derived GitHub Actions OIDC. If a broader prefix rule (such as `github.com/`) narrows `issuer`/`san` or pins `keys:` — or if you mirror rulesets on a non-GitHub host — add explicit `trust.modules` entries covering **both** `buf-rules` and its transitive `pb-rules` dependency:
 
 ```yaml title="buf-rules-trust/pb.yaml"
 module: github.com/acme/orders
@@ -256,8 +256,12 @@ trust:
   modules:
     - prefix: github.com/greatliontech/buf-rules
       posture: require-provenance
+      issuer: https://token.actions.githubusercontent.com
+      san: https://github.com/greatliontech/buf-rules/.github/workflows/create-release.yaml@refs/heads/main
     - prefix: github.com/greatliontech/pb-rules
       posture: require-provenance
+      issuer: https://token.actions.githubusercontent.com
+      san: https://github.com/greatliontech/pb-rules/.github/workflows/create-release.yaml@refs/heads/main
 ```
 
 ---

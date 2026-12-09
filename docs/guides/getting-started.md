@@ -68,7 +68,7 @@ service OrderService {
 ```
 
 > [!NOTE]
-> All 20 standard `google/protobuf/*.proto` Well-Known Types (`timestamp.proto`, `duration.proto`, `any.proto`, `descriptor.proto`, `go_features.proto`, etc.) are embedded directly inside `pb` and resolve automatically with zero `deps` in `pb.yaml` (see the full list in [How `pb` Works](concepts.md)).
+> All 20 standard `google/protobuf/*.proto` Well-Known Types (`timestamp.proto`, `duration.proto`, `any.proto`, `descriptor.proto`, `go_features.proto`, etc.) are embedded directly inside `pb` and resolve automatically with zero `deps` or `trust` rules. Third-party Google APIs (`google/api/*`, `google/rpc/*`, `google/type/*`) are **not** standard Well-Known Types — add them with `pb dep get github.com/googleapis/googleapis@main` (see [How `pb` Works](concepts.md)).
 
 ---
 

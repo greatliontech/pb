@@ -61,7 +61,7 @@ Each `generate.plugins[]` entry supports fine-grained control over plugin parame
 - **`files`**: Non-empty list of forward-slash globs restricting which files from `generate.inputs` enter this plugin's `file_to_generate` (e.g., running an OpenAPI generator only on `acme/public/v1/*.proto`).
 - **`include_imports: true`**: Adds transitive non-WKT imported `.proto` files to `file_to_generate`.
 - **`include_wkt: true`** *(requires `include_imports: true`)*: Also includes embedded `google/protobuf/*.proto` Well-Known Types in `file_to_generate`.
-- **`clean: true` (additive)**: `plugins[].clean` is **additive** (`effectiveClean = job.clean || plugin.clean`) — setting `clean: false` on a plugin does **not** disable a job-level `generate.clean: true`. Omit top-level `generate.clean` and put `clean: true` on individual plugin entries when only specific output directories should be wiped. Always point `clean: true` at a dedicated generated-code directory (`gen/go`, `gen/rust/src/proto`, `web/src/gen`), never a directory holding hand-written files like `doc.go`, `lib.rs`, or `index.ts`. (`pb` automatically rejects `clean: true` if `out` overlaps the resolution root, a module root, source/rule/test files, sibling `path` / `descriptor_set` inputs, symlinks, or an uncleaned sibling plugin's `out` tree.)
+- **`clean: true` (additive & merged per job)**: Multiple plugins in the same job sharing an `out:` directory with `clean: true` merge into one atomic commit (later plugins never wipe earlier plugins' files; duplicate non-insertion filenames fail closed). When `clean` is omitted (default `false`), files are overwritten in place and stale files from deleted or renamed `.proto` sources remain on disk. `plugins[].clean` is **additive** (`effectiveClean = job.clean || plugin.clean`) — setting `clean: false` on a plugin does **not** disable a job-level `generate.clean: true`. Omit top-level `generate.clean` and put `clean: true` on individual plugin entries when only specific output directories should be wiped. Always point `clean: true` at a dedicated generated-code directory (`gen/go`, `gen/rust/src/proto`, `web/src/gen`), never a directory holding hand-written files like `doc.go`, `lib.rs`, or `index.ts`. (`pb` automatically rejects `clean: true` if `out` overlaps the resolution root, a module root, source/rule/test files, sibling `path` / `descriptor_set` inputs, symlinks, or an uncleaned sibling plugin's `out` tree.)
 
 ```yaml title="per-plugin/pb.yaml"
 module: github.com/acme/orders
@@ -86,7 +86,7 @@ generate:
 
 ## 2. Idiomatic Language Recipes (`pb-plugins`)
 
-[`greatliontech/pb-plugins`](https://github.com/greatliontech/pb-plugins) publishes **73 keyless-signed multi-platform OCI plugins** under `ghcr.io/greatliontech/pb-plugins/<owner>/<plugin>:<tag>`.
+[`greatliontech/pb-plugins`](https://github.com/greatliontech/pb-plugins) publishes **73 keyless-signed multi-platform OCI plugins** under `ghcr.io/greatliontech/pb-plugins/<owner>/<plugin>:<tag>`. Each plugin bundles its own native binary or self-contained runtime inside the image rootfs — you never need Go, Node/Bun, Python, Java, Rust, Dart, or Swift installed to run `pb generate`. Although `pb.yaml` writes readable `:tag` references (forbidding `@sha256:`), `pb.lock` pins the immutable manifest-list `sha256:` digest and subsequent runs resolve by digest directly, failing closed on silent tag mutations.
 
 ### Go (Protobuf + Editions Opaque API + Connect RPC or gRPC)
 
@@ -216,7 +216,7 @@ All images live under `ghcr.io/greatliontech/pb-plugins/<plugin>:<version>` (see
 
 ## 3. Declarative & CEL File-Option Overrides (`overrides`)
 
-`generate.overrides` rewrites `google.protobuf.FileOptions` in memory before building `CodeGeneratorRequest`s — replacing opaque "managed mode" heuristics with explicit `value`, `cel`, and `preserve: true` rules:
+`generate.overrides` rewrites `google.protobuf.FileOptions` strictly **in memory during `pb generate`** before building `CodeGeneratorRequest`s — `.proto` files on disk are never modified, and `pb build` / `pb lint` / `pb breaking` always see the raw `.proto` options. This replaces opaque "managed mode" heuristics with explicit `value`, `cel`, and `preserve: true` rules:
 
 ```yaml title="pb.yaml"
 module: github.com/acme/orders
@@ -321,7 +321,7 @@ pb generate --runner docker          # force hardened Docker container execution
 PBRUNNER=podman pb generate --locked # force Podman via environment variable
 ```
 
-Raise `trust.min_tier: Strong` in `pb.yaml` when policy requires full Linux user-namespace + seccomp isolation.
+Raise `trust.min_tier: Strong` in `pb.yaml` only when policy requires full Linux user-namespace isolation or explicit `--runner docker|podman`: `Strong` fails closed without automatic Docker fallback on macOS Seatbelt, Windows AppContainer, and userns-restricted Linux (keep the default `OS` tier in cross-platform repos). Every plugin runs under built-in resource bounds (`2m` wall-clock timeout, `2 GiB` memory, `120s` CPU time, `256` processes/threads) and requires an exact host architecture match (no silent Rosetta/QEMU emulation).
 
 ### Developing a Custom Plugin Locally
 
@@ -332,7 +332,7 @@ go build -o ./bin/protoc-gen-acme ./cmd/protoc-gen-acme
 pb generate --plugin-override ghcr.io/acme/protoc-gen-acme:v1.0.0=./bin/protoc-gen-acme
 ```
 
-For purely local host plugins, declare `local:` (either a single executable string or an argv list) and opt in explicitly via `trust.allow_local: true` (local plugins still run inside `pb`'s sandbox with network denied and never write `pb.lock` pins):
+For purely local host plugins, declare `local:` (either a single executable string or an argv list) and opt in explicitly via `trust.allow_local: true`. Local plugins still run inside `pb`'s sandbox with network denied, ambient env scrubbed (retaining only `PATH` and Windows system vars, fixing `LANG`/`LC_ALL=C.UTF-8`, and pointing `TMPDIR`/`TMP`/`TEMP` at the empty temp working directory), and an empty temporary working directory — and never write `pb.lock` pins. Because only `argv[0]` resolves relative to the manifest directory while `argv[1:]` run from the empty temp working directory, invoke local scripts directly via `argv[0]` (with a shebang) or pass absolute paths in `argv[1:]`:
 
 ```yaml title="local-plugin/pb.yaml"
 module: github.com/acme/orders
@@ -342,8 +342,8 @@ generate:
     - local: protoc-gen-custom
       out: gen/custom
     - local:
-        - python3
-        - tools/protoc_gen_docs.py
+        - ./tools/protoc-gen-docs
+        - --format=md
       out: gen/docs
 trust:
   posture: allow-unsigned

@@ -77,25 +77,20 @@ pb generate               # run verified OCI plugins inside the native OS sandbo
 
 ## Security & Supply-Chain Trust
 
-`pb` verifies dependencies, rulesets, and code-generation plugins **100% offline** (zero Rekor, Fulcio, or keyserver network calls at verification time) and isolates every plugin execution inside a native OS sandbox:
+`pb` verifies dependencies, rulesets, and code-generation plugins **100% offline** (using a compiled-in Sigstore Public Good `trusted_root.json` with zero TUF, Rekor, Fulcio, or keyserver calls — not even on first fetch), collects zero telemetry or update checks, and isolates every plugin execution inside a native OS sandbox:
 
 | Pillar | Guarantee |
 | :--- | :--- |
-| **Offline Git provenance** | Verifies Sigstore keyless OIDC (`gitsign` offline Rekor mode with embedded Fulcio X.509/PKIX proofs), OpenSSH, and OpenPGP signatures on tags and commits (`sha1` & `sha256`), mathematically bound to the archive's Git Merkle tree (`PBTRUSTEDROOT` supported for private Sigstore roots). |
+| **Offline Git provenance** | Verifies Sigstore keyless OIDC (`gitsign` offline Rekor mode with embedded Fulcio X.509/PKIX proofs), OpenSSH, and OpenPGP signatures on tags and commits (`sha1` & `sha256`), mathematically bound to the archive's Git Merkle tree (`PBTRUSTEDROOT` supported for private or updated Sigstore roots). |
 | **Offline OCI plugin provenance** | Pins multi-platform OCI plugin manifest-list `sha256` digests and verifies attached OCI 1.1 Sigstore keyless bundles or static PEM PKIX public keys offline from cached carriers. |
 | **No-downgrade `pb.lock` holds** | Records verified provenance alongside every digest and refuses silent transitions to `none`, a different OIDC identity or key fingerprint, or a re-tagged OCI digest unless explicitly authorized with `pb dep update <target>`. |
-| **Native OS / namespace sandbox** | Runs OCI and `local` plugins with network access denied, ambient environment and host credentials scrubbed, bounded CPU/memory/PID limits, atomic `os.Root` commits, and enforceable `trust.min_tier` (`OS` or `Strong` Linux userns + seccomp). |
+| **Native OS / namespace sandbox** | Runs OCI plugins inside an isolated rootfs (hiding `$HOME`/source trees) and `local` plugins with network denied, ambient host credentials scrubbed, bounded CPU/memory/PID limits (`2m` / `2 GiB` / `120s` CPU / `256` PIDs), atomic `os.Root` commits, and enforceable `trust.min_tier` (`OS` default, or `Strong` for Linux userns / `--runner docker\|podman`). |
 
 ```yaml title="trust/pb.yaml"
 module: github.com/acme/weather
 trust:
   posture: require-provenance
-  min_tier: Strong
   modules:
-    - prefix: github.com/greatliontech/pb-rules
-      posture: require-provenance
-    - prefix: github.com/acme/
-      posture: require-provenance
     - prefix: github.com/googleapis/googleapis
       posture: allow-unsigned
   plugins:
@@ -105,7 +100,7 @@ trust:
       san: https://github.com/greatliontech/pb-plugins/.github/workflows/publish.yaml@refs/heads/main
 ```
 
-See [Supply-Chain Provenance & Trust Policy](docs/guides/provenance-and-trust.md) for signing workflows, SSH/OpenPGP/PKIX key pinning, private Sigstore roots, and the full threat model.
+Under `posture: require-provenance`, signed GitHub/GitLab modules (including `pb-rules`, `buf-rules`, and your own repos) derive canonical workflow OIDC identities automatically without repeating `trust.modules` entries, and embedded `google/protobuf/*` Well-Known Types need no trust rules. Add `min_tier: Strong` when enforcing Linux user-namespace or container-only isolation (omit it for cross-platform macOS/Windows/Linux repos). See [Supply-Chain Provenance & Trust Policy](docs/guides/provenance-and-trust.md) for signing workflows, SSH/OpenPGP/PKIX key pinning, `PBTRUSTEDROOT`, and the full threat model.
 
 ---
 

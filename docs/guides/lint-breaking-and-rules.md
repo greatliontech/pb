@@ -8,6 +8,13 @@
 
 For greenfield and Editions-first (`2023`–`2026`) repositories, import [`github.com/greatliontech/pb-rules`](https://github.com/greatliontech/pb-rules) in `pb.yaml` under `lint.rulesets` and `breaking.rulesets`:
 
+> [!NOTE]
+> **Zero-config defaults & `proto2`/`proto3` compatibility:**
+> - `pb` ships zero built-in rules — running `pb lint` with no `lint.rulesets` compiles your schemas and exits `0` with zero rules checked.
+> - Importing a ruleset while omitting `enable:` enables **all** rules of that kind in that ruleset.
+> - Omitting both `--against` and `breaking.against` fails on `pb breaking` (exit `1`), while `pb check` runs `lint` only.
+> - Existing `proto2` and `proto3` schemas work unchanged alongside Editions `2023`–`2026`: on `proto3`, add `pb:EDITION_REQUIRED` to `lint.exclude` when using `pb:EDITIONS`; on `proto2`, omit `pb:EDITIONS` (as `proto2` defaults also violate `ENUM_OPEN`, `STRING_UTF8_VERIFY`, `MESSAGE_JSON_FORMAT_ALLOW`, and `ENUM_JSON_FORMAT_ALLOW`).
+
 ```yaml title="pb.yaml"
 module: github.com/acme/orders
 root: proto

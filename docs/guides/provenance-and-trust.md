@@ -1,6 +1,9 @@
 # Supply-Chain Provenance & Trust Policy
 
-`pb` verifies cryptographic supply-chain provenance **100% offline** (zero Rekor, Fulcio, or keyserver network calls at verification time) across `.proto` modules, external CEL rulesets, and OCI code-generation plugins — binding every signature end-to-end to the exact Git Merkle tree or OCI manifest-list digest recorded in `pb.lock`.
+`pb` verifies cryptographic supply-chain provenance **100% offline** across `.proto` modules, external CEL rulesets, and OCI code-generation plugins — binding every signature end-to-end to the exact Git Merkle tree or OCI manifest-list digest recorded in `pb.lock`.
+
+- **No trusted-root network fetch (even on first run)**: The canonical Sigstore Public Good `trusted_root.json` (Fulcio CAs, Rekor v1/v2 logs, CT logs, and TSA) is **compiled directly into the `pb` binary** via `//go:embed`. `pb` contains no TUF network client and never contacts Sigstore, Rekor, Fulcio, CT logs, or keyservers — not even during an initial fetch. Public root updates ship with `pb` releases, or can be overridden immediately via a local `PBTRUSTEDROOT` file.
+- **Fetch time vs. verification time**: On a cold cache, `pb` talks *only* to your Git origin / `PBPROXY` and OCI registry to download the artifact and its attached signature carrier into `PBCACHE`. Once cached, `pb dep verify` and warm-cache builds perform **`0` network I/O** and are completely immune to Rekor or Fulcio outages.
 
 ---
 
@@ -10,7 +13,7 @@
 
 `pb` verifies signed Git tags (`git-signed-tag`) and signed Git commits (`git-signed-commit`, covering lightweight tags and pseudo-versions) across both `sha1` and `sha256` Git object formats:
 
-1. **Cryptographic Signature**: Evaluates Sigstore keyless bundles (embedded offline Rekor transparency proof + signed-time Fulcio leaf certificate against `pb`'s embedded Sigstore Public Good `trusted_root.json` or custom `PBTRUSTEDROOT`), OpenSSH signatures (`-----BEGIN SSH SIGNATURE-----`), or OpenPGP signatures.
+1. **Cryptographic Signature**: Evaluates Sigstore keyless bundles (embedded offline Rekor transparency proof + signed-time Fulcio leaf certificate against `pb`'s compiled-in Sigstore Public Good `trusted_root.json` or local `PBTRUSTEDROOT` override), OpenSSH signatures (`-----BEGIN SSH SIGNATURE-----`), or OpenPGP signatures.
 2. **Merkle Tree-Skeleton Binding**: Recomputes the module archive's Git tree OID (`<module_dir>/pb.yaml` blob + `<root>` subtree) and walks the signed commit's `treePath` from `<repo_root>` down to `<module_dir>/<root>` — proving mathematically that the extracted `.proto` files and `pb.yaml` are byte-for-byte identical to the signed Git tree, even for subdirectory modules inside monorepos.
 
 ### OCI Plugin Images
@@ -105,16 +108,7 @@ breaking:
     - buf:FILE
 trust:
   posture: require-provenance
-  min_tier: Strong
   modules:
-    # First-party signed pb-rules & buf-rules tags (default GitHub Actions OIDC identity derived automatically)
-    - prefix: github.com/greatliontech/pb-rules
-      posture: require-provenance
-    - prefix: github.com/greatliontech/buf-rules
-      posture: require-provenance
-    # GitHub Actions keyless OIDC (default GitHub workflow identity derived automatically when issuer/san omitted)
-    - prefix: github.com/acme/
-      posture: require-provenance
     # Narrower explicit OIDC workflow identity for sensitive schemas
     - prefix: github.com/acme/ledger
       posture: require-provenance
@@ -145,16 +139,17 @@ trust:
 
 | Rule | Behavior |
 | :--- | :--- |
-| **Precedence** | `trust.modules` (governing both `deps` modules and external `rulesets`) and `trust.plugins` select the longest matching `prefix`, falling back to `trust.posture` (`allow-unsigned` default). |
-| **Default Git OIDC identity** | A `trust.modules` rule with `require-provenance` and no explicit `{issuer, san}` or `keys` automatically requires canonical GitHub Actions (`https://github.com/<owner>/<repo>/.github/workflows/*@refs/**`) or GitLab CI (`https://gitlab.com/<ns>/<proj>//.gitlab-ci.yml@refs/**`) workflow provenance matching the origin repository. |
+| **Precedence & defaults** | `trust.modules` (governing all direct and transitive `deps` modules and external `rulesets`) and `trust.plugins` select the longest matching `prefix`, falling back to `trust.posture` (`allow-unsigned` default; individual `modules[]`/`plugins[]` entries omitting `posture:` default to `require-provenance`). Embedded `google/protobuf/*` Well-Known Types are compiled into `pb` and never need trust rules. |
+| **Default Git OIDC identity** | For `github.com/<owner>/<repo>` and `gitlab.com/<ns>/<proj>` modules (direct or transitive, including `pb-rules` and `buf-rules`), `pb` derives canonical GitHub Actions (`https://github.com/<owner>/<repo>/.github/workflows/*@refs/**`) or GitLab CI (`https://gitlab.com/<ns>/<proj>//.gitlab-ci.yml@refs/**`) OIDC identities automatically — even with no `trust.modules` entry, and even under default `allow-unsigned` (locking verified provenance into `pb.lock` automatically when a GitHub/GitLab tag is signed). Non-GitHub/GitLab hosts require explicit `{issuer, san}` or `keys` under `require-provenance`. |
 | **Explicit OCI plugin identity** | OCI image names have no implicit source repository, so every `trust.plugins` rule with `require-provenance` **must** specify `{issuer, san}` or PEM SPKI `keys` (`-----BEGIN PUBLIC KEY-----`). Under default `allow-unsigned` without a matching rule, OCI plugins record `provenance: none` even when signed in the registry. |
+| **Sandbox tier (`min_tier`)** | Defaults to `OS` (Linux Landlock+seccomp, macOS Seatbelt, Windows AppContainer, or Linux `Strong` userns when available). Setting `min_tier: Strong` requires Linux unprivileged user namespaces or explicit `--runner docker\|podman` — it fails closed without auto-fallback on macOS, Windows, and userns-restricted Linux, so keep `OS` in portable cross-platform `pb.yaml` files. |
 | **Key kinds** | `trust.modules[].keys` accepts OpenSSH public-key lines and armored `PGP PUBLIC KEY BLOCK`s; `trust.plugins[].keys` accepts PEM `PUBLIC KEY` SPKI blocks. Cross-kind or fingerprint-only entries are rejected at config parse time. |
 
 ---
 
-## 4. Private Sigstore Instances (`PBTRUSTEDROOT`)
+## 4. Custom & Rotated Sigstore Roots (`PBTRUSTEDROOT`)
 
-Organizations running private Sigstore deployments (Fulcio + Rekor + TSA) can point `pb` to their TUF `trusted_root.json` via `PBTRUSTEDROOT` or `trusted_root` in `pb/config.yaml`:
+`pb` embeds the Sigstore Public Good `trusted_root.json` in the binary itself and refreshes it with `pb` releases. Organizations running private Sigstore deployments (Fulcio + Rekor + TSA) — or teams needing to adopt a public Sigstore root rotation before upgrading `pb` — can point `pb` to a local TUF `trusted_root.json` via `PBTRUSTEDROOT` or `trusted_root` in `pb/config.yaml`:
 
 ```sh
 PBTRUSTEDROOT=/etc/pb/corp-trusted-root.json pb dep verify
@@ -179,7 +174,7 @@ If `PBTRUSTEDROOT` / `trusted_root` is configured and unreadable or malformed, `
 | Verified identity/key `A` | Different OIDC `{issuer, san}` or key `B` | **Blocked** (identity change refused) | Allowed (explicit rotation) |
 | Pinned Git object / OCI digest `X` | Different signed Git object or re-tagged OCI digest `Y` | **Blocked** (silent re-tag refused) | Allowed (explicit rotation) |
 
-Re-verify every cached module, ruleset, and OCI plugin offline at any time:
+Re-verify every cached module, ruleset, and OCI plugin offline at any time (requires a populated `PBCACHE` — run `pb dep download --locked` first on a fresh CI runner):
 
 ```sh
 pb dep verify
@@ -195,8 +190,8 @@ pb dep verify
 | :--- | :--- |
 | **External modules & rulesets** | Only `{module, root, deps}` are projected from dependency `pb.yaml` files (`replace`, `lint`, `breaking`, `generate`, and `trust` are discarded). Archives are bounded (`<= 500 MiB`) and validated against path traversal, Windows-illegal names, and Unicode case-folding collisions; symlinks (`120000`), gitlinks (`160000`), and executable bits are hashed strictly for Git tree-hash fidelity and never materialized on disk. |
 | **Untrusted CEL rules (`celEnv: 1`)** | Zero filesystem, network, clock, or environment-variable access; isolated descriptor registry; recursion forbidden across user `functions`; deterministic dynamic cost ceiling (`1,000,000 + 10,000 * N_declarations`). |
-| **Codegen plugins (`sandbox`)** | OCI and `local` plugins execute with network denied, ambient environment and host credentials scrubbed, `$HOME` and source trees hidden, bounded CPU/memory/wall-clock/PID limits, configurable `trust.min_tier` (`OS` or `Strong`), and outputs confined to `out` via `os.Root` atomic commits. |
-| **Credentials & transport** | Repository files (`pb.yaml`, `pb.work`, `pb.lock`) never embed tokens or transport URLs. `.netrc` matches exact hosts only (`default` ignored); Git credential helpers are read strictly from protected user/system configs (never repo `.git/config`) over `https://` only; SSH host keys always fail closed against `known_hosts`. |
+| **Codegen plugins (`sandbox`)** | OCI plugins execute inside an isolated image rootfs (hiding `$HOME` and host source trees) with network denied, ambient environment and host credentials scrubbed, hardcoded resource bounds (`2m` wall-clock, `2 GiB` memory, `120s` CPU, `256` processes/threads), configurable `trust.min_tier` (`OS` or `Strong`), and outputs confined to `out` via `os.Root` atomic commits. Opt-in `local` plugins run with network denied, scrubbed env, an empty temp working directory, and the same resource bounds, but without a container rootfs (on Linux — both `OS` and `Strong` tiers — and macOS they have no host filesystem isolation and can read/write user-accessible files; on Windows AppContainer limits access to the executable directory, temp working directory, and system files). |
+| **Credentials & transport** | Repository files (`pb.yaml`, `pb.work`, `pb.lock`) never embed tokens or transport URLs. `.netrc` matches exact hosts only (`default` ignored); Git credential helpers are read strictly from protected user/system configs (never repo `.git/config`) over `https://` only; SSH host keys always fail closed against `known_hosts`. `pb` collects zero telemetry and performs zero update checks. |
 
 **Out of scope / residual risks**: Under default `trust.posture: allow-unsigned`, a first-time pin trusts the initial origin fetch (TOFU) until verified provenance is required; a compromised upstream signing key or CI workflow matching your configured `{issuer, san}` can still sign malicious schemas or plugin code (mitigated for plugins by the OS sandbox and for schemas by `pb.lock` diff review).
 

@@ -4,6 +4,9 @@
 
 All transport and credential settings live in host-scoped `PB*` environment variables or `<UserConfigDir>/pb/config.yaml` (`$XDG_CONFIG_HOME/pb/config.yaml` on Linux, `~/Library/Application Support/pb/config.yaml` on macOS, `%AppData%\pb\config.yaml` on Windows). Coming from Go? Use `PBNOPROXY` and `PBPROXY` — see [Where are `PBDIRECT` and `PBNOSUM`?](troubleshooting.md#where-are-pbdirect-and-pbnosum).
 
+> [!NOTE]
+> **Host binaries & public-repo credential hygiene:** `pb` never invokes host `git`, `ssh`, `protoc`, or `cosign` binaries (outside sandboxed plugin execution — opt-in `local:` / `--plugin-override` plugins, macOS `sandbox-exec`, or `docker`/`podman` on container fallback — it only spawns user-configured Git `credential.helper` / Docker `credsStore` and `credHelpers` helpers). Direct Git HTTPS fetches consult `.netrc`/helpers only after HTTP `401`, and SSH keys/agents are untouched unless `PBSSH` or an explicit `ssh://` or SCP (`user@host:repo.git`) URL is used. However, `?pb-get=1` HTTPS discovery / `PBPROXY` sends host-exact `.netrc` Basic Auth proactively, and `ocifs` consults matching host entries in `~/.docker/config.json` — clear expired `github.com` or `ghcr.io` tokens there if public fetches return `401`.
+
 ---
 
 ## 1. Private Git Repositories over HTTPS

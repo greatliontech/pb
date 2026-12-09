@@ -8,7 +8,7 @@
 
 ## 1. Quick Migration
 
-From your repository root (add `--remove-buf` if you want `buf.*` removed automatically when migration succeeds with zero `!!` facts):
+From your repository root on a clean Git working tree (add `--remove-buf` if you want `buf.*` removed automatically when migration succeeds with zero `!!` facts; `pb migrate` is not a dry run — it writes `pb.yaml`/`pb.work` and rewrites `// buf:lint:ignore` comments in `.proto` files even when unmapped `!!` items cause exit `1`, unless `--no-rewrite-comments` is passed):
 
 ```sh
 pb migrate --remove-buf

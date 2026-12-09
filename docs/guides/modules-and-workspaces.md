@@ -41,7 +41,7 @@ deps:
   github.com/acme/common: v1.3.0
 ```
 
-Because `root: api/proto` anchors `.proto` import paths relative to `<repo>/api/proto`, a file at `api/proto/acme/payments/v1/charge.proto` is imported as `"acme/payments/v1/charge.proto"` both locally and by downstream consumers. Nested `pb.yaml` files strictly below `<module_dir>/<root>` are rejected.
+Because `root: api/proto` anchors `.proto` import paths relative to `<repo>/api/proto`, a file at `api/proto/acme/payments/v1/charge.proto` is imported as `"acme/payments/v1/charge.proto"` both locally and by downstream consumers. If you omit `root:` (default `"."`) while storing files under `proto/`, their import paths start with `"proto/..."`; conversely, when `root:` is set, `.proto` files outside `<root>` are excluded from the module unless passed via explicit `inputs: [{path: ...}]`. Nested `pb.yaml` files strictly below `<module_dir>/<root>` are rejected.
 
 ### Subdirectory Modules in Monorepos
 
@@ -108,7 +108,7 @@ pb dep get github.com/acme/common@v1.2.0
 pb dep get github.com/acme/common@none
 ```
 
-Untagged commits and branch refs resolve to deterministic 3-form SemVer pseudo-versions (`v0.0.0-YYYYMMDDHHMMSS-<12hex>`, `vX.Y.(Z+1)-0.YYYYMMDDHHMMSS-<12hex>`, or `vX.Y.Z-pre.0.YYYYMMDDHHMMSS-<12hex>`) using the commit's UTC timestamp and 12-character commit prefix, so MVS compares tags and commits under one total SemVer order.
+Untagged commits and branch refs resolve to deterministic 3-form SemVer pseudo-versions (`v0.0.0-YYYYMMDDHHMMSS-<12hex>`, `vX.Y.(Z+1)-0.YYYYMMDDHHMMSS-<12hex>`, or `vX.Y.Z-pre.0.YYYYMMDDHHMMSS-<12hex>`) using the commit's UTC timestamp and 12-character commit prefix, so MVS compares tags and commits under one total SemVer order. Unlike Go (`go mod tidy`), `.proto` import paths (`"google/api/annotations.proto"`) do not embed Git repository domains, so new external modules must be added with `pb dep get <module>@<version>` before running `pb dep tidy` (`tidy` promotes directly imported transitive modules, prunes unused requirements, and pins `pb.lock`). Commit `pb.lock` to version control.
 
 ### Reconciling, Updating, Inspecting, and Cleaning Caches
 

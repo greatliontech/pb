@@ -1,6 +1,6 @@
 # `pb` CLI Reference
 
-`pb` ships as a single static `CGO_ENABLED=0` binary across `linux/amd64`, `linux/arm64`, `darwin/amd64`, `darwin/arm64`, `windows/amd64`, and `windows/arm64` with zero runtime daemon, C++ `protoc`, or host `git` binary requirements.
+`pb` ships as a single static `CGO_ENABLED=0` binary across `linux/amd64`, `linux/arm64`, `darwin/amd64`, `darwin/arm64`, `windows/amd64`, and `windows/arm64` with zero runtime daemon, C++ `protoc`, host `git`/`ssh`/`cosign`, or telemetry/update-check requirements (outside sandboxed plugin execution — opt-in `local:` / `--plugin-override` plugins, macOS `sandbox-exec`, or `docker`/`podman` on container fallback — only user-configured Git/Docker credential helpers are ever spawned as host subprocesses).
 
 ## Contents
 
@@ -50,7 +50,13 @@ Commands that load a Protobuf world (`build`, `export`, `convert`, `ls-files`, `
 | :--- | :--- | :--- | :--- | :--- |
 | `--config <path>` | — | `string` | `""` | Explicit `pb.yaml` configuration file overriding directory-discovered `pb.yaml` (disables automatic `pb.lock` writes). |
 | `--include <dir>` | `-I` | `string[]` | `[]` | Manifest-free include root directory (repeatable; fails closed when two roots provide the same non-WKT import path, while standard `google/protobuf/*.proto` Well-Known Types always resolve from `pb`'s embedded bundle first). |
-| `--locked` | — | `bool` | `false` | Fail closed if `pb.lock` is missing, incomplete, or out of date with `pb.yaml` / `pb.work` (supported on all world-loading commands except `pb lsp`, which always runs offline). |
+| `--locked` | — | `bool` | `false` | Fail closed if `pb.lock` is missing, incomplete, or out of date with `pb.yaml` / `pb.work`. Forbids lockfile drift/mutation, **not** network I/O on a cold cache — combine with `PBPROXY=off PBPLUGINPULL=never` to block module, ruleset, and OCI plugin fetches (and avoid remote `.git#<ref>` breaking baselines for strictly air-gapped runs). (Accepted on `pb ls-files` for CLI consistency, though `ls-files` always runs offline over local owned files without checking external deps or `pb.lock`; omitted on `pb lsp`, whose passive evaluation always runs strictly offline.) |
+
+#### Network & Lockfile Behavior Summary
+
+- **Strictly offline (`0` network I/O always)**: `pb init`, `pb fmt`, `pb ls-files`, `pb dep verify` *(requires a populated `PBCACHE`)*, `pb lsp` *(passive evaluation; explicit `pb.dep.tidy` / `pb.dep.download` Code Actions fetch on demand)*, `pb clean`, `pb version`, `pb completion`, `pb convert --descriptor-set`, and `pb plugin build` without `--base`.
+- **Without `--locked` on a cold cache**: `pb build`, `pb export`, `pb convert`, `pb test`, `pb dep graph`, and `pb dep why` auto-fetch uncached dependencies into `PBCACHE` without modifying `pb.lock`; `pb lint`, `pb breaking`, and `pb check` auto-fetch and write/update `pb.lock` when loading external rulesets, and `pb generate` auto-fetches and writes/updates `pb.lock` for any external modules, rulesets, or OCI plugins (unless `--config` is passed).
+- **With `--locked` on a cold cache**: Commands verify against `pb.lock` and still download pinned digests absent from `PBCACHE`; add `PBPROXY=off PBPLUGINPULL=never` to block module, ruleset, and OCI plugin network fetches (and use a local Git ref, `pinned`, local directory, or `.binpb` instead of a remote `.git#<ref>` breaking baseline for strictly air-gapped runs).
 
 ---
 
@@ -79,7 +85,7 @@ pb migrate [flags]
 
 Perform a deterministic one-shot conversion of Buf `v1`, `v1beta1`, and `v2` configuration files (`buf.yaml`, `buf.work.yaml`, `buf.lock`, `buf.gen.yaml`, and `buf.gen.*.yaml`) into `pb.yaml` and `pb.lock` (creating `pb.work` only when migrating multiple modules).
 
-Single-module repositories — including v2 configurations with a single `modules: [{path: proto}]` entry — emit a single root `pb.yaml` using `root: <subdir>` without `pb.work`. Buf lint and breaking rules translate onto `github.com/greatliontech/buf-rules`, managed mode translates onto `generate.overrides`, BSR dependencies and remote plugins map onto Git origins and OCI plugin references (or explicit `--dep` / `--plugin` overrides), `// buf:lint:ignore` comments rewrite to `// pb:ignore`, and `pb dep tidy` runs automatically. Prints deterministic `<buf key> -> <pb form>`, `<buf key> !! <reason>`, and `<path> -> written` lines to `stdout`; exits `1` if any `!!` fact remains.
+Single-module repositories — including v2 configurations with a single `modules: [{path: proto}]` entry — emit a single root `pb.yaml` using `root: <subdir>` without `pb.work`. Buf lint and breaking rules translate onto `github.com/greatliontech/buf-rules`, managed mode translates onto `generate.overrides`, BSR dependencies and remote plugins map onto Git origins and OCI plugin references (or explicit `--dep` / `--plugin` overrides), `// buf:lint:ignore` comments rewrite to `// pb:ignore`, and `pb dep tidy` runs automatically. Prints deterministic `<buf key> -> <pb form>`, `<buf key> !! <reason>`, and `<path> -> written` lines to `stdout`; exits `1` if any `!!` fact remains. Note that `pb migrate` is not a dry run: `buf.*` files are preserved unless `--remove-buf` succeeds cleanly with zero `!!` facts, but `pb.yaml`/`pb.work` and rewritten `.proto` comments (unless `--no-rewrite-comments` is set) are written to disk even on exit `1`.
 
 | Flag | Type | Default | Description |
 | :--- | :--- | :--- | :--- |
@@ -105,7 +111,7 @@ pb migrate --dir proto \
 pb build [flags] [targets...]
 ```
 
-Compile target `.proto` schemas (`proto2`, `proto3`, and Editions `2023`..`2026`) and their transitive import closure in pure Go into a topologically ordered, deterministic binary `google.protobuf.FileDescriptorSet`. Strips `RETENTION_SOURCE` options by default unless `--retain-options` is passed.
+Compile target `.proto` schemas (`proto2`, `proto3`, and Editions `2023`..`2026`) and their transitive import closure in pure Go into a topologically ordered, deterministic binary `google.protobuf.FileDescriptorSet`. Strips `RETENTION_SOURCE` options by default unless `--retain-options` is passed. Running bare `pb build` writes raw binary bytes to `stdout`; pass `-o <file>` or `-o - > /dev/null` for compile-only checks.
 
 | Flag | Short | Type | Default | Description |
 | :--- | :--- | :--- | :--- | :--- |
@@ -255,11 +261,11 @@ pb check --locked --against origin/main
 pb fmt [flags] [paths...]
 ```
 
-Format `.proto` files (`proto2`, `proto3`, and Editions `2023`..`2026`) and `pb` YAML contract files (`pb.yaml`, `pb.work`, `*.rules.yaml`, `*.test.yaml`, and explicit `pb/config.yaml` paths) into zero-configuration canonical form while preserving comments.
+Format `.proto` files (`proto2`, `proto3`, and Editions `2023`..`2026`) and `pb` YAML contract files (`pb.yaml`, `pb.work`, `*.rules.yaml`, `*.test.yaml`, and explicit `pb/config.yaml` paths) into zero-configuration canonical form while preserving comments. Other `*.yaml`/`*.yml` files in your repository (such as CI workflows or Kubernetes manifests) are ignored during directory walks.
 
 With no `-w`, `-d`, `--check`, or `--exit-code` flags:
 - `-` (`stdin` with `--stdin-name <name>`): writes formatted canonical output to `stdout`.
-- File or directory arguments (including single files and default `.`): prints paths of files that differ from canonical format to `stdout` (`pb.lock` is rejected because `pb dep` writes canonical lockfiles automatically).
+- File or directory arguments (including single files and default `.`): prints paths of files that differ from canonical format to `stdout` and exits `0` (pass `--check` / `--exit-code` to exit `1`; `pb.lock` is rejected because `pb dep` writes canonical lockfiles automatically).
 
 | Flag | Short | Type | Default | Description |
 | :--- | :--- | :--- | :--- | :--- |
@@ -362,7 +368,7 @@ Print all owned `.proto` files in the target module, workspace, or manifest-free
 | :--- | :--- | :--- | :--- | :--- |
 | `--include <dir>` | `-I` | `string[]` | `[]` | Manifest-free include root directory (repeatable). |
 | `--config <path>` | — | `string` | `""` | Explicit `pb.yaml` configuration file. |
-| `--locked` | — | `bool` | `false` | Fail if `pb.lock` is missing or out of date. |
+| `--locked` | — | `bool` | `false` | Accepted for CLI consistency (`pb ls-files` only reads local owned `.proto` files and never resolves external dependencies or `pb.lock`). |
 
 ```sh
 pb ls-files
@@ -408,7 +414,7 @@ pb dep update ghcr.io/acme/protoc-gen-go:v1.36.0
 pb dep tidy [--locked]
 ```
 
-Scan owned `.proto` imports across the project or workspace, resolve missing module prefixes, prune unused requirements and redundant transitive floors from `pb.yaml` `deps`, verify provenance for all reachable modules, external rulesets, and OCI plugins, and write canonical `pb.yaml` and `pb.lock`.
+Scan owned `.proto` imports across the project or workspace, promote directly imported transitive modules into `pb.yaml` `deps`, prune unused requirements and redundant transitive floors, verify provenance for all reachable modules, external rulesets, and OCI plugins, and write canonical `pb.yaml` and `pb.lock`. (Because `.proto` import paths do not embed Git repository domains, add brand-new external modules via `pb dep get` before running `pb dep tidy`.)
 
 | Flag | Type | Default | Description |
 | :--- | :--- | :--- | :--- |
@@ -441,7 +447,7 @@ pb dep download --locked
 pb dep verify
 ```
 
-Verify offline (`0` network I/O) every cached module archive `h1:` digest, `pb.yaml` `modfile` digest, Git Merkle tree binding, OCI plugin image digest, and cryptographic provenance carrier against `pb.lock`, the active `trust` policy, and the Sigstore `trusted_root.json`. Prints `all dependencies verified` on success.
+Verify offline (`0` network I/O) every cached module archive `h1:` digest, `pb.yaml` `modfile` digest, Git Merkle tree binding, OCI plugin image digest, and cryptographic provenance carrier against `pb.lock`, the active `trust` policy, and the compiled-in Sigstore `trusted_root.json` (or `PBTRUSTEDROOT`). Requires a populated `PBCACHE` (run `pb dep download --locked` first on a cold runner). Prints `all dependencies verified` on success.
 
 ```sh
 pb dep verify
@@ -561,7 +567,7 @@ pb lsp -I ./proto
 pb clean [--modcache] [--plugincache]
 ```
 
-Evict cached module archives/WKTs and/or OCI plugin images and provenance carriers under `PBCACHE` while respecting active `ocifs` holds and cache lockfiles. Cleans **both** caches when neither flag is given.
+Evict cached module archives/WKTs and/or OCI plugin images and provenance carriers under `PBCACHE` while respecting active `ocifs` holds and cache lockfiles. Cleans **both** caches when neither flag is given. Concurrent `pb` builds, downloads, and `pb lsp` safely share `PBCACHE` via atomic content-addressed writes and `ocifs` holds; avoid running `pb clean --modcache` while another `pb` process is actively reading the same cache.
 
 | Flag | Type | Default | Description |
 | :--- | :--- | :--- | :--- |
@@ -623,7 +629,7 @@ Machine-scoped settings never appear in `pb.yaml` or `pb.work` (keeping reposito
 | `PBPROXY` | `proxy` | — | `direct` | Comma-separated `https://` stateless module proxy URLs, `direct`, or `off`. Tried left-to-right, falling through to the next entry only on HTTP `404` or `410` (failing closed on transport, TLS, `5xx`, or digest/provenance errors). `off` forbids all network fetches. |
 | `PBNOPROXY` | `noproxy` | — | `""` | Comma-separated module path-prefix globs (`github.com/acme/*`, `*.corp.internal`) that bypass `PBPROXY` and fetch directly from Git origins. |
 | `PBCACHE` | `cache` | — | `<UserCacheDir>/pb` | Absolute directory for cached module `.zip` archives, WKTs, OCI plugin blobs/layouts, and verified provenance carriers (`$XDG_CACHE_HOME/pb` or `~/.cache/pb` on Linux, `~/Library/Caches/pb` on macOS, `%LocalAppData%\pb` on Windows). |
-| `PBTRUSTEDROOT` | `trusted_root` | — | *(embedded Sigstore PGI)* | Path to a custom Sigstore TUF `trusted_root.json` for private Fulcio/Rekor/TSA instances; fails closed if missing or malformed. |
+| `PBTRUSTEDROOT` | `trusted_root` | — | *(compiled-in Sigstore PGI)* | Path to a local Sigstore TUF `trusted_root.json` for private Fulcio/Rekor/TSA instances or out-of-band public root rotations (`pb` never fetches TUF roots over the network); fails closed if missing or malformed. |
 | `PBNETRC` | `netrc` | — | `~/.netrc` (`~/_netrc` on Windows) | Path to an explicit `.netrc` file for host-exact `https://` module proxy and Git origin authentication (`default` stanzas are ignored; fails closed if explicitly set and unreadable). |
 | `PBSSH` | `ssh` | — | `""` | Comma-separated `<glob>[=[<user>@]<host>[:<port>]]` rules routing matching module paths over SSH Git transport (`git-upload-pack`), skipping `?pb-get=1` HTTPS discovery, and optionally overriding the SSH user, hostname, or port (e.g. `github.com/acme/*=ssh.github.com:443`). |
 | `PBRUNNER` | `runner` | `--runner` | `auto` | Plugin execution backend: `auto` (native OS sandbox first, container fallback when needed), `native`, `docker`, or `podman`. |
