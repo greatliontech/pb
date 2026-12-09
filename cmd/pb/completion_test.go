@@ -172,10 +172,10 @@ func TestCompletionStaticEnumsFileFiltersAndNoArgs(t *testing.T) {
 
 	// 2. Typed file and directory filter flags/args.
 	filterCases := []struct {
-		name      string
-		args      []string
-		wantDir   cobra.ShellCompDirective
-		wantExts  []string
+		name     string
+		args     []string
+		wantDir  cobra.ShellCompDirective
+		wantExts []string
 	}{
 		{"build -o binpb", []string{"build", "-o", ""}, cobra.ShellCompDirectiveFilterFileExt, []string{"binpb"}},
 		{"build -I dir", []string{"build", "-I", ""}, cobra.ShellCompDirectiveFilterDirs, nil},
@@ -269,9 +269,9 @@ generate:
         - ref: ghcr.io/acme/protoc-gen-rust:v0.5.0
           out: gen/rust
 `,
-		"bin/protoc-gen-go": "",
-		"dist/linux_amd64/keep": "",
-		"dist/darwin_arm64/keep": "",
+		"bin/protoc-gen-go":       "",
+		"dist/linux_amd64/keep":   "",
+		"dist/darwin_arm64/keep":  "",
 		"vendor/localdep/pb.yaml": "module: github.com/acme/localdep\n",
 	})
 	sumA := sha256.Sum256([]byte("common-1.2.0"))
@@ -585,7 +585,7 @@ func TestCompletionGitRefsAndOriginDerivation(t *testing.T) {
 	repoDir := t.TempDir()
 	initGitRepoWithRefs(t, repoDir, "https://github.com/acme/orders.git")
 	pbtest.WriteFilesIn(t, repoDir, map[string]string{
-		"pb.yaml": "module: github.com/acme/orders\n",
+		"pb.yaml":  "module: github.com/acme/orders\n",
 		"sub/keep": "",
 	})
 
@@ -919,8 +919,8 @@ generate:
 	// while dep update at workspace root includes it.
 	wsDepDir := t.TempDir()
 	pbtest.WriteFilesIn(t, wsDepDir, map[string]string{
-		"pb.work": "use:\n  - apis/orders\n  - apis/payments\n",
-		"apis/orders/pb.yaml": "module: github.com/acme/orders\n",
+		"pb.work":               "use:\n  - apis/orders\n  - apis/payments\n",
+		"apis/orders/pb.yaml":   "module: github.com/acme/orders\n",
 		"apis/payments/pb.yaml": "module: github.com/acme/payments\ndeps:\n  github.com/acme/payments-only-dep: v0.1.0\n",
 	})
 	memberUpd := runComplete(t, filepath.Join(wsDepDir, "apis", "orders"), offlineEnv, nil, nil, "dep", "update", "")
@@ -964,11 +964,11 @@ generate:
 	// while typing a member prefix still completes workspace members.
 	dotWsDir := t.TempDir()
 	pbtest.WriteFilesIn(t, dotWsDir, map[string]string{
-		"pb.work":            "use:\n  - .\n  - sub\n",
-		"pb.yaml":            "module: github.com/acme/root\n",
-		"root.proto":         "edition = \"2023\";\npackage acme.root.v1;\nmessage RootMsg {}\n",
-		"sub/pb.yaml":        "module: github.com/acme/sub\n",
-		"sub/sub.proto":      "edition = \"2023\";\npackage acme.sub.v1;\nmessage SubMsg {}\n",
+		"pb.work":       "use:\n  - .\n  - sub\n",
+		"pb.yaml":       "module: github.com/acme/root\n",
+		"root.proto":    "edition = \"2023\";\npackage acme.root.v1;\nmessage RootMsg {}\n",
+		"sub/pb.yaml":   "module: github.com/acme/sub\n",
+		"sub/sub.proto": "edition = \"2023\";\npackage acme.sub.v1;\nmessage SubMsg {}\n",
 	})
 	dotEmpty := runComplete(t, dotWsDir, nil, nil, nil, "build", "")
 	if dotEmpty.directive != cobra.ShellCompDirectiveFilterFileExt || !slices.Equal(dotEmpty.values, []string{"proto"}) {

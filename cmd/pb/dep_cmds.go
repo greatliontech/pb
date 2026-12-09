@@ -179,9 +179,9 @@ func depGraphCmd(env *cliEnv) *cobra.Command {
 func depWhyCmd(env *cliEnv) *cobra.Command {
 	var locked bool
 	cmd := &cobra.Command{
-		Use:     "why <module-path>",
-		Short:   "Print the shortest dependency chain requiring <module-path>",
-		Long:    "Explain why <module-path> is present in the resolved MVS build list by printing the shortest requirement chain from an owned root module.",
+		Use:               "why <module-path>",
+		Short:             "Print the shortest dependency chain requiring <module-path>",
+		Long:              "Explain why <module-path> is present in the resolved MVS build list by printing the shortest requirement chain from an owned root module.",
 		Example:           `  pb dep why github.com/googleapis/googleapis`,
 		Args:              cobra.ExactArgs(1),
 		ValidArgsFunction: completeDepWhy(env),

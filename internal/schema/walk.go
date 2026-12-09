@@ -28,12 +28,12 @@ type ScannedTree struct {
 type ScanOptions struct {
 	Context             context.Context // optional cancellation context for filesystem walks
 	RootSubdir          string
-	DeclaredManifest    bool // fail with mod.ErrNestedManifest on any nested pb.yaml / PB.YAML
-	SkipNestedManifests bool // when !DeclaredManifest, skip subdirectories containing pb.yaml
-	ValidatePaths       bool // enforce mod.ValidatePaths across all non-manifest regular files
-	CollectProtos       bool // populate ProtoFiles / ProtoHostPath (excluding embedded WKTs)
-	SkipAtV             bool // skip `@v` cache subdirectories
-	AllowMissingDir     bool // return empty ScannedTree if `<moduleDir>/<RootSubdir>` does not exist
+	DeclaredManifest    bool  // fail with mod.ErrNestedManifest on any nested pb.yaml / PB.YAML
+	SkipNestedManifests bool  // when !DeclaredManifest, skip subdirectories containing pb.yaml
+	ValidatePaths       bool  // enforce mod.ValidatePaths across all non-manifest regular files
+	CollectProtos       bool  // populate ProtoFiles / ProtoHostPath (excluding embedded WKTs)
+	SkipAtV             bool  // skip `@v` cache subdirectories
+	AllowMissingDir     bool  // return empty ScannedTree if `<moduleDir>/<RootSubdir>` does not exist
 	MaxFileBytes        int64 // optional per-file byte limit (0 = unlimited; oversized files are skipped)
 	ModuleLabel         string
 	Overlay             *Overlay
