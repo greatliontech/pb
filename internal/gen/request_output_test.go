@@ -4785,6 +4785,251 @@ generate:
 		if !bytes.Equal(origLockBytes, afterLockBytes) {
 			t.Fatalf("Check+Locked modified pb.lock")
 		}
+
+		// Stale undeclared plugin pin in `pb.lock` MUST fail closed under BOTH `Locked: true`
+		// AND `Check: true, Locked: true` when the plugin is removed from `pb.yaml`!
+		pbtest.WriteFilesIn(t, sb.WorkDir, map[string]string{
+			"pb.yaml": fmt.Sprintf(`module: example.com/acme/ocicheck
+trust:
+  allow_local: true
+generate:
+  clean: true
+  plugins:
+    - local: %q
+      out: gen
+      opt: out_file=oci.json
+`, pluginBin),
+		})
+		for _, checkMode := range []bool{false, true} {
+			if _, err := Generate(ctx, GenerateOptions{
+				WorkingDir:   sb.WorkDir,
+				CacheDir:     sb.CacheDir,
+				Cache:        sb.Cache,
+				Getenv:       sb.Getenv,
+				OCITransport: rt,
+				Check:        checkMode,
+				Locked:       true,
+			}); !errors.Is(err, fetch.ErrLockedDrift) {
+				t.Fatalf("stale plugin pin with Locked=true Check=%v: got %v, want fetch.ErrLockedDrift", checkMode, err)
+			}
+		}
+
+		// Positive control: multi-job `--job a --locked` MUST preserve a valid pin belonging to sibling job `b`,
+		// while still rejecting a genuinely undeclared stale third pin in `pb.lock`!
+		refB := regHost + "/acme/protoc-gen-other:v2.0.0"
+		pushTestPluginImage(t, rt, refB, pluginBin, runtime.GOOS+"/"+runtime.GOARCH)
+		pbtest.WriteFilesIn(t, sb.WorkDir, map[string]string{
+			"pb.yaml": fmt.Sprintf(`module: example.com/acme/ocicheck
+generate:
+  jobs:
+    a:
+      plugins:
+        - ref: %s
+          out: gen_a
+          opt: out_file=a.json
+    b:
+      plugins:
+        - ref: %s
+          out: gen_b
+          opt: out_file=b.json
+`, ref, refB),
+		})
+		if _, err := Generate(ctx, GenerateOptions{
+			WorkingDir:   sb.WorkDir,
+			CacheDir:     sb.CacheDir,
+			Cache:        sb.Cache,
+			Getenv:       sb.Getenv,
+			OCITransport: rt,
+			AllJobs:      true,
+			UpdateLock:   true,
+		}); err != nil {
+			t.Fatalf("AllJobs OCI Generate failed: %v", err)
+		}
+		if repJobA, err := Generate(ctx, GenerateOptions{
+			WorkingDir:   sb.WorkDir,
+			CacheDir:     sb.CacheDir,
+			Cache:        sb.Cache,
+			Getenv:       sb.Getenv,
+			OCITransport: rt,
+			Jobs:         []string{"a"},
+			Check:        true,
+			Locked:       true,
+		}); err != nil || len(repJobA.Drifts) != 0 {
+			t.Fatalf("single-job --job a --check --locked should keep job b pin: err=%v rep=%#v", err, repJobA)
+		}
+		// Inject a third undeclared stale plugin pin into pb.lock -> --job a --check --locked MUST fail closed!
+		lfStale, err := config.ParseLock(func() []byte {
+			b, rErr := os.ReadFile(lockPath)
+			if rErr != nil {
+				t.Fatal(rErr)
+			}
+			return b
+		}())
+		if err != nil {
+			t.Fatal(err)
+		}
+		lfStale.Plugins = append(lfStale.Plugins, config.PluginPin{
+			Ref:        regHost + "/acme/removed:v0.1.0",
+			Digest:     "sha256:" + strings.Repeat("a", 64),
+			Provenance: config.ProvenanceRecord{Type: config.ProvNone},
+		})
+		staleBytes, err := config.FormatLock(lfStale)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(lockPath, staleBytes, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := Generate(ctx, GenerateOptions{
+			WorkingDir:   sb.WorkDir,
+			CacheDir:     sb.CacheDir,
+			Cache:        sb.Cache,
+			Getenv:       sb.Getenv,
+			OCITransport: rt,
+			Jobs:         []string{"a"},
+			Check:        true,
+			Locked:       true,
+		}); !errors.Is(err, fetch.ErrLockedDrift) {
+			t.Fatalf("single-job --job a --check --locked with undeclared stale pin: got %v, want fetch.ErrLockedDrift", err)
+		}
+
+		// Restore exact valid lockfile for jobs {a, b}, then verify:
+		// (i) Passing BOTH `Locked: true` and `UpdateLock: true` with a subset `ConfigOverride` MUST NOT
+		//     bypass the override guard and spuriously prune/fail against the project's valid `pb.lock`!
+		if _, err := Generate(ctx, GenerateOptions{
+			WorkingDir:   sb.WorkDir,
+			CacheDir:     sb.CacheDir,
+			Cache:        sb.Cache,
+			Getenv:       sb.Getenv,
+			OCITransport: rt,
+			AllJobs:      true,
+			UpdateLock:   true,
+		}); err != nil {
+			t.Fatalf("restore valid lockfile: %v", err)
+		}
+		subsetCfg, err := config.ParseManifest([]byte(fmt.Sprintf(`module: example.com/acme/ocicheck
+generate:
+  plugins:
+    - ref: %s
+      out: gen_a
+      opt: out_file=a.json
+`, ref)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := Generate(ctx, GenerateOptions{
+			WorkingDir:     sb.WorkDir,
+			ConfigOverride: subsetCfg,
+			ConfigDir:      sb.WorkDir,
+			CacheDir:       sb.CacheDir,
+			Cache:          sb.Cache,
+			Getenv:         sb.Getenv,
+			OCITransport:   rt,
+			Locked:         true,
+			UpdateLock:     true,
+		}); err != nil {
+			t.Fatalf("Locked+UpdateLock with subset ConfigOverride spuriously failed: %v", err)
+		}
+
+		// (ii) Same-repo tag bump on sibling job `b` (`v2.0.0` -> `v3.0.0` in `pb.yaml` without updating `pb.lock`):
+		//      `--job a --check --locked` MUST NOT let `unresolvedRepos` mask the stale `v2.0.0` pin in `pb.lock`!
+		refBV3 := regHost + "/acme/protoc-gen-other:v3.0.0"
+		pbtest.WriteFilesIn(t, sb.WorkDir, map[string]string{
+			"pb.yaml": fmt.Sprintf(`module: example.com/acme/ocicheck
+generate:
+  jobs:
+    a:
+      plugins:
+        - ref: %s
+          out: gen_a
+          opt: out_file=a.json
+    b:
+      plugins:
+        - ref: %s
+          out: gen_b
+          opt: out_file=b.json
+`, ref, refBV3),
+		})
+		if _, err := Generate(ctx, GenerateOptions{
+			WorkingDir:   sb.WorkDir,
+			CacheDir:     sb.CacheDir,
+			Cache:        sb.Cache,
+			Getenv:       sb.Getenv,
+			OCITransport: rt,
+			Jobs:         []string{"a"},
+			Check:        true,
+			Locked:       true,
+		}); !errors.Is(err, fetch.ErrLockedDrift) {
+			t.Fatalf("same-repo tag bump on sibling job under --job a --check --locked: got %v, want fetch.ErrLockedDrift", err)
+		}
+
+		// (iii) Newly added unpinned sibling job `c` MUST also fail closed under `--job a --check --locked`!
+		pbtest.WriteFilesIn(t, sb.WorkDir, map[string]string{
+			"pb.yaml": fmt.Sprintf(`module: example.com/acme/ocicheck
+generate:
+  jobs:
+    a:
+      plugins:
+        - ref: %s
+          out: gen_a
+          opt: out_file=a.json
+    b:
+      plugins:
+        - ref: %s
+          out: gen_b
+          opt: out_file=b.json
+    c:
+      plugins:
+        - ref: %s/acme/new-unpinned:v1.0.0
+          out: gen_c
+`, ref, refB, regHost),
+		})
+		if _, err := Generate(ctx, GenerateOptions{
+			WorkingDir:   sb.WorkDir,
+			CacheDir:     sb.CacheDir,
+			Cache:        sb.Cache,
+			Getenv:       sb.Getenv,
+			OCITransport: rt,
+			Jobs:         []string{"a"},
+			Check:        true,
+			Locked:       true,
+		}); !errors.Is(err, fetch.ErrLockedDrift) || !strings.Contains(err.Error(), "new-unpinned:v1.0.0") {
+			t.Fatalf("unpinned newly added sibling job under --job a --check --locked: got %v, want fetch.ErrLockedDrift citing new-unpinned:v1.0.0", err)
+		}
+
+		// (iv) Unpinned `files:`-filtered plugin skipped by CLI target narrowing MUST fail closed under `--locked`!
+		// Restore `origLockBytes` (containing only `ref`, zero stale pins) so failure proves detection of `skipped-unpinned:v1.0.0`.
+		if err := os.WriteFile(lockPath, origLockBytes, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		pbtest.WriteFilesIn(t, sb.WorkDir, map[string]string{
+			"pb.yaml": fmt.Sprintf(`module: example.com/acme/ocicheck
+generate:
+  plugins:
+    - ref: %s
+      out: gen_a
+      opt: out_file=a.json
+      files:
+        - acme/v1/o.proto
+    - ref: %s/acme/skipped-unpinned:v1.0.0
+      out: gen_other
+      files:
+        - acme/v1/other.proto
+`, ref, regHost),
+			"acme/v1/other.proto": "edition = \"2023\";\npackage acme.v1;\nmessage Other {}\n",
+		})
+		if _, err := Generate(ctx, GenerateOptions{
+			WorkingDir:   sb.WorkDir,
+			Targets:      []string{"acme/v1/o.proto"},
+			CacheDir:     sb.CacheDir,
+			Cache:        sb.Cache,
+			Getenv:       sb.Getenv,
+			OCITransport: rt,
+			Check:        true,
+			Locked:       true,
+		}); !errors.Is(err, fetch.ErrLockedDrift) || !strings.Contains(err.Error(), "skipped-unpinned:v1.0.0") {
+			t.Fatalf("target-narrowed unpinned plugin under --check --locked: got %v, want fetch.ErrLockedDrift citing skipped-unpinned:v1.0.0", err)
+		}
 	}
 
 	// 4. Multi-unit `pb.work` workspace + cross-member targeting + subdir + `--config` display path rebasing.

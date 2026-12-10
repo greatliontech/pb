@@ -1368,6 +1368,162 @@ generate:
 		t.Fatalf("rulesets -> empty lost $schema or {}:\n%s", rsCleared)
 	}
 
+	// Semantic sequence matching across enable/exclude, ignore (including shorthand),
+	// params ParamList, inputs, plugins (including ref<->local flip), and trust rules:
+	// deleting or inserting items MUST NOT shift comments onto unrelated surviving entries.
+	seqPrev := []byte(`module: github.com/acme/seq
+lint:
+  enable:
+    - r:DROP_ENABLE # drop-enable
+    - r:KEEP_ENABLE # keep-enable
+  exclude:
+    - r:DROP_EXCLUDE # drop-exclude
+    - r:KEEP_EXCLUDE # keep-exclude
+  params:
+    r:RULE:
+      items:
+        - drop_param # drop-param
+        - keep_param # keep-param
+  ignore:
+    - legacy/** # drop-shorthand
+    - paths:
+        - gen/** # keep-ignore-path
+      rules:
+        - r:DROP_IG_RULE # drop-ig-rule
+        - r:KEEP_IG_RULE # keep-ig-rule
+generate:
+  inputs:
+    - path: proto/drop # drop-input
+    - path: proto/keep # keep-input
+      files:
+        - drop.proto # drop-in-file
+        - keep.proto # keep-in-file
+  plugins:
+    - ref: ghcr.io/acme/drop:v1 # drop-plugin
+      out: gen/drop
+    - ref: ghcr.io/acme/keep:v1 # keep-plugin
+      out: gen/keep
+      opt:
+        - drop_opt # drop-opt
+        - keep_opt # keep-opt
+trust:
+  posture: allow-unsigned
+  allow_local: true
+  modules:
+    - prefix: github.com/acme/drop # drop-trust-mod
+      posture: allow-unsigned
+    - prefix: github.com/acme/keep # keep-trust-mod
+      posture: allow-unsigned
+`)
+	seqM, err := config.ParseManifest(seqPrev)
+	if err != nil {
+		t.Fatalf("ParseManifest(seqPrev): %v", err)
+	}
+	seqM.Lint.Enable = []string{"r:ADDED_ENABLE", "r:KEEP_ENABLE"}
+	seqM.Lint.Exclude = []string{"r:KEEP_EXCLUDE"}
+	seqM.Lint.Params["r:RULE"]["items"] = config.ParamValue{
+		Kind: config.ParamList,
+		List: []config.ParamValue{{Kind: config.ParamString, Str: "keep_param"}},
+	}
+	seqM.Lint.Ignore = []config.IgnoreEntry{
+		{Paths: []string{"gen/**"}, Rules: []string{"r:KEEP_IG_RULE"}},
+	}
+	seqM.Generate.Inputs = []config.InputSpec{
+		{Path: "proto/keep", Files: []string{"keep.proto"}},
+	}
+	seqM.Generate.Plugins = []config.PluginSpec{
+		{Ref: "ghcr.io/acme/keep:v1", Out: "gen/keep", Opt: []string{"keep_opt"}},
+	}
+	seqM.Trust.Modules = []config.TrustRule{
+		{Prefix: "github.com/acme/keep", Posture: config.PostureAllowUnsigned},
+	}
+	seqGot, err := config.FormatManifestWithSource(seqM, seqPrev)
+	if err != nil {
+		t.Fatalf("FormatManifestWithSource(seq mutations): %v", err)
+	}
+	seqStr := string(seqGot)
+	for _, want := range []string{
+		"- r:KEEP_ENABLE # keep-enable",
+		"- r:KEEP_EXCLUDE # keep-exclude",
+		"- keep_param # keep-param",
+		"- gen/** # keep-ignore-path",
+		"- r:KEEP_IG_RULE # keep-ig-rule",
+		"path: proto/keep # keep-input",
+		"- keep.proto # keep-in-file",
+		"ref: ghcr.io/acme/keep:v1 # keep-plugin",
+		"opt: keep_opt # keep-opt",
+		"prefix: github.com/acme/keep # keep-trust-mod",
+	} {
+		if !strings.Contains(seqStr, want) {
+			t.Errorf("semantic sequence mutation missing %q:\n%s", want, seqStr)
+		}
+	}
+	for _, forbid := range []string{
+		"# drop-enable", "# drop-exclude", "# drop-param", "# drop-shorthand",
+		"# drop-ig-rule", "# drop-input", "# drop-in-file", "# drop-plugin",
+		"# drop-opt", "# drop-trust-mod",
+	} {
+		if strings.Contains(seqStr, forbid) {
+			t.Errorf("semantic sequence mutation leaked deleted comment %q:\n%s", forbid, seqStr)
+		}
+	}
+	// Verify switching a plugin from ref -> local does NOT misattribute the removed ref's comment onto the new local plugin.
+	flipPrev := []byte("module: github.com/acme/flip\ngenerate:\n  plugins:\n    - ref: ghcr.io/acme/p:v1 # ref-note\n      out: gen\ntrust:\n  posture: allow-unsigned\n  allow_local: true\n")
+	flipM, err := config.ParseManifest(flipPrev)
+	if err != nil {
+		t.Fatal(err)
+	}
+	flipM.Generate.Plugins[0].Ref = ""
+	flipM.Generate.Plugins[0].Local = []string{"protoc-gen-p"}
+	flipGot, err := config.FormatManifestWithSource(flipM, flipPrev)
+	if err != nil {
+		t.Fatalf("FormatManifestWithSource(ref->local flip): %v", err)
+	}
+	if !strings.Contains(string(flipGot), "local: protoc-gen-p") || strings.Contains(string(flipGot), "# ref-note") {
+		t.Fatalf("ref->local flip unexpected output:\n%s", flipGot)
+	}
+
+	// Verify `matchIgnoreIndices` prioritizes exact/overlapping Paths over Rules so deleting
+	// `vendor/**` with shared rule `r:RULE_A` never steals `# vendor` onto `legacy/**`.
+	igPriorityPrev := []byte(`module: github.com/acme/igprio
+lint:
+  ignore:
+    # vendor entry
+    - paths:
+        - vendor/**
+      rules:
+        - r:RULE_A
+    # legacy entry
+    - paths:
+        - legacy/** # legacy-path
+      rules:
+        - r:RULE_B
+`)
+	for _, tc := range []struct {
+		name  string
+		paths []string
+	}{
+		{"exact-paths-rule-changed", []string{"legacy/**"}},
+		{"overlap-paths-rule-changed", []string{"legacy/**", "old/**"}},
+	} {
+		im, err := config.ParseManifest(igPriorityPrev)
+		if err != nil {
+			t.Fatal(err)
+		}
+		im.Lint.Ignore = []config.IgnoreEntry{{Paths: tc.paths, Rules: []string{"r:RULE_A"}}}
+		igOut, err := config.FormatManifestWithSource(im, igPriorityPrev)
+		if err != nil {
+			t.Fatalf("%s: %v", tc.name, err)
+		}
+		s := string(igOut)
+		if !strings.Contains(s, "# legacy entry") || !strings.Contains(s, "- legacy/** # legacy-path") {
+			t.Errorf("%s lost legacy comments:\n%s", tc.name, s)
+		}
+		if strings.Contains(s, "# vendor entry") {
+			t.Errorf("%s leaked deleted vendor comment:\n%s", tc.name, s)
+		}
+	}
+
 	// Negative controls: nil manifest and invalid prevSrc fail closed.
 	if _, err := config.FormatManifestWithSource(nil, prevSrc); err == nil {
 		t.Fatal("FormatManifestWithSource(nil, prevSrc) succeeded")

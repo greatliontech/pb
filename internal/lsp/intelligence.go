@@ -1141,7 +1141,7 @@ func (s *Server) completeManifestYAML(
 			return nil
 		}
 		return makeYAMLKeyItems([]yamlKeyDoc{
-			{"module", "Canonical module path (`<host>/<owner>/<repo>[/<subpath>][/vN]`)"},
+			{"module", "Canonical module path (`<host>/<owner>/<repo>[/<subpath>]`)"},
 			{"root", "Relative `.proto` root directory (defaults to `.`)"},
 			{"deps", "Direct module dependencies (`<module-path>: <version>`)"},
 			{"replace", "Root-only local path or `<module>@<version>` replacements"},

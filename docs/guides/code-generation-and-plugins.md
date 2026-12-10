@@ -361,7 +361,7 @@ For plugin authors, `pb` implements the standard `protoc` stdio protobuf plugin 
 | **`parameter` & environment** | `opt` verbatim when scalar, or joined with `,` in declaration order when a list. `compiler_version` and ambient host environment variables are omitted/scrubbed for reproducible output across machines. |
 | **Feature enforcement** | Response decoded with an isolated empty extension registry; enforces `FEATURE_PROTO3_OPTIONAL` and `FEATURE_SUPPORTS_EDITIONS` inclusive `[minimum_edition, maximum_edition]` bounds across non-exempted `file_to_generate` entries (`google/protobuf/*` exempt). |
 | **Continuation & insertion points** | Assembles unnamed continuation chunks and splices `@@protoc_insertion_point(<name>)` patches (line-start and inline `/* ... */`, shifting `<filename>.pb.meta` `GeneratedCodeInfo` byte offsets) in plugin declaration order against files from earlier plugins (fails closed if the target file or marker is missing). |
-| **Path safety & atomic commit** | Rejects `..`, control bytes, Windows-illegal characters, and Unicode simple-case-folding collisions across units/plugins; stages via `os.Root` in destination-parent directories and commits atomically only after every plugin succeeds. |
+| **Path safety & atomic commit** | Rejects `..`, control bytes, Windows-illegal characters, and Unicode simple-case-folding collisions across units/plugins; stages via `os.Root` in destination-parent directories and commits atomically only after every plugin succeeds. Pass `--check` or `-d` / `--diff` to verify generated outputs against disk read-only (flagging missing, modified, and stale `clean`-directory extra files without writing files or modifying `pb.lock`). |
 
 ---
 

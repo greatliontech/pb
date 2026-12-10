@@ -2815,7 +2815,7 @@ rulesets:
 	}
 
 	// Write an exact valid `pb.lock` containing only `pins`, verify `Lint(Locked: true)` succeeds,
-	// then remove `lint.rulesets` from `pb.yaml` while leaving `pins` in `pb.lock` and verify `Lint(Locked: true)`
+	// then remove `rulesets` from `pb.yaml` while leaving `pins` in `pb.lock` and verify `Lint(Locked: true)`
 	// fails with `fetch.ErrLockedDrift`!
 	exactLockBytes, err := config.FormatLock(&config.LockFile{Version: 1, Rulesets: pins})
 	if err != nil {
@@ -2848,7 +2848,7 @@ rulesets:
 		t.Fatalf("expected fetch.ErrLockedDrift when stale ruleset pin remains in pb.lock, got %v", err)
 	}
 
-	// Verify ruleset-authoring module (zero `lint.rulesets`/`breaking.rulesets` in `pb.yaml`, owned
+	// Verify ruleset-authoring module (zero `rulesets` in `pb.yaml`, owned
 	// `*.rules.yaml` importing `example.com/org/rooted-rules@v1.0.0`):
 	// - `RunTests(Locked: true)` and `Lint(Locked: true)` succeed when `pb.lock` pins `rooted-rules@v1.0.0`.
 	// - `Lint(Locked: true)` fails with `fetch.ErrLockedDrift` if `pb.lock` omits `rooted-rules@v1.0.0`.

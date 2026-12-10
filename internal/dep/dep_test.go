@@ -993,7 +993,7 @@ func TestTidyNestedLocalRulesetWithDefaultRootAndRelativeImport(t *testing.T) {
 	proxy := pbtest.NewProxyServer(t, extRuleSpec)
 	clientOpts := pbtest.NewProxyChain(t, true, proxy)
 
-	// Default `root: .` with `lint.rulesets: [{alias: r, path: ./rules}]` where `rules/a.rules.yaml`
+	// Default `root: .` with `rulesets: {r: ./rules}` where `rules/a.rules.yaml`
 	// imports `./helper` (`rules/helper/h.rules.yaml`), which in turn imports `example.com/rules/ext@v1.0.0`.
 	sb.WriteFiles(t, map[string]string{
 		"pb.yaml": `module: example.com/acme/defaultroot
@@ -1770,7 +1770,7 @@ message App { a.v1.A a = 1; }
 		t.Fatalf("TidyProject did not prune unused dep: %+v", m.Deps)
 	}
 
-	// 4. `writeUpdatedManifest` refuses symbolic link targets cleanly.
+	// 4. `writeUpdatedManifestWithBackup` refuses symbolic link targets cleanly.
 	if runtime.GOOS != "windows" {
 		symDir := t.TempDir()
 		realFile := filepath.Join(symDir, "real.yaml")
@@ -1781,8 +1781,8 @@ message App { a.v1.A a = 1; }
 		if err := os.Symlink(realFile, linkFile); err != nil {
 			t.Fatal(err)
 		}
-		if err := writeUpdatedManifest(linkFile, &config.Manifest{Module: "example.com/acme/sym"}); !errors.Is(err, config.ErrSymlinkTarget) {
-			t.Fatalf("writeUpdatedManifest(symlink) = %v, want ErrSymlinkTarget", err)
+		if err := writeUpdatedManifestWithBackup(linkFile, &config.Manifest{Module: "example.com/acme/sym"}, nil); !errors.Is(err, config.ErrSymlinkTarget) {
+			t.Fatalf("writeUpdatedManifestWithBackup(symlink) = %v, want ErrSymlinkTarget", err)
 		}
 	}
 

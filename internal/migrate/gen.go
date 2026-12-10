@@ -23,7 +23,7 @@ import (
 )
 
 // catalogRegistry is the OCI registry prefix hosting the `pb-plugins` catalog (`REQ-mig-generation`).
-const catalogRegistry = "ghcr.io/greatliontech/pb-plugins"
+const catalogRegistry = config.PBPluginsOCIRoot
 
 // Catalog lists the 73 canonical BSR plugin names mapped to `ghcr.io/greatliontech/pb-plugins/<owner>/<plugin>`
 // (`REQ-mig-generation`, verified by `TestSpecTablesAndRulesetCorpusSync`).

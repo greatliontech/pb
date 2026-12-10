@@ -55,7 +55,7 @@ Commands that load a Protobuf world (`build`, `export`, `convert`, `ls-files`, `
 #### Network & Lockfile Behavior Summary
 
 - **Strictly offline (`0` network I/O always)**: `pb init`, `pb fmt`, `pb ls-files`, `pb dep verify` *(requires a populated `PBCACHE`)*, `pb lsp` *(passive evaluation; explicit `pb.dep.tidy` / `pb.dep.download` Code Actions fetch on demand)*, `pb clean`, `pb version`, `pb completion`, `pb convert --descriptor-set`, and `pb plugin build` without `--base`.
-- **Without `--locked` on a cold cache**: `pb build`, `pb export`, `pb convert`, `pb test`, `pb dep graph`, and `pb dep why` auto-fetch uncached dependencies into `PBCACHE` without modifying `pb.lock`; `pb lint`, `pb breaking`, and `pb check` auto-fetch and write/update `pb.lock` when loading external rulesets, and `pb generate` auto-fetches and writes/updates `pb.lock` for any external modules, rulesets, or OCI plugins (unless `--config`, `--check`, or `-d` / `--diff` is passed).
+- **Without `--locked` on a cold cache**: `pb build`, `pb export`, `pb convert`, `pb test`, `pb dep graph`, and `pb dep why` auto-fetch uncached dependencies into `PBCACHE` without modifying `pb.lock`; `pb lint`, `pb breaking`, and `pb check` auto-fetch and write/update `pb.lock` when loading external rulesets, and `pb generate` auto-fetches and writes/updates `pb.lock` for any external modules or OCI plugins (unless `--config`, `--plugin-override`, `--check`, or `-d` / `--diff` is passed).
 - **With `--locked` on a cold cache**: Commands verify against `pb.lock` and still download pinned digests absent from `PBCACHE`; add `PBPROXY=off PBPLUGINPULL=never` to block module, ruleset, and OCI plugin network fetches (and use a local Git ref, `pinned`, local directory, or `.binpb` instead of a remote `.git#<ref>` breaking baseline for strictly air-gapped runs).
 
 ---
@@ -590,13 +590,15 @@ pb clean --plugincache
 ```text
 pb version
 pb --version
+pb -v
 ```
 
-Print `pb <version>` to `stdout` (also available via the root version flag).
+Print `pb <version>` to `stdout` (also available via the root version flags).
 
 ```sh
 pb version
 pb --version
+pb -v
 ```
 
 ---

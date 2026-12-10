@@ -772,6 +772,10 @@ func seqMappingAt(seq *ast.SequenceNode, i int) *ast.MappingNode {
 }
 
 func emitSortedStrings(e *yamlEmitter, key string, vals []string, kv *ast.MappingValueNode, ann *yamlAnn, keepEmpty bool) {
+	emitMatchedSortedStrings(e, key, vals, vals, kv, ann, keepEmpty)
+}
+
+func emitMatchedSortedStrings(e *yamlEmitter, key string, vals, prevVals []string, kv *ast.MappingValueNode, ann *yamlAnn, keepEmpty bool) {
 	nc := ann.kvOf(kv)
 	if len(vals) == 0 {
 		if keepEmpty {
@@ -786,9 +790,20 @@ func emitSortedStrings(e *yamlEmitter, key string, vals []string, kv *ast.Mappin
 		nc  nodeComments
 	}
 	seq := kvSequence(kv)
+	used := make([]bool, len(prevVals))
 	items := make([]entry, len(vals))
 	for i, v := range vals {
-		items[i] = entry{val: v, nc: ann.seqElemAt(seq, i)}
+		var elemNC nodeComments
+		if seq != nil {
+			for j, pv := range prevVals {
+				if j < len(seq.Values) && !used[j] && pv == v {
+					used[j] = true
+					elemNC = ann.seqElemAt(seq, j)
+					break
+				}
+			}
+		}
+		items[i] = entry{val: v, nc: elemNC}
 	}
 	slices.SortStableFunc(items, func(a, b entry) int { return strings.Compare(a.val, b.val) })
 	e.sequenceHeader(key, nc, func() {
@@ -799,39 +814,63 @@ func emitSortedStrings(e *yamlEmitter, key string, vals []string, kv *ast.Mappin
 }
 
 func emitOrderedStrings(e *yamlEmitter, key string, vals []string, kv *ast.MappingValueNode, ann *yamlAnn) {
+	emitMatchedOrderedStrings(e, key, vals, vals, kv, ann)
+}
+
+func emitMatchedOrderedStrings(e *yamlEmitter, key string, vals, prevVals []string, kv *ast.MappingValueNode, ann *yamlAnn) {
 	if len(vals) == 0 {
 		e.carry(ann.kvOf(kv))
 		return
 	}
 	seq := kvSequence(kv)
+	used := make([]bool, len(prevVals))
 	e.sequenceHeader(key, ann.kvOf(kv), func() {
-		for i, v := range vals {
-			e.scalarItem(Spell(v), ann.seqElemAt(seq, i))
+		for _, v := range vals {
+			var nc nodeComments
+			if seq != nil {
+				for j, pv := range prevVals {
+					if j < len(seq.Values) && !used[j] && pv == v {
+						used[j] = true
+						nc = ann.seqElemAt(seq, j)
+						break
+					}
+				}
+			}
+			e.scalarItem(Spell(v), nc)
 		}
 	})
 }
 
-func emitScalarOrStrings(e *yamlEmitter, key string, vals []string, kv *ast.MappingValueNode, ann *yamlAnn) {
+func emitMatchedScalarOrStrings(e *yamlEmitter, key string, vals, prevVals []string, kv *ast.MappingValueNode, ann *yamlAnn) {
 	switch len(vals) {
 	case 0:
 		e.carry(ann.kvOf(kv))
 	case 1:
 		nc := ann.kvOf(kv)
-		if seq := kvSequence(kv); seq != nil && len(seq.Values) == 1 {
-			elemNC := ann.seqElemAt(seq, 0)
-			if nc.inline == "" && len(elemNC.head) == 0 && len(elemNC.foot) == 0 {
-				nc.inline = elemNC.inline
-			} else {
-				mergeCollapsedChild(&nc, elemNC)
+		if seq := kvSequence(kv); seq != nil {
+			for j, pv := range prevVals {
+				if j < len(seq.Values) && pv == vals[0] {
+					elemNC := ann.seqElemAt(seq, j)
+					if nc.inline == "" && len(elemNC.head) == 0 && len(elemNC.foot) == 0 {
+						nc.inline = elemNC.inline
+					} else {
+						mergeCollapsedChild(&nc, elemNC)
+					}
+					break
+				}
 			}
 		}
 		e.scalar(key, vals[0], nc)
 	default:
-		emitOrderedStrings(e, key, vals, kv, ann)
+		emitMatchedOrderedStrings(e, key, vals, prevVals, kv, ann)
 	}
 }
 
 func emitParamNode(e *yamlEmitter, key string, kv *ast.MappingValueNode, valNode ast.Node, pv ParamValue, ann *yamlAnn) {
+	emitParamNodeWithPrev(e, key, kv, valNode, pv, &pv, ann)
+}
+
+func emitParamNodeWithPrev(e *yamlEmitter, key string, kv *ast.MappingValueNode, valNode ast.Node, pv ParamValue, prevPV *ParamValue, ann *yamlAnn) {
 	nc := ann.kvOf(kv)
 	switch pv.Kind {
 	case ParamBool:
@@ -854,13 +893,26 @@ func emitParamNode(e *yamlEmitter, key string, kv *ast.MappingValueNode, valNode
 			return
 		}
 		seq, _ := valNode.(*ast.SequenceNode)
+		var prevList []ParamValue
+		if prevPV != nil && prevPV.Kind == ParamList {
+			prevList = prevPV.List
+		}
+		used := make([]bool, len(prevList))
 		e.sequenceHeader(key, nc, func() {
-			for i, elem := range pv.List {
+			for _, elem := range pv.List {
 				var subNode ast.Node
-				if seq != nil && i < len(seq.Values) {
-					subNode = seq.Values[i]
+				var prevElem *ParamValue
+				if seq != nil {
+					for j, pe := range prevList {
+						if j < len(seq.Values) && !used[j] && elem.Equal(pe) {
+							used[j] = true
+							subNode = seq.Values[j]
+							prevElem = &prevList[j]
+							break
+						}
+					}
 				}
-				emitParamSeqItem(e, subNode, elem, ann)
+				emitParamSeqItemWithPrev(e, subNode, elem, prevElem, ann)
 			}
 		})
 	case ParamMap:
@@ -870,6 +922,10 @@ func emitParamNode(e *yamlEmitter, key string, kv *ast.MappingValueNode, valNode
 		}
 		mp, _ := valNode.(*ast.MappingNode)
 		subIdx := indexMapping(mp)
+		var prevMap map[string]ParamValue
+		if prevPV != nil && prevPV.Kind == ParamMap {
+			prevMap = prevPV.Map
+		}
 		keys := make([]string, 0, len(pv.Map))
 		for k := range pv.Map {
 			keys = append(keys, k)
@@ -882,13 +938,17 @@ func emitParamNode(e *yamlEmitter, key string, kv *ast.MappingValueNode, valNode
 				if subKV != nil {
 					subVal = subKV.Value
 				}
-				emitParamNode(e, k, subKV, subVal, pv.Map[k], ann)
+				var prevSub *ParamValue
+				if pvPrev, ok := prevMap[k]; ok {
+					prevSub = &pvPrev
+				}
+				emitParamNodeWithPrev(e, k, subKV, subVal, pv.Map[k], prevSub, ann)
 			}
 		})
 	}
 }
 
-func emitParamSeqItem(e *yamlEmitter, itemNode ast.Node, pv ParamValue, ann *yamlAnn) {
+func emitParamSeqItemWithPrev(e *yamlEmitter, itemNode ast.Node, pv ParamValue, prevPV *ParamValue, ann *yamlAnn) {
 	nc := ann.seqOf(itemNode)
 	switch pv.Kind {
 	case ParamBool:
@@ -912,6 +972,10 @@ func emitParamSeqItem(e *yamlEmitter, itemNode ast.Node, pv ParamValue, ann *yam
 		}
 		mp, _ := itemNode.(*ast.MappingNode)
 		subIdx := indexMapping(mp)
+		var prevMap map[string]ParamValue
+		if prevPV != nil && prevPV.Kind == ParamMap {
+			prevMap = prevPV.Map
+		}
 		keys := make([]string, 0, len(pv.Map))
 		for k := range pv.Map {
 			keys = append(keys, k)
@@ -924,7 +988,11 @@ func emitParamSeqItem(e *yamlEmitter, itemNode ast.Node, pv ParamValue, ann *yam
 				if subKV != nil {
 					subVal = subKV.Value
 				}
-				emitParamNode(e, k, subKV, subVal, pv.Map[k], ann)
+				var prevSub *ParamValue
+				if pvPrev, ok := prevMap[k]; ok {
+					prevSub = &pvPrev
+				}
+				emitParamNodeWithPrev(e, k, subKV, subVal, pv.Map[k], prevSub, ann)
 			}
 		})
 	case ParamList:
@@ -933,6 +1001,11 @@ func emitParamSeqItem(e *yamlEmitter, itemNode ast.Node, pv ParamValue, ann *yam
 			return
 		}
 		seq, _ := itemNode.(*ast.SequenceNode)
+		var prevList []ParamValue
+		if prevPV != nil && prevPV.Kind == ParamList {
+			prevList = prevPV.List
+		}
+		used := make([]bool, len(prevList))
 		e.item = true
 		e.emitHead(nc)
 		e.item = false
@@ -940,12 +1013,20 @@ func emitParamSeqItem(e *yamlEmitter, itemNode ast.Node, pv ParamValue, ann *yam
 		e.atStart = false
 		e.afterHeader = true
 		e.depth++
-		for i, sub := range pv.List {
+		for _, sub := range pv.List {
 			var subNode ast.Node
-			if seq != nil && i < len(seq.Values) {
-				subNode = seq.Values[i]
+			var prevSub *ParamValue
+			if seq != nil {
+				for j, pe := range prevList {
+					if j < len(seq.Values) && !used[j] && sub.Equal(pe) {
+						used[j] = true
+						subNode = seq.Values[j]
+						prevSub = &prevList[j]
+						break
+					}
+				}
 			}
-			emitParamSeqItem(e, subNode, sub, ann)
+			emitParamSeqItemWithPrev(e, subNode, sub, prevSub, ann)
 		}
 		e.depth--
 		e.afterHeader = false
@@ -1000,7 +1081,8 @@ func FormatManifestSource(src []byte) ([]byte, error) {
 
 // FormatManifestWithSource formats `m` canonically while preserving YAML `#`
 // comments from `prevSrc` on surviving keys and entries. When `prevSrc` is empty
-// or contains no comments, it delegates directly to `FormatManifest`.
+// or contains no `#` comment byte, it delegates directly to `FormatManifest`
+// without reparsing `prevSrc`.
 func FormatManifestWithSource(m *Manifest, prevSrc []byte) ([]byte, error) {
 	if len(prevSrc) == 0 || bytes.IndexByte(prevSrc, '#') < 0 {
 		return FormatManifest(m)
@@ -1086,14 +1168,20 @@ func emitManifestWithPrev(m, prev *Manifest, doc *ast.MappingNode, ann *yamlAnn)
 	}
 	emitReplaceMap(e, idx["replace"], m.Replace, ann)
 	emitRulesetsMap(e, idx["rulesets"], m.Rulesets, ann)
-	emitLint(e, idx["lint"], m.Lint, ann)
-	emitBreaking(e, idx["breaking"], m.Breaking, ann)
+	var prevLint *LintConfig
+	var prevBreaking *BreakingConfig
 	var prevGen *GenerateConfig
+	var prevTrust *TrustConfig
 	if prev != nil {
+		prevLint = prev.Lint
+		prevBreaking = prev.Breaking
 		prevGen = prev.Generate
+		prevTrust = prev.Trust
 	}
+	emitLint(e, idx["lint"], m.Lint, prevLint, ann)
+	emitBreaking(e, idx["breaking"], m.Breaking, prevBreaking, ann)
 	emitGenerate(e, idx["generate"], m.Generate, prevGen, ann)
-	emitTrust(e, idx["trust"], m.Trust, ann)
+	emitTrustWithPrev(e, idx["trust"], m.Trust, prevTrust, ann)
 
 	return e.finish(ann)
 }
@@ -1134,16 +1222,61 @@ func emitRulesetsMap(e *yamlEmitter, kv *ast.MappingValueNode, rs map[string]Rul
 	})
 }
 
-func emitInputSpecs(e *yamlEmitter, kv *ast.MappingValueNode, inputs []InputSpec, ann *yamlAnn) {
+func matchInputIndices(cur, prev []InputSpec, seqLen int) []int {
+	idx := make([]int, len(cur))
+	for i := range idx {
+		idx[i] = -1
+	}
+	used := make([]bool, len(prev))
+	for i, in := range cur {
+		for j, pin := range prev {
+			if j < seqLen && !used[j] && in.Module == pin.Module && in.Path == pin.Path && in.DescriptorSet == pin.DescriptorSet && slices.Equal(in.Files, pin.Files) {
+				used[j] = true
+				idx[i] = j
+				break
+			}
+		}
+	}
+	for i, in := range cur {
+		if idx[i] >= 0 {
+			continue
+		}
+		for j, pin := range prev {
+			if j < seqLen && !used[j] && in.Module == pin.Module && in.Path == pin.Path && in.DescriptorSet == pin.DescriptorSet {
+				used[j] = true
+				idx[i] = j
+				break
+			}
+		}
+	}
+	return idx
+}
+
+func emitInputSpecs(e *yamlEmitter, kv *ast.MappingValueNode, inputs, prevInputs []InputSpec, ann *yamlAnn) {
 	if len(inputs) == 0 {
 		e.carry(ann.kvOf(kv))
 		return
 	}
 	seq := kvSequence(kv)
+	seqLen := 0
+	if seq != nil {
+		seqLen = len(seq.Values)
+	}
+	inIdx := matchInputIndices(inputs, prevInputs, seqLen)
 	e.sequenceHeader("inputs", ann.kvOf(kv), func() {
 		for i, in := range inputs {
-			sub := indexMapping(seqMappingAt(seq, i))
-			e.mapItem(ann.seqElemAt(seq, i), func() {
+			srcIdx := inIdx[i]
+			var sub map[string]*ast.MappingValueNode
+			var elemNC nodeComments
+			var prevFiles []string
+			if srcIdx >= 0 {
+				sub = indexMapping(seqMappingAt(seq, srcIdx))
+				elemNC = ann.seqElemAt(seq, srcIdx)
+				if srcIdx < len(prevInputs) {
+					prevFiles = prevInputs[srcIdx].Files
+				}
+			}
+			e.mapItem(elemNC, func() {
 				if in.Module != "" {
 					e.scalar("module", in.Module, ann.kvOf(sub["module"]))
 				}
@@ -1153,7 +1286,7 @@ func emitInputSpecs(e *yamlEmitter, kv *ast.MappingValueNode, inputs []InputSpec
 				if in.DescriptorSet != "" {
 					e.scalar("descriptor_set", in.DescriptorSet, ann.kvOf(sub["descriptor_set"]))
 				}
-				emitOrderedStrings(e, "files", in.Files, sub["files"], ann)
+				emitMatchedOrderedStrings(e, "files", in.Files, prevFiles, sub["files"], ann)
 			})
 		}
 	})
@@ -1181,6 +1314,56 @@ func emitRulesetImports(e *yamlEmitter, key string, kv *ast.MappingValueNode, rs
 	})
 }
 
+func matchIgnoreIndices(cur, prev []IgnoreEntry, seqLen int) []int {
+	idx := make([]int, len(cur))
+	for i := range idx {
+		idx[i] = -1
+	}
+	used := make([]bool, len(prev))
+	for i, ig := range cur {
+		for j, pig := range prev {
+			if j < seqLen && !used[j] && slices.Equal(ig.Paths, pig.Paths) && slices.Equal(ig.Rules, pig.Rules) {
+				used[j] = true
+				idx[i] = j
+				break
+			}
+		}
+	}
+	for i, ig := range cur {
+		if idx[i] >= 0 {
+			continue
+		}
+		for j, pig := range prev {
+			if j < seqLen && !used[j] && slices.Equal(ig.Paths, pig.Paths) {
+				used[j] = true
+				idx[i] = j
+				break
+			}
+		}
+	}
+	for i, ig := range cur {
+		if idx[i] >= 0 {
+			continue
+		}
+		for j, pig := range prev {
+			if j < seqLen && !used[j] && slices.ContainsFunc(pig.Paths, func(p string) bool { return slices.Contains(ig.Paths, p) }) {
+				used[j] = true
+				idx[i] = j
+				break
+			}
+		}
+	}
+	return idx
+}
+
+type checkBodyFields struct {
+	inputs []InputSpec
+	enable []string
+	exclude []string
+	params map[string]map[string]ParamValue
+	ignore []IgnoreEntry
+}
+
 func emitCheckBody(
 	e *yamlEmitter,
 	sub map[string]*ast.MappingValueNode,
@@ -1191,15 +1374,27 @@ func emitCheckBody(
 	sev map[string]string,
 	params map[string]map[string]ParamValue,
 	ignore []IgnoreEntry,
+	prev *checkBodyFields,
 	ann *yamlAnn,
 ) {
-	emitInputSpecs(e, sub["inputs"], inputs, ann)
+	var prevInputs []InputSpec
+	var prevEnable, prevExclude []string
+	var prevParams map[string]map[string]ParamValue
+	var prevIgnore []IgnoreEntry
+	if prev != nil {
+		prevInputs = prev.inputs
+		prevEnable = prev.enable
+		prevExclude = prev.exclude
+		prevParams = prev.params
+		prevIgnore = prev.ignore
+	}
+	emitInputSpecs(e, sub["inputs"], inputs, prevInputs, ann)
 	if hasEnable {
-		emitSortedStrings(e, "enable", enable, sub["enable"], ann, true)
+		emitMatchedSortedStrings(e, "enable", enable, prevEnable, sub["enable"], ann, true)
 	} else {
 		e.carry(ann.kvOf(sub["enable"]))
 	}
-	emitSortedStrings(e, "exclude", exclude, sub["exclude"], ann, false)
+	emitMatchedSortedStrings(e, "exclude", exclude, prevExclude, sub["exclude"], ann, false)
 	if len(sev) == 0 {
 		e.carry(ann.kvOf(sub["severity"]))
 	} else {
@@ -1230,6 +1425,7 @@ func emitCheckBody(
 			for _, sel := range keys {
 				selKV := sidx[sel]
 				pidx := indexMapping(kvMapping(selKV))
+				prevSel := prevParams[sel]
 				pkeys := make([]string, 0, len(params[sel]))
 				for pk := range params[sel] {
 					pkeys = append(pkeys, pk)
@@ -1242,7 +1438,11 @@ func emitCheckBody(
 						if pkv != nil {
 							pval = pkv.Value
 						}
-						emitParamNode(e, pk, pkv, pval, params[sel][pk], ann)
+						var prevPV *ParamValue
+						if pvPrev, ok := prevSel[pk]; ok {
+							prevPV = &pvPrev
+						}
+						emitParamNodeWithPrev(e, pk, pkv, pval, params[sel][pk], prevPV, ann)
 					}
 				})
 			}
@@ -1253,18 +1453,30 @@ func emitCheckBody(
 	} else {
 		kv := sub["ignore"]
 		seq := kvSequence(kv)
+		seqLen := 0
+		if seq != nil {
+			seqLen = len(seq.Values)
+		}
+		igIdx := matchIgnoreIndices(ignore, prevIgnore, seqLen)
 		e.sequenceHeader("ignore", ann.kvOf(kv), func() {
 			for i, ig := range ignore {
+				srcIdx := igIdx[i]
 				var rawItem ast.Node
-				if seq != nil && i < len(seq.Values) {
-					rawItem = seq.Values[i]
+				var itemNC nodeComments
+				var prevPaths, prevRules []string
+				if srcIdx >= 0 {
+					rawItem = seq.Values[srcIdx]
+					itemNC = ann.seqElemAt(seq, srcIdx)
+					if srcIdx < len(prevIgnore) {
+						prevPaths = prevIgnore[srcIdx].Paths
+						prevRules = prevIgnore[srcIdx].Rules
+					}
 				}
-				itemNC := ann.seqElemAt(seq, i)
 				if itemMap, isMap := rawItem.(*ast.MappingNode); isMap {
 					iidx := indexMapping(itemMap)
 					e.mapItem(itemNC, func() {
-						emitSortedStrings(e, "paths", ig.Paths, iidx["paths"], ann, false)
-						emitSortedStrings(e, "rules", ig.Rules, iidx["rules"], ann, false)
+						emitMatchedSortedStrings(e, "paths", ig.Paths, prevPaths, iidx["paths"], ann, false)
+						emitMatchedSortedStrings(e, "rules", ig.Rules, prevRules, iidx["rules"], ann, false)
 					})
 				} else if rawItem != nil && len(ig.Paths) == 1 && len(ig.Rules) == 0 {
 					elemNC := nodeComments{inline: itemNC.inline}
@@ -1276,8 +1488,8 @@ func emitCheckBody(
 					})
 				} else {
 					e.mapItem(itemNC, func() {
-						emitSortedStrings(e, "paths", ig.Paths, nil, ann, false)
-						emitSortedStrings(e, "rules", ig.Rules, nil, ann, false)
+						emitMatchedSortedStrings(e, "paths", ig.Paths, prevPaths, nil, ann, false)
+						emitMatchedSortedStrings(e, "rules", ig.Rules, prevRules, nil, ann, false)
 					})
 				}
 			}
@@ -1285,7 +1497,7 @@ func emitCheckBody(
 	}
 }
 
-func emitLint(e *yamlEmitter, kv *ast.MappingValueNode, lc *LintConfig, ann *yamlAnn) {
+func emitLint(e *yamlEmitter, kv *ast.MappingValueNode, lc, prevLC *LintConfig, ann *yamlAnn) {
 	if lc == nil {
 		e.carry(ann.kvOf(kv))
 		return
@@ -1302,8 +1514,18 @@ func emitLint(e *yamlEmitter, kv *ast.MappingValueNode, lc *LintConfig, ann *yam
 		return
 	}
 	sub := indexMapping(mp)
+	var prevBody *checkBodyFields
+	if prevLC != nil {
+		prevBody = &checkBodyFields{
+			inputs:  prevLC.Inputs,
+			enable:  prevLC.Enable,
+			exclude: prevLC.Exclude,
+			params:  prevLC.Params,
+			ignore:  prevLC.Ignore,
+		}
+	}
 	e.mapping("lint", ann.kvOf(kv), func() {
-		emitCheckBody(e, sub, lc.Inputs, lc.Enable, lc.HasEnable, lc.Exclude, lc.Severity, lc.Params, lc.Ignore, ann)
+		emitCheckBody(e, sub, lc.Inputs, lc.Enable, lc.HasEnable, lc.Exclude, lc.Severity, lc.Params, lc.Ignore, prevBody, ann)
 		if lc.DisallowCommentIgnores {
 			e.literal("disallow_comment_ignores", "true", ann.kvOf(sub["disallow_comment_ignores"]))
 		} else {
@@ -1312,7 +1534,7 @@ func emitLint(e *yamlEmitter, kv *ast.MappingValueNode, lc *LintConfig, ann *yam
 	})
 }
 
-func emitBreaking(e *yamlEmitter, kv *ast.MappingValueNode, bc *BreakingConfig, ann *yamlAnn) {
+func emitBreaking(e *yamlEmitter, kv *ast.MappingValueNode, bc, prevBC *BreakingConfig, ann *yamlAnn) {
 	if bc == nil {
 		e.carry(ann.kvOf(kv))
 		return
@@ -1329,13 +1551,23 @@ func emitBreaking(e *yamlEmitter, kv *ast.MappingValueNode, bc *BreakingConfig, 
 		return
 	}
 	sub := indexMapping(mp)
+	var prevBody *checkBodyFields
+	if prevBC != nil {
+		prevBody = &checkBodyFields{
+			inputs:  prevBC.Inputs,
+			enable:  prevBC.Enable,
+			exclude: prevBC.Exclude,
+			params:  prevBC.Params,
+			ignore:  prevBC.Ignore,
+		}
+	}
 	e.mapping("breaking", ann.kvOf(kv), func() {
 		if bc.Against != "" {
 			e.scalar("against", bc.Against, ann.kvOf(sub["against"]))
 		} else {
 			e.carry(ann.kvOf(sub["against"]))
 		}
-		emitCheckBody(e, sub, bc.Inputs, bc.Enable, bc.HasEnable, bc.Exclude, bc.Severity, bc.Params, bc.Ignore, ann)
+		emitCheckBody(e, sub, bc.Inputs, bc.Enable, bc.HasEnable, bc.Exclude, bc.Severity, bc.Params, bc.Ignore, prevBody, ann)
 	})
 }
 
@@ -1404,34 +1636,69 @@ func matchOverrideIndices(cur, prev []OverrideSpec, seqLen int) []int {
 	return idx
 }
 
-func emitMatchedOrderedStrings(e *yamlEmitter, key string, vals, prevVals []string, kv *ast.MappingValueNode, ann *yamlAnn) {
-	if len(vals) == 0 {
-		e.carry(ann.kvOf(kv))
-		return
+func pluginSpecEqual(a, b PluginSpec) bool {
+	return a.Ref == b.Ref &&
+		slices.Equal(a.Local, b.Local) &&
+		a.Out == b.Out &&
+		slices.Equal(a.Opt, b.Opt) &&
+		slices.Equal(a.Files, b.Files) &&
+		a.IncludeImports == b.IncludeImports &&
+		a.IncludeWKT == b.IncludeWKT &&
+		a.Clean == b.Clean
+}
+
+func matchPluginIndices(cur, prev []PluginSpec, seqLen int) []int {
+	idx := make([]int, len(cur))
+	for i := range idx {
+		idx[i] = -1
 	}
-	seq := kvSequence(kv)
-	if seq == nil || len(prevVals) == 0 {
-		emitOrderedStrings(e, key, vals, kv, ann)
-		return
-	}
-	used := make([]bool, len(prevVals))
-	e.sequenceHeader(key, ann.kvOf(kv), func() {
-		for _, v := range vals {
-			var nc nodeComments
-			for j, pv := range prevVals {
-				if j < len(seq.Values) && !used[j] && pv == v {
-					used[j] = true
-					nc = ann.seqElemAt(seq, j)
-					break
-				}
+	used := make([]bool, len(prev))
+	for i, p := range cur {
+		for j, pp := range prev {
+			if j < seqLen && !used[j] && pluginSpecEqual(p, pp) {
+				used[j] = true
+				idx[i] = j
+				break
 			}
-			e.scalarItem(Spell(v), nc)
 		}
-	})
+	}
+	for i, p := range cur {
+		if idx[i] >= 0 {
+			continue
+		}
+		for j, pp := range prev {
+			if j < seqLen && !used[j] && p.Ref == pp.Ref && slices.Equal(p.Local, pp.Local) && p.Out == pp.Out {
+				used[j] = true
+				idx[i] = j
+				break
+			}
+		}
+	}
+	for i, p := range cur {
+		if idx[i] >= 0 {
+			continue
+		}
+		for j, pp := range prev {
+			if j < seqLen && !used[j] && p.Out == pp.Out && len(p.Local) > 0 && len(pp.Local) > 0 && p.Local[0] == pp.Local[0] {
+				used[j] = true
+				idx[i] = j
+				break
+			}
+		}
+	}
+	return idx
 }
 
 func emitGenerateJobBody(e *yamlEmitter, sub map[string]*ast.MappingValueNode, job, prevJob *GenerateJob, ann *yamlAnn) {
-	emitInputSpecs(e, sub["inputs"], job.Inputs, ann)
+	var prevInputs []InputSpec
+	var prevPlugins []PluginSpec
+	var prevOverrides []OverrideSpec
+	if prevJob != nil {
+		prevInputs = prevJob.Inputs
+		prevPlugins = prevJob.Plugins
+		prevOverrides = prevJob.Overrides
+	}
+	emitInputSpecs(e, sub["inputs"], job.Inputs, prevInputs, ann)
 	if job.Clean {
 		e.literal("clean", "true", ann.kvOf(sub["clean"]))
 	} else {
@@ -1442,17 +1709,34 @@ func emitGenerateJobBody(e *yamlEmitter, sub map[string]*ast.MappingValueNode, j
 	} else {
 		pkv := sub["plugins"]
 		seq := kvSequence(pkv)
+		seqLen := 0
+		if seq != nil {
+			seqLen = len(seq.Values)
+		}
+		plIdx := matchPluginIndices(job.Plugins, prevPlugins, seqLen)
 		e.sequenceHeader("plugins", ann.kvOf(pkv), func() {
 			for i, p := range job.Plugins {
-				psub := indexMapping(seqMappingAt(seq, i))
-				e.mapItem(ann.seqElemAt(seq, i), func() {
+				srcIdx := plIdx[i]
+				var psub map[string]*ast.MappingValueNode
+				var elemNC nodeComments
+				var prevLocal, prevOpt, prevFiles []string
+				if srcIdx >= 0 {
+					psub = indexMapping(seqMappingAt(seq, srcIdx))
+					elemNC = ann.seqElemAt(seq, srcIdx)
+					if srcIdx < len(prevPlugins) {
+						prevLocal = prevPlugins[srcIdx].Local
+						prevOpt = prevPlugins[srcIdx].Opt
+						prevFiles = prevPlugins[srcIdx].Files
+					}
+				}
+				e.mapItem(elemNC, func() {
 					if p.Ref != "" {
 						e.scalar("ref", p.Ref, ann.kvOf(psub["ref"]))
 					}
-					emitScalarOrStrings(e, "local", p.Local, psub["local"], ann)
+					emitMatchedScalarOrStrings(e, "local", p.Local, prevLocal, psub["local"], ann)
 					e.scalar("out", p.Out, ann.kvOf(psub["out"]))
-					emitScalarOrStrings(e, "opt", p.Opt, psub["opt"], ann)
-					emitOrderedStrings(e, "files", p.Files, psub["files"], ann)
+					emitMatchedScalarOrStrings(e, "opt", p.Opt, prevOpt, psub["opt"], ann)
+					emitMatchedOrderedStrings(e, "files", p.Files, prevFiles, psub["files"], ann)
 					if p.IncludeImports {
 						e.literal("include_imports", "true", ann.kvOf(psub["include_imports"]))
 					} else {
@@ -1477,10 +1761,6 @@ func emitGenerateJobBody(e *yamlEmitter, sub map[string]*ast.MappingValueNode, j
 	} else {
 		okv := sub["overrides"]
 		seq := kvSequence(okv)
-		var prevOverrides []OverrideSpec
-		if prevJob != nil {
-			prevOverrides = prevJob.Overrides
-		}
 		seqLen := 0
 		if seq != nil {
 			seqLen = len(seq.Values)
@@ -1491,27 +1771,24 @@ func emitGenerateJobBody(e *yamlEmitter, sub map[string]*ast.MappingValueNode, j
 				srcIdx := ovIdx[i]
 				var osub map[string]*ast.MappingValueNode
 				var elemNC nodeComments
-				var prevExcept []string
+				var prevFiles, prevExcept []string
 				if srcIdx >= 0 {
 					osub = indexMapping(seqMappingAt(seq, srcIdx))
 					elemNC = ann.seqElemAt(seq, srcIdx)
 					if srcIdx < len(prevOverrides) {
+						prevFiles = prevOverrides[srcIdx].Files
 						prevExcept = prevOverrides[srcIdx].Except
 					}
 				}
 				e.mapItem(elemNC, func() {
-					emitOrderedStrings(e, "files", ov.Files, osub["files"], ann)
+					emitMatchedOrderedStrings(e, "files", ov.Files, prevFiles, osub["files"], ann)
 					if ov.Module != "" {
 						e.scalar("module", ov.Module, ann.kvOf(osub["module"]))
-					} else {
-						e.carry(ann.kvOf(osub["module"]))
 					}
 					emitMatchedOrderedStrings(e, "except", ov.Except, prevExcept, osub["except"], ann)
 					e.scalar("option", ov.Option, ann.kvOf(osub["option"]))
 					if ov.Preserve {
 						e.literal("preserve", "true", ann.kvOf(osub["preserve"]))
-					} else {
-						e.carry(ann.kvOf(osub["preserve"]))
 					}
 					if ov.HasValue {
 						e.scalar("value", ov.Value, ann.kvOf(osub["value"]))
@@ -1590,9 +1867,18 @@ func emitGenerate(e *yamlEmitter, kv *ast.MappingValueNode, gc, prevGC *Generate
 }
 
 func emitTrust(e *yamlEmitter, kv *ast.MappingValueNode, tc *TrustConfig, ann *yamlAnn) {
+	emitTrustWithPrev(e, kv, tc, tc, ann)
+}
+
+func emitTrustWithPrev(e *yamlEmitter, kv *ast.MappingValueNode, tc, prevTC *TrustConfig, ann *yamlAnn) {
 	if tc == nil {
 		e.carry(ann.kvOf(kv))
 		return
+	}
+	var prevMods, prevPlugs []TrustRule
+	if prevTC != nil {
+		prevMods = prevTC.Modules
+		prevPlugs = prevTC.Plugins
 	}
 	sub := indexMapping(kvMapping(kv))
 	e.mapping("trust", ann.kvOf(kv), func() {
@@ -1611,21 +1897,54 @@ func emitTrust(e *yamlEmitter, kv *ast.MappingValueNode, tc *TrustConfig, ann *y
 		} else {
 			e.carry(ann.kvOf(sub["min_tier"]))
 		}
-		emitTrustRules(e, "modules", sub["modules"], tc.Modules, ann)
-		emitTrustRules(e, "plugins", sub["plugins"], tc.Plugins, ann)
+		emitTrustRules(e, "modules", sub["modules"], tc.Modules, prevMods, ann)
+		emitTrustRules(e, "plugins", sub["plugins"], tc.Plugins, prevPlugs, ann)
 	})
 }
 
-func emitTrustRules(e *yamlEmitter, key string, kv *ast.MappingValueNode, rules []TrustRule, ann *yamlAnn) {
+func matchTrustRuleIndices(cur, prev []TrustRule, seqLen int) []int {
+	idx := make([]int, len(cur))
+	for i := range idx {
+		idx[i] = -1
+	}
+	used := make([]bool, len(prev))
+	for i, r := range cur {
+		for j, pr := range prev {
+			if j < seqLen && !used[j] && r.Prefix == pr.Prefix {
+				used[j] = true
+				idx[i] = j
+				break
+			}
+		}
+	}
+	return idx
+}
+
+func emitTrustRules(e *yamlEmitter, key string, kv *ast.MappingValueNode, rules, prevRules []TrustRule, ann *yamlAnn) {
 	if len(rules) == 0 {
 		e.carry(ann.kvOf(kv))
 		return
 	}
 	seq := kvSequence(kv)
+	seqLen := 0
+	if seq != nil {
+		seqLen = len(seq.Values)
+	}
+	rIdx := matchTrustRuleIndices(rules, prevRules, seqLen)
 	e.sequenceHeader(key, ann.kvOf(kv), func() {
 		for i, r := range rules {
-			rsub := indexMapping(seqMappingAt(seq, i))
-			e.mapItem(ann.seqElemAt(seq, i), func() {
+			srcIdx := rIdx[i]
+			var rsub map[string]*ast.MappingValueNode
+			var elemNC nodeComments
+			var prevKeys []string
+			if srcIdx >= 0 {
+				rsub = indexMapping(seqMappingAt(seq, srcIdx))
+				elemNC = ann.seqElemAt(seq, srcIdx)
+				if srcIdx < len(prevRules) {
+					prevKeys = prevRules[srcIdx].Keys
+				}
+			}
+			e.mapItem(elemNC, func() {
 				e.scalar("prefix", r.Prefix, ann.kvOf(rsub["prefix"]))
 				p := r.Posture
 				if p == "" {
@@ -1642,7 +1961,7 @@ func emitTrustRules(e *yamlEmitter, key string, kv *ast.MappingValueNode, rules 
 				} else {
 					e.carry(ann.kvOf(rsub["san"]))
 				}
-				emitOrderedStrings(e, "keys", r.Keys, rsub["keys"], ann)
+				emitMatchedOrderedStrings(e, "keys", r.Keys, prevKeys, rsub["keys"], ann)
 			})
 		}
 	})

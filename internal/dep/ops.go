@@ -141,13 +141,6 @@ func restoreManifestBackups(backups []manifestBackup) {
 	}
 }
 
-// writeUpdatedManifest atomically rewrites an existing `pb.yaml` manifest while
-// preserving YAML `#` comments and file permissions (failing closed on symlinks
-// or non-regular targets).
-func writeUpdatedManifest(manifestPath string, m *config.Manifest) error {
-	return writeUpdatedManifestWithBackup(manifestPath, m, nil)
-}
-
 func resolveEnvAndLayout(opts Options) (*fetch.BootstrappedEnv, *config.ProjectLayout, func(string) string, string, error) {
 	getenv := opts.Getenv
 	workDir := opts.WorkingDir

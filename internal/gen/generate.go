@@ -1066,23 +1066,27 @@ func syncGenerateLockfile(
 	}
 
 	byRef := make(map[string]config.PluginPin, len(merged.Plugins)+len(newPins))
-	pruneStale := !locked && updateLock && (world.Mode == schema.ModeStandalone || world.Mode == schema.ModeWorkspace)
+	pruneStale := (updateLock || locked) &&
+		cfgOverride == nil && !world.HasConfigOverride() && len(loadedOverrides) == 0 &&
+		(world.Mode == schema.ModeStandalone || world.Mode == schema.ModeWorkspace)
 	var declaredRefs map[string]bool
 	var unresolvedRepos map[string]bool
 	if pruneStale {
 		declaredRefs = collectDeclaredOCIPluginRefs(world)
-		existingRefSet := make(map[string]bool, len(merged.Plugins))
-		for _, p := range merged.Plugins {
-			existingRefSet[p.Ref] = true
-		}
-		newRefSet := make(map[string]bool, len(newPins))
-		for _, p := range newPins {
-			newRefSet[p.Ref] = true
-		}
-		unresolvedRepos = make(map[string]bool)
-		for dRef := range declaredRefs {
-			if !newRefSet[dRef] && !existingRefSet[dRef] {
-				unresolvedRepos[fetch.OCIRepositoryOf(dRef)] = true
+		if !locked {
+			existingRefSet := make(map[string]bool, len(merged.Plugins))
+			for _, p := range merged.Plugins {
+				existingRefSet[p.Ref] = true
+			}
+			newRefSet := make(map[string]bool, len(newPins))
+			for _, p := range newPins {
+				newRefSet[p.Ref] = true
+			}
+			unresolvedRepos = make(map[string]bool)
+			for dRef := range declaredRefs {
+				if !newRefSet[dRef] && !existingRefSet[dRef] {
+					unresolvedRepos[fetch.OCIRepositoryOf(dRef)] = true
+				}
 			}
 		}
 	}
@@ -1094,6 +1098,13 @@ func syncGenerateLockfile(
 	}
 	for _, p := range newPins {
 		byRef[p.Ref] = p
+	}
+	if locked && pruneStale {
+		for _, dRef := range slices.Sorted(maps.Keys(declaredRefs)) {
+			if _, ok := byRef[dRef]; !ok {
+				return fmt.Errorf("%w: plugin %s is missing from %s", fetch.ErrLockedDrift, dRef, world.LockPath)
+			}
+		}
 	}
 	merged.Plugins = make([]config.PluginPin, 0, len(byRef))
 	for _, k := range slices.Sorted(maps.Keys(byRef)) {
