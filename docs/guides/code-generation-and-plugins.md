@@ -61,7 +61,7 @@ Each `generate.plugins[]` entry supports fine-grained control over plugin parame
 - **`files`**: Non-empty list of forward-slash globs restricting which files from `generate.inputs` enter this plugin's `file_to_generate` (e.g., running an OpenAPI generator only on `acme/public/v1/*.proto`).
 - **`include_imports: true`**: Adds transitive non-WKT imported `.proto` files to `file_to_generate`.
 - **`include_wkt: true`** *(requires `include_imports: true`)*: Also includes embedded `google/protobuf/*.proto` Well-Known Types in `file_to_generate`.
-- **`clean: true` (additive & merged per job)**: Multiple plugins in the same job sharing an `out:` directory with `clean: true` merge into one atomic commit (later plugins never wipe earlier plugins' files; duplicate non-insertion filenames fail closed). When `clean` is omitted (default `false`), files are overwritten in place and stale files from deleted or renamed `.proto` sources remain on disk. `plugins[].clean` is **additive** (`effectiveClean = job.clean || plugin.clean`) — setting `clean: false` on a plugin does **not** disable a job-level `generate.clean: true`. Omit top-level `generate.clean` and put `clean: true` on individual plugin entries when only specific output directories should be wiped. Always point `clean: true` at a dedicated generated-code directory (`gen/go`, `gen/rust/src/proto`, `web/src/gen`), never a directory holding hand-written files like `doc.go`, `lib.rs`, or `index.ts`. Regular `.gitattributes`, `.gitignore`, and `.gitkeep` files are automatically preserved (exact bytes and permissions) at each cleaned `out:` root and in every subdirectory that still holds generated files (explicit plugin outputs at those paths take precedence, and empty dead subdirectories are still removed). (`pb` automatically rejects `clean: true` if `out` overlaps the resolution root, a module root, a `.git` VCS directory or file, source/rule/test files, sibling `path` / `descriptor_set` inputs, symlinks, or an uncleaned sibling plugin's `out` tree.)
+- **`clean: true` (additive & merged per job)**: Multiple plugins in the same job sharing an `out:` directory with `clean: true` merge into one atomic commit (later plugins never wipe earlier plugins' files, and duplicate non-insertion filenames fail closed). When `clean` is omitted (default `false`), files are overwritten in place and stale files from deleted or renamed `.proto` sources remain on disk. `plugins[].clean` is **additive** (`effectiveClean = job.clean || plugin.clean`), so setting `clean: false` on a plugin does **not** disable a job-level `generate.clean: true`. Omit top-level `generate.clean` and put `clean: true` on individual plugin entries when only specific output directories should be wiped. Always point `clean: true` at a dedicated generated-code directory (`gen/go`, `gen/rust/src/proto`, `web/src/gen`), never a directory holding hand-written files like `doc.go`, `lib.rs`, or `index.ts`. Regular `.gitattributes`, `.gitignore`, and `.gitkeep` files are automatically preserved (exact bytes and permissions) at each cleaned `out:` root and in every subdirectory that still holds generated files (explicit plugin outputs at those paths take precedence, and empty dead subdirectories are still removed). (`pb` automatically rejects `clean: true` if `out` overlaps the resolution root, a module root, a `.git` VCS directory or file, source/rule/test files, sibling `path` / `descriptor_set` inputs, symlinks, or an uncleaned sibling plugin's `out` tree.)
 
 ```yaml title="per-plugin/pb.yaml"
 module: github.com/acme/orders
@@ -86,7 +86,7 @@ generate:
 
 ## 2. Idiomatic Language Recipes (`pb-plugins`)
 
-[`greatliontech/pb-plugins`](https://github.com/greatliontech/pb-plugins) publishes **73 keyless-signed multi-platform OCI plugins** under `ghcr.io/greatliontech/pb-plugins/<owner>/<plugin>:<tag>`. Each plugin bundles its own native binary or self-contained runtime inside the image rootfs — you never need Go, Node/Bun, Python, Java, Rust, Dart, or Swift installed to run `pb generate`. Although `pb.yaml` writes readable `:tag` references (forbidding `@sha256:`), `pb.lock` pins the immutable manifest-list `sha256:` digest and subsequent runs resolve by digest directly, failing closed on silent tag mutations.
+[`greatliontech/pb-plugins`](https://github.com/greatliontech/pb-plugins) publishes **73 keyless-signed multi-platform OCI plugins** under `ghcr.io/greatliontech/pb-plugins/<owner>/<plugin>:<tag>`. Each plugin bundles its own native binary or self-contained runtime inside the image rootfs, so you never need Go, Node/Bun, Python, Java, Rust, Dart, or Swift installed to run `pb generate`. Although `pb.yaml` writes readable `:tag` references (forbidding `@sha256:`), `pb.lock` pins the immutable manifest-list `sha256:` digest and subsequent runs resolve by digest directly, failing closed on silent tag mutations.
 
 ### Go (Protobuf + Editions Opaque API + Connect RPC or gRPC)
 
@@ -216,7 +216,7 @@ All images live under `ghcr.io/greatliontech/pb-plugins/<plugin>:<version>` (see
 
 ## 3. Declarative & CEL File-Option Overrides (`overrides`)
 
-`generate.overrides` rewrites `google.protobuf.FileOptions` strictly **in memory during `pb generate`** before building `CodeGeneratorRequest`s — `.proto` files on disk are never modified, and `pb build` / `pb lint` / `pb breaking` always see the raw `.proto` options. This replaces opaque "managed mode" heuristics with explicit `value`, `cel`, and `preserve: true` rules:
+`generate.overrides` rewrites `google.protobuf.FileOptions` strictly **in memory during `pb generate`** before building `CodeGeneratorRequest`s. `.proto` files on disk are never modified, and `pb build` / `pb lint` / `pb breaking` always see the raw `.proto` options. This replaces opaque "managed mode" heuristics with explicit `value`, `cel`, and `preserve: true` rules:
 
 ```yaml title="pb.yaml"
 module: github.com/acme/orders
@@ -303,7 +303,7 @@ pb generate --job go-sdk --job web-sdk   # runs named jobs in flag order
 pb generate --all-jobs                   # runs default generate (if any) + all generate.jobs.*
 ```
 
-`--job` and `--all-jobs` are mutually exclusive; `--job` rejects empty, duplicate, or undefined names (and never splits values on commas).
+`--job` and `--all-jobs` are mutually exclusive, and `--job` rejects empty, duplicate, or undefined names (never splitting values on commas).
 
 ---
 
@@ -332,7 +332,7 @@ go build -o ./bin/protoc-gen-acme ./cmd/protoc-gen-acme
 pb generate --plugin-override ghcr.io/acme/protoc-gen-acme:v1.0.0=./bin/protoc-gen-acme
 ```
 
-For purely local host plugins, declare `local:` (either a single executable string or an argv list) and opt in explicitly via `trust.allow_local: true`. Local plugins still run inside `pb`'s sandbox with network denied, ambient env scrubbed (retaining only `PATH` and Windows system vars, fixing `LANG`/`LC_ALL=C.UTF-8`, and pointing `TMPDIR`/`TMP`/`TEMP` at the empty temp working directory), and an empty temporary working directory — and never write `pb.lock` pins. Because only `argv[0]` resolves relative to the manifest directory while `argv[1:]` run from the empty temp working directory, invoke local scripts directly via `argv[0]` (with a shebang) or pass absolute paths in `argv[1:]`:
+For purely local host plugins, declare `local:` (either a single executable string or an argv list) and opt in explicitly via `trust.allow_local: true`. Local plugins still run inside `pb`'s sandbox with network denied, ambient env scrubbed (retaining only `PATH` and Windows system vars, fixing `LANG`/`LC_ALL=C.UTF-8`, and pointing `TMPDIR`/`TMP`/`TEMP` at the empty temp working directory), and an empty temporary working directory, and they never write `pb.lock` pins. Because only `argv[0]` resolves relative to the manifest directory while `argv[1:]` run from the empty temp working directory, invoke local scripts directly via `argv[0]` (with a shebang) or pass absolute paths in `argv[1:]`:
 
 ```yaml title="local-plugin/pb.yaml"
 module: github.com/acme/orders
@@ -357,17 +357,17 @@ For plugin authors, `pb` implements the standard `protoc` stdio protobuf plugin 
 | Aspect | Deterministic Behavior |
 | :--- | :--- |
 | **`file_to_generate`** | Selected target files, plus transitive non-WKT imports if `include_imports: true`, plus embedded WKTs if `include_wkt: true`. |
-| **`proto_file` & `source_file_descriptors`** | `proto_file` carries the full reachable `dependency` and `option_dependency` closure in post-order topological order (`RETENTION_SOURCE` options and pruned `SourceCodeInfo` stripped **strictly** from `file_to_generate` entries while preserved on non-generated deps); `source_file_descriptors` carries full source-retention descriptors strictly for `file_to_generate`. |
+| **`proto_file` & `source_file_descriptors`** | `proto_file` carries the full reachable `dependency` and `option_dependency` closure in post-order topological order (`RETENTION_SOURCE` options and pruned `SourceCodeInfo` stripped **strictly** from `file_to_generate` entries while preserved on non-generated deps), and `source_file_descriptors` carries full source-retention descriptors strictly for `file_to_generate`. |
 | **`parameter` & environment** | `opt` verbatim when scalar, or joined with `,` in declaration order when a list. `compiler_version` and ambient host environment variables are omitted/scrubbed for reproducible output across machines. |
-| **Feature enforcement** | Response decoded with an isolated empty extension registry; enforces `FEATURE_PROTO3_OPTIONAL` and `FEATURE_SUPPORTS_EDITIONS` inclusive `[minimum_edition, maximum_edition]` bounds across non-exempted `file_to_generate` entries (`google/protobuf/*` exempt). |
+| **Feature enforcement** | Response decoded with an isolated empty extension registry. Enforces `FEATURE_PROTO3_OPTIONAL` and `FEATURE_SUPPORTS_EDITIONS` inclusive `[minimum_edition, maximum_edition]` bounds across non-exempted `file_to_generate` entries (`google/protobuf/*` exempt). |
 | **Continuation & insertion points** | Assembles unnamed continuation chunks and splices `@@protoc_insertion_point(<name>)` patches (line-start and inline `/* ... */`, shifting `<filename>.pb.meta` `GeneratedCodeInfo` byte offsets) in plugin declaration order against files from earlier plugins (fails closed if the target file or marker is missing). |
-| **Path safety & atomic commit** | Rejects `..`, control bytes, Windows-illegal characters, and Unicode simple-case-folding collisions across units/plugins; stages via `os.Root` in destination-parent directories and commits atomically only after every plugin succeeds. Pass `--check` or `-d` / `--diff` to verify generated outputs against disk read-only (flagging missing, modified, and stale `clean`-directory extra files without writing files or modifying `pb.lock`). |
+| **Path safety & atomic commit** | Rejects `..`, control bytes, Windows-illegal characters, and Unicode simple-case-folding collisions across units/plugins. Stages via `os.Root` in destination-parent directories and commits atomically only after every plugin succeeds. Pass `--check` or `-d` / `--diff` to verify generated outputs against disk read-only (flagging missing, modified, and stale `clean`-directory extra files without writing files or modifying `pb.lock`). |
 
 ---
 
 ## 6. Building & Publishing Reproducible Multi-Platform OCI Plugins (`pb plugin`)
 
-Package cross-compiled plugin binaries into a bit-for-bit reproducible multi-platform OCI image index and publish directly to your registry — with **zero Dockerfile and zero container daemon**:
+Package cross-compiled plugin binaries into a bit-for-bit reproducible multi-platform OCI image index and publish directly to your registry with **zero Dockerfile and zero container daemon**:
 
 ```sh
 GOOS=linux   GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o dist/linux_amd64/protoc-gen-acme   ./cmd/protoc-gen-acme
@@ -388,7 +388,7 @@ pb plugin build --out dist/oci \
 pb plugin push ghcr.io/acme/protoc-gen-acme:v1.0.0 --from dist/oci
 ```
 
-For dynamically linked plugins or plugins shipping a bundled runtime (Node, CPython, JVM, or glibc), layer your per-platform directory trees atop digest-pinned base images via repeatable `--base <os>/<arch>=<repo>@sha256:<hex>` (`--entrypoint`'s first element must exist as a regular file inside every `--platform` tree — it is never resolved from `--base`):
+For dynamically linked plugins or plugins shipping a bundled runtime (Node, CPython, JVM, or glibc), layer your per-platform directory trees atop digest-pinned base images via repeatable `--base <os>/<arch>=<repo>@sha256:<hex>`. Each `--base` digest may reference either a single-platform image or a multi-platform OCI index (in which case `pb` automatically selects the matching `<os>/<arch>` child manifest). `pb` preserves all layers of the base image intact beneath your appended plugin layer and strips upstream base annotations, labels, and history. `--entrypoint`'s first element must still exist as a regular file inside every `--platform` tree and is never resolved from `--base`:
 
 ```sh
 pb plugin build --out dist/oci \
@@ -396,7 +396,7 @@ pb plugin build --out dist/oci \
   --platform linux/amd64=dist/linux_amd64 \
   --platform linux/arm64=dist/linux_arm64 \
   --base linux/amd64=gcr.io/distroless/cc-debian13@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef \
-  --base linux/arm64=gcr.io/distroless/cc-debian13@sha256:fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210
+  --base linux/arm64=gcr.io/distroless/cc-debian13@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
 ```
 
 To sign the published index for `require-provenance` consumers, see [Supply-Chain Provenance & Trust Policy](provenance-and-trust.md).

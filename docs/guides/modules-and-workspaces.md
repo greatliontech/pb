@@ -1,6 +1,6 @@
 # Modules, Workspaces & Publishing
 
-`pb` manages `.proto` dependencies directly from Git repositories (and optional stateless HTTPS module proxies) using **Pure Minimal Version Selection (MVS)** — with zero central registry lock-in and zero SAT solver nondeterminism.
+`pb` manages `.proto` dependencies directly from Git repositories (and optional stateless HTTPS module proxies) using **Pure Minimal Version Selection (MVS)** with zero central registry lock-in and zero SAT solver nondeterminism.
 
 ---
 
@@ -32,7 +32,7 @@ When resolving a module path directly to its canonical HTTPS Git repository URL 
 
 ### Single-Module Repositories (`pb.yaml` + `pb.lock`)
 
-Most repositories contain a single module and need only `pb.yaml` and `pb.lock` at the repository root — even when `.proto` files live inside `proto/` or `api/proto/`:
+Most repositories contain a single module and need only `pb.yaml` and `pb.lock` at the repository root, even when `.proto` files live inside `proto/` or `api/proto/`:
 
 ```yaml title="pb.yaml"
 module: github.com/acme/payments
@@ -41,13 +41,13 @@ deps:
   github.com/acme/common: v1.3.0
 ```
 
-Because `root: api/proto` anchors `.proto` import paths relative to `<repo>/api/proto`, a file at `api/proto/acme/payments/v1/charge.proto` is imported as `"acme/payments/v1/charge.proto"` both locally and by downstream consumers. If you omit `root:` (default `"."`) while storing files under `proto/`, their import paths start with `"proto/..."`; conversely, when `root:` is set, `.proto` files outside `<root>` are excluded from the module unless passed via explicit `inputs: [{path: ...}]`. Nested `pb.yaml` files strictly below `<module_dir>/<root>` are rejected.
+Because `root: api/proto` anchors `.proto` import paths relative to `<repo>/api/proto`, a file at `api/proto/acme/payments/v1/charge.proto` is imported as `"acme/payments/v1/charge.proto"` both locally and by downstream consumers. If you omit `root:` (default `"."`) while storing files under `proto/`, their import paths start with `"proto/..."`. Conversely, when `root:` is set, `.proto` files outside `<root>` are excluded from the module unless passed via explicit `inputs: [{path: ...}]`. Nested `pb.yaml` files strictly below `<module_dir>/<root>` are rejected.
 
 ### Subdirectory Modules in Monorepos
 
 When one repository publishes multiple independently versioned modules (`apis/common/pb.yaml` with `module: github.com/acme/platform/apis/common`), Git tags for each subdirectory module follow `<subpath>/vMAJOR.MINOR.PATCH` (for example `apis/common/v1.3.0`), while root modules use `vMAJOR.MINOR.PATCH` (`v1.3.0`, `v2.0.0`). If both `<subpath>/vX.Y.Z` and a repository-level `vX.Y.Z` tag point to commits containing `<subpath>/pb.yaml`, resolution fails closed.
 
-Major versions (`v2+`) never append `/v2` suffixes to module paths — see [How `pb` Works](concepts.md#4-git-module-paths-tags--why-there-is-no-v2-suffix).
+Major versions (`v2+`) never append `/v2` suffixes to module paths. See [How `pb` Works](concepts.md#4-git-module-paths-tags--why-there-is-no-v2-suffix).
 
 ### Consuming Raw `.proto` Git Repositories (Root or Subpath)
 
@@ -84,6 +84,19 @@ message Order {
   google.type.Money total = 2;
 }
 ```
+
+### Layout Permutations at a Glance
+
+Every dependency layout is judged at the target commit against `<subpath>` (`.` when the module path names the repository root):
+
+| Layout | `pb.yaml` at `<subpath>` | Git release tags | Effective `.proto` include root | Transitive `deps` & `pb.lock` `modfile` |
+| :--- | :--- | :--- | :--- | :--- |
+| **Root module** | `<repo>/pb.yaml` (optional `root:`) | `vX.Y.Z` (or pseudo-version) | `.` or `<root>` | Projected from `pb.yaml` (`modfile` pinned) |
+| **Subdirectory module** | `<repo>/<subpath>/pb.yaml` (optional `root:`) | `<subpath>/vX.Y.Z` (or pseudo-version). Bare `vX.Y.Z` is rejected | `<subpath>` or `<subpath>/<root>` | Projected from `<subpath>/pb.yaml` (`modfile` pinned) |
+| **Raw repo root** | Absent | `vX.Y.Z` (or pseudo-version) | `.` | Synthesized empty `deps` (`modfile` omitted) |
+| **Raw repo subpath** | Absent (`<subpath>` dir must exist) | Repo-level `vX.Y.Z` (or pseudo-version). `<subpath>/vX.Y.Z` is rejected | `<subpath>` | Synthesized empty `deps` (`modfile` omitted) |
+
+Any of these layouts combines cleanly with an explicit `.git` split segment (for example `gitlab.corp.internal/org/team/repo.git/proto@v1.0.0`) or `?pb-get=1` vanity discovery when the repository path does not follow the standard two-segment `<owner>/<repo>` form.
 
 ---
 
@@ -142,7 +155,7 @@ replace:
   github.com/acme/foo: github.com/myfork/foo@v1.4.1
 ```
 
-Each member in `use:` carries its own `pb.yaml` — either a schema-owning module or a `.proto`-less consumer service:
+Each member in `use:` carries its own `pb.yaml`, either as a schema-owning module or as a `.proto`-less consumer service:
 
 ```yaml title="apis/orders/pb.yaml"
 module: github.com/acme/platform/apis/orders
@@ -167,7 +180,7 @@ Choose between `pb.work` and `replace` based on ownership and lockfile expectati
 
 | Mechanism | Pinned in `pb.lock`? | Owned by `lint` / `generate`? | Best For |
 | :--- | :--- | :--- | :--- |
-| **`pb.work` (`use:`)** | Sibling sources are live; external deps share one root `pb.lock` | Yes (all `use:` members) | Co-developing sibling modules & consumer services in one monorepo |
+| **`pb.work` (`use:`)** | Sibling sources are live, and external deps share one root `pb.lock` | Yes (all `use:` members) | Co-developing sibling modules & consumer services in one monorepo |
 | **Local `replace` (`./...`, `../...`, `/...`)** | No (read directly from `<dir>/<root>` on disk) | No (treated as dependency) | Testing an unpublished checkout outside the workspace without touching `pb.lock` |
 | **Remote fork `replace` (`<mod>@<ver>`)** | Yes (digest + provenance pinned under replacement coordinate) | No (treated as dependency) | Temporarily patching an upstream dependency from a tagged Git fork |
 
@@ -175,13 +188,13 @@ Key workspace and `replace` invariants:
 
 1. **One shared MVS build list and one root `pb.lock`**: `pb.lock` lives solely beside `pb.work` (never inside member directories).
 2. **Sibling modules win at local source**: Workspace `use` members satisfy imports of their `module` paths across all sibling members without network fetches, while `pb dep tidy` still records minimal `deps` floors in each member's `pb.yaml` so members publish cleanly as standalone modules.
-3. **Root-only `replace` precedence**: `pb.work` `replace` overrides member `pb.yaml` `replace` entries (conflicting member entries without a `pb.work` override fail closed); remote-fork replacements accept a fork declaring either the replaced or replacement module path; external dependencies' `replace` directives are always ignored; self-replacement of an active root/workspace module is rejected.
+3. **Root-only `replace` precedence**: `pb.work` `replace` overrides member `pb.yaml` `replace` entries (conflicting member entries without a `pb.work` override fail closed). Remote-fork replacements accept a fork declaring either the replaced or replacement module path, external dependencies' `replace` directives are always ignored, and self-replacement of an active root/workspace module is rejected.
 
 ---
 
 ## 4. Publishing & Versioning a `.proto` Module
 
-Publishing a `pb` module requires **zero registry upload steps** — any Git tag pushed to your origin repository is immediately consumable by `pb dep get`:
+Publishing a `pb` module requires **zero registry upload steps**. Any Git tag pushed to your origin repository is immediately consumable by `pb dep get`:
 
 1. **Verify formatting, tidy state, and backwards compatibility against the previous release tag**:
    ```sh
@@ -203,7 +216,7 @@ Publishing a `pb` module requires **zero registry upload steps** — any Git tag
      ```
 
 > [!TIP]
-> Signing release tags (via SSH keys, OpenPGP, or GitHub Actions keyless Sigstore `gitsign` in offline Rekor mode) allows downstream consumers to enforce `posture: require-provenance` completely offline — see [Supply-Chain Provenance & Trust Policy](provenance-and-trust.md).
+> Signing release tags (via SSH keys, OpenPGP, or GitHub Actions keyless Sigstore `gitsign` in offline Rekor mode) allows downstream consumers to enforce `posture: require-provenance` completely offline. See [Supply-Chain Provenance & Trust Policy](provenance-and-trust.md).
 
 ---
 

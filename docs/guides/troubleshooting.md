@@ -8,7 +8,7 @@ Quick diagnoses and fixes for the most common errors and sharp edges encountered
 
 ### `unknown command "mod"` (`pb mod init` vs. `pb init`)
 
-`pb` has no `mod` subcommand group — initialize manifests with `pb init` and manage dependencies with `pb dep`:
+`pb` has no `mod` subcommand group. Initialize manifests with `pb init` and manage dependencies with `pb dep`:
 
 ```sh
 pb init github.com/acme/orders
@@ -69,7 +69,7 @@ pb check --config ./sandbox/pb.yaml
 
 ### Duplicate `.proto` import providers (`ambiguous import`)
 
-`pb` never resolves colliding `.proto` import paths silently by declaration order — neither across modules/workspace members nor across multiple `-I` roots. Two roots supplying the same logical path (such as `google/api/http.proto` appearing in both `google/` and a vendored `preview/` copy of `googleapis`) fail with an ambiguous-import error naming every provider. Scope your target directories, anchor `root:` cleanly, or remove the duplicate copy:
+`pb` never resolves colliding `.proto` import paths silently by declaration order, neither across modules/workspace members nor across multiple `-I` roots. Two roots supplying the same logical path (such as `google/api/http.proto` appearing in both `google/` and a vendored `preview/` copy of `googleapis`) fail with an ambiguous-import error naming every provider. Scope your target directories, anchor `root:` cleanly, or remove the duplicate copy:
 
 ```sh
 pb build google grafeas
@@ -116,7 +116,7 @@ Passing `--config <path>` reads `pb.lock` beside the `--config` file (in its dir
 
 ### Nested GitLab groups or vanity domains fail discovery
 
-If your host puts repositories more than two segments deep (e.g. `gitlab.corp.internal/org/team/sub/repo`) or behind an unauthenticated firewall that blocks `?pb-get=1` HTML probing, insert an explicit `.git` split segment (`gitlab.corp.internal/org/team/sub/repo.git/apis/orders`) or configure a `PBSSH` rule — see [Modules & Workspaces](modules-and-workspaces.md) and [Private Origins & Registries](private-origins-and-registries.md).
+If your host puts repositories more than two segments deep (e.g. `gitlab.corp.internal/org/team/sub/repo`) or behind an unauthenticated firewall that blocks `?pb-get=1` HTML probing, insert an explicit `.git` split segment (`gitlab.corp.internal/org/team/sub/repo.git/apis/orders`) or configure a `PBSSH` rule. See [Modules & Workspaces](modules-and-workspaces.md) and [Private Origins & Registries](private-origins-and-registries.md).
 
 ### SSH fails on `ssh.github.com:443` or custom port `:2222`
 
@@ -179,7 +179,7 @@ pb generate --all-jobs
 
 ### `pb lint` succeeds immediately with zero checks
 
-`pb` has zero hardcoded rules (and unimported local `*.rules.yaml` files are ignored by `pb lint`; on a `root: proto` module, `.` refers to `proto/`, so rules outside `proto/` must use `./rules`). Import at least one ruleset in `pb.yaml`:
+`pb` has zero hardcoded rules, and unimported local `*.rules.yaml` files are ignored by `pb lint` (on a `root: proto` module, `.` refers to `proto/`, so rules outside `proto/` must use `./rules`). Import at least one ruleset in `pb.yaml`:
 
 ```yaml title="lint/pb.yaml"
 module: github.com/acme/orders
@@ -244,7 +244,7 @@ pb dep tidy
 
 ### `buf-rules@v0.3.0` fails under custom `trust.modules` rules
 
-`buf-rules@v0.3.0` transitively imports `github.com/greatliontech/pb-rules@v0.1.1`. On standard `github.com` with top-level `trust.posture: require-provenance`, both tags verify automatically via derived GitHub Actions OIDC. If a broader prefix rule (such as `github.com/`) narrows `issuer`/`san` or pins `keys:` — or if you mirror rulesets on a non-GitHub host — add explicit `trust.modules` entries covering **both** `buf-rules` and its transitive `pb-rules` dependency:
+`buf-rules@v0.3.0` transitively imports `github.com/greatliontech/pb-rules@v0.1.1`. On standard `github.com` with top-level `trust.posture: require-provenance`, both tags verify automatically via derived GitHub Actions OIDC. If a broader prefix rule (such as `github.com/`) narrows `issuer`/`san` or pins `keys:`, or if you mirror rulesets on a non-GitHub host, add explicit `trust.modules` entries covering **both** `buf-rules` and its transitive `pb-rules` dependency:
 
 ```yaml title="buf-rules-trust/pb.yaml"
 module: github.com/acme/orders
@@ -287,7 +287,7 @@ git rm --ignore-unmatch buf.yaml buf.work.yaml buf.lock buf.gen*.yaml
 ### Unmapped `modules[].excludes` or `PROTOVALIDATE`
 
 - `pb` modules map `<root>` 1:1 to `.proto` import paths without `excludes` globs (see [Modules & Workspaces](modules-and-workspaces.md)). Move test-only fixtures outside `root:` (or narrow `lint.inputs` / `generate.inputs` with `files:` globs).
-- Runtime `PROTOVALIDATE` expression lint is an explicit non-goal; remove the `PROTOVALIDATE` entry after migration while keeping `github.com/bufbuild/protovalidate/proto/protovalidate` in `deps:`.
+- Runtime `PROTOVALIDATE` expression lint is an explicit non-goal. Remove the `PROTOVALIDATE` entry after migration while keeping `github.com/bufbuild/protovalidate/proto/protovalidate` in `deps:`.
 
 ---
 

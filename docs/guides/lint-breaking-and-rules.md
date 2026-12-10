@@ -10,10 +10,10 @@ For greenfield and Editions-first (`2023`–`2026`) repositories, import [`githu
 
 > [!NOTE]
 > **Zero-config defaults & `proto2`/`proto3` compatibility:**
-> - `pb` ships zero built-in rules — running `pb lint` with no `rulesets` compiles your schemas and exits `0` with zero rules checked.
+> - `pb` ships zero built-in rules: running `pb lint` with no `rulesets` compiles your schemas and exits `0` with zero rules checked.
 > - Importing a ruleset while omitting `enable:` enables **all** rules of that kind in that ruleset.
 > - Omitting both `--against` and `breaking.against` fails on `pb breaking` (exit `1`), while `pb check` runs `lint` only.
-> - Existing `proto2` and `proto3` schemas work unchanged alongside Editions `2023`–`2026`: on `proto3`, add `pb:EDITION_REQUIRED` to `lint.exclude` when using `pb:EDITIONS`; on `proto2`, omit `pb:EDITIONS` (as `proto2` defaults also violate `ENUM_OPEN`, `STRING_UTF8_VERIFY`, `MESSAGE_JSON_FORMAT_ALLOW`, and `ENUM_JSON_FORMAT_ALLOW`).
+> - Existing `proto2` and `proto3` schemas work unchanged alongside Editions `2023`–`2026`. On `proto3`, add `pb:EDITION_REQUIRED` to `lint.exclude` when using `pb:EDITIONS`. On `proto2`, omit `pb:EDITIONS` (as `proto2` defaults also violate `ENUM_OPEN`, `STRING_UTF8_VERIFY`, `MESSAGE_JSON_FORMAT_ALLOW`, and `ENUM_JSON_FORMAT_ALLOW`).
 
 ```yaml title="pb.yaml"
 module: github.com/acme/orders
@@ -62,7 +62,7 @@ pb check --format json   # machine-readable NDJSON findings on stdout
 ```
 
 > [!NOTE]
-> If two rules produce overlapping quick-fix byte edits on the same file (for example two naming fixes rewriting the same identifier), `pb lint --fix` fails atomically with an overlapping quick-fix conflict error without modifying any file on disk. Identifier quick-fixes update declaration sites only; re-run `pb lint --fix` after resolving conflicts or updating references.
+> If two rules produce overlapping quick-fix byte edits on the same file (for example two naming fixes rewriting the same identifier), `pb lint --fix` fails atomically with an overlapping quick-fix conflict error without modifying any file on disk. Identifier quick-fixes update declaration sites only, so re-run `pb lint --fix` after resolving conflicts or updating references.
 
 ### `pb-rules` Categories & Parameters Reference
 
@@ -82,17 +82,17 @@ Typed `params` supported on `pb-rules`:
 
 | Target Rule / Tag | Parameter | Type & Default |
 | :--- | :--- | :--- |
-| `pb:EDITION_REQUIRED` | `min_edition` | `string` (default `"2023"`; accepts `"2023"`, `"2024"`, `"2026"`) |
+| `pb:EDITION_REQUIRED` | `min_edition` | `string` (default `"2023"`, accepting `"2023"`, `"2024"`, or `"2026"`) |
 | `pb:ENUM_ZERO_VALUE_SUFFIX` | `suffix` | `string` (default `"_UNSPECIFIED"`) |
 | `pb:SERVICE_SUFFIX` | `suffix` | `string` (default `"Service"`) |
 | `pb:RPC_REQUEST_STANDARD_NAME` | `allow_empty` | `bool` (default `false`) |
 | `pb:RPC_RESPONSE_STANDARD_NAME` | `allow_empty` | `bool` (default `false`) |
 | `pb:RPC_REQUEST_RESPONSE_UNIQUE` | `allow_same`, `allow_empty_requests`, `allow_empty_responses` | `bool` (all default `false`) |
-| `pb:SOURCE`, `pb:WIRE_JSON`, `pb:WIRE` *(or any individual `pb:*` breaking rule)* | `ignore_unstable_packages` | `bool` (default `false` — skips `v1alpha1`, `v1beta1`, `v1test*`, etc. when `true`) |
+| `pb:SOURCE`, `pb:WIRE_JSON`, `pb:WIRE` *(or any individual `pb:*` breaking rule)* | `ignore_unstable_packages` | `bool` (default `false`: skips `v1alpha1`, `v1beta1`, `v1test*`, etc. when `true`) |
 
 ### Buf-Migration Compatibility (`buf-rules`)
 
-Teams migrating existing Buf configurations (or running `pb migrate`) can import [`github.com/greatliontech/buf-rules@v0.3.0`](https://github.com/greatliontech/buf-rules), a thin compatibility adapter over `pb-rules@v0.1.1` preserving all **113 Buf rule IDs**, category tags (`buf:MINIMAL`, `buf:BASIC`, `buf:STANDARD`, `buf:COMMENTS`, `buf:UNARY_RPC`; `buf:FILE`, `buf:PACKAGE`, `buf:WIRE_JSON`, `buf:WIRE`), opt-in rules, and typed `params`.
+Teams migrating existing Buf configurations (or running `pb migrate`) can import [`github.com/greatliontech/buf-rules@v0.3.0`](https://github.com/greatliontech/buf-rules), a thin compatibility adapter over `pb-rules@v0.1.1` preserving all **113 Buf rule IDs**, category tags (`buf:MINIMAL`, `buf:BASIC`, `buf:STANDARD`, `buf:COMMENTS`, `buf:UNARY_RPC` for lint, and `buf:FILE`, `buf:PACKAGE`, `buf:WIRE_JSON`, `buf:WIRE` for breaking), opt-in rules, and typed `params`.
 
 Because `buf-rules@v0.3.0` imports `github.com/greatliontech/pb-rules@v0.1.1` for shared CEL helpers, `pb dep tidy` automatically pins **both** `buf-rules@v0.3.0` and transitive `pb-rules@v0.1.1` in `pb.lock` under `rulesets:`. See [Migrating from Buf](migrating-from-buf.md#6-graduating-from-buf-rules-to-pb-rules) for the category/rule mapping and graduation path from `buf-rules` to `pb-rules`.
 

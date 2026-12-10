@@ -1,6 +1,6 @@
 # `pb`
 
-`pb` is a self-contained Protocol Buffers toolchain in a single static binary — compiler, decentralized Git module manager, CEL rule engine, sandboxed OCI code generator, canonical formatter, and LSP 3.18 language server.
+`pb` is a self-contained Protocol Buffers toolchain in a single static binary: compiler, decentralized Git module manager, CEL rule engine, sandboxed OCI code generator, canonical formatter, and LSP language server.
 
 Zero `protoc`, zero host `git`, zero central registry account, and zero container daemon required for native multi-platform plugins.
 
@@ -8,12 +8,12 @@ Zero `protoc`, zero host `git`, zero central registry account, and zero containe
 
 ## Core Capabilities
 
-1. **Single static binary across 6 platforms** — Pure Go (`CGO_ENABLED=0`) for `{linux, darwin, windows} × {amd64, arm64}`, embedding `proto2`, `proto3`, Protobuf Editions (`2023`–`2026`), and all 20 standard `google/protobuf/*.proto` Well-Known Types.
-2. **Decentralized Git modules with pure MVS** — Import `.proto` modules directly from any public or private Git repository (HTTPS or SSH) or stateless HTTPS mirror proxy, versioned with SemVer tags (no `/v2` path suffixes) and deterministic Minimal Version Selection.
-3. **100% offline supply-chain provenance** — Verify Sigstore keyless OIDC, OpenSSH, OpenPGP, and PKIX signatures completely offline against `pb.lock` digests and end-to-end Git Merkle tree bindings, with automatic no-downgrade holds.
-4. **Parameterized CEL rules with `--fix` & `pb test`** — No hardcoded lint rules: import [`pb-rules`](https://github.com/greatliontech/pb-rules) (83 Editions-first rules, 12 auto-fixing), write custom `*.rules.yaml` suites tested with `pb test`, or import [`buf-rules`](https://github.com/greatliontech/buf-rules) when migrating from Buf.
-5. **Native OS-sandboxed OCI codegen** — Execute digest-pinned multi-platform plugin images ([`pb-plugins`](https://github.com/greatliontech/pb-plugins)) locally with network denied, ambient environment scrubbed, explicit declarative/CEL `generate.overrides`, repeatable `--job` / `--all-jobs`, and atomic output commits.
-6. **Zero-config formatter & offline LSP 3.18** — Format `.proto` and `pb` YAML files deterministically (`pb fmt`) and drive VS Code, Neovim, JetBrains, Helix, Emacs, or Zed via `pb lsp` over unsaved buffers without silent background fetches.
+1. **Single static binary across 6 platforms**: Pure Go (`CGO_ENABLED=0`) for `{linux, darwin, windows} × {amd64, arm64}`, embedding `proto2`, `proto3`, Protobuf Editions (`2023`–`2026`), and all 20 standard `google/protobuf/*.proto` Well-Known Types.
+2. **Decentralized Git modules with pure MVS**: Import `.proto` modules directly from any public or private Git repository (HTTPS or SSH) or stateless HTTPS mirror proxy, versioned with SemVer tags (no `/v2` path suffixes) and deterministic Minimal Version Selection.
+3. **100% offline supply-chain provenance**: Verify Sigstore keyless OIDC, OpenSSH, OpenPGP, and PKIX signatures completely offline against `pb.lock` digests and end-to-end Git Merkle tree bindings, with automatic no-downgrade holds.
+4. **Parameterized CEL rules with `--fix` & `pb test`**: No hardcoded lint rules. Import [`pb-rules`](https://github.com/greatliontech/pb-rules) (83 Editions-first rules, 12 auto-fixing) or write custom `*.rules.yaml` suites tested with `pb test`.
+5. **Native OS-sandboxed OCI codegen**: Execute digest-pinned multi-platform plugin images ([`pb-plugins`](https://github.com/greatliontech/pb-plugins)) locally with network denied, ambient environment scrubbed, explicit declarative/CEL `generate.overrides`, repeatable `--job` / `--all-jobs`, and atomic output commits.
+6. **Zero-config formatter & offline LSP**: Format `.proto` and `pb` YAML files deterministically (`pb fmt`) and drive VS Code, Neovim, JetBrains, Helix, Emacs, or Zed via `pb lsp` over unsaved buffers without silent background fetches.
 
 ---
 
@@ -71,7 +71,7 @@ pb generate               # run verified OCI plugins inside the native OS sandbo
 
 ## Security & Supply-Chain Trust
 
-`pb` verifies dependencies, rulesets, and code-generation plugins **100% offline** (using a compiled-in Sigstore Public Good `trusted_root.json` with zero TUF, Rekor, Fulcio, or keyserver calls — not even on first fetch), collects zero telemetry or update checks, and isolates every plugin execution inside a native OS sandbox:
+`pb` verifies dependencies, rulesets, and code-generation plugins **100% offline** (using a compiled-in Sigstore Public Good `trusted_root.json` with zero TUF, Rekor, Fulcio, or keyserver calls, not even on first fetch), collects zero telemetry or update checks, and isolates every plugin execution inside a native OS sandbox:
 
 | Pillar | Guarantee |
 | :--- | :--- |
@@ -125,7 +125,7 @@ go install github.com/greatliontech/pb/cmd/pb@latest
 
 ### 4. Per-Repository Go `tool` (`tools.mod`)
 
-Pin `pb` per repository without adding its dependencies to `go.mod` (`Go 1.27.4+`; pass `GOWORK=off` inside a `go.work` workspace) and commit `tools.mod` + `tools.sum`:
+Pin `pb` per repository without adding its dependencies to `go.mod` (requires `Go 1.27.4+`, with `GOWORK=off` inside a `go.work` workspace) and commit `tools.mod` + `tools.sum`:
 
 ```sh
 test -f tools.mod || printf 'module tools\n' > tools.mod
@@ -183,18 +183,18 @@ jobs:
 | `pb dep {get,update,tidy,download,verify,graph,why}` | Manage `.proto` module requirements, external rulesets, OCI plugin pins, and offline `pb.lock` verification |
 | `pb plugin {build,push}` | Build and publish reproducible multi-platform OCI plugin image indexes without a container daemon |
 | `pb fmt [-w] [-d] [--check]` | Zero-configuration comment-preserving `.proto` and `pb` YAML formatter |
-| `pb lsp` | Start the offline LSP 3.18 language server over `stdio` |
+| `pb lsp` | Start the offline LSP language server over `stdio` |
 | `pb clean`, `pb version`, `pb completion` | Evict module/plugin caches safely, print version, or generate shell completions |
 
 ---
 
 ## Ecosystem
 
-- **[`pb-rules`](https://github.com/greatliontech/pb-rules)** — Native Protobuf Editions-first (`2023`–`2026`) `celEnv: 1` ruleset: 83 rules (`STYLE`, `STRUCTURE`, `DOCS`, `EDITIONS`; `WIRE`, `WIRE_JSON`, `SOURCE`), 12 deterministic `--fix` rules, and 91 exported reusable CEL helpers. Signed keyless with offline-verifiable Sigstore `gitsign`.
-- **[`pb-plugins`](https://github.com/greatliontech/pb-plugins)** — 73 reproducible, keyless-signed multi-platform OCI codegen plugins (`ghcr.io/greatliontech/pb-plugins/<owner>/<plugin>:<tag>`) across Go, Connect, gRPC, TypeScript/ES, Python, Rust, Swift, Dart, JVM, C++, C#, OpenAPI, and JSON Schema.
-- **[`buf-rules`](https://github.com/greatliontech/buf-rules)** — Buf migration compatibility adapter (thin layer over `pb-rules`) preserving all 113 Buf rule IDs, tags, and typed `params` (`MINIMAL`, `BASIC`, `STANDARD`, `COMMENTS`, `UNARY_RPC`, `FILE`, `PACKAGE`, `WIRE_JSON`, `WIRE`).
-- **[`pb-action`](https://github.com/greatliontech/pb-action)** — Official GitHub Action (`greatliontech/pb-action@v0`) for cross-platform installation, `PBCACHE` persistence, shallow-clone PR breaking checks, and inline PR annotations.
-- **Editor Extensions (`pb lsp`)** — [`vscode-pb`](https://github.com/greatliontech/vscode-pb) (VS Code / VSCodium / Cursor), [`pb.nvim`](https://github.com/greatliontech/pb.nvim) (Neovim `0.11+`), and [`intellij-pb`](https://github.com/greatliontech/intellij-pb) (JetBrains `2026.2+`), plus generic `pb lsp` setup for Helix, Emacs (`eglot`), and Zed.
+- **[`pb-rules`](https://github.com/greatliontech/pb-rules)**: Native Protobuf Editions-first (`2023`–`2026`) `celEnv: 1` ruleset with 83 rules (`STYLE`, `STRUCTURE`, `DOCS`, `EDITIONS` for lint, and `WIRE`, `WIRE_JSON`, `SOURCE` for breaking), 12 deterministic `--fix` rules, and 91 exported reusable CEL helpers. Signed keyless with offline-verifiable Sigstore `gitsign`.
+- **[`pb-plugins`](https://github.com/greatliontech/pb-plugins)**: 73 reproducible, keyless-signed multi-platform OCI codegen plugins (`ghcr.io/greatliontech/pb-plugins/<owner>/<plugin>:<tag>`) across Go, Connect, gRPC, TypeScript/ES, Python, Rust, Swift, Dart, JVM, C++, C#, OpenAPI, and JSON Schema.
+- **[`buf-rules`](https://github.com/greatliontech/buf-rules)**: Buf migration compatibility adapter (thin layer over `pb-rules`) preserving all 113 Buf rule IDs, tags, and typed `params` (`MINIMAL`, `BASIC`, `STANDARD`, `COMMENTS`, `UNARY_RPC`, `FILE`, `PACKAGE`, `WIRE_JSON`, `WIRE`).
+- **[`pb-action`](https://github.com/greatliontech/pb-action)**: Official GitHub Action (`greatliontech/pb-action@v0`) for cross-platform installation, `PBCACHE` persistence, shallow-clone PR breaking checks, and inline PR annotations.
+- **Editor Extensions (`pb lsp`)**: [`vscode-pb`](https://github.com/greatliontech/vscode-pb) (VS Code / VSCodium / Cursor), [`pb.nvim`](https://github.com/greatliontech/pb.nvim) (Neovim `0.11+`), and [`intellij-pb`](https://github.com/greatliontech/intellij-pb) (JetBrains `2026.2+`), plus generic `pb lsp` setup for Helix, Emacs (`eglot`), and Zed.
 
 ---
 
@@ -202,11 +202,11 @@ jobs:
 
 | Capability | `protoc` + scripts | `buf` + BSR | `pb` |
 | :--- | :--- | :--- | :--- |
-| **Runtime footprint** | C++ `protoc` + host plugins + shell glue | CLI + BSR account / remote calls (or Docker) | **One static binary** (`linux`, `darwin`, `windows` × `amd64`, `arm64`); no `protoc`, `git`, or container daemon |
+| **Runtime footprint** | C++ `protoc` + host plugins + shell glue | CLI + BSR account / remote calls (or Docker) | **One static binary** (`linux`, `darwin`, `windows` × `amd64`, `arm64`) with no `protoc`, `git`, or container daemon |
 | **Dependencies** | Manual `-I` paths or vendored `.proto` copies | Central Buf Schema Registry (`buf.build`) | **Decentralized Git repos** (plus optional stateless HTTPS proxies) with Go-style **pure MVS** |
 | **Supply-chain security** | None | Registry-trusted | **100% offline provenance** (Sigstore keyless OIDC, SSH, OpenPGP, PKIX) + Git Merkle tree binding in `pb.lock` |
-| **Lint & breaking rules** | External plugins | Hardcoded Go rule set + global toggles | **Parameterized CEL (`celEnv: 1`)** — import `pb-rules`, write custom `*.rules.yaml` with `--fix` & `pb test`, or use `buf-rules` during migration |
-| **File-option overrides** | Manual edits in `.proto` files | Implicit "managed mode" heuristics | **Explicit `generate.overrides`** (`value`, `cel`, `preserve: true`, including `features.(pb.go).*`) — zero hidden magic |
+| **Lint & breaking rules** | External plugins | Hardcoded Go rule set + global toggles | **Parameterized CEL (`celEnv: 1`)**: import `pb-rules`, write custom `*.rules.yaml` with `--fix` & `pb test`, or use `buf-rules` during migration |
+| **File-option overrides** | Manual edits in `.proto` files | Implicit "managed mode" heuristics | **Explicit `generate.overrides`** (`value`, `cel`, `preserve: true`, including `features.(pb.go).*`) with zero hidden magic |
 | **Codegen plugins** | Unsandboxed host binaries | Remote BSR execution or Docker containers | **Digest-pinned multi-platform OCI images** (`pb-plugins`) run locally in **native OS sandboxes** with network denied |
 | **Migration** | Manual | Proprietary `buf.*` config family | **One-shot `pb migrate`** converts `buf.yaml`, `buf.work.yaml`, `buf.lock`, and `buf.gen*.yaml` into `pb.yaml` + `pb.lock` |
 
@@ -232,4 +232,4 @@ Full documentation lives in **[`docs/`](docs/README.md)**:
 
 ## License
 
-Apache License 2.0 — see [LICENSE](LICENSE).
+Apache License 2.0. See [LICENSE](LICENSE).

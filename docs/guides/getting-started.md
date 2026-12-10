@@ -68,7 +68,7 @@ service OrderService {
 ```
 
 > [!NOTE]
-> All 20 standard `google/protobuf/*.proto` Well-Known Types (`timestamp.proto`, `duration.proto`, `any.proto`, `descriptor.proto`, `go_features.proto`, etc.) are embedded directly inside `pb` and resolve automatically with zero `deps` or `trust` rules. Third-party Google APIs (`google/api/*`, `google/rpc/*`, `google/type/*`) are **not** standard Well-Known Types — add them with `pb dep get github.com/googleapis/googleapis@main` (see [How `pb` Works](concepts.md)).
+> All 20 standard `google/protobuf/*.proto` Well-Known Types (`timestamp.proto`, `duration.proto`, `any.proto`, `descriptor.proto`, `go_features.proto`, etc.) are embedded directly inside `pb` and resolve automatically with zero `deps` or `trust` rules. Third-party Google APIs (`google/api/*`, `google/rpc/*`, `google/type/*`) are **not** standard Well-Known Types: add them with `pb dep get github.com/googleapis/googleapis@main` (see [How `pb` Works](concepts.md)).
 
 ---
 
@@ -99,7 +99,7 @@ pb dep get github.com/bufbuild/protovalidate/proto/protovalidate@latest
 pb dep verify
 ```
 
-Import and use the dependency in `proto/acme/orders/v1/order.proto` **before** running `pb dep tidy` — otherwise `pb dep tidy` prunes unimported dependencies from `pb.yaml` and `pb.lock`:
+Import and use the dependency in `proto/acme/orders/v1/order.proto` **before** running `pb dep tidy`. Otherwise, `pb dep tidy` prunes unimported dependencies from `pb.yaml` and `pb.lock`:
 
 ```diff
 --- a/proto/acme/orders/v1/order.proto
@@ -129,7 +129,7 @@ pb dep tidy
 
 ## 5. Lint, Auto-Fix & Check Breaking Changes (`pb lint`, `pb breaking`, `pb check`)
 
-`pb` embeds zero hardcoded rules — zero rules run until you import a ruleset. For new repositories, import [`github.com/greatliontech/pb-rules`](https://github.com/greatliontech/pb-rules) (83 Editions-first `celEnv: 1` rules, including 12 deterministic `--fix` rules in `pb:STYLE` and keyless-signed Git release tags):
+`pb` embeds zero hardcoded rules, so zero rules run until you import a ruleset. For new repositories, import [`github.com/greatliontech/pb-rules`](https://github.com/greatliontech/pb-rules) (83 Editions-first `celEnv: 1` rules, including 12 deterministic `--fix` rules in `pb:STYLE` and keyless-signed Git release tags):
 
 ```yaml title="pb.yaml"
 module: github.com/acme/orders
@@ -157,7 +157,7 @@ git add . && git commit -m "Initial orders schema"
 pb check
 ```
 
-To add a project-local auto-fixing rule right beside your schema, drop a `*.rules.yaml` file in `./rules` and add `local: ./rules` under `rulesets` in `pb.yaml` (add `local:FIELD_LOWER_SNAKE` to `lint.enable` whenever `enable` is set, and add `pb:FIELD_LOWER_SNAKE_CASE` to `lint.exclude` if you replace `pb:STYLE`'s built-in field-casing quick-fix so the two fixes do not overlap on the same field span; see the full walkthrough with `pb test` in [Lint, Breaking & Custom Rules](lint-breaking-and-rules.md)):
+To add a project-local auto-fixing rule right beside your schema, drop a `*.rules.yaml` file in `./rules` and add `local: ./rules` under `rulesets` in `pb.yaml`. Add `local:FIELD_LOWER_SNAKE` to `lint.enable` whenever `enable` is set, and add `pb:FIELD_LOWER_SNAKE_CASE` to `lint.exclude` if you replace `pb:STYLE`'s built-in field-casing quick-fix so the two fixes do not overlap on the same field span (see the full walkthrough with `pb test` in [Lint, Breaking & Custom Rules](lint-breaking-and-rules.md)):
 
 ```yaml title="rules/local_fix.rules.yaml"
 celEnv: 1
@@ -190,7 +190,7 @@ lint:
 ```
 
 > [!TIP]
-> Migrating from Buf and need exact Buf rule IDs (`buf:STANDARD`, `buf:FILE`)? Import [`github.com/greatliontech/buf-rules@v0.3.0`](https://github.com/greatliontech/buf-rules) or let `pb migrate` configure it for you — see [Migrating from Buf](migrating-from-buf.md).
+> Migrating from Buf and need exact Buf rule IDs (`buf:STANDARD`, `buf:FILE`)? Import [`github.com/greatliontech/buf-rules@v0.3.0`](https://github.com/greatliontech/buf-rules) or let `pb migrate` configure it for you. See [Migrating from Buf](migrating-from-buf.md).
 
 ---
 

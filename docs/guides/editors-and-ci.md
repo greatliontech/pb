@@ -4,17 +4,17 @@
 
 ## 1. Language Server (`pb lsp`)
 
-`pb` embeds a full LSP 3.18 server (`pb lsp`) over `stdio` with zero external daemons. A single `pb lsp` process dynamically serves **multi-folder workspaces** (`workspaceFolders`), **monorepos** containing multiple independent `pb.yaml` or `pb.work` roots, and **manifest-free `.proto` directories** (with or without `-I` flags), negotiating position encoding in **`utf-8` > `utf-32` > `utf-16`** order.
+`pb` embeds a full LSP server (`pb lsp`) over `stdio` with zero external daemons. A single `pb lsp` process dynamically serves **multi-folder workspaces** (`workspaceFolders`), **monorepos** containing multiple independent `pb.yaml` or `pb.work` roots, and **manifest-free `.proto` directories** (with or without `-I` flags), negotiating position encoding in **`utf-8` > `utf-32` > `utf-16`** order.
 
-Passive evaluation runs strictly offline and read-only over cached dependencies, `.binpb` `descriptor_set` inputs, and unsaved in-memory editor buffers — preventing surprise background network calls, credential prompts, or silent `pb.lock` edits while typing (falling back to the last compiling snapshot of an unmodified document when an edit elsewhere temporarily breaks compilation):
+Passive evaluation runs strictly offline and read-only over cached dependencies, `.binpb` `descriptor_set` inputs, and unsaved in-memory editor buffers, preventing surprise background network calls, credential prompts, or silent `pb.lock` edits while typing (falling back to the last compiling snapshot of an unmodified document when an edit elsewhere temporarily breaks compilation):
 
 | Feature Area | `.proto` (`proto2`, `proto3`, Editions `2023`–`2026`) & `pb` YAML Support |
 | :--- | :--- |
-| **Diagnostics & lint** | Live syntax, type, and `celEnv: 1` lint diagnostics (`pb lint` parity) on `.proto`; strict-YAML, JSON Schema, `pb.lock`, and `celEnv: 1` compile/type diagnostics on `pb.yaml`, `pb.work`, `*.rules.yaml`, `*.test.yaml`, and `pb/config.yaml`. |
+| **Diagnostics & lint** | Live syntax, type, and `celEnv: 1` lint diagnostics (`pb lint` parity) on `.proto`. Strict-YAML, JSON Schema, `pb.lock`, and `celEnv: 1` compile/type diagnostics on `pb.yaml`, `pb.work`, `*.rules.yaml`, `*.test.yaml`, and `pb/config.yaml`. |
 | **Navigation & outline** | Go-to-definition (including read-only materialized `PBCACHE` dependency `.proto` files and embedded WKTs), find-references, `documentSymbol`, `workspace/symbol`, document highlights, selection ranges, and folding ranges. |
-| **Hover & completions** | Wire numbers, deprecation, and resolved Editions `FeatureSet` hover; auto-import `additionalTextEdits` and descriptor-driven `{ ... }` / `[ext]` / `[type.googleapis.com/...]` option aggregate completions on `.proto`; dynamic rule ID/tag, `FileOptions`, and `celEnv: 1` helper completions on YAML. |
-| **Refactoring & Quick Fixes** | Semantic tokens, safe cross-file symbol & package rename; rule `fix.replacement_cel`, `// pb:ignore <RULE>`, missing/unused import, and next-field-number actions; explicit `pb.dep.tidy` / `pb.dep.download` Quick Fixes on `unpinned` diagnostics *(save modified files first)*. |
-| **Testing & formatting** | Read-only `pb test` CodeLens (`Run rule tests` / `Run test <ID>`) over live buffers; canonical `pb fmt` document formatting across `.proto` and all `pb` YAML files except `pb.lock`. |
+| **Hover & completions** | Wire numbers, deprecation, and resolved Editions `FeatureSet` hover. Auto-import `additionalTextEdits` and descriptor-driven `{ ... }` / `[ext]` / `[type.googleapis.com/...]` option aggregate completions on `.proto`, plus dynamic rule ID/tag, `FileOptions`, and `celEnv: 1` helper completions on YAML. |
+| **Refactoring & Quick Fixes** | Semantic tokens and safe cross-file symbol & package rename. Rule `fix.replacement_cel`, `// pb:ignore <RULE>`, missing/unused import, and next-field-number actions, plus explicit `pb.dep.tidy` / `pb.dep.download` Quick Fixes on `unpinned` diagnostics *(save modified files first)*. |
+| **Testing & formatting** | Read-only `pb test` CodeLens (`Run rule tests` / `Run test <ID>`) over live buffers, and canonical `pb fmt` document formatting across `.proto` and all `pb` YAML files except `pb.lock`. |
 
 ### Official Editor Extensions
 
@@ -32,7 +32,7 @@ Passive evaluation runs strictly offline and read-only over cached dependencies,
 
 ### Generic LSP Clients (Helix, Emacs, Zed)
 
-Because `pb lsp` speaks standard LSP 3.18 over `stdio`, any LSP-capable editor works directly:
+Because `pb lsp` speaks standard LSP over `stdio`, any LSP-capable editor works directly:
 
 - **Helix** (`~/.config/helix/languages.toml`):
   ```toml
@@ -127,12 +127,12 @@ repos:
 
 ### Recommended CI Gate Sequence
 
-1. **`pb fmt --check -d`** — Reject unformatted `.proto` or `pb` YAML files with a unified diff.
-2. **`pb dep tidy --locked`** — Verify `pb.yaml` `deps` are minimal and `pb.lock` is 100% synchronized.
-3. **`pb dep download --locked` + `pb dep verify`** — Warm `PBCACHE` and verify every archive digest, Git Merkle tree binding, OCI digest, and provenance signature offline.
-4. **`pb test --locked`** *(when authoring custom `*.rules.yaml` rules)* — Run local `*_test.proto` and `*.test.yaml` rule suites (exits `1` if invoked with zero rule test fixtures).
-5. **`pb check --locked --against origin/main`** (or `--against https://github.com/<org>/<repo>.git#main` in shallow clones) — Run lint and breaking-change checks.
-6. **`pb generate --check -d --locked`** — Verify committed generated code matches on disk without modifying files or `pb.lock` (flagging missing, modified, and stale `clean`-directory extra files with unified diffs).
+1. **`pb fmt --check -d`**: Reject unformatted `.proto` or `pb` YAML files with a unified diff.
+2. **`pb dep tidy --locked`**: Verify `pb.yaml` `deps` are minimal and `pb.lock` is 100% synchronized.
+3. **`pb dep download --locked` + `pb dep verify`**: Warm `PBCACHE` and verify every archive digest, Git Merkle tree binding, OCI digest, and provenance signature offline.
+4. **`pb test --locked`** *(when authoring custom `*.rules.yaml` rules)*: Run local `*_test.proto` and `*.test.yaml` rule suites (exits `1` if invoked with zero rule test fixtures).
+5. **`pb check --locked --against origin/main`** *(or `--against https://github.com/<org>/<repo>.git#main` in shallow clones)*: Run lint and breaking-change checks.
+6. **`pb generate --check -d --locked`**: Verify committed generated code matches on disk without modifying files or `pb.lock` (flagging missing, modified, and stale `clean`-directory extra files with unified diffs).
 
 ### GitHub Actions (`pb-action`)
 
@@ -248,4 +248,4 @@ proto-check:
     - pb check --locked --against "https://gitlab-ci-token:${CI_JOB_TOKEN}@${CI_SERVER_HOST}/${CI_PROJECT_PATH}.git#${CI_DEFAULT_BRANCH}"
 ```
 
-For subdirectory modules in shallow clones (`fetch-depth: 1`), append `,subdir=<rel>` to the remote `.git#<ref>` baseline — see [Troubleshooting](troubleshooting.md#pb-breaking-fails-in-a-shallow-ci-clone-fetch-depth-1).
+For subdirectory modules in shallow clones (`fetch-depth: 1`), append `,subdir=<rel>` to the remote `.git#<ref>` baseline. See [Troubleshooting](troubleshooting.md#pb-breaking-fails-in-a-shallow-ci-clone-fetch-depth-1).

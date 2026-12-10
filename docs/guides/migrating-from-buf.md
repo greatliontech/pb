@@ -8,11 +8,13 @@
 
 ## 1. Quick Migration
 
-From your repository root on a clean Git working tree (add `--remove-buf` if you want `buf.*` removed automatically when migration succeeds with zero `!!` facts; `pb migrate` is not a dry run — it writes `pb.yaml`/`pb.work` and rewrites `// buf:lint:ignore` comments in `.proto` files even when unmapped `!!` items cause exit `1`, unless `--no-rewrite-comments` is passed):
+Run `pb migrate` from your repository root on a clean Git working tree (add `--remove-buf` to delete `buf.*` automatically when migration succeeds with zero `!!` facts):
 
 ```sh
 pb migrate --remove-buf
 ```
+
+Note that `pb migrate` is not a dry run: it writes `pb.yaml`/`pb.work` and rewrites `// buf:lint:ignore` comments in `.proto` files even when unmapped `!!` items cause exit `1`, unless `--no-rewrite-comments` is passed.
 
 When `buf.yaml` lives inside a subdirectory (for example `proto/buf.yaml`):
 
@@ -20,7 +22,7 @@ When `buf.yaml` lives inside a subdirectory (for example `proto/buf.yaml`):
 pb migrate --dir proto --remove-buf
 ```
 
-`pb migrate` prints every translated fact (`<buf key> -> <pb form>`) and flags anything requiring an explicit mapping (`<buf key> !! <reason>`). Because `pb migrate` writes `pb.yaml` on the first run and refuses to overwrite existing `pb.*` files on re-runs, see [Troubleshooting — Buf Migration](troubleshooting.md#buf-migration-pb-migrate) if you need to re-run with `--dep` / `--plugin` flags or handle `MANIFEST_UNKNOWN`, `modules[].excludes`, or `PROTOVALIDATE` items.
+`pb migrate` prints every translated fact (`<buf key> -> <pb form>`) and flags anything requiring an explicit mapping (`<buf key> !! <reason>`). Because `pb migrate` writes `pb.yaml` on the first run and refuses to overwrite existing `pb.*` files on re-runs, see [Troubleshooting: Buf Migration](troubleshooting.md#buf-migration-pb-migrate) if you need to re-run with `--dep` / `--plugin` flags or handle `MANIFEST_UNKNOWN`, `modules[].excludes`, or `PROTOVALIDATE` items.
 
 Verify the migrated build:
 
@@ -39,7 +41,7 @@ pb generate --locked
 | Single-module `buf.yaml` (including v2 `modules: [{path: proto}]`) | Single root `pb.yaml` with `module: <git-origin-path>` and `root: proto` (no `pb.work` created) |
 | Multi-module v2 `buf.yaml` or v1 `buf.work.yaml` | Root `pb.work` (`use: [...]`), per-module `pb.yaml`, and one shared root `pb.lock` |
 | Implicit cross-sibling `.proto` imports (including `import option`) | Explicit `deps` entries added to each importing sibling's `pb.yaml` |
-| `lint` / `breaking` categories & IDs (`DEFAULT`, `STANDARD`, `FILE`, `WIRE_JSON`, etc.) | [`github.com/greatliontech/buf-rules@v0.3.0`](https://github.com/greatliontech/buf-rules) imported as `buf` (`DEFAULT` -> `buf:STANDARD`, `except` -> `exclude`, `ignore` / `ignore_only` -> `ignore`); `pb.lock` pins both `buf-rules` and transitive `pb-rules@v0.1.1` |
+| `lint` / `breaking` categories & IDs (`DEFAULT`, `STANDARD`, `FILE`, `WIRE_JSON`, etc.) | [`github.com/greatliontech/buf-rules@v0.3.0`](https://github.com/greatliontech/buf-rules) imported as `buf` (`DEFAULT` -> `buf:STANDARD`, `except` -> `exclude`, `ignore` / `ignore_only` -> `ignore`). `pb.lock` pins both `buf-rules` and transitive `pb-rules@v0.1.1` |
 | Buf rule options (`enum_zero_value_suffix`, `service_suffix`, `ignore_unstable_packages`, `rpc_allow_*`) | Typed `lint.params` / `breaking.params` on `buf-rules` (zero wrapper `.rules.yaml` boilerplate) |
 | `// buf:lint:ignore <ID>` leading comments | Rewritten in place to `// pb:ignore buf:<ID>` (disable with `--no-rewrite-comments`) |
 | Known BSR `deps` (`buf.build/googleapis/googleapis`, `buf.build/bufbuild/protovalidate`, Envoy, xDS, gRPC, OpenTelemetry, etc.) | Mapped to canonical Git module paths and pinned in `pb.lock` (`wellknowntypes`, `gofeatures`, and `csharpfeatures` drop cleanly because `pb` embeds WKTs) |
@@ -51,7 +53,7 @@ pb generate --locked
 ### Notable Differences & Unmapped (`!!`) Features
 
 - **Pinned old BSR plugin tags stay verbatim**: `pb migrate` preserves explicit `:vX.Y.Z` tags from `buf.gen.yaml` without silently upgrading them (bump any unavailable historical tag if `pb dep tidy` reports `MANIFEST_UNKNOWN`).
-- **Non-goals (`PROTOVALIDATE`, `modules[].excludes`)**: Reported explicitly as `!!` lines rather than silently dropped — see [Troubleshooting — Buf Migration](troubleshooting.md#buf-migration-pb-migrate) for exact remediation steps.
+- **Non-goals (`PROTOVALIDATE`, `modules[].excludes`)**: Reported explicitly as `!!` lines rather than silently dropped. See [Troubleshooting: Buf Migration](troubleshooting.md#buf-migration-pb-migrate) for exact remediation steps.
 
 ---
 
@@ -254,7 +256,7 @@ pb migrate \
   --remove-buf
 ```
 
-If private Git origins or OCI plugin registries require authentication during `pb migrate`'s automatic `pb dep tidy` step, configure `PBSSH`, `.netrc`, Git credential helpers, or OCI registry credentials first — see [Private Origins & Registries](private-origins-and-registries.md).
+If private Git origins or OCI plugin registries require authentication during `pb migrate`'s automatic `pb dep tidy` step, configure `PBSSH`, `.netrc`, Git credential helpers, or OCI registry credentials first. See [Private Origins & Registries](private-origins-and-registries.md).
 
 ---
 
@@ -289,7 +291,7 @@ jobs:
 | `buf:PACKAGE_{MESSAGE,ENUM,SERVICE,EXTENSION}_NO_DELETE` | `pb:{MESSAGE,ENUM,SERVICE,EXTENSION}_NO_DELETE` | Package-scoped deletion rules without the `PACKAGE_` prefix. |
 | `buf:FILE_SAME_*` / `buf:PACKAGE_SAME_*` *(language options)* | *(removed)* | If you still need per-file `go_package` stability, add a 1-rule local `*.rules.yaml` calling `core.fileSameOption` (see [Lint, Breaking & Custom Rules](lint-breaking-and-rules.md#3-authoring-custom-rulesyaml-rules)). |
 
-Graduated `pb.yaml` (replaces `buf-rules` in the Before & After example above; update any inline `// pb:ignore buf:<ID>` comments to `pb:<ID>` before running `pb lint --fix`):
+Graduated `pb.yaml` replacing `buf-rules` in the Before & After example above (update any inline `// pb:ignore buf:<ID>` comments to `pb:<ID>` before running `pb lint --fix`):
 
 ```yaml title="graduated/pb.yaml"
 module: github.com/acme/orders

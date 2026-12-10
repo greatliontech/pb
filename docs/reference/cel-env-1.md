@@ -16,7 +16,7 @@
 
 ## Environment Properties & Cost Bounds
 
-- **Pure & Hermetic**: Zero filesystem, environment variable, clock, or network access; evaluation is a deterministic pure function of compiled Protobuf descriptors and typed rule parameters.
+- **Pure & Hermetic**: Zero filesystem, environment variable, clock, or network access. Evaluation is a deterministic pure function of compiled Protobuf descriptors and typed rule parameters.
 - **Registry Isolation**: Every `celEnv: 1` instance builds an isolated descriptor and extension registry (never touching `protoregistry.GlobalFiles` or `protoregistry.GlobalTypes`), decoding all custom options and Editions `FeatureSet` extensions from the project's compiled closure.
 - **Bounded Runtime Cost**: Every rule predicate (`cel`), dynamic message (`message.cel`), quick-fix (`fix.replacement_cel`), and file-option override (`overrides[].cel`) executes under a strict CEL runtime cost ceiling:
   $$\text{costLimit} = 1{,}000{,}000 + 10{,}000 \times N_{\text{declarations}}$$
@@ -37,7 +37,7 @@ Closed `celEnv: 1` type expressions accepted in `functions[].params[].type` and 
 | Parameterized Collections | `list(T)`, `map(K, V)` (where `K` is `bool`, `int`, `uint`, `string`, or `dyn`) |
 | Protobuf Descriptors | `google.protobuf.FileDescriptorProto`, `google.protobuf.DescriptorProto`, `google.protobuf.FieldDescriptorProto`, `google.protobuf.OneofDescriptorProto`, `google.protobuf.EnumDescriptorProto`, `google.protobuf.EnumValueDescriptorProto`, `google.protobuf.ServiceDescriptorProto`, `google.protobuf.MethodDescriptorProto` |
 
-Rule parameter declarations (`rules[].params[].type`), which require a YAML-instantiable `default` value, accept `bool`, `int`, `uint`, `double`, `string`, `dyn`, `list(T)`, and `map(K, V)` where `K` is `string` or `dyn` (and element/value types are recursively YAML-instantiable; `bytes`, `null`, and `*DescriptorProto` are function-only types).
+Rule parameter declarations (`rules[].params[].type`), which require a YAML-instantiable `default` value, accept `bool`, `int`, `uint`, `double`, `string`, `dyn`, `list(T)`, and `map(K, V)` where `K` is `string` or `dyn` (element and value types are recursively YAML-instantiable, while `bytes`, `null`, and `*DescriptorProto` are function-only types).
 
 `features(desc)` additionally returns `google.protobuf.FeatureSet`, and `cel.OptionalTypes()` (`optional.of(...)`, `optional.none()`, `opt.?field`, `hasValue()`, `value()`, `orValue(...)`) is enabled across all `celEnv: 1` expressions.
 
@@ -80,7 +80,7 @@ Every rule in `*.rules.yaml` declares `kind` (`lint` or `breaking`) and `target`
 
 ### `kind: breaking` Bound Variables & Semantic Alignment
 
-`pb breaking` aligns baseline (`old`) and candidate (`new`) declarations semantically before evaluating rules. On added entities, `old` (and `oldFile` / `oldPackage` / `oldFiles`) is `null`; on deleted entities, `new` (and `newFile` / `newPackage` / `newFiles`) is `null`, and any resulting finding is anchored to the baseline declaration and tagged `[base]` (`"base": true` in JSON).
+`pb breaking` aligns baseline (`old`) and candidate (`new`) declarations semantically before evaluating rules. On added entities, `old` (and `oldFile` / `oldPackage` / `oldFiles`) is `null`. On deleted entities, `new` (and `newFile` / `newPackage` / `newFiles`) is `null`, and any resulting finding is anchored to the baseline declaration and tagged `[base]` (`"base": true` in JSON).
 
 | `target` | Semantic Alignment Key | Bound Variables (nullable when absent on that side) |
 | :--- | :--- | :--- |
@@ -101,7 +101,7 @@ Every rule in `*.rules.yaml` declares `kind` (`lint` or `breaking`) and `target`
 In `pb.yaml` `generate.overrides[].cel`:
 - Bound variable: **`file`** (`google.protobuf.FileDescriptorProto`, reflecting the file's **pre-override** authored descriptor).
 - Allowed return types: scalar compatible with the target `FileOptions` field (`string`, `bool`, `int`, `uint`, `double`, `bytes`, or enum name/number) **or** `optional_type(<scalar>)`.
-- Returning `optional.none()` leaves the file's option untouched; returning bare `null` is a runtime evaluation error.
+- Returning `optional.none()` leaves the file's option untouched, whereas returning bare `null` is a runtime evaluation error.
 
 ```yaml title="pb.yaml"
 module: github.com/acme/orders

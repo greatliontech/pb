@@ -6,7 +6,7 @@ Beyond linting and code generation, `pb` includes built-in tools for building de
 
 ## 1. Deterministic `FileDescriptorSet` Images (`pb build`)
 
-Compile any module, workspace, or `.proto` target into a deterministic, topologically ordered `google.protobuf.FileDescriptorSet` (`.binpb`) — suitable for Envoy/gRPC reflection servers, API gateways, dynamic schema registries, or `--against` breaking baselines:
+Compile any module, workspace, or `.proto` target into a deterministic, topologically ordered `google.protobuf.FileDescriptorSet` (`.binpb`), suitable for Envoy/gRPC reflection servers, API gateways, dynamic schema registries, or `--against` breaking baselines:
 
 ```sh
 mkdir -p build
@@ -54,7 +54,7 @@ generate:
 
 ## 2. Canonical Formatting (`pb fmt`)
 
-`pb fmt` enforces one zero-configuration, idempotent canonical layout across `.proto` (`proto2`, `proto3`, and Editions `2023`–`2026`) and `pb` YAML files (`pb.yaml`, `pb.work`, `*.rules.yaml`, `*.test.yaml`, and explicit `pb/config.yaml` paths; `pb.lock` is rejected because `pb dep` manages it, and all other `*.yaml`/`*.yml` files in your repo such as CI workflows or Kubernetes manifests are ignored during directory walks). It preserves all `//` and `/* ... */` comments (and `#` YAML comments), normalizes to UTF-8 / `\n` / 2-space indentation, sorts and deduplicates `import` blocks (regular imports before `import option`), converts `<...>` option aggregates to `{...}`, and removes stray empty `;` statements. Running bare `pb fmt` with no flags prints differing file paths and exits `0` (pass `--check` / `--exit-code` to exit `1`).
+`pb fmt` enforces one zero-configuration, idempotent canonical layout across `.proto` (`proto2`, `proto3`, and Editions `2023`–`2026`) and `pb` YAML files (`pb.yaml`, `pb.work`, `*.rules.yaml`, `*.test.yaml`, and explicit `pb/config.yaml` paths). `pb.lock` is rejected because `pb dep` manages it, and all other `*.yaml`/`*.yml` files in your repo (such as CI workflows or Kubernetes manifests) are ignored during directory walks. `pb fmt` preserves all `//` and `/* ... */` comments (and `#` YAML comments), normalizes to UTF-8 / `\n` / 2-space indentation, sorts and deduplicates `import` blocks (regular imports before `import option`), converts `<...>` option aggregates to `{...}`, and removes stray empty `;` statements. Running bare `pb fmt` with no flags prints differing file paths and exits `0` (pass `--check` / `--exit-code` to exit `1`).
 
 **Before `pb fmt`:**
 
@@ -106,7 +106,7 @@ pb fmt --stdin-name pb.yaml - < pb.yaml       # format stdin as pb.yaml to stdou
 
 ## 3. Transcoding & Debugging Payloads (`pb convert`)
 
-`pb convert` decodes and re-encodes arbitrary Protobuf messages across **`bin`** (binary wire format), **`json`** (canonical ProtoJSON), and **`textproto`** (Protobuf text format) — resolving `google.protobuf.Any` type URLs and custom extensions automatically from your compiled workspace or a `--descriptor-set`:
+`pb convert` decodes and re-encodes arbitrary Protobuf messages across **`bin`** (binary wire format), **`json`** (canonical ProtoJSON), and **`textproto`** (Protobuf text format), resolving `google.protobuf.Any` type URLs and custom extensions automatically from your compiled workspace or a `--descriptor-set`:
 
 ### Inspecting Binary Wire Payloads as Pretty JSON or Textproto
 
@@ -164,7 +164,7 @@ pb generate --config ci/sdk-pb.yaml --locked
 
 ### Ad-Hoc Manifest-Free Mode (`-I` / `--include`)
 
-Schema inspection and build commands (`build`, `export`, `convert`, `ls-files`, `test` over local `*.rules.yaml`, `lsp`, and `fmt`) work directly on raw `.proto` directories with zero `pb.yaml` or `pb.lock` required (via `-I` / `--include` or target paths). `pb lint`, `pb breaking`, and `pb check` also accept `-I` but require `--config <path>` to load rulesets, and `pb generate` always requires `pb.yaml` or `--config <path>` (combinable with `-I`). When multiple `-I` roots are passed, **duplicate import paths fail closed** (non-ambiguous roots only; standard `google/protobuf/*.proto` WKTs always resolve from `pb`'s embedded bundle):
+Schema inspection and build commands (`build`, `export`, `convert`, `ls-files`, `test` over local `*.rules.yaml`, `lsp`, and `fmt`) work directly on raw `.proto` directories with zero `pb.yaml` or `pb.lock` required (via `-I` / `--include` or target paths). `pb lint`, `pb breaking`, and `pb check` also accept `-I` but require `--config <path>` to load rulesets, and `pb generate` always requires `pb.yaml` or `--config <path>` (combinable with `-I`). When multiple `-I` roots are passed, **duplicate import paths fail closed** (non-ambiguous roots only, while standard `google/protobuf/*.proto` WKTs always resolve from `pb`'s embedded bundle):
 
 ```sh
 # List and compile .proto files across explicit -I include roots

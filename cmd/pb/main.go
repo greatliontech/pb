@@ -1,5 +1,5 @@
 // Command pb is the pure-Go Protocol Buffers module manager, CEL rule engine,
-// sandboxed OCI code generator, formatter, Buf migrator, and LSP 3.18 server
+// sandboxed OCI code generator, formatter, Buf migrator, and LSP server
 // (docs/specs/cli.md).
 package main
 
@@ -130,7 +130,7 @@ func rootCmdWithEnv(env *cliEnv) *cobra.Command {
 		Long: `pb is a single static pure-Go Protocol Buffers toolchain for decentralized Git
 module management (MVS + cryptographic provenance), parameterized CEL linting
 and breaking-change detection, sandboxed OCI code generation, deterministic AST
-formatting, one-shot Buf migration, and LSP 3.18 editor integration.
+formatting, one-shot Buf migration, and LSP editor integration.
 
 Projects are governed by pb.yaml and pb.lock at the module root (plus pb.work
 when composing multi-module workspaces). Machine settings resolve across CLI
@@ -324,8 +324,8 @@ func lspCmd(env *cliEnv) *cobra.Command {
 	var configPath string
 	cmd := &cobra.Command{
 		Use:   "lsp",
-		Short: "Start the LSP 3.18 language server over stdio",
-		Long: `Start pb's Language Server Protocol 3.18 server over stdio (Content-Length
+		Short: "Start the LSP language server over stdio",
+		Long: `Start pb's Language Server Protocol server over stdio (Content-Length
 JSON-RPC 2.0), providing live diagnostics, go-to-definition, find-references,
 document highlights, selection ranges, hover, auto-import and option aggregate
 completions, semantic tokens, cross-file rename, quick-fixes, explicit

@@ -2,12 +2,12 @@
 
 `pb` governs projects through a minimal, strict set of YAML files:
 
-- **`pb.yaml`** — Standalone module or consumer project manifest ([Project Manifest](#project-manifest-pbyaml)).
-- **`pb.lock`** — Cryptographic digest and provenance lockfile beside the resolution root ([Cryptographic Lockfile](#cryptographic-lockfile-pblock)).
-- **`pb.work`** — Optional multi-project workspace file ([Multi-Module Workspace](#multi-module-workspace-pbwork)).
-- **`*.rules.yaml`** — Declarative `celEnv: 1` lint and breaking ruleset files ([CEL Ruleset Files](#cel-ruleset-files-rulesyaml)).
-- **`*.test.yaml`** (and `*_test.proto`) — Declarative rule test suites executed by `pb test` ([Declarative Rule Test Suites](#declarative-rule-test-suites-testyaml--_testproto)).
-- **`pb/config.yaml`** — Host-scoped machine configuration under the OS user config directory ([Machine Configuration](#machine-configuration-pbconfigyaml)).
+- **`pb.yaml`**: Standalone module or consumer project manifest ([Project Manifest](#project-manifest-pbyaml)).
+- **`pb.lock`**: Cryptographic digest and provenance lockfile beside the resolution root ([Cryptographic Lockfile](#cryptographic-lockfile-pblock)).
+- **`pb.work`**: Optional multi-project workspace file ([Multi-Module Workspace](#multi-module-workspace-pbwork)).
+- **`*.rules.yaml`**: Declarative `celEnv: 1` lint and breaking ruleset files ([CEL Ruleset Files](#cel-ruleset-files-rulesyaml)).
+- **`*.test.yaml`** (and `*_test.proto`): Declarative rule test suites executed by `pb test` ([Declarative Rule Test Suites](#declarative-rule-test-suites-testyaml--_testproto)).
+- **`pb/config.yaml`**: Host-scoped machine configuration under the OS user config directory ([Machine Configuration](#machine-configuration-pbconfigyaml)).
 
 Jump to: [Strict YAML Grammar](#strict-yaml-grammar--canonical-emission) · [Project Discovery](#project-discovery) · [Editor JSON Schema Setup](#editor-json-schema-setup)
 
@@ -114,8 +114,8 @@ trust:
 
 | Key | Type | Default | Description |
 | :--- | :--- | :--- | :--- |
-| `module` | `string` | *(omitted for consumer manifests)* | Canonical module path `<host>/<segments...>` (lowercase DNS host with `>= 2` labels; never uses `/vN` major-version suffixes). Omit for non-published SDK/service consumer manifests that generate or check external `inputs`. |
-| `root` | `string` | `"."` | Clean forward-slash relative subdirectory holding the module's `.proto` root (`proto`, `api/proto`, etc.). Permitted only when `module` is set; omitted on canonical emission when `"."`. |
+| `module` | `string` | *(omitted for consumer manifests)* | Canonical module path `<host>/<segments...>` (lowercase DNS host with `>= 2` labels, never using `/vN` major-version suffixes). Omit for non-published SDK/service consumer manifests that generate or check external `inputs`. |
+| `root` | `string` | `"."` | Clean forward-slash relative subdirectory holding the module's `.proto` root (`proto`, `api/proto`, etc.). Permitted only when `module` is set, and omitted on canonical emission when `"."`. |
 | `deps` | `map<modulePath, semver>` | `{}` | Direct `.proto` module requirements (`vMAJOR.MINOR.PATCH[-PRERELEASE]` or canonical pseudo-version). Reconciled via Pure Minimal Version Selection (MVS). |
 | `replace` | `map<modulePath, string>` | `{}` | Root-only dependency substitutions mapping `<module-path>` to either a local directory (`./...`, `../...`, `/...`) or `<module-path>@<version>`. Ignored when `pb.yaml` is loaded as an external dependency. |
 | `rulesets` | `map<alias, string>` | `{}` | Imported CEL rulesets shared across `lint` and `breaking`, mapping an alias (`^[A-Za-z][A-Za-z0-9_]*$`) to a local/absolute directory (`./rules`, `../shared`), an unversioned workspace/replaced module path, or a version-pinned external module (`<module-path>@<version>`). External rulesets are pinned independently under `pb.lock` `rulesets` (including transitive `*.rules.yaml` `imports`). |
@@ -138,7 +138,7 @@ Each entry in `inputs` selects **exactly one** source (`module`, `path`, or `des
 | `module` | `string` | 1 of 3 | Workspace member or `deps` module path (`github.com/acme/orders`). |
 | `path` | `string` | 1 of 3 | Clean relative `.proto` directory or file path (`proto`, `acme/v1/order.proto`). |
 | `descriptor_set` | `string` | 1 of 3 | Clean relative path to a pre-compiled `.binpb` `FileDescriptorSet`. |
-| `files` | `string[]` | No | Non-empty list of forward-slash path globs (`*` matches within one segment; `**` matches across `/` boundaries). Every pattern must match at least one file (fails closed on zero matches). |
+| `files` | `string[]` | No | Non-empty list of forward-slash path globs (`*` matches within one segment, and `**` matches across `/` boundaries). Every pattern must match at least one file (fails closed on zero matches). |
 
 When `module` is set at the top of `pb.yaml` and `inputs` is omitted, `lint`, `breaking`, and `generate` default to the enclosing module's owned `.proto` files. When `module` is omitted (a `.proto`-less consumer manifest), `generate.inputs` (or `generate.jobs.<name>.inputs`) is required.
 
@@ -166,13 +166,13 @@ generate:
 
 | Key | Section(s) | Type | Description |
 | :--- | :--- | :--- | :--- |
-| `against` | `breaking` | `string` | Default baseline reference (`pinned`, `<module>@<version>`, `<repo>.git#<ref>`, local Git rev like `main`, local dir, or `.binpb` path); overridden by `--against`. |
+| `against` | `breaking` | `string` | Default baseline reference (`pinned`, `<module>@<version>`, `<repo>.git#<ref>`, local Git rev like `main`, local dir, or `.binpb` path), overridden by `--against`. |
 | `inputs` | `lint`, `breaking` | `InputSpec[]` | Explicit target schema population (defaults to owned module `.proto` files). |
 | `enable` | `lint`, `breaking` | `string[]` | Enabled rule/tag selectors (`<alias>:<ID>`, `<alias>:<TAG>`, or unambiguous bare `<ID>` / `<TAG>`). Defaults to all imported rules of that kind when omitted. |
 | `exclude` | `lint`, `breaking` | `string[]` | Non-empty list of rule/tag selectors subtracted from `enable`. |
-| `severity` | `lint`, `breaking` | `map<selector, "error"\|"warning">` | Override effective diagnostic severity per rule or tag selector (`error` causes exit `1`; `warning` prints without failing). |
+| `severity` | `lint`, `breaking` | `map<selector, "error"\|"warning">` | Override effective diagnostic severity per rule or tag selector (`error` causes exit `1`, while `warning` prints without failing). |
 | `params` | `lint`, `breaking` | `map<selector, map<param, value>>` | Typed rule parameter overrides keyed by `<alias>:<ID>`, `<alias>:<TAG>`, or bare `<ID>` / `<TAG>`. Exact rule-ID keys take precedence over tag keys. |
-| `ignore` | `lint`, `breaking` | `(string \| {paths, rules?})[]` | Suppress findings on matching import-path globs globally — accepting either scalar glob shorthand (`- legacy/**`, normalized to `- paths: [legacy/**]` by `pb fmt`) or `{` `paths`: `["internal/**"]`, `rules`: `["buf:PACKAGE_VERSION_SUFFIX"]` `}` mappings (`rules` optional). |
+| `ignore` | `lint`, `breaking` | `(string \| {paths, rules?})[]` | Suppress findings on matching import-path globs globally, accepting either scalar glob shorthand (`- legacy/**`, normalized to `- paths: [legacy/**]` by `pb fmt`) or `{` `paths`: `["internal/**"]`, `rules`: `["buf:PACKAGE_VERSION_SUFFIX"]` `}` mappings (`rules` optional). |
 | `disallow_comment_ignores` | `lint` | `bool` | When `true`, ignore inline `// pb:ignore <RULE>` source comments so only `lint.ignore` in `pb.yaml` can suppress findings. |
 
 #### Inline Source Suppressions (`// pb:ignore`)
@@ -199,7 +199,7 @@ enum OrderStatus {
 
 | Key | Type | Description |
 | :--- | :--- | :--- |
-| `inputs` | `InputSpec[]` | Input population for the generation run (defaults to enclosing module when `module` is set; required when `module` is omitted). |
+| `inputs` | `InputSpec[]` | Input population for the generation run (defaults to enclosing module when `module` is set, and is required when `module` is omitted). |
 | `clean` | `bool` | Delete existing contents of every plugin `out` directory before writing new outputs, automatically preserving regular `.gitattributes`, `.gitignore`, and `.gitkeep` files at cleaned `out` roots and surviving subdirectories (refuses overlapping module roots, `.git` VCS entries, source/rule/test files, symlinks, or uncleaned sibling `out` trees). |
 | `plugins` | `PluginSpec[]` | Non-empty ordered list of OCI or `local` plugin invocations. |
 | `overrides` | `OverrideSpec[]` | Declaration-ordered declarative and `celEnv: 1` `FileOptions` overrides applied to non-WKT descriptors before building `CodeGeneratorRequest`s. |
@@ -211,14 +211,14 @@ Each plugin entry specifies **exactly one** of `ref` or `local`, plus required `
 
 | Key | Type | Required | Description |
 | :--- | :--- | :--- | :--- |
-| `ref` | `string` | 1 of 2 | Lowercase OCI plugin image reference `<registry>/<repo>:<tag>` (`localhost`, `<host>:<port>`, or dotted DNS `<host>`; explicit `:<tag>` required; `@digest` and Docker Hub single-segment `docker.io/ubuntu:tag` short names are forbidden because `pb.lock` pins digests). |
-| `local` | `string \| string[]` | 1 of 2 | Host plugin executable or `[cmd, arg1, ...]` argv vector. Requires `trust.allow_local: true`; runs inside `sandbox` with network denied, scrubbed env, an empty temp working directory (only `argv[0]` resolves relative to the manifest directory; pass flags or absolute paths in `argv[1:]`), and resource bounds enforced (without a container rootfs), and never writes `pb.lock` pins. |
+| `ref` | `string` | 1 of 2 | Lowercase OCI plugin image reference `<registry>/<repo>:<tag>` (`localhost`, `<host>:<port>`, or dotted DNS `<host>`, requiring an explicit `:<tag>`). `@digest` and Docker Hub single-segment `docker.io/ubuntu:tag` short names are forbidden because `pb.lock` pins digests. |
+| `local` | `string \| string[]` | 1 of 2 | Host plugin executable or `[cmd, arg1, ...]` argv vector. Requires `trust.allow_local: true`. Runs inside `sandbox` with network denied, scrubbed env, an empty temp working directory (only `argv[0]` resolves relative to the manifest directory, so pass flags or absolute paths in `argv[1:]`), and resource bounds enforced (without a container rootfs), and never writes `pb.lock` pins. |
 | `out` | `string` | Yes | Clean relative output directory (`gen/go`, `.`, etc.). Confined via `os.Root` and committed atomically after all plugins succeed. |
 | `opt` | `string \| bool \| number \| (string \| bool \| number)[]` | No | Plugin `parameter` option: accepts **either a single scalar** (`opt: paths=source_relative`) **or a non-empty list of scalars** joined with `,` in declaration order (e.g. `opt: [paths=source_relative, default_api_level=API_OPAQUE]`). |
 | `files` | `string[]` | No | Non-empty list of path globs restricting `file_to_generate` for this plugin. |
 | `include_imports` | `bool` | No | Include transitive non-WKT imports in `file_to_generate`. |
 | `include_wkt` | `bool` | No | Include Google Well-Known Types in `file_to_generate` (requires `include_imports: true`). |
-| `clean` | `bool` | No | Additive per-plugin `out` directory clean toggle (`effectiveClean = job.clean || plugin.clean`; setting `false` does not disable a job-level `clean: true`). Preserves regular `.gitattributes`, `.gitignore`, and `.gitkeep` files at cleaned `out` roots and surviving subdirectories, and rejects `.git` VCS entries. |
+| `clean` | `bool` | No | Additive per-plugin `out` directory clean toggle (`effectiveClean = job.clean || plugin.clean`, so setting `false` does not disable a job-level `clean: true`). Preserves regular `.gitattributes`, `.gitignore`, and `.gitkeep` files at cleaned `out` roots and surviving subdirectories, and rejects `.git` VCS entries. |
 
 ```yaml title="plugins/pb.yaml"
 module: github.com/acme/orders
@@ -254,13 +254,13 @@ trust:
 
 #### `generate.overrides[]` (`OverrideSpec`)
 
-Overrides mutate `google.protobuf.FileOptions` strictly **in memory during `pb generate`** (`.proto` files on disk are never edited, and `pb build` / `pb lint` / `pb breaking` always see the raw `.proto` options) — covering scalar/enum fields (`go_package`, `java_package`, `java_multiple_files`, `csharp_namespace`, `ruby_package`, `objc_class_prefix`, `php_namespace`, `swift_prefix`, etc.), dotted singular message subfield chains (`features.field_presence`, `features.enum_type`), custom `FileOptions` extensions (`(<ext.fqn>)` or `(<ext.fqn>).<subfield>`), and nested extension paths (`features.(pb.go).api_level`, resolving embedded `google/protobuf/*_features.proto` extensions automatically) — in declaration order over non-WKT descriptors. Each entry requires `files`, `option`, and **exactly one** of `preserve`, `value`, or `cel`:
+Overrides mutate `google.protobuf.FileOptions` strictly **in memory during `pb generate`** (`.proto` files on disk are never edited, and `pb build` / `pb lint` / `pb breaking` always see the raw `.proto` options). They execute in declaration order over non-WKT descriptors, covering scalar/enum fields (`go_package`, `java_package`, `java_multiple_files`, `csharp_namespace`, `ruby_package`, `objc_class_prefix`, `php_namespace`, `swift_prefix`, etc.), dotted singular message subfield chains (`features.field_presence`, `features.enum_type`), custom `FileOptions` extensions (`(<ext.fqn>)` or `(<ext.fqn>).<subfield>`), and nested extension paths (`features.(pb.go).api_level`, resolving embedded `google/protobuf/*_features.proto` extensions automatically). Each entry requires `files`, `option`, and **exactly one** of `preserve`, `value`, or `cel`:
 
 | Key | Type | Required | Description |
 | :--- | :--- | :--- | :--- |
 | `files` | `string[]` | Yes | Non-empty list of `.proto` import-path globs (`["*"]`, `["acme/v1/*.proto", "acme/v2/*.proto"]`). |
-| `module` | `string` | No | Restrict override to files owned by `<module-path>` (mutually exclusive with `except`; fails closed if absent from the build). |
-| `except` | `string[]` | No | Non-empty unique list of module paths excluded from this override (mutually exclusive with `module`; fails closed if any named module is absent from the build). |
+| `module` | `string` | No | Restrict override to files owned by `<module-path>` (mutually exclusive with `except`, failing closed if absent from the build). |
+| `except` | `string[]` | No | Non-empty unique list of module paths excluded from this override (mutually exclusive with `module`, failing closed if any named module is absent from the build). |
 | `option` | `string` | Yes | Standard `FileOptions` scalar/enum field, dotted message subfield chain (`features.field_presence`), custom `FileOptions` extension (`(<full.extension.name>)` / `(<full.extension.name>).<subfield>`), or nested extension path (`features.(pb.go).api_level`). |
 | `preserve` | `true` | 1 of 3 | Restore the `.proto`-authored option value over narrower paths after a broader override earlier in the list. |
 | `value` | `string \| bool \| number` | 1 of 3 | Exact literal scalar or enum assignment. |
@@ -298,7 +298,7 @@ generate:
 | :--- | :--- | :--- | :--- |
 | `posture` | `"allow-unsigned" \| "require-provenance"` | `"allow-unsigned"` | Default provenance posture when no prefix rule matches. |
 | `allow_local` | `bool` | `false` | Permit `local` host plugin commands in `generate.plugins`. |
-| `min_tier` | `"OS" \| "Strong"` | `"OS"` | Minimum native `sandbox` isolation tier (`Strong` requires Linux user namespaces + seccomp or explicit `--runner docker\|podman`, failing closed without auto-fallback on macOS/Windows/userns-restricted Linux; keep default `OS` in cross-platform repos). |
+| `min_tier` | `"OS" \| "Strong"` | `"OS"` | Minimum native `sandbox` isolation tier (`Strong` requires Linux user namespaces + seccomp or explicit `--runner docker\|podman`, failing closed without auto-fallback on macOS/Windows/userns-restricted Linux). Keep default `OS` in cross-platform repos. |
 | `modules` | `ModuleTrustRule[]` | `[]` | Longest-prefix trust rules governing both `.proto` `modules` and external `rulesets`. |
 | `plugins` | `PluginTrustRule[]` | `[]` | Longest-prefix trust rules governing `oci` `plugins`. |
 
@@ -308,14 +308,14 @@ generate:
 | :--- | :--- | :--- | :--- |
 | `prefix` | `string` | Yes | Unique module path prefix (`github.com/acme/`) or OCI registry/repo prefix (`ghcr.io/acme/`). |
 | `posture` | `"allow-unsigned" \| "require-provenance"` | No | Rule posture (defaults to `"require-provenance"`). When `"allow-unsigned"`, `issuer`, `san`, and `keys` are forbidden. |
-| `issuer` | `string` | With `san` | Expected OIDC issuer glob (`https://token.actions.githubusercontent.com`). Must be paired with `san`; mutually exclusive with `keys`. |
-| `san` | `string` | With `issuer` | Expected Fulcio Subject Alternative Name glob (`https://github.com/acme/**`, where `*` stays within one `/` segment and `**` crosses `/`). Must be paired with `issuer`; mutually exclusive with `keys`. |
-| `keys` | `string[]` | No | Non-empty list of full public keys (OpenSSH `ssh-ed25519 ...` lines or armored `PGP PUBLIC KEY BLOCK`s in `trust.modules`; PEM `PUBLIC KEY` SPKI blocks in `trust.plugins`). Mutually exclusive with `{issuer, san}`. |
+| `issuer` | `string` | With `san` | Expected OIDC issuer glob (`https://token.actions.githubusercontent.com`). Must be paired with `san`. Mutually exclusive with `keys`. |
+| `san` | `string` | With `issuer` | Expected Fulcio Subject Alternative Name glob (`https://github.com/acme/**`, where `*` stays within one `/` segment and `**` crosses `/`). Must be paired with `issuer`. Mutually exclusive with `keys`. |
+| `keys` | `string[]` | No | Non-empty list of full public keys (OpenSSH `ssh-ed25519 ...` lines or armored `PGP PUBLIC KEY BLOCK`s in `trust.modules`, and PEM `PUBLIC KEY` SPKI blocks in `trust.plugins`). Mutually exclusive with `{issuer, san}`. |
 
 > [!IMPORTANT]
-> When no explicit `{issuer, san}` or `keys` is configured — including under default `allow-unsigned` with no `trust` block — `pb` derives default OIDC workflow identities automatically for canonical GitHub (`https://github.com/<owner>/<repo>/.github/workflows/*@refs/**`) and GitLab (`https://gitlab.com/<ns>/<proj>//.gitlab-ci.yml@refs/**`) modules/rulesets and for official `ghcr.io/greatliontech/pb-plugins/*` OCI plugins (`https://github.com/greatliontech/pb-plugins/.github/workflows/publish.yaml@refs/heads/main`). Third-party OCI plugins have no implicit default OIDC identity: every third-party `trust.plugins` rule with `require-provenance` **must** declare `{issuer, san}` or `keys`.
+> When no explicit `{issuer, san}` or `keys` is configured (including under default `allow-unsigned` with no `trust` block), `pb` derives default OIDC workflow identities automatically for canonical GitHub (`https://github.com/<owner>/<repo>/.github/workflows/*@refs/**`) and GitLab (`https://gitlab.com/<ns>/<proj>//.gitlab-ci.yml@refs/**`) modules/rulesets and for official `ghcr.io/greatliontech/pb-plugins/*` OCI plugins (`https://github.com/greatliontech/pb-plugins/.github/workflows/publish.yaml@refs/heads/main`). Third-party OCI plugins have no implicit default OIDC identity: every third-party `trust.plugins` rule with `require-provenance` **must** declare `{issuer, san}` or `keys`.
 
-Pinned public-key verification (OpenSSH key in `trust.modules[].keys`, PEM PKIX `PUBLIC KEY` SPKI block in `trust.plugins[].keys` — multiline YAML `|-` block scalars are accepted on input and normalized to quoted `\n` strings by `pb fmt`):
+Multiline YAML `|-` block scalars are accepted on input and normalized to quoted `\n` strings by `pb fmt`. Pinned public-key verification (OpenSSH key in `trust.modules[].keys`, PEM PKIX `PUBLIC KEY` SPKI block in `trust.plugins[].keys`):
 
 ```yaml title="trust-keys/pb.yaml"
 module: github.com/acme/orders
@@ -493,9 +493,9 @@ rules:
 | `severity` | `rules[]` | `"error" \| "warning"` | Yes | Default diagnostic severity. |
 | `tags` | `rules[]` | `string[]` | No | Category tags selectable in `enable` / `exclude` / `severity` / `params` (must be disjoint from rule `id`s within the ruleset). |
 | `params` | `rules[]` | `RuleParamSpec[]` | No | Typed rule parameters declaring `name`, `type`, and `default`, bound in CEL as `params.<name>`. |
-| `cel` | `rules[]` | `string` | Yes | Boolean `celEnv: 1` invariant (`true` passes; `false` reports a finding). |
+| `cel` | `rules[]` | `string` | Yes | Boolean `celEnv: 1` invariant (`true` passes, while `false` reports a finding). |
 | `message` | `rules[]` | `string \| {cel: string}` | Yes | Static single-line message or `{cel: <string-expr>}` evaluated on failure. |
-| `fix` | `rules[]` | `object` | No | Deterministic text replacement mapping with `replacement_cel` (`kind: lint` only; forbidden on `target: set`). |
+| `fix` | `rules[]` | `object` | No | Deterministic text replacement mapping with `replacement_cel` (`kind: lint` only, forbidden on `target: set`). |
 
 ---
 
@@ -577,7 +577,7 @@ cases:
 | `params` | `cases[]` | `object` | Flat `{<param>: <val>}` map when 1 rule selector is enabled (e.g. `{suffix: _UNKNOWN}`), or nested `{<selector>: {<param>: <val>}}` map across multiple rules (e.g. `{ENUM_ZERO_SUFFIX: {suffix: _UNKNOWN}}`). |
 | `severity` | `cases[]` | `map<selector, "error"\|"warning">` | Per-case severity overrides. |
 | `files`, `deps_files` | `cases[]` (lint) | `map<protoPath, string>` | Checked (`files`, non-empty) and imported dependency (`deps_files`) `.proto` sources for a `lint` case (mutually exclusive with `old_*` / `new_*`). Keys must be clean `<stem>.proto` paths. |
-| `old_files`, `old_deps_files`, `new_files`, `new_deps_files` | `cases[]` (breaking) | `map<protoPath, string>` | Baseline and candidate `.proto` sources for a `breaking` case (`{}` allowed for added/deleted file sets; mutually exclusive with `files` / `deps_files`). |
+| `old_files`, `old_deps_files`, `new_files`, `new_deps_files` | `cases[]` (breaking) | `map<protoPath, string>` | Baseline and candidate `.proto` sources for a `breaking` case (`{}` allowed for added/deleted file sets, mutually exclusive with `files` / `deps_files`). |
 | `want` | `cases[]` | `ExpectedDiag[]` | Expected diagnostics (`[]` or omitted asserts zero findings). Each item accepts required `rule` and `message`, plus optional `severity`, `path`, `line`, `column`, `end_line`, `end_column`, and `base`. |
 | `want_fixed` | `cases[]` (lint) | `map<protoPath, string>` | Exact golden `.proto` contents expected after applying `pb lint --fix` (fails if any unlisted file is modified). |
 
@@ -627,7 +627,7 @@ plugin_pull: if-not-present
 | `cache` | `PBCACHE` | `<UserCacheDir>/pb` | Module, WKT, OCI plugin, and provenance evidence cache directory. |
 | `trusted_root` | `PBTRUSTEDROOT` | *(embedded)* | Custom Sigstore TUF `trusted_root.json` path. |
 | `netrc` | `PBNETRC` | `~/.netrc` | Custom `.netrc` file for host-exact `https://` authentication. |
-| `ssh` | `PBSSH` | `""` | Comma-separated `<glob>[=[<user>@]<host>[:<port>]]` rules. Most-specific matching rule wins (more `/` segments, then longer literal prefix, then last-rule-wins). Bare `<glob>` dials `ssh://git@<origin-host>/<repo>`; `=[<user>@]<host>[:<port>]` overrides user (default `git`), SSH hostname (e.g. `ssh.github.com:443`), and/or TCP port while keeping canonical `https://<origin-host>/<repo>` provenance identity in `pb.lock`. |
+| `ssh` | `PBSSH` | `""` | Comma-separated `<glob>[=[<user>@]<host>[:<port>]]` rules. Most-specific matching rule wins (more `/` segments, then longer literal prefix, then last-rule-wins). Bare `<glob>` dials `ssh://git@<origin-host>/<repo>`, while `=[<user>@]<host>[:<port>]` overrides user (default `git`), SSH hostname (e.g. `ssh.github.com:443`), and/or TCP port while keeping canonical `https://<origin-host>/<repo>` provenance identity in `pb.lock`. |
 | `runner` | `PBRUNNER` | `auto` | `auto`, `native`, `docker`, or `podman`. |
 | `plugin_pull` | `PBPLUGINPULL` | `if-not-present` | `if-not-present`, `always`, or `never`. |
 
