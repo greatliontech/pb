@@ -131,7 +131,7 @@ repos:
 2. **`pb dep tidy --locked`**: Verify `pb.yaml` `deps` are minimal and `pb.lock` is 100% synchronized.
 3. **`pb dep download --locked` + `pb dep verify`**: Warm `PBCACHE` and verify every archive digest, Git Merkle tree binding, OCI digest, and provenance signature offline.
 4. **`pb test --locked`** *(when authoring custom `*.rules.yaml` rules)*: Run local `*_test.proto` and `*.test.yaml` rule suites (exits `1` if invoked with zero rule test fixtures).
-5. **`pb check --locked --against origin/main`** *(or `--against https://github.com/<org>/<repo>.git#main` in shallow clones)*: Run lint and breaking-change checks.
+5. **`pb lint --locked`** and **`pb breaking --locked --against origin/main`** *(or `--against https://github.com/<org>/<repo>.git#main` in shallow clones)*: Run lint and breaking-change checks.
 6. **`pb generate --check -d --locked`**: Verify committed generated code matches on disk without modifying files or `pb.lock` (flagging missing, modified, and stale `clean`-directory extra files with unified diffs).
 
 ### GitHub Actions (`pb-action`)
@@ -204,7 +204,8 @@ jobs:
         run: |
           pb dep update
           pb dep verify
-          pb check --locked
+          pb lint --locked
+          pb breaking --locked --against HEAD
       - name: Open or update pull request
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -245,7 +246,8 @@ proto-check:
     - pb dep tidy --locked
     - pb dep download --locked
     - pb dep verify
-    - pb check --locked --against "https://gitlab-ci-token:${CI_JOB_TOKEN}@${CI_SERVER_HOST}/${CI_PROJECT_PATH}.git#${CI_DEFAULT_BRANCH}"
+    - pb lint --locked
+    - pb breaking --locked --against "https://gitlab-ci-token:${CI_JOB_TOKEN}@${CI_SERVER_HOST}/${CI_PROJECT_PATH}.git#${CI_DEFAULT_BRANCH}"
 ```
 
 For subdirectory modules in shallow clones (`fetch-depth: 1`), append `,subdir=<rel>` to the remote `.git#<ref>` baseline. See [Troubleshooting](troubleshooting.md#pb-breaking-fails-in-a-shallow-ci-clone-fetch-depth-1).

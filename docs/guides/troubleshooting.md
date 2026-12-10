@@ -64,7 +64,7 @@ use:
 
 ```sh
 # Or run outside workspace discovery
-pb check --config ./sandbox/pb.yaml
+pb lint --config ./sandbox/pb.yaml
 ```
 
 ### Duplicate `.proto` import providers (`ambiguous import`)

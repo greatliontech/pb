@@ -2050,7 +2050,7 @@ func singleActiveManifest(w *schema.World) *config.Manifest {
 	return nil
 }
 
-// --- High-Level `Lint`, `Breaking`, and `Check` Entry Points ---
+// --- High-Level `Lint` and `Breaking` Entry Points ---
 
 // LintOptions configures `Lint` (`pb lint [--fix]`).
 type LintOptions struct {
@@ -2075,27 +2075,6 @@ type LintOptions struct {
 
 // BreakingOptions configures `Breaking` (`pb breaking [--against <ref>]`).
 type BreakingOptions struct {
-	World          *schema.World
-	WorkingDir     string
-	IncludeDirs    []string
-	Targets        []string
-	Against        string           // `--against <target>`, overriding `breaking.against`
-	ConfigOverride *config.Manifest // optional `--config <path>` override
-	ConfigDir      string
-	Overlay        *schema.Overlay
-	Cache          *fetch.Cache
-	Client         *fetch.Client
-	ClientOptions  *fetch.ClientOptions
-	TrustedRoot    *provenance.TrustedRoot
-	Locked         bool
-	OfflineOnly    bool
-	UpdateLock     bool
-	Getenv         func(string) string
-	RemoteGitDial  func(ctx context.Context, rawRepoURL string) (transport.Peer, error)
-}
-
-// CheckOptions configures `Check` (`pb check [--against <ref>]`).
-type CheckOptions struct {
 	World          *schema.World
 	WorkingDir     string
 	IncludeDirs    []string
@@ -2824,96 +2803,4 @@ func runBreakingUnit(
 	}
 
 	return EvaluateBreaking(env, oldPop.CheckedPaths, newPop.CheckedPaths, newPop.SrcLookup, oldPop.SrcLookup, rulesets, selected, supCfg)
-}
-
-// Check executes `pb check [--against <ref>]` (`REQ-rule-selection-and-inputs`):
-// runs `lint` plus `breaking` when `--against` or `breaking.against` is present, and `lint` alone when neither is set.
-func Check(ctx context.Context, opts CheckOptions) (*Report, error) {
-	world := opts.World
-	if world == nil {
-		var err error
-		world, err = schema.LoadWorld(ctx, schema.WorldOptions{
-			WorkingDir:     opts.WorkingDir,
-			IncludeDirs:    opts.IncludeDirs,
-			ConfigOverride: opts.ConfigOverride,
-			ConfigDir:      opts.ConfigDir,
-			Targets:        opts.Targets,
-			Overlay:        opts.Overlay,
-			Cache:          opts.Cache,
-			Client:         opts.Client,
-			ClientOptions:  opts.ClientOptions,
-			TrustedRoot:    opts.TrustedRoot,
-			Locked:         opts.Locked,
-			OfflineOnly:    opts.OfflineOnly,
-			Getenv:         opts.Getenv,
-		})
-		if err != nil {
-			return nil, err
-		}
-	}
-
-	lintRep, err := Lint(ctx, LintOptions{
-		World:          world,
-		Targets:        opts.Targets,
-		ConfigOverride: opts.ConfigOverride,
-		ConfigDir:      opts.ConfigDir,
-		Overlay:        opts.Overlay,
-		Cache:          opts.Cache,
-		Client:         opts.Client,
-		ClientOptions:  opts.ClientOptions,
-		TrustedRoot:    opts.TrustedRoot,
-		Locked:         opts.Locked,
-		OfflineOnly:    opts.OfflineOnly,
-		UpdateLock:     opts.UpdateLock,
-		Getenv:         opts.Getenv,
-	})
-	if err != nil {
-		return nil, err
-	}
-
-	// Determine which check units have `--against` or `breaking.against` configured.
-	units, err := resolveCheckUnits(world, opts.ConfigOverride, opts.ConfigDir, opts.Targets)
-	if err != nil {
-		return nil, err
-	}
-
-	combined := slices.Clone(lintRep.Findings)
-	totalRules := lintRep.Rules
-
-	for _, u := range units {
-		against := strings.TrimSpace(opts.Against)
-		if against == "" && u.manifest != nil && u.manifest.Breaking != nil {
-			against = strings.TrimSpace(u.manifest.Breaking.Against)
-		}
-		if against == "" {
-			continue
-		}
-		brkRep, bErr := runBreakingUnit(ctx, world, u, against, BreakingOptions{
-			World:          world,
-			IncludeDirs:    opts.IncludeDirs,
-			ConfigOverride: opts.ConfigOverride,
-			ConfigDir:      opts.ConfigDir,
-			Overlay:        opts.Overlay,
-			Cache:          opts.Cache,
-			Client:         opts.Client,
-			ClientOptions:  opts.ClientOptions,
-			TrustedRoot:    opts.TrustedRoot,
-			Locked:         opts.Locked,
-			OfflineOnly:    opts.OfflineOnly,
-			UpdateLock:     opts.UpdateLock,
-			Getenv:         opts.Getenv,
-			RemoteGitDial:  opts.RemoteGitDial,
-		})
-		if bErr != nil {
-			return nil, bErr
-		}
-		combined = append(combined, brkRep.Findings...)
-		totalRules += brkRep.Rules
-	}
-
-	Sort(combined)
-	return &Report{
-		Findings: combined,
-		Rules:    totalRules,
-	}, nil
 }

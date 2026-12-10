@@ -7,7 +7,7 @@
 - [Synopsis](#synopsis) · [Target Resolution, Streams, and Exit Codes](#target-resolution-streams-and-exit-codes) · [Machine Settings & Environment Variables](#machine-settings--environment-variables)
 - **Project & Migration**: [`pb init`](#pb-init) · [`pb migrate`](#pb-migrate) · [`pb fmt`](#pb-fmt)
 - **Schema & Payloads**: [`pb build`](#pb-build) · [`pb export`](#pb-export) · [`pb convert`](#pb-convert) · [`pb ls-files`](#pb-ls-files)
-- **Checks & Rule Testing**: [`pb lint`](#pb-lint) · [`pb breaking`](#pb-breaking) · [`pb check`](#pb-check) · [`pb test`](#pb-test)
+- **Checks & Rule Testing**: [`pb lint`](#pb-lint) · [`pb breaking`](#pb-breaking) · [`pb test`](#pb-test)
 - **Generation & Plugins**: [`pb generate`](#pb-generate) · [`pb plugin build`](#pb-plugin-build) · [`pb plugin push`](#pb-plugin-push)
 - **Dependencies**: [`pb dep get`](#pb-dep-get) · [`pb dep update`](#pb-dep-update) · [`pb dep outdated`](#pb-dep-outdated) · [`pb dep tidy`](#pb-dep-tidy) · [`pb dep download`](#pb-dep-download) · [`pb dep verify`](#pb-dep-verify) · [`pb dep graph`](#pb-dep-graph) · [`pb dep why`](#pb-dep-why)
 - **Editor & Maintenance**: [`pb lsp`](#pb-lsp) · [`pb clean`](#pb-clean) · [`pb version`](#pb-version) · [`pb completion`](#pb-completion)
@@ -31,7 +31,7 @@ When positional `[targets...]` (or `[paths...]` on `pb fmt`) are omitted:
 | Command(s) | Default Target |
 | :--- | :--- |
 | `pb fmt` | `.` (the current working directory subtree, walking `.proto`, `pb.yaml`, `pb.work`, `*.rules.yaml`, and `*.test.yaml`, and formatting machine `pb/config.yaml` only when named explicitly) |
-| `pb build`, `pb generate`, `pb lint`, `pb breaking`, `pb check`, `pb test`, `pb export <dir>`, `pb ls-files` | Enclosing module when inside a `pb.yaml` module, all declared `use` members when invoked at a `pb.work` workspace root, or `.` resolved under `-I` / `--include` roots in manifest-free mode |
+| `pb build`, `pb generate`, `pb lint`, `pb breaking`, `pb test`, `pb export <dir>`, `pb ls-files` | Enclosing module when inside a `pb.yaml` module, all declared `use` members when invoked at a `pb.work` workspace root, or `.` resolved under `-I` / `--include` roots in manifest-free mode |
 
 When explicit `[targets...]` are supplied, each target may be a `.proto` file path, a directory subtree, or (in a `pb.work` workspace) a member directory.
 
@@ -39,12 +39,12 @@ When explicit `[targets...]` are supplied, each target may be a `.proto` file pa
 
 - **`stdout`**: Primary command artifacts only (`FileDescriptorSet` bytes from `pb build -o -`, transcoded payloads from `pb convert -o -`, formatted source from `pb fmt`, drift summaries, unified diffs, and NDJSON drift records from `pb generate --check` / `-d`, NDJSON findings from `--format json`, file listings from `pb ls-files`, graph/chain/outdated output from `pb dep graph` / `pb dep why` / `pb dep outdated`, digests from `pb plugin build` / `pb plugin push`, migration summaries from `pb migrate`, and JSON-RPC frames from `pb lsp`).
 - **`stderr`**: Human-readable lint/breaking findings (`--format text`), rule test failures, and `pb: <error>` failure messages.
-- **Exit `0`**: Command succeeded. `pb lint`, `pb breaking`, and `pb check` exit `0` when zero `error`-severity findings remain after suppressions, even if `warning` findings are emitted. `pb migrate` exits `0` only when zero unmapped `!!` facts remain.
+- **Exit `0`**: Command succeeded. `pb lint` and `pb breaking` exit `0` when zero `error`-severity findings remain after suppressions, even if `warning` findings are emitted. `pb migrate` exits `0` only when zero unmapped `!!` facts remain.
 - **Exit `1`**: Compilation error, configuration/schema error, lockfile drift under `--locked`, provenance or digest verification failure, unsuppressed `error`-severity finding, failed `pb test` assertion, unformatted file under `pb fmt --check` / `--exit-code`, generated output drift under `pb generate --check`, or unmapped `!!` fact during `pb migrate`.
 
 ### Common Flags Across Schema, Check, and Generation Commands
 
-Commands that load a Protobuf world (`build`, `export`, `convert`, `ls-files`, `lint`, `breaking`, `check`, `test`, `generate`, and `lsp`) share a consistent flag vocabulary:
+Commands that load a Protobuf world (`build`, `export`, `convert`, `ls-files`, `lint`, `breaking`, `test`, `generate`, and `lsp`) share a consistent flag vocabulary:
 
 | Flag | Short | Type | Default | Description |
 | :--- | :--- | :--- | :--- | :--- |
@@ -56,7 +56,7 @@ Commands that load a Protobuf world (`build`, `export`, `convert`, `ls-files`, `
 
 - **Strictly offline (`0` network I/O always)**: `pb init`, `pb fmt`, `pb ls-files`, `pb dep verify` *(requires a populated `PBCACHE`)*, `pb lsp` *(passive evaluation, while explicit `pb.dep.tidy` / `pb.dep.download` Code Actions fetch on demand)*, `pb clean`, `pb version`, `pb completion`, `pb convert --descriptor-set`, and `pb plugin build` without `--base`.
 - **Read-only upstream query (no manifest, lockfile, or cache writes)**: `pb dep outdated` queries Git origins/proxies for direct modules and external rulesets (failing closed under `PBPROXY=off`) and OCI registry tag listings for version-tagged OCI plugins (failing closed under `PBPLUGINPULL=never`) without modifying `pb.yaml`, `pb.work`, `pb.lock`, or `PBCACHE`.
-- **Without `--locked` on a cold cache**: `pb build`, `pb export`, `pb convert`, `pb test`, `pb dep graph`, and `pb dep why` auto-fetch uncached dependencies into `PBCACHE` without modifying `pb.lock`. `pb lint`, `pb breaking`, and `pb check` auto-fetch and write/update `pb.lock` when loading external rulesets, and `pb generate` auto-fetches and writes/updates `pb.lock` for any external modules or OCI plugins (unless `--config`, `--plugin-override`, `--check`, or `-d` / `--diff` is passed).
+- **Without `--locked` on a cold cache**: `pb build`, `pb export`, `pb convert`, `pb test`, `pb dep graph`, and `pb dep why` auto-fetch uncached dependencies into `PBCACHE` without modifying `pb.lock`. `pb lint` and `pb breaking` auto-fetch and write/update `pb.lock` when loading external rulesets, and `pb generate` auto-fetches and writes/updates `pb.lock` for any external modules or OCI plugins (unless `--config`, `--plugin-override`, `--check`, or `-d` / `--diff` is passed).
 - **With `--locked` on a cold cache**: Commands verify against `pb.lock` and still download pinned digests absent from `PBCACHE`. Add `PBPROXY=off PBPLUGINPULL=never` to block module, ruleset, and OCI plugin network fetches (and use a local Git ref, `pinned`, local directory, or `.binpb` instead of a remote `.git#<ref>` breaking baseline for strictly air-gapped runs).
 
 ---
@@ -228,35 +228,12 @@ pb breaking --against github.com/acme/orders@v1.2.0
 # 4. Local sibling checkout directory
 pb breaking --against ../orders-v1
 
-# 5. Remote Git ref (shallow-clone friendly; optional ,subdir=<rel>)
+# 5. Remote Git ref (shallow-clone friendly, optional ,subdir=<rel>)
 pb breaking --locked --against https://github.com/acme/orders.git#main
 pb breaking --locked --against https://github.com/acme/monorepo.git#main,subdir=apis/orders
 
 # 6. Local Git revision
 pb breaking --against main
-```
-
----
-
-### `pb check`
-
-```text
-pb check [flags] [targets...]
-```
-
-Unified schema gate: runs `lint` rules and, whenever `--against` is passed or `breaking.against` is configured in `pb.yaml`, `breaking` rules in a single command. Runs `lint` alone when no baseline is configured.
-
-| Flag | Short | Type | Default | Description |
-| :--- | :--- | :--- | :--- | :--- |
-| `--against <ref>` | — | `string` | `""` | Baseline schema reference for breaking-change checks. |
-| `--format <fmt>` | — | `string` | `"text"` | Diagnostic output format: `text` (`stderr`) or `json` (NDJSON on `stdout`). |
-| `--include <dir>` | `-I` | `string[]` | `[]` | Manifest-free include root directory (repeatable). |
-| `--config <path>` | — | `string` | `""` | Explicit `pb.yaml` configuration file. |
-| `--locked` | — | `bool` | `false` | Fail if `pb.lock` is missing or out of date. |
-
-```sh
-pb check
-pb check --locked --against origin/main
 ```
 
 ---

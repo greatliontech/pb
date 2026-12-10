@@ -158,13 +158,14 @@ pb export --all --exclude github.com/googleapis/googleapis ../proto-bundle-all
 All world-loading schema commands accept `--config <path>` to evaluate an explicit manifest outside normal upward directory discovery (for example a temporary CI lint config or alternate codegen manifest). Passing `--config` reads `pb.lock` beside the `--config` file (in its directory) and **disables automatic `pb.lock` writes**, leaving lockfiles untouched:
 
 ```sh
-pb check --config ci/strict-pb.yaml --against main
+pb lint --config ci/strict-pb.yaml
+pb breaking --config ci/strict-pb.yaml --against main
 pb generate --config ci/sdk-pb.yaml --locked
 ```
 
 ### Ad-Hoc Manifest-Free Mode (`-I` / `--include`)
 
-Schema inspection and build commands (`build`, `export`, `convert`, `ls-files`, `test` over local `*.rules.yaml`, `lsp`, and `fmt`) work directly on raw `.proto` directories with zero `pb.yaml` or `pb.lock` required (via `-I` / `--include` or target paths). `pb lint`, `pb breaking`, and `pb check` also accept `-I` but require `--config <path>` to load rulesets, and `pb generate` always requires `pb.yaml` or `--config <path>` (combinable with `-I`). When multiple `-I` roots are passed, **duplicate import paths fail closed** (non-ambiguous roots only, while standard `google/protobuf/*.proto` WKTs always resolve from `pb`'s embedded bundle):
+Schema inspection and build commands (`build`, `export`, `convert`, `ls-files`, `test` over local `*.rules.yaml`, `lsp`, and `fmt`) work directly on raw `.proto` directories with zero `pb.yaml` or `pb.lock` required (via `-I` / `--include` or target paths). `pb lint` and `pb breaking` also accept `-I` but require `--config <path>` to load rulesets, and `pb generate` always requires `pb.yaml` or `--config <path>` (combinable with `-I`). When multiple `-I` roots are passed, **duplicate import paths fail closed** (non-ambiguous roots only, while standard `google/protobuf/*.proto` WKTs always resolve from `pb`'s embedded bundle):
 
 ```sh
 # List and compile .proto files across explicit -I include roots

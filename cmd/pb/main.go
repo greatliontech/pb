@@ -141,7 +141,8 @@ flags, PB* environment variables, and <UserConfigDir>/pb/config.yaml.`,
 
   # Format, lint, check breaking changes, and run code generation
   pb fmt -w
-  pb check --against main
+  pb lint
+  pb breaking --against main
   pb generate`,
 		SilenceUsage:  true,
 		SilenceErrors: true,
@@ -156,7 +157,6 @@ flags, PB* environment variables, and <UserConfigDir>/pb/config.yaml.`,
 		generateCmd(env),
 		lintCmd(env),
 		breakingCmd(env),
-		checkCmd(env),
 		fmtCmd(env),
 		testCmd(env),
 		exportCmd(env),

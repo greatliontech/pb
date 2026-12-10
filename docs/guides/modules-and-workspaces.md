@@ -201,7 +201,8 @@ Publishing a `pb` module requires **zero registry upload steps**. Any Git tag pu
    ```sh
    pb fmt --check -d
    pb dep tidy --locked
-   pb check --locked --against v1.2.0
+   pb lint --locked
+   pb breaking --locked --against v1.2.0
    ```
 2. **Tag and push**:
    - **Root module** (`pb.yaml` at repo root):
@@ -211,7 +212,8 @@ Publishing a `pb` module requires **zero registry upload steps**. Any Git tag pu
      ```
    - **Subdirectory module** (`apis/orders/pb.yaml` with `module: github.com/acme/platform/apis/orders`):
      ```sh
-     pb check --locked --against apis/orders/v1.2.0 ./apis/orders
+     pb lint --locked ./apis/orders
+     pb breaking --locked --against apis/orders/v1.2.0 ./apis/orders
      git tag -s apis/orders/v1.3.0 -m "apis/orders v1.3.0"
      git push origin apis/orders/v1.3.0
      ```
@@ -227,6 +229,7 @@ Every build, check, and generation command accepts `--locked`, which fails close
 
 ```sh
 pb dep tidy --locked
-pb check --locked --against origin/main
+pb lint --locked
+pb breaking --locked --against origin/main
 pb generate --locked
 ```

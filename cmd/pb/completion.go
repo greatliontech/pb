@@ -185,10 +185,6 @@ func registerFormatFlagCompletion(cmd *cobra.Command) {
 	_ = cmd.RegisterFlagCompletionFunc("format", staticCompletionFunc(formatCompletions))
 }
 
-func registerAgainstFlagCompletion(cmd *cobra.Command, env *cliEnv) {
-	_ = cmd.RegisterFlagCompletionFunc("against", completeAgainstFlag(env))
-}
-
 func registerPlatformFlagCompletions(cmd *cobra.Command, env *cliEnv) {
 	_ = cmd.RegisterFlagCompletionFunc("platform", completePlatformFlag(env, "platform", true))
 	_ = cmd.RegisterFlagCompletionFunc("base", completePlatformFlag(env, "base", false))

@@ -215,7 +215,7 @@ func (f Finding) String() string {
 	return b.String()
 }
 
-// Report summarizes a `lint`, `breaking`, or `check` run.
+// Report summarizes a `lint` or `breaking` run.
 type Report struct {
 	Findings     []Finding
 	Rules        int      // total enabled rules evaluated

@@ -188,66 +188,7 @@ version recorded in pb.lock).`,
 	cmd.Flags().StringArrayVarP(&includeDirs, "include", "I", nil, "manifest-free include root directory (repeatable)")
 	cmd.Flags().StringVar(&configPath, "config", "", "explicit pb.yaml configuration file")
 	cmd.Flags().BoolVar(&locked, "locked", false, "fail if pb.lock is missing or out of date")
-	registerAgainstFlagCompletion(cmd, env)
-	registerFormatFlagCompletion(cmd)
-	registerWorldFlagCompletions(cmd)
-	return cmd
-}
-
-func checkCmd(env *cliEnv) *cobra.Command {
-	var against, outFormat, configPath string
-	var includeDirs []string
-	var locked bool
-
-	cmd := &cobra.Command{
-		Use:   "check [targets...]",
-		Short: "Run lint rules and (when --against or breaking.against is set) breaking-change checks",
-		Long: `Run lint rules and, whenever --against or breaking.against in pb.yaml is
-configured, breaking-change checks in a single unified pass.`,
-		Example: `  # Run lint and configured breaking checks
-  pb check
-
-  # Gate CI with lockfile verification and explicit baseline
-  pb check --locked --against origin/main`,
-		ValidArgsFunction: completeWorkspaceTargets(env, []string{"proto"}),
-		RunE: func(c *cobra.Command, args []string) error {
-			if err := validateOutputFormat(outFormat); err != nil {
-				return err
-			}
-			mc, err := env.loadMachineContext()
-			if err != nil {
-				return err
-			}
-			_, cfgOverride, cfgDir, err := mc.worldOptions(env, includeDirs, configPath, args, locked)
-			if err != nil {
-				return err
-			}
-			rep, err := check.Check(c.Context(), check.CheckOptions{
-				WorkingDir:     mc.workDir,
-				IncludeDirs:    includeDirs,
-				Targets:        args,
-				Against:        against,
-				ConfigOverride: cfgOverride,
-				ConfigDir:      cfgDir,
-				Cache:          mc.cache,
-				ClientOptions:  mc.clientOpts,
-				TrustedRoot:    mc.trustedRoot,
-				Locked:         locked,
-				UpdateLock:     !locked && cfgOverride == nil,
-				Getenv:         env.rawGetenv(),
-			})
-			if err != nil {
-				return err
-			}
-			return emitCheckReport(rep, outFormat, c.OutOrStdout(), c.ErrOrStderr())
-		},
-	}
-	cmd.Flags().StringVar(&against, "against", "", "baseline reference for breaking checks")
-	cmd.Flags().StringVar(&outFormat, "format", "text", "diagnostic output format: text | json")
-	cmd.Flags().StringArrayVarP(&includeDirs, "include", "I", nil, "manifest-free include root directory (repeatable)")
-	cmd.Flags().StringVar(&configPath, "config", "", "explicit pb.yaml configuration file")
-	cmd.Flags().BoolVar(&locked, "locked", false, "fail if pb.lock is missing or out of date")
-	registerAgainstFlagCompletion(cmd, env)
+	_ = cmd.RegisterFlagCompletionFunc("against", completeAgainstFlag(env))
 	registerFormatFlagCompletion(cmd)
 	registerWorldFlagCompletions(cmd)
 	return cmd

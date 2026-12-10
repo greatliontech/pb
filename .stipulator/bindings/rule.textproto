@@ -223,8 +223,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-rule-selection-and-inputs"
-  content_hash: "38917038f92b28199e98a78020afe5c13ed23576b78b0d3cba5b8c3be3b4593d"
-  source_hash: "d00191cd7a8b10d60789c128eab96ef4cb25bfb0331ce14f5fa561b032abcb9b"
+  content_hash: "3124e2137bedb1c51a3adc3f80cfee4d7465e9499b0117e88c30716c5ee1d335"
+  source_hash: "b63dc177db3bbed84eec3f6ac5f76e622095738154dd548ec3be958384db02f4"
   backend: "go"
   symbol: "github.com/greatliontech/pb/internal/check.SelectRules"
   role: BINDING_ROLE_IMPLEMENTS
@@ -233,8 +233,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-rule-selection-and-inputs"
-  content_hash: "38917038f92b28199e98a78020afe5c13ed23576b78b0d3cba5b8c3be3b4593d"
-  source_hash: "d00191cd7a8b10d60789c128eab96ef4cb25bfb0331ce14f5fa561b032abcb9b"
+  content_hash: "3124e2137bedb1c51a3adc3f80cfee4d7465e9499b0117e88c30716c5ee1d335"
+  source_hash: "b63dc177db3bbed84eec3f6ac5f76e622095738154dd548ec3be958384db02f4"
   backend: "go"
   symbol: "github.com/greatliontech/pb/internal/check.ResolveInputPopulation"
   role: BINDING_ROLE_IMPLEMENTS
@@ -243,8 +243,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-rule-selection-and-inputs"
-  content_hash: "38917038f92b28199e98a78020afe5c13ed23576b78b0d3cba5b8c3be3b4593d"
-  source_hash: "d00191cd7a8b10d60789c128eab96ef4cb25bfb0331ce14f5fa561b032abcb9b"
+  content_hash: "3124e2137bedb1c51a3adc3f80cfee4d7465e9499b0117e88c30716c5ee1d335"
+  source_hash: "b63dc177db3bbed84eec3f6ac5f76e622095738154dd548ec3be958384db02f4"
   backend: "go"
   symbol: "github.com/greatliontech/pb/internal/check.Lint"
   role: BINDING_ROLE_IMPLEMENTS
@@ -253,8 +253,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-rule-selection-and-inputs"
-  content_hash: "38917038f92b28199e98a78020afe5c13ed23576b78b0d3cba5b8c3be3b4593d"
-  source_hash: "d00191cd7a8b10d60789c128eab96ef4cb25bfb0331ce14f5fa561b032abcb9b"
+  content_hash: "3124e2137bedb1c51a3adc3f80cfee4d7465e9499b0117e88c30716c5ee1d335"
+  source_hash: "b63dc177db3bbed84eec3f6ac5f76e622095738154dd548ec3be958384db02f4"
   backend: "go"
   symbol: "github.com/greatliontech/pb/internal/check.Breaking"
   role: BINDING_ROLE_IMPLEMENTS
@@ -263,18 +263,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-rule-selection-and-inputs"
-  content_hash: "38917038f92b28199e98a78020afe5c13ed23576b78b0d3cba5b8c3be3b4593d"
-  source_hash: "d00191cd7a8b10d60789c128eab96ef4cb25bfb0331ce14f5fa561b032abcb9b"
-  backend: "go"
-  symbol: "github.com/greatliontech/pb/internal/check.Check"
-  role: BINDING_ROLE_IMPLEMENTS
-  shape_hash: "d573ff92f391ab10f29e432a9ab9fc397eec8cbfbeec96cf9c16a1ce7b8384b0"
-}
-
-bindings {
-  requirement_id: "REQ-rule-selection-and-inputs"
-  content_hash: "38917038f92b28199e98a78020afe5c13ed23576b78b0d3cba5b8c3be3b4593d"
-  source_hash: "d00191cd7a8b10d60789c128eab96ef4cb25bfb0331ce14f5fa561b032abcb9b"
+  content_hash: "3124e2137bedb1c51a3adc3f80cfee4d7465e9499b0117e88c30716c5ee1d335"
+  source_hash: "b63dc177db3bbed84eec3f6ac5f76e622095738154dd548ec3be958384db02f4"
   backend: "go"
   symbol: "github.com/greatliontech/pb/internal/check.Failing"
   role: BINDING_ROLE_IMPLEMENTS
@@ -283,8 +273,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-rule-selection-and-inputs"
-  content_hash: "38917038f92b28199e98a78020afe5c13ed23576b78b0d3cba5b8c3be3b4593d"
-  source_hash: "d00191cd7a8b10d60789c128eab96ef4cb25bfb0331ce14f5fa561b032abcb9b"
+  content_hash: "3124e2137bedb1c51a3adc3f80cfee4d7465e9499b0117e88c30716c5ee1d335"
+  source_hash: "b63dc177db3bbed84eec3f6ac5f76e622095738154dd548ec3be958384db02f4"
   backend: "go"
   symbol: "github.com/greatliontech/pb/internal/check.TestSelectionInputsAndSuppressions"
   role: BINDING_ROLE_TESTS
@@ -293,8 +283,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-rule-selection-and-inputs"
-  content_hash: "38917038f92b28199e98a78020afe5c13ed23576b78b0d3cba5b8c3be3b4593d"
-  source_hash: "d00191cd7a8b10d60789c128eab96ef4cb25bfb0331ce14f5fa561b032abcb9b"
+  content_hash: "3124e2137bedb1c51a3adc3f80cfee4d7465e9499b0117e88c30716c5ee1d335"
+  source_hash: "b63dc177db3bbed84eec3f6ac5f76e622095738154dd548ec3be958384db02f4"
   backend: "go"
   symbol: "github.com/greatliontech/pb/internal/check.TestBufCorpusLintAndBreaking"
   role: BINDING_ROLE_TESTS
@@ -303,8 +293,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-rule-selection-and-inputs"
-  content_hash: "38917038f92b28199e98a78020afe5c13ed23576b78b0d3cba5b8c3be3b4593d"
-  source_hash: "d00191cd7a8b10d60789c128eab96ef4cb25bfb0331ce14f5fa561b032abcb9b"
+  content_hash: "3124e2137bedb1c51a3adc3f80cfee4d7465e9499b0117e88c30716c5ee1d335"
+  source_hash: "b63dc177db3bbed84eec3f6ac5f76e622095738154dd548ec3be958384db02f4"
   backend: "go"
   symbol: "github.com/greatliontech/pb/internal/check.TestWorkspaceDotMemberScopingMultiUnitFixAndOverlayFixGuard"
   role: BINDING_ROLE_TESTS

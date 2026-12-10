@@ -146,7 +146,7 @@ func TestCompletionStaticEnumsFileFiltersAndNoArgs(t *testing.T) {
 		{"lint format all", []string{"lint", "--format", ""}, []string{"text", "json"}},
 		{"lint format prefix", []string{"lint", "--format", "j"}, []string{"json"}},
 		{"breaking format", []string{"breaking", "--format", ""}, []string{"text", "json"}},
-		{"check format", []string{"check", "--format", "t"}, []string{"text"}},
+		{"breaking format prefix", []string{"breaking", "--format", "t"}, []string{"text"}},
 		{"generate format all", []string{"generate", "--format", ""}, []string{"text", "json"}},
 		{"generate format prefix", []string{"generate", "--format", "j"}, []string{"json"}},
 		{"convert from", []string{"convert", "--from", ""}, []string{"bin", "json", "textproto"}},
@@ -631,7 +631,7 @@ func TestCompletionGitRefsAndOriginDerivation(t *testing.T) {
 		"sub/keep": "",
 	})
 
-	// 1. breaking/check --against: absent pb.lock must NOT suggest "pinned", while listing HEAD, branches, tags, remote branches (omitting origin/HEAD) with Default directive.
+	// 1. breaking --against: absent pb.lock must NOT suggest "pinned", while listing HEAD, branches, tags, remote branches (omitting origin/HEAD) with Default directive.
 	againstNoLock := runComplete(t, repoDir, nil, nil, nil, "breaking", "--against", "")
 	if againstNoLock.directive != cobra.ShellCompDirectiveDefault {
 		t.Fatalf("breaking --against directive = %v, want Default", againstNoLock.directive)
@@ -707,9 +707,9 @@ func TestCompletionGitRefsAndOriginDerivation(t *testing.T) {
 	}
 
 	// Prefix filter for local file path returns empty + Default directive so shell completes files/dirs.
-	againstFile := runComplete(t, repoDir, nil, nil, nil, "check", "--against", "./")
+	againstFile := runComplete(t, repoDir, nil, nil, nil, "breaking", "--against", "./")
 	if len(againstFile.values) != 0 || againstFile.directive != cobra.ShellCompDirectiveDefault {
-		t.Fatalf("check --against './': got %v (%v), want empty + Default", againstFile.values, againstFile.directive)
+		t.Fatalf("breaking --against './': got %v (%v), want empty + Default", againstFile.values, againstFile.directive)
 	}
 
 	// 2. init and migrate --module derive Git origin (including subdirectory path).

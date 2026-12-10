@@ -309,7 +309,7 @@ message Money {
 
 	// 1. Getting Started linear workflow: `pb init` -> `root: proto` -> `pb fmt` -> `pb ls-files` ->
 	//    `pb build` -> `pb convert` -> `pb dep get` + `pb dep verify` -> Step 5 `pb.yaml` (`breaking.against: main`) ->
-	//    `pb dep tidy` -> `pb lint` -> initial `main` Git commit -> `pb check` -> `pb export`.
+	//    `pb dep tidy` -> `pb lint` -> initial `main` Git commit -> `pb breaking` -> `pb export`.
 	t.Run("getting_started_linear_walkthrough", func(t *testing.T) {
 		dir := t.TempDir()
 		envMap := isolatedCLIEnvMap(t)
@@ -377,7 +377,7 @@ message Money {
 		}
 
 		// Step 5: write Step 5 `pb.yaml` (`breaking.against: main`), run `pb dep tidy` + `pb lint` BEFORE any commit,
-		// commit baseline on `main` via in-process `gittest`, and run `pb check`!
+		// commit baseline on `main` via in-process `gittest`, and run `pb breaking`!
 		if err := os.WriteFile(filepath.Join(dir, "pb.yaml"), []byte(step5PBYAML), 0o644); err != nil {
 			t.Fatal(err)
 		}
@@ -420,8 +420,8 @@ message Money {
 			"pb.lock":                          string(lockBytes),
 			"proto/acme/orders/v1/order.proto": orderProto,
 		})
-		if r := execCLI(t, dir, envMap, "", clientOpts, nil, "check"); r.code != 0 {
-			t.Fatalf("pb check against main failed: %+v", r)
+		if r := execCLI(t, dir, envMap, "", clientOpts, nil, "breaking"); r.code != 0 {
+			t.Fatalf("pb breaking against main failed: %+v", r)
 		}
 
 		exportDir := filepath.Join(t.TempDir(), "exported-proto")
@@ -563,8 +563,11 @@ message Order {
 			"pb.lock":                          string(lockBytes),
 			"proto/acme/orders/v1/order.proto": string(rewritten),
 		})
-		if r := execCLI(t, exDir, envMap, "", clientOpts, reg.RewriteTransport(), "check", "--locked"); r.code != 0 {
-			t.Fatalf("pb check --locked on pruned migrating-from-buf.md pb.yaml failed: %+v", r)
+		if r := execCLI(t, exDir, envMap, "", clientOpts, reg.RewriteTransport(), "lint", "--locked"); r.code != 0 {
+			t.Fatalf("pb lint --locked on pruned migrating-from-buf.md pb.yaml failed: %+v", r)
+		}
+		if r := execCLI(t, exDir, envMap, "", clientOpts, reg.RewriteTransport(), "breaking", "--locked"); r.code != 0 {
+			t.Fatalf("pb breaking --locked on pruned migrating-from-buf.md pb.yaml failed: %+v", r)
 		}
 
 		// Also verify `pb migrate --dir subdir` when buf.yaml lives in a subdirectory.
@@ -640,8 +643,8 @@ lint:
 		if whyRes.code != 0 || !strings.Contains(whyRes.stdout, "github.com/acme/orders") {
 			t.Fatalf("pb dep why failed: %+v", whyRes)
 		}
-		if r := execCLI(t, checkoutDir, envMap, "", clientOpts, nil, "check", "--locked"); r.code != 0 {
-			t.Fatalf("consumer pb check --locked failed: %+v", r)
+		if r := execCLI(t, checkoutDir, envMap, "", clientOpts, nil, "lint", "--locked"); r.code != 0 {
+			t.Fatalf("consumer pb lint --locked failed: %+v", r)
 		}
 	})
 

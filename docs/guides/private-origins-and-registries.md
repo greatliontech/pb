@@ -116,7 +116,8 @@ PBCACHE=/cache/pb pb dep download --locked
 PBCACHE=/cache/pb pb dep verify
 
 # Stage 2 (strictly offline / air-gapped)
-PBCACHE=/cache/pb PBPROXY=off PBPLUGINPULL=never pb check --locked
+PBCACHE=/cache/pb PBPROXY=off PBPLUGINPULL=never pb lint --locked
+PBCACHE=/cache/pb PBPROXY=off PBPLUGINPULL=never pb breaking --locked --against main
 PBCACHE=/cache/pb PBPROXY=off PBPLUGINPULL=never pb generate --locked
 ```
 

@@ -28,7 +28,8 @@ Verify the migrated build:
 
 ```sh
 pb fmt --check
-pb check --locked
+pb lint --locked
+pb breaking --locked --against main
 pb generate --locked
 ```
 
@@ -342,5 +343,6 @@ Reconcile `pb.lock` and verify:
 ```sh
 pb dep tidy
 pb lint --fix
-pb check --locked
+pb lint --locked
+pb breaking --locked
 ```

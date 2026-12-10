@@ -127,7 +127,7 @@ pb dep tidy
 
 ---
 
-## 5. Lint, Auto-Fix & Check Breaking Changes (`pb lint`, `pb breaking`, `pb check`)
+## 5. Lint, Auto-Fix & Check Breaking Changes (`pb lint`, `pb breaking`)
 
 `pb` embeds zero hardcoded rules, so zero rules run until you import a ruleset. For new repositories, import [`github.com/greatliontech/pb-rules`](https://github.com/greatliontech/pb-rules) (83 Editions-first `celEnv: 1` rules, including 12 deterministic `--fix` rules in `pb:STYLE` and keyless-signed Git release tags):
 
@@ -147,14 +147,14 @@ breaking:
     - pb:SOURCE
 ```
 
-Pin the ruleset in `pb.lock`, run `pb lint` (or `pb lint --fix` to apply deterministic casing/naming fixes atomically), commit your initial baseline on `main`, and run `pb check` (which runs both `lint` and `breaking` against `breaking.against`):
+Pin the ruleset in `pb.lock`, run `pb lint` (or `pb lint --fix` to apply deterministic casing/naming fixes atomically), commit your initial baseline on `main`, and run `pb breaking` against `breaking.against`:
 
 ```sh
 pb dep tidy
 pb lint
 pb lint --fix
 git add . && git commit -m "Initial orders schema"
-pb check
+pb breaking
 ```
 
 To add a project-local auto-fixing rule right beside your schema, drop a `*.rules.yaml` file in `./rules` and add `local: ./rules` under `rulesets` in `pb.yaml`. Add `local:FIELD_LOWER_SNAKE` to `lint.enable` whenever `enable` is set, and add `pb:FIELD_LOWER_SNAKE_CASE` to `lint.exclude` if you replace `pb:STYLE`'s built-in field-casing quick-fix so the two fixes do not overlap on the same field span (see the full walkthrough with `pb test` in [Lint, Breaking & Custom Rules](lint-breaking-and-rules.md)):

@@ -60,11 +60,11 @@ generate:
 ```
 
 ```sh
-pb dep tidy               # resolve minimal MVS deps and pin digests + provenance in pb.lock
-pb fmt -w                 # format .proto and pb YAML files canonically
-pb lint --fix             # apply deterministic quick-fixes atomically
-pb check --against main   # run CEL lint + breaking-change checks
-pb generate               # run verified OCI plugins inside the native OS sandbox
+pb dep tidy                  # resolve minimal MVS deps and pin digests + provenance in pb.lock
+pb fmt -w                    # format .proto and pb YAML files canonically
+pb lint --fix                # apply deterministic quick-fixes atomically
+pb breaking --against main   # run CEL breaking-change checks against main
+pb generate                  # run verified OCI plugins inside the native OS sandbox
 ```
 
 ---
@@ -145,7 +145,7 @@ cosign verify \
   ghcr.io/greatliontech/pb:latest
 
 # Run pb directly against the current workspace
-docker run --rm -v "$PWD:/work" -w /work ghcr.io/greatliontech/pb:latest check --locked
+docker run --rm -v "$PWD:/work" -w /work ghcr.io/greatliontech/pb:latest lint --locked
 ```
 
 Or copy the static binary into a multi-stage `Dockerfile`:
@@ -178,7 +178,7 @@ jobs:
 | `pb init [<module-path>]` | Initialize a canonical `pb.yaml` (deriving `<module-path>` from Git `origin` when omitted) |
 | `pb migrate [--dir <dir>]` | One-shot conversion of `buf.yaml`, `buf.work.yaml`, `buf.lock`, and `buf.gen*.yaml` into `pb.yaml` + `pb.lock` |
 | `pb build`, `pb export`, `pb ls-files`, `pb convert` | Compile `FileDescriptorSet`s, export `.proto` closures, list files, and transcode `bin` / `json` / `textproto` payloads |
-| `pb lint`, `pb breaking`, `pb check`, `pb test` | Run parameterized `celEnv: 1` lint/breaking checks (`--fix`, `--against`) and declarative rule test suites |
+| `pb lint`, `pb breaking`, `pb test` | Run parameterized `celEnv: 1` lint/breaking checks (`--fix`, `--against`) and declarative rule test suites |
 | `pb generate [--job <name>...] [--all-jobs] [--check] [-d\|--diff]` | Execute sandboxed OCI or `local` plugins with declarative and CEL `FileOptions` overrides (or check/diff generated outputs read-only) |
 | `pb dep {get,update,outdated,tidy,download,verify,graph,why}` | Manage `.proto` module requirements, external rulesets, OCI plugin pins, and offline `pb.lock` verification |
 | `pb plugin {build,push}` | Build and publish reproducible multi-platform OCI plugin image indexes without a container daemon |

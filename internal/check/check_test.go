@@ -1271,8 +1271,7 @@ func TestSelectionInputsAndSuppressions(t *testing.T) {
 	//    - `enable` / `exclude` / `severity` overrides,
 	//    - `ignore` (`"glob"` and `{paths, rules}`), `// pb:ignore` (ignoring strings & block comments, failing closed on ambiguous bare ID),
 	//      and `disallow_comment_ignores: true`,
-	//    - `Check` running `lint` alone without baseline and `lint` + `breaking` with `--against`,
-	//      while `Breaking` fails closed without baseline!
+	//    - `Lint` running with suppressions while `Breaking` fails closed without baseline!
 	wsDir := t.TempDir()
 	rulesDir := filepath.Join(wsDir, "rules1")
 	rulesDir2 := filepath.Join(wsDir, "rules2")
@@ -1380,17 +1379,17 @@ breaking:
 		t.Fatal(err)
 	}
 
-	// `Check` without `--against` or `breaking.against` runs `lint` alone!
-	chkRep, err := Check(ctx, CheckOptions{WorkingDir: consDir})
+	// `Lint` evaluates lint rules with comment and path suppressions.
+	lintRep, err := Lint(ctx, LintOptions{WorkingDir: consDir})
 	if err != nil {
-		t.Fatalf("Check(lint-only): %v", err)
+		t.Fatalf("Lint: %v", err)
 	}
 	// Expected: `bad_kept_suppressed` suppressed by `// pb:ignore r1:MSG_PASCAL`, `skip.proto` suppressed by `ignore`,
 	// `BadField` NOT suppressed by string/block comment (emitted as `warning`), and `bad_ignored_by_only` emitted as `error`!
-	if len(chkRep.Findings) != 2 {
-		t.Fatalf("expected 2 findings (1 warning BadField, 1 error bad_ignored_by_only), got: %v", chkRep.Findings)
+	if len(lintRep.Findings) != 2 {
+		t.Fatalf("expected 2 findings (1 warning BadField, 1 error bad_ignored_by_only), got: %v", lintRep.Findings)
 	}
-	if !Failing(chkRep.Findings) {
+	if !Failing(lintRep.Findings) {
 		t.Fatalf("expected Failing=true due to bad_ignored_by_only error")
 	}
 
@@ -1785,12 +1784,12 @@ breaking:
 		assertExpectedBreaking("local-git:"+rev, rep)
 	}
 
-	// Verify `Check` runs `breaking` automatically when `breaking.against: HEAD~1` is in `pb.yaml`!
-	chkRep, err := Check(ctx, CheckOptions{WorkingDir: repoDir})
+	// Verify `Breaking` uses `breaking.against: HEAD~1` from `pb.yaml` when `--against` is omitted.
+	cfgBrkRep, err := Breaking(ctx, BreakingOptions{WorkingDir: repoDir})
 	if err != nil {
-		t.Fatalf("Check(with breaking.against): %v", err)
+		t.Fatalf("Breaking(with breaking.against): %v", err)
 	}
-	assertExpectedBreaking("Check(breaking.against)", chkRep)
+	assertExpectedBreaking("Breaking(breaking.against)", cfgBrkRep)
 
 	// Verify `GIT_CEILING_DIRECTORIES` stops upward discovery from a subdirectory and fails closed (`ErrBaseline`)!
 	subWorkDir := filepath.Join(repoDir, "proto", "acme")
@@ -4399,7 +4398,7 @@ rules:
 	}
 }
 
-func TestCheckWithPreloadedWorldAndConfigOverride(t *testing.T) {
+func TestLintAndBreakingWithPreloadedWorldAndConfigOverride(t *testing.T) {
 	ctx := context.Background()
 	sb := pbtest.NewSandbox(t)
 
@@ -4426,6 +4425,12 @@ rules:
     severity: error
     cel: new != null
     message: message deleted
+  - id: NO_ITEM_MSG
+    kind: lint
+    target: message
+    severity: error
+    cel: message.name != "Item"
+    message: item message forbidden
 `,
 			},
 		},
@@ -4471,7 +4476,22 @@ breaking:
 		t.Fatal(err)
 	}
 
-	rep, err := Check(ctx, CheckOptions{
+	lintRep, err := Lint(ctx, LintOptions{
+		World:          world,
+		ConfigOverride: override,
+		ConfigDir:      cfgDir,
+		Cache:          sb.Cache,
+		ClientOptions:  clientOpts,
+		Getenv:         sb.Getenv,
+	})
+	if err != nil {
+		t.Fatalf("Lint with preloaded World + ConfigOverride failed: %v", err)
+	}
+	if len(lintRep.Findings) != 1 || lintRep.Findings[0].Rule != "r:NO_ITEM_MSG" {
+		t.Fatalf("expected 1 r:NO_ITEM_MSG finding, got %+v", lintRep.Findings)
+	}
+
+	rep, err := Breaking(ctx, BreakingOptions{
 		World:          world,
 		IncludeDirs:    []string{sb.WorkDir, localDepDir},
 		ConfigOverride: override,
@@ -4481,7 +4501,7 @@ breaking:
 		Getenv:         sb.Getenv,
 	})
 	if err != nil {
-		t.Fatalf("Check with preloaded World + ConfigOverride failed: %v", err)
+		t.Fatalf("Breaking with preloaded World + ConfigOverride failed: %v", err)
 	}
 	if len(rep.Findings) != 1 || rep.Findings[0].Rule != "r:NO_MSG_DEL" {
 		t.Fatalf("expected 1 r:NO_MSG_DEL finding, got %+v", rep.Findings)
@@ -4826,7 +4846,20 @@ rules:
 	}
 
 	ordersWD := filepath.Join(repoDir, "apis", "orders")
-	chkRep, err := Check(ctx, CheckOptions{
+	lintRep, err := Lint(ctx, LintOptions{
+		WorkingDir:     ordersWD,
+		ConfigOverride: policyManifest,
+		ConfigDir:      extPolicyDir,
+		Getenv:         sb.Getenv,
+	})
+	if err != nil {
+		t.Fatalf("Lint with external policy --config failed: %v", err)
+	}
+	// Expect `p:MAP_ALWAYS_LENGTH_PREFIXED` to run and emit ZERO findings on `map<string, Sub> items` under file-level DELIMITED encoding.
+	if lintRep.Rules != 1 || len(lintRep.Findings) != 0 {
+		t.Fatalf("unexpected Lint result: rules=%d findings=%+v (want rules=1, 0 findings)", lintRep.Rules, lintRep.Findings)
+	}
+	brkRep, err := Breaking(ctx, BreakingOptions{
 		WorkingDir:     ordersWD,
 		ConfigOverride: policyManifest,
 		ConfigDir:      extPolicyDir,
@@ -4834,15 +4867,15 @@ rules:
 		Getenv:         sb.Getenv,
 	})
 	if err != nil {
-		t.Fatalf("Check with external policy --config + local Git --against failed: %v", err)
+		t.Fatalf("Breaking with external policy --config + local Git --against failed: %v", err)
 	}
-	// Expect exactly 1 finding (`p:NO_FIELD_DELETE` on deleted `order_id`), and ZERO `MAP_ALWAYS_LENGTH_PREFIXED` findings!
-	if len(chkRep.Findings) != 1 || chkRep.Findings[0].Rule != "p:NO_FIELD_DELETE" {
-		t.Fatalf("unexpected Check findings: %+v (want [p:NO_FIELD_DELETE])", chkRep.Findings)
+	// Expect exactly 1 breaking finding (`p:NO_FIELD_DELETE` on deleted `order_id`).
+	if len(brkRep.Findings) != 1 || brkRep.Findings[0].Rule != "p:NO_FIELD_DELETE" {
+		t.Fatalf("unexpected Breaking findings: %+v (want [p:NO_FIELD_DELETE])", brkRep.Findings)
 	}
 
 	// 2. When the external `--config` lives inside its OWN Git repository (`policyGitRepo`),
-	//    running `Check --against HEAD` in a non-Git directory (or under `GIT_CEILING_DIRECTORIES`)
+	//    running `Breaking --against HEAD` in a non-Git directory (or under `GIT_CEILING_DIRECTORIES`)
 	//    MUST fail closed with `ErrBaseline` rather than silently comparing against `policyGitRepo/.git`!
 	policyGitRepo := filepath.Join(sb.BaseDir, "policy_git_repo")
 	pbtest.InitGitRepoWithOrigin(t, policyGitRepo, "https://github.com/acme/dotfiles.git")
@@ -4865,7 +4898,7 @@ rules:
 	pbtest.WriteFilesIn(t, nonGitDir, map[string]string{
 		"acme/orders/v1/order.proto": v2Proto,
 	})
-	if _, err := Check(ctx, CheckOptions{
+	if _, err := Breaking(ctx, BreakingOptions{
 		WorkingDir:     nonGitDir,
 		ConfigOverride: policyManifest,
 		ConfigDir:      policyGitRepo,
@@ -4874,7 +4907,7 @@ rules:
 	}); !errors.Is(err, ErrBaseline) {
 		t.Fatalf("expected ErrBaseline in non-Git WorkingDir even when ConfigDir is a Git repo, got %v", err)
 	}
-	if _, err := Check(ctx, CheckOptions{
+	if _, err := Breaking(ctx, BreakingOptions{
 		WorkingDir:     ordersWD,
 		ConfigOverride: policyManifest,
 		ConfigDir:      policyGitRepo,
@@ -4891,7 +4924,7 @@ rules:
 
 	// 3. Explicit CLI target (`Targets: [ordersWD]`) from `nonGitDir` with external `--config`
 	//    MUST discover `repoDir/.git` via the target directory and report `p:NO_FIELD_DELETE`!
-	targetRep, err := Check(ctx, CheckOptions{
+	targetRep, err := Breaking(ctx, BreakingOptions{
 		WorkingDir:     nonGitDir,
 		Targets:        []string{ordersWD},
 		ConfigOverride: policyManifest,
@@ -4900,7 +4933,7 @@ rules:
 		Getenv:         sb.Getenv,
 	})
 	if err != nil {
-		t.Fatalf("Check(Targets=[ordersWD] from nonGitDir): %v", err)
+		t.Fatalf("Breaking(Targets=[ordersWD] from nonGitDir): %v", err)
 	}
 	if len(targetRep.Findings) != 1 || targetRep.Findings[0].Rule != "p:NO_FIELD_DELETE" {
 		t.Fatalf("unexpected targetRep findings: %+v", targetRep.Findings)
@@ -4945,7 +4978,7 @@ breaking:
 	//    working-tree `apis/orders` into `oldWorld` and silently produce 0 breaking findings!),
 	//    AND multi-target `ModeManifestFree` (`apis/brand_new` + `apis/orders`) MUST still catch
 	//    breaking changes in `apis/orders`!
-	incTargetRep, err := Check(ctx, CheckOptions{
+	incTargetRep, err := Breaking(ctx, BreakingOptions{
 		WorkingDir:     repoDir,
 		IncludeDirs:    []string{unrelatedGitRepo, "apis/orders"},
 		Targets:        []string{"acme/orders/v1/order.proto"},
@@ -4955,7 +4988,7 @@ breaking:
 		Getenv:         sb.Getenv,
 	})
 	if err != nil {
-		t.Fatalf("Check(-I extRepo -I apis/orders + target): %v", err)
+		t.Fatalf("Breaking(-I extRepo -I apis/orders + target): %v", err)
 	}
 	if len(incTargetRep.Findings) != 1 || incTargetRep.Findings[0].Rule != "p:NO_FIELD_DELETE" {
 		t.Fatalf("unexpected incTargetRep findings (want [p:NO_FIELD_DELETE]): %+v", incTargetRep.Findings)
@@ -4964,7 +4997,7 @@ breaking:
 	pbtest.WriteFilesIn(t, repoDir, map[string]string{
 		"apis/brand_new/acme/newsvc/v1/new.proto": "syntax = \"proto3\";\npackage acme.newsvc.v1;\nmessage NewMsg { string id = 1; }\n",
 	})
-	multiTargetRep, err := Check(ctx, CheckOptions{
+	multiTargetRep, err := Breaking(ctx, BreakingOptions{
 		WorkingDir:     repoDir,
 		Targets:        []string{"apis/brand_new", "apis/orders"},
 		ConfigOverride: policyManifest,
@@ -4973,7 +5006,7 @@ breaking:
 		Getenv:         sb.Getenv,
 	})
 	if err != nil {
-		t.Fatalf("Check(multi-target apis/brand_new + apis/orders): %v", err)
+		t.Fatalf("Breaking(multi-target apis/brand_new + apis/orders): %v", err)
 	}
 	if len(multiTargetRep.Findings) != 1 || multiTargetRep.Findings[0].Rule != "p:NO_FIELD_DELETE" {
 		t.Fatalf("unexpected multiTargetRep findings (want [p:NO_FIELD_DELETE]): %+v", multiTargetRep.Findings)
@@ -5766,15 +5799,6 @@ rules:
 		t.Fatalf("expected 1 local:MSG_PASCAL finding, got %+v", lintRep.Findings)
 	}
 
-	// `pb check` without `--against` runs lint only (does not fail on missing breaking baseline).
-	chkLintOnly, err := Check(ctx, CheckOptions{WorkingDir: sb.WorkDir, Cache: sb.Cache, Getenv: sb.Getenv})
-	if err != nil {
-		t.Fatalf("Check (no against): %v", err)
-	}
-	if len(chkLintOnly.Findings) != 1 || chkLintOnly.Findings[0].Rule != "local:MSG_PASCAL" {
-		t.Fatalf("Check (no against) findings = %+v, want [local:MSG_PASCAL]", chkLintOnly.Findings)
-	}
-
 	// `pb breaking --against` with top-level `rulesets:` and omitted `breaking:` enables all imported breaking rules.
 	brkRep, err := Breaking(ctx, BreakingOptions{WorkingDir: sb.WorkDir, Against: oldDir, Cache: sb.Cache, Getenv: sb.Getenv})
 	if err != nil {
@@ -5782,15 +5806,6 @@ rules:
 	}
 	if len(brkRep.Findings) != 1 || brkRep.Findings[0].Rule != "local:NO_MSG_DELETE" {
 		t.Fatalf("Breaking findings = %+v, want [local:NO_MSG_DELETE]", brkRep.Findings)
-	}
-
-	// `pb check --against` runs both lint and breaking from the single top-level `rulesets:` declaration.
-	chkBoth, err := Check(ctx, CheckOptions{WorkingDir: sb.WorkDir, Against: oldDir, Cache: sb.Cache, Getenv: sb.Getenv})
-	if err != nil {
-		t.Fatalf("Check (--against): %v", err)
-	}
-	if len(chkBoth.Findings) != 2 {
-		t.Fatalf("Check (--against) findings = %+v, want 2 findings", chkBoth.Findings)
 	}
 
 	// Explicit `lint: { enable: [] }` disables lint while `breaking` still runs from top-level `rulesets:`,
@@ -5856,8 +5871,11 @@ rules:
     message: "message deleted"
 `,
 	})
-	if rep, err := Check(ctx, CheckOptions{WorkingDir: sb.WorkDir, Against: oldDir, Cache: sb.Cache, Getenv: sb.Getenv}); err != nil || len(rep.Findings) != 2 {
-		t.Fatalf("Check across split aliases = (%+v, %v), want 2 findings", rep, err)
+	if rep, err := Lint(ctx, LintOptions{WorkingDir: sb.WorkDir, Cache: sb.Cache, Getenv: sb.Getenv}); err != nil || len(rep.Findings) != 1 || rep.Findings[0].Rule != "lint_only:MSG_PASCAL" {
+		t.Fatalf("Lint across split aliases = (%+v, %v), want [lint_only:MSG_PASCAL]", rep, err)
+	}
+	if rep, err := Breaking(ctx, BreakingOptions{WorkingDir: sb.WorkDir, Against: oldDir, Cache: sb.Cache, Getenv: sb.Getenv}); err != nil || len(rep.Findings) != 1 || rep.Findings[0].Rule != "brk_only:NO_MSG_DELETE" {
+		t.Fatalf("Breaking across split aliases = (%+v, %v), want [brk_only:NO_MSG_DELETE]", rep, err)
 	}
 }
 
@@ -6584,8 +6602,8 @@ rules:
 `
 	convDir := t.TempDir()
 	pbtest.WriteFilesIn(t, convDir, map[string]string{
-		"pb.yaml":                 "module: github.com/acme/conv\nroot: proto\nrulesets:\n  s: ./rules\n",
-		"rules/s.rules.yaml":      styleRules,
+		"pb.yaml":                    "module: github.com/acme/conv\nroot: proto\nrulesets:\n  s: ./rules\n",
+		"rules/s.rules.yaml":         styleRules,
 		"proto/acme/v1/status.proto": "syntax = \"proto3\";\npackage acme.v1;\nenum Status {\n  bad = 0;\n}\n",
 		// `*.test.yaml` testing iterative `want_fixed`, omitted `line:` (`HasLine == false`) wildcard,
 		// and wildcard-before-specific ordering without stealing.

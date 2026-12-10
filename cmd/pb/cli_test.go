@@ -118,7 +118,7 @@ func TestCommandSurfaceAndLifecycle(t *testing.T) {
 	root := rootCmdWithEnv(nil)
 	for _, wantCmd := range [][]string{
 		{"init"}, {"migrate"}, {"build"}, {"generate"}, {"lint"},
-		{"breaking"}, {"check"}, {"fmt"}, {"test"}, {"export"},
+		{"breaking"}, {"fmt"}, {"test"}, {"export"},
 		{"convert"}, {"ls-files"},
 		{"dep", "get"}, {"dep", "update"}, {"dep", "outdated"}, {"dep", "tidy"},
 		{"dep", "download"}, {"dep", "verify"}, {"dep", "graph"}, {"dep", "why"},
@@ -129,6 +129,9 @@ func TestCommandSurfaceAndLifecycle(t *testing.T) {
 		if err != nil || found == nil || found.Name() != wantCmd[len(wantCmd)-1] {
 			t.Fatalf("missing command %v: found=%v err=%v", wantCmd, found, err)
 		}
+	}
+	if badCheck := execCLI(t, baseTmp, baseEnv, "", nil, nil, "check"); badCheck.code == 0 {
+		t.Fatalf("expected removed pb check command to fail as unknown subcommand, got %+v", badCheck)
 	}
 
 	// 2. `pb version` and `pb completion {bash, zsh, fish, powershell}`.
@@ -380,7 +383,7 @@ func (p pipeRWC) Close() error { return nil }
 
 // TestDefaultTargetsStreamsAndExitCodes verifies `REQ-cli-default-targets`:
 //   - Absent explicit target args, `pb fmt` targets `.` (current directory subtree only),
-//     whereas `pb build`, `pb generate`, `pb lint`, `pb breaking`, `pb check`, `pb test`,
+//     whereas `pb build`, `pb generate`, `pb lint`, `pb breaking`, `pb test`,
 //     `pb export`, and `pb ls-files` target the enclosing module (or all `use` members at a
 //     `pb.work` root, or `.` under `-I` in manifest-free mode).
 //   - Primary output is written to stdout, diagnostics/errors to stderr, exiting 0 on success
@@ -536,9 +539,9 @@ cases:
 	if wsLS.code != 0 || !strings.Contains(wsLS.stdout, "m1/m1.proto") || !strings.Contains(wsLS.stdout, "m2/m2.proto") {
 		t.Fatalf("pb ls-files at pb.work root did not target all use members: %+v", wsLS)
 	}
-	wsCheck := execCLI(t, wsDir, baseEnv, "", nil, nil, "check")
-	if wsCheck.code != 0 {
-		t.Fatalf("pb check at pb.work root: %+v", wsCheck)
+	wsLint := execCLI(t, wsDir, baseEnv, "", nil, nil, "lint")
+	if wsLint.code != 0 {
+		t.Fatalf("pb lint at pb.work root: %+v", wsLint)
 	}
 
 	// --- Part 3: Manifest-free `-I` and `--config <path>` ---
@@ -557,16 +560,11 @@ cases:
 		t.Fatalf("manifest-free pb lint with -I / --include and --config failed: %+v", mfLint)
 	}
 
-	// Verify `--format json` on `pb lint`, `pb breaking`, and `pb check`, and rejection of removed `--error-format` and `--proto_path`!
+	// Verify `--format json` on `pb lint` and `pb breaking`, and rejection of removed `--error-format` and `--proto_path`!
 	mfLintJSON := execCLI(t, mfDir, baseEnv, "", nil, nil,
 		"lint", "--include", mfDir, "--include", incRoot, "--config", cfgFile, "--format", "json")
 	if mfLintJSON.code == 0 || !strings.Contains(mfLintJSON.stdout, `"rule":"r:NO_BAD_MSG"`) || mfLintJSON.stderr != "" {
 		t.Fatalf("pb lint --format json failed: %+v", mfLintJSON)
-	}
-	mfCheckJSON := execCLI(t, mfDir, baseEnv, "", nil, nil,
-		"check", "--include", mfDir, "--include", incRoot, "--config", cfgFile, "--format", "json")
-	if mfCheckJSON.code == 0 || !strings.Contains(mfCheckJSON.stdout, `"rule":"r:NO_BAD_MSG"`) || mfCheckJSON.stderr != "" {
-		t.Fatalf("pb check --format json failed: %+v", mfCheckJSON)
 	}
 	brkJSON := execCLI(t, subA, baseEnv, "", nil, nil,
 		"breaking", "--against", oldDir, "--format", "json")
@@ -992,19 +990,13 @@ generate:
 		t.Fatalf("pb breaking --config failed to detect NO_MESSAGE_DELETE: %+v", resBrk)
 	}
 
-	// 7. `pb check --config` (verifying `ConfigOverride` + `ConfigDir` forward into `runBreakingUnit`!)
-	resChk := execCLI(t, unrelatedWD, envMap, "", clientOpts, nil, "check", "--config", cfgPath)
-	if resChk.code == 0 || !strings.Contains(resChk.stderr, "r:NO_MESSAGE_DELETE") {
-		t.Fatalf("pb check --config failed to detect NO_MESSAGE_DELETE: %+v", resChk)
-	}
-
-	// 8. `pb test --config`
+	// 7. `pb test --config`
 	resTest := execCLI(t, unrelatedWD, envMap, "", clientOpts, nil, "test", "--config", cfgPath)
 	if resTest.code != 0 || !strings.Contains(resTest.stdout, "1 passed") {
 		t.Fatalf("pb test --config failed: %+v", resTest)
 	}
 
-	// 9. `pb generate --config`
+	// 8. `pb generate --config`
 	resGen := execCLI(t, unrelatedWD, envMap, "", clientOpts, nil, "generate", "--config", cfgPath)
 	if resGen.code != 0 {
 		t.Fatalf("pb generate --config failed: %+v", resGen)
@@ -1014,7 +1006,7 @@ generate:
 		t.Fatalf("unexpected generated output (%v): %q", err, genContent)
 	}
 
-	// 10. `--locked` on `module:`-bearing `--config` succeeds when `<projDir>/pb.lock` matches and fails on stale ruleset drift!
+	// 9. `--locked` on `module:`-bearing `--config` succeeds when `<projDir>/pb.lock` matches and fails on stale ruleset drift!
 	pbtest.WriteLockFile(t, filepath.Join(projDir, "pb.lock"), pbtest.BuildModule(t, extDepSpec).Pin)
 	if resLockedOK := execCLI(t, unrelatedWD, envMap, "", clientOpts, nil, "lint", "--config", cfgPath, "--locked"); resLockedOK.code != 0 {
 		t.Fatalf("pb lint --config --locked failed on clean lockfile: %+v", resLockedOK)
@@ -1044,8 +1036,8 @@ generate:
 		t.Fatal(err)
 	}
 
-	// 11. Module-less policy `--config` (`policy.pb.yaml` omitting `module:` and `deps:`, invoked with `-I`):
-	// exercises `Check` -> `runBreakingUnit` `ConfigOverride` forwarding, `materializeRemoteModuleBaseline`
+	// 10. Module-less policy `--config` (`policy.pb.yaml` omitting `module:` and `deps:`, invoked with `-I`):
+	// exercises `Breaking` -> `runBreakingUnit` `ConfigOverride` forwarding, `materializeRemoteModuleBaseline`
 	// `replace` propagation on a `ModeManifestFree` world, `<policyDir>/pb.lock` ruleset pinning + `--locked`
 	// verification, AND `REQ-trust-no-downgrade` re-verification!
 	extProtoDir := filepath.Join(sb.BaseDir, "ext_inc")
@@ -1085,10 +1077,10 @@ rules: []
 	})
 
 	protoInc := filepath.Join(projDir, "proto")
-	resPolicyChk := execCLI(t, unrelatedWD, envMap, "", clientOpts, nil,
-		"check", "-I", protoInc, "-I", extProtoDir, "-I", localDepDir, "--config", policyPath, protoInc)
-	if resPolicyChk.code == 0 || !strings.Contains(resPolicyChk.stderr, "r:REMOTE_NO_MESSAGE_DELETE") {
-		t.Fatalf("manifest-free pb check -I --config policy.pb.yaml failed to detect REMOTE_NO_MESSAGE_DELETE: %+v", resPolicyChk)
+	resPolicyBrk := execCLI(t, unrelatedWD, envMap, "", clientOpts, nil,
+		"breaking", "-I", protoInc, "-I", extProtoDir, "-I", localDepDir, "--config", policyPath, protoInc)
+	if resPolicyBrk.code == 0 || !strings.Contains(resPolicyBrk.stderr, "r:REMOTE_NO_MESSAGE_DELETE") {
+		t.Fatalf("manifest-free pb breaking -I --config policy.pb.yaml failed to detect REMOTE_NO_MESSAGE_DELETE: %+v", resPolicyBrk)
 	}
 	// Ad-hoc `--config` runs MUST NOT overwrite/create `pb.lock` on disk, and `--locked` MUST fail when `pb.lock` is missing!
 	policyLockPath := filepath.Join(policyDir, "pb.lock")
@@ -1141,7 +1133,7 @@ rulesets:
 		t.Fatalf("expected module-less --config trust posture upgrade to reject unsigned pin in policyDir/pb.lock")
 	}
 
-	// 12. Module-less consumer `pb generate --config consumer.pb.yaml` with an OCI plugin ref:
+	// 11. Module-less consumer `pb generate --config consumer.pb.yaml` with an OCI plugin ref:
 	// verifies `--locked` and `REQ-trust-no-downgrade` against `<consumerDir>/pb.lock`!
 	if runtime.GOOS == "linux" && runtime.GOARCH == "amd64" {
 		ociRootfs := filepath.Join(sb.BaseDir, "oci_plugin_rootfs")
@@ -1973,7 +1965,7 @@ func TestCheckReportJSONUnescapedErrorPropagationAndHelpPolish(t *testing.T) {
 		t.Fatalf("emitCheckReport(failing writer) = %v, want %v", err, writeBoom)
 	}
 
-	// 2. `pb breaking --help` documents `<module>@<version>` on `--against`; `pb check --help` omits emdashes.
+	// 2. `pb breaking --help` documents `<module>@<version>` on `--against` and omits emdashes.
 	tmp := t.TempDir()
 	envMap := map[string]string{
 		"XDG_CONFIG_HOME": filepath.Join(tmp, "cfg"),
@@ -1981,12 +1973,12 @@ func TestCheckReportJSONUnescapedErrorPropagationAndHelpPolish(t *testing.T) {
 		"HOME":            filepath.Join(tmp, "home"),
 	}
 	rBrk := execCLI(t, tmp, envMap, "", nil, nil, "breaking", "--help")
-	if rBrk.code != 0 || !strings.Contains(rBrk.stdout, "<module>@<version>") {
-		t.Fatalf("pb breaking --help missing <module>@<version>: %+v", rBrk)
+	if rBrk.code != 0 || !strings.Contains(rBrk.stdout, "<module>@<version>") || strings.Contains(rBrk.stdout, "—") {
+		t.Fatalf("pb breaking --help missing <module>@<version> or contains emdash: %+v", rBrk)
 	}
-	rChk := execCLI(t, tmp, envMap, "", nil, nil, "check", "--help")
-	if rChk.code != 0 || strings.Contains(rChk.stdout, "—") {
-		t.Fatalf("pb check --help still contains emdash: %+v", rChk)
+	rLint := execCLI(t, tmp, envMap, "", nil, nil, "lint", "--help")
+	if rLint.code != 0 || strings.Contains(rLint.stdout, "—") {
+		t.Fatalf("pb lint --help contains emdash: %+v", rLint)
 	}
 }
 
