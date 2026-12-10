@@ -306,6 +306,7 @@ entries, or --format json to emit machine-readable NDJSON records on stdout.`,
 			out := c.OutOrStdout()
 			if outFormat == "json" {
 				enc := json.NewEncoder(out)
+				enc.SetEscapeHTML(false)
 				for _, it := range visible {
 					if err := enc.Encode(it); err != nil {
 						return err

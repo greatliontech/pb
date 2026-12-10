@@ -2419,4 +2419,26 @@ generate:
 	if out, err := config.FormatMachineConfigSource(append(slices.Clone(bom), []byte("runner: auto\n")...)); err != nil || bytes.HasPrefix(out, bom) {
 		t.Fatalf("FormatMachineConfigSource(BOM): err=%v out=%q", err, out)
 	}
+
+	// 15. Manifest.ForEachPluginSpec visits default plugins then named jobs in deterministic lexical order.
+	var nilM *config.Manifest
+	nilM.ForEachPluginSpec(func(config.PluginSpec) { t.Fatal("nil manifest must not invoke callback") })
+	(&config.Manifest{}).ForEachPluginSpec(func(config.PluginSpec) { t.Fatal("nil generate must not invoke callback") })
+	pm := &config.Manifest{
+		Generate: &config.GenerateConfig{
+			GenerateJob: config.GenerateJob{
+				Plugins: []config.PluginSpec{{Ref: "ghcr.io/acme/default:v1"}},
+			},
+			Jobs: map[string]config.GenerateJob{
+				"z_job": {Plugins: []config.PluginSpec{{Ref: "ghcr.io/acme/z:v1"}}},
+				"a_job": {Plugins: []config.PluginSpec{{Ref: "ghcr.io/acme/a:v1"}}},
+			},
+		},
+	}
+	var visited []string
+	pm.ForEachPluginSpec(func(p config.PluginSpec) { visited = append(visited, p.Ref) })
+	wantVisited := []string{"ghcr.io/acme/default:v1", "ghcr.io/acme/a:v1", "ghcr.io/acme/z:v1"}
+	if !slices.Equal(visited, wantVisited) {
+		t.Fatalf("ForEachPluginSpec = %v, want %v", visited, wantVisited)
+	}
 }

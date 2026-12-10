@@ -28,6 +28,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/greatliontech/git-go"
 	cfgfile "github.com/greatliontech/git-go/config/file"
 	cfgremote "github.com/greatliontech/git-go/config/remote"
 	"github.com/greatliontech/git-go/credential"
@@ -801,9 +802,6 @@ func TestGitLayoutsPseudoVersionsAndSelectiveFetch(t *testing.T) {
 	// Root `v1.4.0` points to `c2NoManifest` (valid for synthesized `thirdparty/googleapis`, while `c2Base` at `v2.0.0` tests `<subpath>/pb.yaml` tagged at root!).
 	repo2.setRef("refs/tags/v1.4.0", c2NoManifest.ID(), nil)
 	repo2.setRef("refs/tags/v2.0.0", c2Base.ID(), nil)
-	// Ambiguous pair: BOTH `services/billing/v3.0.0` and `v3.0.0` point to `c2Base` (which has `services/billing/pb.yaml`)!
-	repo2.setRef("refs/tags/services/billing/v3.0.0", c2Base.ID(), nil)
-	repo2.setRef("refs/tags/v3.0.0", c2Base.ID(), nil)
 	// Broken subpath tag: `services/billing/v0.5.0` points to `c2NoManifest` where `services/billing/pb.yaml` is absent!
 	repo2.setRef("refs/tags/services/billing/v0.5.0", c2NoManifest.ID(), nil)
 	// Sibling branch tag `services/billing/v9.0.0` NOT in `c2Next`'s ancestor graph!
@@ -839,11 +837,10 @@ func TestGitLayoutsPseudoVersionsAndSelectiveFetch(t *testing.T) {
 		t.Fatalf("unexpected Layout 2 artifact: %+v", art2)
 	}
 
-	// Layout 2 rejections:
+	// Layout 2 non-applicable tag rejections (`ErrVersionNotFound`):
 	// - `v2.0.0`: `<subpath>/pb.yaml` exists, so root tag `v2.0.0` alone is invalid!
-	// - `v3.0.0`: ambiguous `services/billing/v3.0.0` + `v3.0.0`!
 	// - `v0.5.0`: `services/billing/v0.5.0` exists, but `services/billing/pb.yaml` is absent!
-	for _, badVer := range []string{"v2.0.0", "v3.0.0", "v0.5.0"} {
+	for _, badVer := range []string{"v2.0.0", "v0.5.0"} {
 		if _, err := direct2.FetchModule(ctx, DirectFetchRequest{
 			ModulePath: "github.com/acme/mono/services/billing",
 			Version:    mustVer(t, badVer),
@@ -882,9 +879,8 @@ func TestGitLayoutsPseudoVersionsAndSelectiveFetch(t *testing.T) {
 		t.Fatalf("expected ErrVersionNotFound for missing subpath, got %v", err)
 	}
 
-	// Verify `ListVersions` and `Latest` on `services/billing` filter out invalid/ambiguous tags (`v0.5.0`, `v1.4.0`, `v2.0.0`, `v3.0.0`)
-	// and ignore sibling-branch `v9.0.0`? Wait: `services/billing/v9.0.0` IS a valid release tag on `c2Sibling` (`t2Good`),
-	// so `ListVersions` returns `[v1.0.0, v9.0.0]` and `Latest` returns `v9.0.0` (never `v0.5.0`, `v1.4.0`, `v2.0.0`, or `v3.0.0`!).
+	// Verify `ListVersions` and `Latest` on `services/billing` filter out non-applicable tags (`v0.5.0`, `v1.4.0`, `v2.0.0`),
+	// returning `[v1.0.0, v9.0.0]` and `Latest` returning `v9.0.0`.
 	billingVers, err := direct2.ListVersions(ctx, "github.com/acme/mono/services/billing", billingOrigin)
 	if err != nil {
 		t.Fatalf("Layout 2 ListVersions error: %v", err)
@@ -897,14 +893,14 @@ func TestGitLayoutsPseudoVersionsAndSelectiveFetch(t *testing.T) {
 		t.Fatalf("Layout 2 Latest must return v9.0.0, got %+v, err=%v", billingLatest, err)
 	}
 
-	// Layout 3 `ListVersions` on `thirdparty/googleapis` returns `[v1.4.0, v2.0.0, v3.0.0]` (commits where `thirdparty/googleapis` exists without `pb.yaml`).
+	// Layout 3 `ListVersions` on `thirdparty/googleapis` returns `[v1.4.0, v2.0.0]`.
 	synthVers, err := direct2.ListVersions(ctx, "github.com/acme/mono/thirdparty/googleapis", synthOrigin)
-	if err != nil || len(synthVers) != 3 || synthVers[0].String() != "v1.4.0" {
+	if err != nil || len(synthVers) != 2 || synthVers[0].String() != "v1.4.0" {
 		t.Fatalf("Layout 3 ListVersions got %v, err=%v", synthVers, err)
 	}
 
 	// Pseudo-version resolution on SHA-256: `c2Next` has valid ancestor `services/billing/v1.0.0`
-	// (ambiguous `services/billing/v3.0.0` + `v3.0.0` is ignored, and `services/billing/v9.0.0` is on sibling `c2Sibling`!).
+	// (`services/billing/v9.0.0` is on sibling `c2Sibling`).
 	v1Base := mustVer(t, "v1.0.0")
 	goodPseudo, err := mod.PseudoVersion(&v1Base, when2, c2Next.ID().String())
 	if err != nil {
@@ -920,15 +916,13 @@ func TestGitLayoutsPseudoVersionsAndSelectiveFetch(t *testing.T) {
 		t.Fatalf("SHA-256 pseudo-version fetch failed: art=%+v, err=%v", artPseudo, err)
 	}
 
-	// Wrong pseudo-version base (`v0.0.0-...` when `v1.0.0` IS an ancestor, `v3.0.1-0...` from ambiguous tag, or `v9.0.1-0...` from non-ancestor sibling branch) MUST fail!
-	v3Base := mustVer(t, "v3.0.0")
+	// Wrong pseudo-version base (`v0.0.0-...` when `v1.0.0` IS an ancestor, or `v9.0.1-0...` from non-ancestor sibling branch) MUST fail!
 	v9Base := mustVer(t, "v9.0.0")
 	wrongNoBase, _ := mod.PseudoVersion(nil, when2, c2Next.ID().String())
-	wrongAmbigBase, _ := mod.PseudoVersion(&v3Base, when2, c2Next.ID().String())
 	wrongSiblingBase, _ := mod.PseudoVersion(&v9Base, when2, c2Next.ID().String())
 	wrongTimestamp, _ := mod.PseudoVersion(&v1Base, when2.Add(time.Second), c2Next.ID().String())
 	unknownCommit, _ := mod.PseudoVersion(&v1Base, when2, "deadbeefcafe")
-	for _, badPV := range []mod.Version{wrongNoBase, wrongAmbigBase, wrongSiblingBase, wrongTimestamp, unknownCommit} {
+	for _, badPV := range []mod.Version{wrongNoBase, wrongSiblingBase, wrongTimestamp, unknownCommit} {
 		if _, err := direct2.FetchModule(ctx, DirectFetchRequest{
 			ModulePath: "github.com/acme/mono/services/billing",
 			Version:    badPV,
@@ -937,6 +931,41 @@ func TestGitLayoutsPseudoVersionsAndSelectiveFetch(t *testing.T) {
 		}); err == nil {
 			t.Fatalf("expected invalid pseudo-version %s to fail resolution", badPV)
 		}
+	}
+
+	// Ambiguous layout conflict: BOTH `services/billing/v3.0.0` and `v3.0.0` contain `services/billing/pb.yaml`.
+	// MUST fail loudly with `ErrAmbiguousLayout` (never `ErrVersionNotFound`) across FetchModule, ListVersions, Latest,
+	// ResolveRevision, and pseudo-version ancestor checks, while synthesized `thirdparty/googleapis` remains valid!
+	repo2.setRef("refs/tags/services/billing/v3.0.0", c2Base.ID(), nil)
+	repo2.setRef("refs/tags/v3.0.0", c2Base.ID(), nil)
+	if _, err := direct2.FetchModule(ctx, DirectFetchRequest{
+		ModulePath: "github.com/acme/mono/services/billing",
+		Version:    mustVer(t, "v3.0.0"),
+		Origin:     billingOrigin,
+		TrustRule:  EffectiveTrustRule{Posture: config.PostureAllowUnsigned},
+	}); !errors.Is(err, ErrAmbiguousLayout) || errors.Is(err, ErrVersionNotFound) {
+		t.Fatalf("FetchModule(ambiguous v3.0.0) = %v, want ErrAmbiguousLayout (not ErrVersionNotFound)", err)
+	}
+	if _, err := direct2.ListVersions(ctx, "github.com/acme/mono/services/billing", billingOrigin); !errors.Is(err, ErrAmbiguousLayout) {
+		t.Fatalf("ListVersions(ambiguous v3.0.0) = %v, want ErrAmbiguousLayout", err)
+	}
+	if _, err := direct2.Latest(ctx, "github.com/acme/mono/services/billing", billingOrigin); !errors.Is(err, ErrAmbiguousLayout) {
+		t.Fatalf("Latest(ambiguous v3.0.0) = %v, want ErrAmbiguousLayout", err)
+	}
+	if _, err := direct2.ResolveRevision(ctx, "github.com/acme/mono/services/billing", billingOrigin, "HEAD"); !errors.Is(err, ErrAmbiguousLayout) {
+		t.Fatalf("ResolveRevision(ambiguous v3.0.0) = %v, want ErrAmbiguousLayout", err)
+	}
+	if _, err := direct2.FetchModule(ctx, DirectFetchRequest{
+		ModulePath: "github.com/acme/mono/services/billing",
+		Version:    goodPseudo,
+		Origin:     billingOrigin,
+		TrustRule:  EffectiveTrustRule{Posture: config.PostureAllowUnsigned},
+	}); !errors.Is(err, ErrAmbiguousLayout) {
+		t.Fatalf("FetchModule(pseudo under ambiguous v3.0.0) = %v, want ErrAmbiguousLayout", err)
+	}
+	synthVersWithV3, err := direct2.ListVersions(ctx, "github.com/acme/mono/thirdparty/googleapis", synthOrigin)
+	if err != nil || len(synthVersWithV3) != 3 || synthVersWithV3[2].String() != "v3.0.0" {
+		t.Fatalf("Layout 3 ListVersions with root v3.0.0 got %v, err=%v", synthVersWithV3, err)
 	}
 
 	// Monorepo with root `v1.0.0` (for root module) AND unreleased `<subpath>/pb.yaml` on `HEAD`:
@@ -4450,5 +4479,231 @@ func TestPrePandoPluginCacheIsolationAndClean(t *testing.T) {
 	}
 	if _, stErr := os.Stat(modDir2); !os.IsNotExist(stErr) {
 		t.Fatalf("expected module cache removed by bare Clean, stat err=%v", stErr)
+	}
+}
+
+func TestResolveRevisionRefScopesAmbiguityRelativeOriginProxyInfoAndEvidenceHeal(t *testing.T) {
+	ctx := context.Background()
+	protoBytes := []byte("syntax = \"proto3\";\npackage acme.v1;\nmessage M {}\n")
+	when1 := time.Date(2026, 2, 1, 10, 0, 0, 0, time.UTC)
+	when2 := time.Date(2026, 2, 2, 10, 0, 0, 0, time.UTC)
+	when3 := time.Date(2026, 2, 3, 10, 0, 0, 0, time.UTC)
+
+	// 1. ResolveRevision ignores refs/pull/*, fails closed with ErrAmbiguousRevision when
+	//    refs/heads/<rev> and refs/tags/<rev> diverge, accepts explicit full refs, and succeeds
+	//    when branch and tag point to the same commit.
+	repo := newTestGitRepo(t, object.SHA1)
+	tr := repo.buildTree([]repoFile{
+		{path: "pb.yaml", mode: object.ModeRegular, data: []byte("module: github.com/acme/revtest\n")},
+		{path: "acme/v1/m.proto", mode: object.ModeRegular, data: protoBytes},
+	})
+	cBranch := repo.persistRawCommit(formatUnsignedCommitPayload(tr.ID(), nil, when1, "branch commit\n"))
+	cTag := repo.persistRawCommit(formatUnsignedCommitPayload(tr.ID(), []object.ID{cBranch.ID()}, when2, "tag commit\n"))
+	cPR := repo.persistRawCommit(formatUnsignedCommitPayload(tr.ID(), nil, when3, "pull request commit\n"))
+
+	repo.setRef("HEAD", cBranch.ID(), nil)
+	repo.setRef("refs/heads/rel", cBranch.ID(), nil)
+	repo.setRef("refs/tags/rel", cTag.ID(), nil)
+	repo.setRef("refs/heads/same", cBranch.ID(), nil)
+	repo.setRef("refs/tags/same", cBranch.ID(), nil)
+	repo.setRef("refs/heads/refs/heads/missing", cBranch.ID(), nil)
+	repo.setRef("refs/pull/42/head", cPR.ID(), nil)
+
+	srv := httptest.NewTLSServer(repo.httpHandler("/acme/revtest"))
+	t.Cleanup(srv.Close)
+	direct := NewDirectGitSource(DirectGitOptions{
+		RootCAs:            serverRootPool(t, srv),
+		HTTPSDialURLMapper: func(Origin) string { return srv.URL + "/acme/revtest" },
+	})
+	origin := Origin{
+		CanonicalRepoURL: "https://github.com/acme/revtest",
+		HTTPSDialURL:     "https://github.com/acme/revtest",
+		Host:             "github.com",
+		RepoPath:         "acme/revtest",
+		DialRepoPath:     "acme/revtest",
+	}
+
+	// PR-only commit must NOT be fetched or resolvable via prefix.
+	if _, err := direct.ResolveRevision(ctx, "github.com/acme/revtest", origin, cPR.ID().String()[:12]); !errors.Is(err, ErrVersionNotFound) {
+		t.Fatalf("ResolveRevision(PR-only commit) = %v, want ErrVersionNotFound", err)
+	}
+	for _, a := range repo.snapshotApprovals() {
+		for _, w := range a.Wants {
+			if w == cPR.ID() {
+				t.Fatalf("ResolveRevision must never fetch refs/pull/* commit %s", cPR.ID())
+			}
+		}
+	}
+
+	// Divergent branch/tag shorthand fails closed with ErrAmbiguousRevision.
+	if _, err := direct.ResolveRevision(ctx, "github.com/acme/revtest", origin, "rel"); !errors.Is(err, ErrAmbiguousRevision) {
+		t.Fatalf("ResolveRevision(ambiguous rel) = %v, want ErrAmbiguousRevision", err)
+	}
+	// Explicit full refs disambiguate cleanly.
+	viHead, err := direct.ResolveRevision(ctx, "github.com/acme/revtest", origin, "refs/heads/rel")
+	if err != nil || !strings.HasSuffix(viHead.Version.String(), "-"+cBranch.ID().String()[:12]) {
+		t.Fatalf("ResolveRevision(refs/heads/rel) = (%+v, %v)", viHead, err)
+	}
+	viTag, err := direct.ResolveRevision(ctx, "github.com/acme/revtest", origin, "refs/tags/rel")
+	if err != nil || !strings.HasSuffix(viTag.Version.String(), "-"+cTag.ID().String()[:12]) {
+		t.Fatalf("ResolveRevision(refs/tags/rel) = (%+v, %v)", viTag, err)
+	}
+	// Identical branch and tag commit succeeds unambiguously.
+	viSame, err := direct.ResolveRevision(ctx, "github.com/acme/revtest", origin, "same")
+	if err != nil || !strings.HasSuffix(viSame.Version.String(), "-"+cBranch.ID().String()[:12]) {
+		t.Fatalf("ResolveRevision(same) = (%+v, %v)", viSame, err)
+	}
+	// Explicit full ref `refs/heads/missing` must NOT fall back to shorthand `refs/heads/refs/heads/missing`.
+	if _, err := direct.ResolveRevision(ctx, "github.com/acme/revtest", origin, "refs/heads/missing"); !errors.Is(err, ErrVersionNotFound) {
+		t.Fatalf("ResolveRevision(refs/heads/missing) = %v, want ErrVersionNotFound", err)
+	}
+
+	// 2. OriginPath accepts relative directory inputs (`.`, `services/ledger`).
+	repoDir := t.TempDir()
+	if _, err := git.Init(ctx, repoDir, git.InitOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	subDir := filepath.Join(repoDir, "services", "ledger")
+	if err := os.MkdirAll(subDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repoDir, ".git", "config"), []byte("[core]\n\trepositoryformatversion = 0\n[remote \"origin\"]\n\turl = https://github.com/acme/relpath.git\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	origWD, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chdir(repoDir); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chdir(origWD) })
+	gotRoot, err := OriginPath(ctx, ".", func(string) string { return "" })
+	if err != nil || gotRoot != "github.com/acme/relpath" {
+		t.Fatalf("OriginPath('.') = (%q, %v), want github.com/acme/relpath", gotRoot, err)
+	}
+	gotSub, err := OriginPath(ctx, filepath.Join("services", "ledger"), func(string) string { return "" })
+	if err != nil || gotSub != "github.com/acme/relpath/services/ledger" {
+		t.Fatalf("OriginPath('services/ledger') = (%q, %v), want github.com/acme/relpath/services/ledger", gotSub, err)
+	}
+	if strings.Contains(ErrNoModulePath.Error(), "--module") {
+		t.Fatalf("ErrNoModulePath must be command-neutral, got %q", ErrNoModulePath.Error())
+	}
+
+	// 3. ResolveQuery fails closed on HTTP 200 malformed `.info` JSON rather than falling through to proxy2.
+	proxy2Hit := false
+	badProxy := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("{corrupt-json"))
+	}))
+	t.Cleanup(badProxy.Close)
+	backupProxy := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		proxy2Hit = true
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"Version":"v1.0.0","Time":"2026-02-01T00:00:00Z"}`))
+	}))
+	t.Cleanup(backupProxy.Close)
+	pool := x509.NewCertPool()
+	pool.AddCert(badProxy.Certificate())
+	pool.AddCert(backupProxy.Certificate())
+	cache, err := NewCache(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	sources, err := ParseProxyList(badProxy.URL + "," + backupProxy.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cli, err := NewClient(ClientOptions{
+		Cache:        cache,
+		ProxySources: sources,
+		HTTPClient:   &http.Client{Transport: &http.Transport{TLSClientConfig: &tls.Config{RootCAs: pool}}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cli.ResolveQuery(ctx, "github.com/acme/mod", "main"); err == nil {
+		t.Fatal("ResolveQuery must fail closed on HTTP 200 malformed .info JSON")
+	}
+	if proxy2Hit {
+		t.Fatal("ResolveQuery must NOT fall through to backup proxy on HTTP 200 malformed .info JSON")
+	}
+
+	// 4. EvidenceStore.Save self-heals corrupt cached JSON while still failing on symlinks.
+	evStore := NewEvidenceStore(t.TempDir())
+	dig := "sha256:" + strings.Repeat("a", 64)
+	evPath, err := evStore.pathForDigest(dig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Dir(evPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(evPath, []byte("{corrupt"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, lErr := evStore.Load(dig); !errors.Is(lErr, ErrPluginVerify) {
+		t.Fatalf("Load(corrupt) = %v, want ErrPluginVerify", lErr)
+	}
+	freshCarrier := ocifs.Carrier{
+		Kind:       ocifs.CarrierSigstoreBundle,
+		Where:      "referrer",
+		BundleJSON: []byte(`{"mediaType":"application/vnd.dev.sigstore.bundle+json;version=0.3"}`),
+	}
+	if err := evStore.Save(dig, []ocifs.Carrier{freshCarrier}); err != nil {
+		t.Fatalf("Save over corrupt evidence should self-heal, got %v", err)
+	}
+	loaded, ok, err := evStore.Load(dig)
+	if err != nil || !ok || len(loaded) != 1 || string(loaded[0].BundleJSON) != string(freshCarrier.BundleJSON) {
+		t.Fatalf("Load after self-heal = (%+v, %v, %v)", loaded, ok, err)
+	}
+	if runtime.GOOS != "windows" {
+		symDig := "sha256:" + strings.Repeat("e", 64)
+		symPath, err := evStore.pathForDigest(symDig)
+		if err != nil {
+			t.Fatal(err)
+		}
+		targetFile := filepath.Join(t.TempDir(), "sentinel.txt")
+		if err := os.WriteFile(targetFile, []byte("untouched"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(targetFile, symPath); err != nil {
+			t.Fatal(err)
+		}
+		if err := evStore.Save(symDig, []ocifs.Carrier{freshCarrier}); !errors.Is(err, ErrPluginVerify) {
+			t.Fatalf("Save over symlinked evidence = %v, want ErrPluginVerify", err)
+		}
+		if got, _ := os.ReadFile(targetFile); string(got) != "untouched" {
+			t.Fatalf("Save modified symlink target: %q", got)
+		}
+	}
+
+	// 5. VerifyLockedModulePin and VerifyLockedPluginPin include `pb dep update <target>` hint on ErrNoDowngrade.
+	modPin := config.ModulePin{
+		Path:    "custom.example.com/acme/api",
+		Version: "v1.0.0",
+		Digest:  "h1:" + base64.StdEncoding.EncodeToString(make([]byte, 32)),
+		Provenance: config.ProvenanceRecord{
+			Type:         config.ProvGitPinnedKey,
+			ObjectFormat: "sha1",
+			Object:       strings.Repeat("b", 40),
+			Repo:         "https://custom.example.com/acme/api",
+			Key:          &config.KeyRecord{Kind: "ssh", Fingerprint: "SHA256:abc"},
+		},
+	}
+	if err := VerifyLockedModulePin(&config.TrustConfig{Posture: config.PostureAllowUnsigned}, modPin); !errors.Is(err, ErrNoDowngrade) || !strings.Contains(err.Error(), "pb dep update custom.example.com/acme/api@v1.0.0") {
+		t.Fatalf("VerifyLockedModulePin ErrNoDowngrade missing remediation hint: %v", err)
+	}
+	plugPin := config.PluginPin{
+		Ref:    "ghcr.io/thirdparty/plugin:v1.0.0",
+		Scheme: "oci",
+		Digest: dig,
+		Provenance: config.ProvenanceRecord{
+			Type: config.ProvImagePinnedKey,
+			Key:  &config.KeyRecord{Kind: "pkix", Fingerprint: "sha256:" + strings.Repeat("c", 64)},
+		},
+	}
+	if err := VerifyLockedPluginPin(&config.TrustConfig{Posture: config.PostureAllowUnsigned}, plugPin); !errors.Is(err, ErrNoDowngrade) || !strings.Contains(err.Error(), "pb dep update ghcr.io/thirdparty/plugin:v1.0.0") {
+		t.Fatalf("VerifyLockedPluginPin ErrNoDowngrade missing remediation hint: %v", err)
 	}
 }

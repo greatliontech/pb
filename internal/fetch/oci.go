@@ -128,10 +128,13 @@ func encodeCarrierItem(c ocifs.Carrier) (persistedCarrierItem, bool) {
 	}
 }
 
+var errCorruptEvidence = errors.New("corrupt cached plugin evidence")
+
 // Save atomically persists verified `carriers` for `digest` (`sha256:<hex>`),
 // merging with any previously cached carriers for the same content-addressed
 // digest so multi-signer or multi-repository evidence never overwrites earlier
 // verified signers (`REQ-trust-oci-evidence`, `REQ-trust-existential`).
+// Corrupt cached JSON entries are replaced atomically with the freshly verified carriers.
 func (s *EvidenceStore) Save(digest string, carriers []ocifs.Carrier) error {
 	if s == nil || s.root == "" {
 		return nil
@@ -142,7 +145,10 @@ func (s *EvidenceStore) Save(digest string, carriers []ocifs.Carrier) error {
 	}
 	existing, _, err := s.Load(digest)
 	if err != nil {
-		return err
+		if !errors.Is(err, errCorruptEvidence) {
+			return err
+		}
+		existing = nil
 	}
 	seen := make(map[string]struct{}, len(existing)+len(carriers))
 	items := make([]persistedCarrierItem, 0, len(existing)+len(carriers))
@@ -213,14 +219,14 @@ func (s *EvidenceStore) Load(digest string) ([]ocifs.Carrier, bool, error) {
 	dec.DisallowUnknownFields()
 	var doc persistedCarriersWire
 	if err := dec.Decode(&doc); err != nil {
-		return nil, false, fmt.Errorf("%w: corrupt cached plugin evidence %s: %v", ErrPluginVerify, p, err)
+		return nil, false, fmt.Errorf("%w: %w %s: %v", ErrPluginVerify, errCorruptEvidence, p, err)
 	}
 	var trailing any
 	if tErr := dec.Decode(&trailing); !errors.Is(tErr, io.EOF) {
-		return nil, false, fmt.Errorf("%w: trailing data in cached plugin evidence %s", ErrPluginVerify, p)
+		return nil, false, fmt.Errorf("%w: %w: trailing data in %s", ErrPluginVerify, errCorruptEvidence, p)
 	}
 	if doc.FormatVersion != 1 || doc.Digest != digest {
-		return nil, false, fmt.Errorf("%w: mismatched cached plugin evidence %s", ErrPluginVerify, p)
+		return nil, false, fmt.Errorf("%w: %w: mismatched metadata in %s", ErrPluginVerify, errCorruptEvidence, p)
 	}
 	out := make([]ocifs.Carrier, 0, len(doc.Carriers))
 	for _, it := range doc.Carriers {
@@ -228,7 +234,7 @@ func (s *EvidenceStore) Load(digest string) ([]ocifs.Carrier, bool, error) {
 		case "sigstore-bundle":
 			b, dErr := base64.StdEncoding.DecodeString(it.BundleB64)
 			if dErr != nil {
-				return nil, false, fmt.Errorf("%w: invalid base64 bundle in %s: %v", ErrPluginVerify, p, dErr)
+				return nil, false, fmt.Errorf("%w: %w: invalid base64 bundle in %s: %v", ErrPluginVerify, errCorruptEvidence, p, dErr)
 			}
 			out = append(out, ocifs.Carrier{
 				Where:      it.Where,
@@ -238,7 +244,7 @@ func (s *EvidenceStore) Load(digest string) ([]ocifs.Carrier, bool, error) {
 		case "simple-signing":
 			payload, dErr := base64.StdEncoding.DecodeString(it.PayloadB64)
 			if dErr != nil {
-				return nil, false, fmt.Errorf("%w: invalid base64 payload in %s: %v", ErrPluginVerify, p, dErr)
+				return nil, false, fmt.Errorf("%w: %w: invalid base64 payload in %s: %v", ErrPluginVerify, errCorruptEvidence, p, dErr)
 			}
 			out = append(out, ocifs.Carrier{
 				Where: it.Where,
@@ -253,7 +259,7 @@ func (s *EvidenceStore) Load(digest string) ([]ocifs.Carrier, bool, error) {
 				},
 			})
 		default:
-			return nil, false, fmt.Errorf("%w: unknown carrier kind %q in %s", ErrPluginVerify, it.Kind, p)
+			return nil, false, fmt.Errorf("%w: %w: unknown carrier kind %q in %s", ErrPluginVerify, errCorruptEvidence, it.Kind, p)
 		}
 	}
 	return out, true, nil

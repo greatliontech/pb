@@ -39,6 +39,8 @@ var (
 	ErrNoDowngrade        = errors.New("provenance downgrade refused")
 	ErrOriginNotFound     = errors.New("module origin not found")
 	ErrVersionNotFound    = errors.New("module version not found")
+	ErrAmbiguousLayout    = errors.New("ambiguous module repository layout")
+	ErrAmbiguousRevision  = errors.New("ambiguous git revision")
 	ErrProxyOff           = errors.New("module fetch disabled by proxy=off")
 	ErrLockedDrift        = errors.New("pb.lock is missing or out of date under --locked")
 )
@@ -922,14 +924,6 @@ func validateProvenanceOrigin(modPath, ver, repoURL, subtree string) (Origin, er
 	}, nil
 }
 
-func fallbackOriginURLForPath(modPath string) string {
-	segs := strings.Split(modPath, "/")
-	if len(segs) >= 3 {
-		return "https://" + segs[0] + "/" + segs[1] + "/" + segs[2]
-	}
-	return "https://" + modPath
-}
-
 func isVerifiedProvenance(pr config.ProvenanceRecord) bool {
 	return pr.Type != "" && pr.Type != config.ProvNone
 }
@@ -948,7 +942,7 @@ func VerifyLockedModulePin(tc *config.TrustConfig, pin config.ModulePin) error {
 	}
 	repoURL := pr.Repo
 	if repoURL == "" {
-		repoURL = fallbackOriginURLForPath(pin.Path)
+		repoURL = fallbackOriginFromModulePath(pin.Path).CanonicalRepoURL
 	}
 	rule, err := EvaluateModuleTrustRule(tc, pin.Path, repoURL)
 	if err != nil {
@@ -961,7 +955,7 @@ func VerifyLockedModulePin(tc *config.TrustConfig, pin config.ModulePin) error {
 		return nil
 	}
 	if len(rule.Keys) == 0 && rule.IssuerGlob == "" {
-		return fmt.Errorf("%w: %s@%s is pinned with %s provenance, cannot silently downgrade to unverified under active trust policy", ErrNoDowngrade, pin.Path, pin.Version, pr.Type)
+		return fmt.Errorf("%w: %s@%s is pinned with %s provenance, cannot silently downgrade to unverified under active trust policy (run `pb dep update %s@%s` to authorize)", ErrNoDowngrade, pin.Path, pin.Version, pr.Type, pin.Path, pin.Version)
 	}
 	if len(rule.Keys) > 0 {
 		if pr.Type != config.ProvGitPinnedKey || pr.Key == nil {
@@ -1011,7 +1005,7 @@ func VerifyLockedPluginPin(tc *config.TrustConfig, pin config.PluginPin) error {
 		return nil
 	}
 	if len(rule.Keys) == 0 && rule.IssuerGlob == "" {
-		return fmt.Errorf("%w: plugin %s is pinned with %s provenance, cannot silently downgrade to unverified under active trust policy", ErrNoDowngrade, pin.Ref, pr.Type)
+		return fmt.Errorf("%w: plugin %s is pinned with %s provenance, cannot silently downgrade to unverified under active trust policy (run `pb dep update %s` to authorize)", ErrNoDowngrade, pin.Ref, pr.Type, pin.Ref)
 	}
 	if len(rule.Keys) > 0 {
 		if pr.Type != config.ProvImagePinnedKey || pr.Key == nil {
@@ -1171,7 +1165,7 @@ func VerifyModulePinRatchet(
 	}
 	repoURL := prevVerified.Provenance.Repo
 	if repoURL == "" {
-		repoURL = fallbackOriginURLForPath(next.Path)
+		repoURL = fallbackOriginFromModulePath(next.Path).CanonicalRepoURL
 	}
 	if rule, err := EvaluateModuleTrustRule(tc, next.Path, repoURL); err == nil && rule.ExplicitAllowUnsigned {
 		return nil

@@ -899,9 +899,11 @@ func (c *Client) ResolveQuery(ctx context.Context, modulePath, query string) (Ve
 			escQ, eErr := mod.EscapePath(q)
 			if eErr == nil {
 				if raw, gErr := pc.get(ctx, escPath+"/@v/"+escQ+".info", maxProxyInfoBytes); gErr == nil {
-					if vi, pErr := parseVersionInfoJSON(raw, ""); pErr == nil {
-						return vi, nil
+					vi, pErr := parseVersionInfoJSON(raw, "")
+					if pErr != nil {
+						return VersionInfo{}, pErr
 					}
+					return vi, nil
 				} else if !errors.Is(gErr, errProxyNotFound) {
 					return VersionInfo{}, gErr
 				}

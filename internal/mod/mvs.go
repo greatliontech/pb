@@ -447,18 +447,96 @@ func ApplyGet(ownerName string, current []Requirement, directUsed map[string]boo
 	}
 }
 
+// VerifyGetAcrossRoots validates that every explicit downgrade or `@none` request
+// in `requests` is satisfied in the full build list across all workspace `roots`.
+// If any root directly or transitively forces a requested target above its requested
+// version (or still selects it on `@none`), it returns a `*DowngradeBlockedError`
+// carrying the shortest deterministic blocking chain.
+func VerifyGetAcrossRoots(roots []RootModule, requests []GetRequest, ownedModules map[string]bool, load LoadFunc) error {
+	if len(requests) == 0 {
+		return nil
+	}
+	list, edges, err := BuildList(roots, ownedModules, load)
+	if err != nil {
+		return err
+	}
+	selected := make(map[string]Version, len(list))
+	for _, r := range list {
+		selected[r.Path] = r.Version
+	}
+	for _, gr := range requests {
+		sel, isSelected := selected[gr.Path]
+		violated := (gr.None && isSelected) || (!gr.None && isSelected && Compare(sel, gr.Version) > 0)
+		if !violated {
+			continue
+		}
+		_, chain := findViolatingChainFromRoots(roots, gr, sel, edges)
+		wanted := "none"
+		if !gr.None {
+			wanted = gr.Version.String()
+		}
+		return &DowngradeBlockedError{
+			Target: gr.Path,
+			Wanted: wanted,
+			Actual: sel,
+			Chain:  chain,
+		}
+	}
+	return nil
+}
+
 func findViolatingChain(ownerName, displayOwner string, gr GetRequest, sel Version, edges []Edge) (string, []string) {
+	return findViolatingChainFromRoots([]RootModule{{Name: ownerName}}, gr, sel, edges, displayOwner)
+}
+
+func findViolatingChainFromRoots(roots []RootModule, gr GetRequest, sel Version, edges []Edge, overrideDisplay ...string) (string, []string) {
 	adj := make(map[string][]Edge)
 	for _, e := range edges {
 		adj[e.Requirer] = append(adj[e.Requirer], e)
+	}
+	for k := range adj {
+		slices.SortFunc(adj[k], func(a, b Edge) int {
+			if c := strings.Compare(a.Path, b.Path); c != 0 {
+				return c
+			}
+			return Compare(a.Version, b.Version)
+		})
 	}
 	type state struct {
 		node  string
 		root  string
 		chain []string
 	}
-	q := []state{{node: ownerName, chain: []string{displayOwner}}}
-	seen := map[string]bool{ownerName: true}
+	type rootSeed struct {
+		name    string
+		display string
+	}
+	seeds := make([]rootSeed, 0, len(roots))
+	for i, rm := range roots {
+		disp := rm.Name
+		if i < len(overrideDisplay) && overrideDisplay[i] != "" {
+			disp = overrideDisplay[i]
+		}
+		if disp == "" {
+			disp = "."
+		}
+		seeds = append(seeds, rootSeed{name: rm.Name, display: disp})
+	}
+	slices.SortFunc(seeds, func(a, b rootSeed) int {
+		if c := strings.Compare(a.display, b.display); c != 0 {
+			return c
+		}
+		return strings.Compare(a.name, b.name)
+	})
+	q := make([]state, 0, len(seeds))
+	seen := make(map[string]bool, len(seeds))
+	for _, s := range seeds {
+		if seen[s.name] {
+			continue
+		}
+		seen[s.name] = true
+		q = append(q, state{node: s.name, chain: []string{s.display}})
+	}
 	for head := 0; head < len(q); head++ {
 		cur := q[head]
 		for _, e := range adj[cur.node] {
@@ -477,7 +555,11 @@ func findViolatingChain(ownerName, displayOwner string, gr GetRequest, sel Versi
 			}
 		}
 	}
-	return "", []string{displayOwner, gr.Path + "@" + sel.String()}
+	fallbackDisp := "."
+	if len(seeds) > 0 {
+		fallbackDisp = seeds[0].display
+	}
+	return "", []string{fallbackDisp, gr.Path + "@" + sel.String()}
 }
 
 func cmpRequirement(a, b Requirement) int {

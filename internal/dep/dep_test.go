@@ -4,11 +4,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"os"
 	"path/filepath"
 	"runtime"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/greatliontech/git-go/object"
@@ -23,6 +25,7 @@ import (
 	"github.com/greatliontech/pb/internal/schema"
 	"github.com/greatliontech/provenance/provtest"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/descriptorpb"
 )
 
 func TestMain(m *testing.M) {
@@ -2867,4 +2870,480 @@ generate:
 	if err := Update(ctx, depOpts(), []string{plugRef2}); err != nil {
 		t.Fatalf("explicit named Update(%s): %v", plugRef2, err)
 	}
+}
+
+type countingRoundTripper struct {
+	base    http.RoundTripper
+	latests atomic.Int32
+}
+
+func (c *countingRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	if strings.HasSuffix(req.URL.Path, "/@latest") {
+		c.latests.Add(1)
+	}
+	return c.base.RoundTrip(req)
+}
+
+func TestDepHardeningTidyInputsWorkspaceGetUpdateAndInitErrors(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. InitManifest outside Git repo emits command-neutral ErrNoModulePath + `pb init` hint (never `--module`).
+	nonGitDir := t.TempDir()
+	_, err := InitManifest(ctx, nonGitDir, "", func(string) string { return "" })
+	if !errors.Is(err, fetch.ErrNoModulePath) {
+		t.Fatalf("InitManifest outside git = %v, want ErrNoModulePath", err)
+	}
+	if strings.Contains(err.Error(), "--module") || !strings.Contains(err.Error(), "pb init <module-path>") {
+		t.Fatalf("InitManifest error text should cite `pb init <module-path>` and not `--module`: %v", err)
+	}
+
+	// 2. isPrunableDeadDepErr MUST NOT treat fetch.ErrAmbiguousLayout as a prunable dead dep.
+	if isPrunableDeadDepErr(fmt.Errorf("wrap: %w", fetch.ErrAmbiguousLayout)) {
+		t.Fatal("ErrAmbiguousLayout must never be classified as a prunable dead dep")
+	}
+
+	// 3. `pb dep tidy` MUST fail closed on missing, corrupt, or symlinked `descriptor_set` and missing explicit `path`
+	//    instead of silently pruning required external dependencies.
+	extMod := mockProxyModule{
+		modPath: "example.com/acme/shared",
+		version: "v1.0.0",
+		files: map[string]string{
+			"pb.yaml":             "module: example.com/acme/shared\n",
+			"shared/v1/ref.proto": "syntax = \"proto3\";\npackage shared.v1;\nmessage Ref {}\n",
+		},
+	}
+	extModV2 := mockProxyModule{
+		modPath: "example.com/acme/shared",
+		version: "v2.0.0",
+		files: map[string]string{
+			"pb.yaml":             "module: example.com/acme/shared\n",
+			"shared/v1/ref.proto": "syntax = \"proto3\";\npackage shared.v1;\nmessage Ref { string id = 1; }\n",
+		},
+	}
+	_, proxyOpts := startMockModuleProxy(t, extMod, extModV2)
+
+	for _, tc := range []struct {
+		name  string
+		setup func(t *testing.T, dir string)
+		yaml  string
+	}{
+		{
+			name: "missing_descriptor_set",
+			yaml: "module: github.com/acme/dsapp\ndeps:\n  example.com/acme/shared: v1.0.0\nlint:\n  inputs:\n    - descriptor_set: missing.binpb\n",
+		},
+		{
+			name: "corrupt_descriptor_set",
+			setup: func(t *testing.T, dir string) {
+				if err := os.WriteFile(filepath.Join(dir, "bad.binpb"), []byte{0xff, 0xff, 0xff, 0x01}, 0o644); err != nil {
+					t.Fatal(err)
+				}
+			},
+			yaml: "module: github.com/acme/dsapp\ndeps:\n  example.com/acme/shared: v1.0.0\nlint:\n  inputs:\n    - descriptor_set: bad.binpb\n",
+		},
+		{
+			name: "missing_explicit_path",
+			yaml: "module: github.com/acme/dsapp\ndeps:\n  example.com/acme/shared: v1.0.0\nlint:\n  inputs:\n    - path: does_not_exist.proto\n",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			if tc.setup != nil {
+				tc.setup(t, dir)
+			}
+			mfPath := filepath.Join(dir, "pb.yaml")
+			if err := os.WriteFile(mfPath, []byte(tc.yaml), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			_, err := TidyProject(ctx, TidyOptions{
+				WorkingDir:    dir,
+				CacheDir:      t.TempDir(),
+				ClientOptions: proxyOpts,
+				Getenv:        func(string) string { return "" },
+			})
+			if err == nil {
+				t.Fatalf("%s: expected TidyProject to fail closed, succeeded", tc.name)
+			}
+			gotRaw, _ := os.ReadFile(mfPath)
+			if string(gotRaw) != tc.yaml {
+				t.Fatalf("%s: TidyProject mutated pb.yaml on error:\n%s", tc.name, gotRaw)
+			}
+		})
+	}
+	if runtime.GOOS != "windows" {
+		dir := t.TempDir()
+		realDS := filepath.Join(dir, "real.binpb")
+		if err := os.WriteFile(realDS, nil, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(realDS, filepath.Join(dir, "link.binpb")); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "pb.yaml"), []byte("module: github.com/acme/dslink\nlint:\n  inputs:\n    - descriptor_set: link.binpb\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := TidyProject(ctx, TidyOptions{
+			WorkingDir:    dir,
+			CacheDir:      t.TempDir(),
+			ClientOptions: proxyOpts,
+			Getenv:        func(string) string { return "" },
+		}); err == nil || !strings.Contains(err.Error(), "symbolic link") {
+			t.Fatalf("symlinked descriptor_set: got %v, want symbolic link error", err)
+		}
+	}
+
+	// 3b. `DownloadOnly: true` (`pb dep download`) and `Update` MUST succeed even when a
+	//     manifest declares an unbuilt/missing local `descriptor_set` input (only `TidyProject`
+	//     with `DownloadOnly: false` reconciles local inputs and fails closed).
+	dlDir := t.TempDir()
+	pbtest.WriteFilesIn(t, dlDir, map[string]string{
+		"pb.yaml": "module: github.com/acme/dlapp\ndeps:\n  example.com/acme/shared: v1.0.0\nbreaking:\n  inputs:\n    - descriptor_set: dist/not_built_yet.binpb\n",
+	})
+	dlCache := t.TempDir()
+	if _, err := TidyProject(ctx, TidyOptions{
+		WorkingDir:    dlDir,
+		CacheDir:      dlCache,
+		ClientOptions: proxyOpts,
+		DownloadOnly:  true,
+		Getenv:        func(string) string { return "" },
+	}); err != nil {
+		t.Fatalf("TidyProject(DownloadOnly: true) with missing descriptor_set failed: %v", err)
+	}
+	if err := Update(ctx, Options{
+		WorkingDir:    dlDir,
+		CacheDir:      dlCache,
+		ClientOptions: proxyOpts,
+		Getenv:        func(string) string { return "" },
+	}, nil); err != nil {
+		t.Fatalf("Update with missing descriptor_set failed: %v", err)
+	}
+	if _, err := TidyProject(ctx, TidyOptions{
+		WorkingDir:    dlDir,
+		CacheDir:      dlCache,
+		ClientOptions: proxyOpts,
+		DownloadOnly:  false,
+		Getenv:        func(string) string { return "" },
+	}); err == nil {
+		t.Fatal("TidyProject(DownloadOnly: false) with missing descriptor_set must fail closed")
+	}
+
+	// 3c. `walkUnitDirectClosure` MUST NOT swallow real `ensureFallbackProviders` errors (`ErrProxyOff`)
+	//     encountered on an `option_dependency` during `pb dep get M@none`. With only `OptionDependency`
+	//     present (`isOptional == true`), swallowing the error would allow `Get` to strip `shared` and return nil.
+	optErrDir := t.TempDir()
+	fdsBytes, err := proto.Marshal(&descriptorpb.FileDescriptorSet{
+		File: []*descriptorpb.FileDescriptorProto{
+			{
+				Name:             proto.String("audit/v1/opt.proto"),
+				OptionDependency: []string{"opt/v1/custom.proto"},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(optErrDir, "audit.binpb"), fdsBytes, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	optErrManifest := "module: github.com/acme/opterr\ndeps:\n  example.com/acme/shared: v1.0.0\nlint:\n  inputs:\n    - descriptor_set: audit.binpb\n"
+	if err := os.WriteFile(filepath.Join(optErrDir, "pb.yaml"), []byte(optErrManifest), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	offlineOpts := &fetch.ClientOptions{ProxySources: []fetch.ProxySource{{Kind: fetch.ProxyOff}}}
+	if err := Get(ctx, Options{
+		WorkingDir:    optErrDir,
+		CacheDir:      t.TempDir(),
+		ClientOptions: offlineOpts,
+		Getenv:        func(string) string { return "" },
+	}, []string{"example.com/acme/shared@none"}); !errors.Is(err, fetch.ErrProxyOff) {
+		t.Fatalf("Get(@none) with option_dependency + ProxyOff = %v, want ErrProxyOff", err)
+	}
+	if got := string(mustReadFile(t, filepath.Join(optErrDir, "pb.yaml"))); got != optErrManifest {
+		t.Fatalf("Get(@none) mutated pb.yaml after ensureFallbackProviders ErrProxyOff:\n%s", got)
+	}
+
+	// 4. Workspace `pb dep get` hardening:
+	//    - blocks partial downgrade & `@none` when sibling holds higher version (leaving pb.yaml untouched!)
+	//    - rejects self-dependency, duplicate args, and trailing `@`
+	//    - resolves local dir-replaced module offline without network, honoring workspace floor
+	wsDir := t.TempDir()
+	pbtest.WriteFilesIn(t, wsDir, map[string]string{
+		"pb.work": "use:\n  - a\n  - b\nreplace:\n  example.com/local/dep: ./thirdparty/localdep\n",
+		"a/pb.yaml": "module: github.com/acme/a\ndeps:\n  example.com/acme/shared: v2.0.0\n",
+		"a/a.proto": "syntax = \"proto3\";\npackage a.v1;\nimport \"shared/v1/ref.proto\";\nmessage A { shared.v1.Ref r = 1; }\n",
+		"b/pb.yaml": "module: github.com/acme/b\ndeps:\n  example.com/acme/shared: v2.0.0\n",
+		"b/b.proto": "syntax = \"proto3\";\npackage b.v1;\nimport \"shared/v1/ref.proto\";\nmessage B { shared.v1.Ref r = 1; }\n",
+		"thirdparty/localdep/pb.yaml": "module: example.com/local/dep\n",
+		"thirdparty/localdep/l.proto": "syntax = \"proto3\";\npackage l.v1;\nmessage L {}\n",
+	})
+	cacheDir := t.TempDir()
+	aDir := filepath.Join(wsDir, "a")
+	aBefore, err := os.ReadFile(filepath.Join(aDir, "pb.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Workspace downgrade blocked by sibling `b`.
+	var blocked *mod.DowngradeBlockedError
+	err = Get(ctx, Options{WorkingDir: aDir, CacheDir: cacheDir, ClientOptions: proxyOpts, Getenv: func(string) string { return "" }}, []string{"example.com/acme/shared@v1.0.0"})
+	if !errors.As(err, &blocked) || blocked.Actual.String() != "v2.0.0" || !slices.Contains(blocked.Chain, "github.com/acme/b") {
+		t.Fatalf("workspace partial downgrade = %v, want DowngradeBlockedError citing github.com/acme/b", err)
+	}
+	aAfter, _ := os.ReadFile(filepath.Join(aDir, "pb.yaml"))
+	if string(aAfter) != string(aBefore) {
+		t.Fatalf("blocked workspace downgrade mutated a/pb.yaml:\n%s", aAfter)
+	}
+
+	// Self-dep, duplicate arg (including identical args that would otherwise succeed), and trailing `@` fail with specific errors.
+	if err := Get(ctx, Options{WorkingDir: aDir, CacheDir: cacheDir, ClientOptions: proxyOpts, Getenv: func(string) string { return "" }}, []string{"github.com/acme/a@v1.0.0"}); !errors.Is(err, config.ErrInvalidSchema) || !strings.Contains(err.Error(), "cannot depend on itself") {
+		t.Fatalf("Get(self-dep) = %v, want ErrInvalidSchema + self-dep message", err)
+	}
+	if err := Get(ctx, Options{WorkingDir: aDir, CacheDir: cacheDir, ClientOptions: proxyOpts, Getenv: func(string) string { return "" }}, []string{"example.com/acme/shared@v2.0.0", "example.com/acme/shared@v2.0.0"}); err == nil || !strings.Contains(err.Error(), "duplicate module argument") {
+		t.Fatalf("Get(duplicate identical args) = %v, want duplicate module argument error", err)
+	}
+	if err := Get(ctx, Options{WorkingDir: aDir, CacheDir: cacheDir, ClientOptions: proxyOpts, Getenv: func(string) string { return "" }}, []string{"example.com/acme/shared@"}); !errors.Is(err, mod.ErrInvalidVersion) {
+		t.Fatalf("Get(trailing @) = %v, want ErrInvalidVersion", err)
+	}
+
+	// Local dir-replaced module resolves offline without network (`v0.0.0` when absent, workspace floor when held by sibling),
+	// while explicit branch query fails with dir-replace error (not ErrProxyOff).
+	if err := Get(ctx, Options{WorkingDir: aDir, CacheDir: cacheDir, ClientOptions: offlineOpts, Getenv: func(string) string { return "" }}, []string{"example.com/local/dep@main"}); err == nil || errors.Is(err, fetch.ErrProxyOff) || !strings.Contains(err.Error(), "replaced by local directory") {
+		t.Fatalf("Get(dir-replaced@main) = %v, want local-directory error (not ErrProxyOff)", err)
+	}
+	if err := Get(ctx, Options{WorkingDir: aDir, CacheDir: cacheDir, ClientOptions: proxyOpts, Getenv: func(string) string { return "" }}, []string{"example.com/local/dep"}); err != nil {
+		t.Fatalf("Get(dir-replaced without @version) failed: %v", err)
+	}
+	parsedA, err := config.ParseManifest(mustReadFile(t, filepath.Join(aDir, "pb.yaml")))
+	if err != nil || parsedA.Deps["example.com/local/dep"] != "v0.0.0" {
+		t.Fatalf("expected example.com/local/dep: v0.0.0 in a/pb.yaml, got %v (err=%v)", parsedA.Deps, err)
+	}
+	// When sibling `b` holds `example.com/local/dep: v1.0.0`, unversioned `Get(a, ["example.com/local/dep"])`
+	// adopts the workspace floor `v1.0.0` cleanly instead of failing on synthesized `v0.0.0`, while explicit
+	// `example.com/local/dep@v0.0.0` still fails as a blocked downgrade.
+	pbtest.WriteFilesIn(t, wsDir, map[string]string{
+		"a/pb.yaml": "module: github.com/acme/a\ndeps:\n  example.com/acme/shared: v2.0.0\n",
+		"b/pb.yaml": "module: github.com/acme/b\ndeps:\n  example.com/acme/shared: v2.0.0\n  example.com/local/dep: v1.0.0\n",
+	})
+	if err := Get(ctx, Options{WorkingDir: aDir, CacheDir: cacheDir, ClientOptions: proxyOpts, Getenv: func(string) string { return "" }}, []string{"example.com/local/dep@v0.0.0"}); !errors.As(err, &blocked) {
+		t.Fatalf("Get(explicit dir-replaced@v0.0.0 below sibling v1.0.0) = %v, want DowngradeBlockedError", err)
+	}
+	if err := Get(ctx, Options{WorkingDir: aDir, CacheDir: cacheDir, ClientOptions: proxyOpts, Getenv: func(string) string { return "" }}, []string{"example.com/local/dep"}); err != nil {
+		t.Fatalf("Get(unversioned dir-replaced with sibling v1.0.0 floor) failed: %v", err)
+	}
+	parsedA, err = config.ParseManifest(mustReadFile(t, filepath.Join(aDir, "pb.yaml")))
+	if err != nil || parsedA.Deps["example.com/local/dep"] != "v1.0.0" {
+		t.Fatalf("expected example.com/local/dep: v1.0.0 adopting sibling floor, got %v (err=%v)", parsedA.Deps, err)
+	}
+
+	// 4b. Multi-arg unversioned dir-replace with external dep raising floor (`<dir-replace> <ext>@v1.0.0`),
+	//     and combined dead-dep removal (`<dead>@none <dir-replace>`), both resolve post-request MVS floor cleanly!
+	wrapperMod := mockProxyModule{
+		modPath: "example.com/acme/wrapper",
+		version: "v1.0.0",
+		files: map[string]string{
+			"pb.yaml":                 "module: example.com/acme/wrapper\ndeps:\n  example.com/local/dep: v2.0.0\n",
+			"wrapper/v1/wrap.proto":   "syntax = \"proto3\";\npackage wrapper.v1;\nimport \"l.proto\";\nmessage W { l.v1.L l = 1; }\n",
+		},
+	}
+	_, wrapProxyOpts := startMockModuleProxy(t, extMod, extModV2, wrapperMod)
+	pbtest.WriteFilesIn(t, wsDir, map[string]string{
+		"a/pb.yaml": "module: github.com/acme/a\ndeps:\n  example.com/acme/shared: v2.0.0\n",
+		"b/pb.yaml": "module: github.com/acme/b\ndeps:\n  example.com/acme/shared: v2.0.0\n",
+	})
+	if err := Get(ctx, Options{WorkingDir: aDir, CacheDir: cacheDir, ClientOptions: wrapProxyOpts, Getenv: func(string) string { return "" }}, []string{"example.com/local/dep", "example.com/acme/wrapper@v1.0.0"}); err != nil {
+		t.Fatalf("multi-arg Get(dir-replaced + wrapper@v1.0.0) failed: %v", err)
+	}
+	parsedA, err = config.ParseManifest(mustReadFile(t, filepath.Join(aDir, "pb.yaml")))
+	if err != nil || parsedA.Deps["example.com/local/dep"] != "v2.0.0" || parsedA.Deps["example.com/acme/wrapper"] != "v1.0.0" {
+		t.Fatalf("multi-arg Get deps = %v (err=%v), want local/dep=v2.0.0 + wrapper=v1.0.0", parsedA.Deps, err)
+	}
+	// Dead dep removal alongside unversioned dir-replace preserves `wrapper` and adopts `local/dep@v2.0.0`.
+	pbtest.WriteFilesIn(t, wsDir, map[string]string{
+		"a/pb.yaml": "module: github.com/acme/a\ndeps:\n  example.com/acme/shared: v2.0.0\n  example.com/acme/wrapper: v1.0.0\n  example.com/dead/gone: v1.0.0\n",
+	})
+	if err := Get(ctx, Options{WorkingDir: aDir, CacheDir: cacheDir, ClientOptions: wrapProxyOpts, Getenv: func(string) string { return "" }}, []string{"example.com/dead/gone@none", "example.com/local/dep"}); err != nil {
+		t.Fatalf("Get(dead@none + dir-replaced) failed: %v", err)
+	}
+	parsedA, err = config.ParseManifest(mustReadFile(t, filepath.Join(aDir, "pb.yaml")))
+	if err != nil || parsedA.Deps["example.com/local/dep"] != "v2.0.0" || parsedA.Deps["example.com/acme/wrapper"] != "v1.0.0" {
+		t.Fatalf("Get(dead@none + dir-replaced) deps = %v (err=%v), want local/dep=v2.0.0 + wrapper=v1.0.0", parsedA.Deps, err)
+	}
+	if _, hasDead := parsedA.Deps["example.com/dead/gone"]; hasDead {
+		t.Fatalf("dead dep not removed: %v", parsedA.Deps)
+	}
+
+	// Downgrading `shared` to v1.0.0 alongside unversioned `local/dep` MUST prune unused indirect floor
+	// `wrapper2@v1.0.0` (which required `shared@v2.0.0` + `local/dep@v2.0.0`) BEFORE computing `local/dep`'s
+	// floor, so `a/pb.yaml` records `local/dep: v0.0.0` (NOT phantom `v2.0.0`)!
+	wrapperWithShared := mockProxyModule{
+		modPath: "example.com/acme/wrapper2",
+		version: "v1.0.0",
+		files: map[string]string{
+			"pb.yaml":                 "module: example.com/acme/wrapper2\ndeps:\n  example.com/acme/shared: v2.0.0\n  example.com/local/dep: v2.0.0\n",
+			"wrapper2/v1/wrap.proto":  "syntax = \"proto3\";\npackage wrapper2.v1;\nimport \"l.proto\";\nmessage W2 { l.v1.L l = 1; }\n",
+		},
+	}
+	_, wrap2ProxyOpts := startMockModuleProxy(t, extMod, extModV2, wrapperWithShared)
+	pbtest.WriteFilesIn(t, wsDir, map[string]string{
+		"a/pb.yaml": "module: github.com/acme/a\ndeps:\n  example.com/acme/shared: v2.0.0\n  example.com/acme/wrapper2: v1.0.0\n",
+		"b/pb.yaml": "module: github.com/acme/b\ndeps:\n  example.com/acme/shared: v1.0.0\n",
+	})
+	if err := Get(ctx, Options{WorkingDir: aDir, CacheDir: cacheDir, ClientOptions: wrap2ProxyOpts, Getenv: func(string) string { return "" }}, []string{"example.com/acme/shared@v1.0.0", "example.com/local/dep"}); err != nil {
+		t.Fatalf("Get(downgrade shared@v1.0.0 + unversioned local/dep) failed: %v", err)
+	}
+	parsedA, err = config.ParseManifest(mustReadFile(t, filepath.Join(aDir, "pb.yaml")))
+	if err != nil || parsedA.Deps["example.com/acme/shared"] != "v1.0.0" || parsedA.Deps["example.com/local/dep"] != "v0.0.0" {
+		t.Fatalf("Get(downgrade + local/dep) deps = %v (err=%v), want shared=v1.0.0 + local/dep=v0.0.0", parsedA.Deps, err)
+	}
+	if _, hasW2 := parsedA.Deps["example.com/acme/wrapper2"]; hasW2 {
+		t.Fatalf("expected unused wrapper2 pruned, got %v", parsedA.Deps)
+	}
+
+	// 4c. `pb dep get` in member `a/` succeeds when unrelated sibling `b/` declares unbuilt `path:` and `descriptor_set:`
+	//     inputs — including when `a/` has an unsatisfied Editions `option_dependency` OR imports a file from a second
+	//     VALID `descriptor_set` on sibling `b/` — while failing closed if `a/` has an unresolved required import!
+	aOptDSBytes, err := proto.Marshal(&descriptorpb.FileDescriptorSet{
+		File: []*descriptorpb.FileDescriptorProto{
+			{
+				Name:             proto.String("a_opt/v1/opt.proto"),
+				OptionDependency: []string{"unsatisfied/v1/opt.proto"},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	bValidDSBytes, err := proto.Marshal(&descriptorpb.FileDescriptorSet{
+		File: []*descriptorpb.FileDescriptorProto{
+			{
+				Name: proto.String("b_valid/v1/x.proto"),
+			},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(aDir, "a_opt.binpb"), aOptDSBytes, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(wsDir, "b", "b_valid.binpb"), bValidDSBytes, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	pbtest.WriteFilesIn(t, wsDir, map[string]string{
+		"a/pb.yaml": "module: github.com/acme/a\ndeps:\n  example.com/acme/shared: v2.0.0\nlint:\n  inputs:\n    - descriptor_set: a_opt.binpb\n",
+		"b/pb.yaml": "module: github.com/acme/b\ndeps:\n  example.com/acme/shared: v2.0.0\nlint:\n  inputs:\n    - path: unbuilt_sibling.proto\n    - descriptor_set: dist/unbuilt_sibling.binpb\n    - descriptor_set: b_valid.binpb\n",
+	})
+	origAProto := mustReadFile(t, filepath.Join(aDir, "a.proto"))
+	// `a/` imports both `shared/v1/ref.proto` AND `b_valid/v1/x.proto` (from sibling `b`'s valid descriptor_set,
+	// after sibling `b`'s preceding unbuilt `lint.inputs` descriptor_set AND `a`'s unsatisfied `OptionDependency`)!
+	pbtest.WriteFilesIn(t, wsDir, map[string]string{
+		"a/a.proto": "syntax = \"proto3\";\npackage a.v1;\nimport \"shared/v1/ref.proto\";\nimport \"b_valid/v1/x.proto\";\nmessage A { shared.v1.Ref r = 1; }\n",
+	})
+	if err := Get(ctx, Options{WorkingDir: aDir, CacheDir: cacheDir, ClientOptions: proxyOpts, Getenv: func(string) string { return "" }}, []string{"example.com/local/dep@v1.0.0"}); err != nil {
+		t.Fatalf("Get(a/) should succeed with unsatisfied optDep + sibling valid DS + sibling unbuilt DS/path, got: %v", err)
+	}
+	// Negative control: unresolved REQUIRED import in `a/` surfaces sibling `b/`'s deferred missing descriptor_set error.
+	pbtest.WriteFilesIn(t, wsDir, map[string]string{
+		"a/a.proto": "syntax = \"proto3\";\npackage a.v1;\nimport \"shared/v1/ref.proto\";\nimport \"missing_from_b_ds/v1/x.proto\";\nmessage A { shared.v1.Ref r = 1; }\n",
+	})
+	if err := Get(ctx, Options{WorkingDir: aDir, CacheDir: cacheDir, ClientOptions: proxyOpts, Getenv: func(string) string { return "" }}, []string{"example.com/local/dep@v1.0.0"}); err == nil || !strings.Contains(err.Error(), "unbuilt_sibling.binpb") {
+		t.Fatalf("Get(a/) with unresolved import + missing sibling descriptor_set = %v, want sibling descriptor_set error", err)
+	}
+	if err := os.WriteFile(filepath.Join(aDir, "a.proto"), origAProto, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// 5. `pb dep update` hardening:
+	//    - memoizes `Latest` across workspace members (1 HTTP `/@latest` call for shared dep across a + b)
+	//    - rejects plugin removed from manifest even if present in pb.lock
+	//    - routes `:tag@sha256:...` to ValidateOCIPluginRef
+	//    - rejects trailing `@`
+	// First lower both members to v1.0.0 and write a lockfile with a stale removed plugin entry.
+	pbtest.WriteFilesIn(t, wsDir, map[string]string{
+		"a/pb.yaml": "module: github.com/acme/a\ndeps:\n  example.com/acme/shared: v1.0.0\n",
+		"b/pb.yaml": "module: github.com/acme/b\ndeps:\n  example.com/acme/shared: v1.0.0\n",
+	})
+	if _, err := TidyProject(ctx, TidyOptions{WorkingDir: wsDir, CacheDir: cacheDir, ClientOptions: proxyOpts, Getenv: func(string) string { return "" }}); err != nil {
+		t.Fatalf("TidyProject(wsDir): %v", err)
+	}
+	lf, err := config.ParseLock(mustReadFile(t, filepath.Join(wsDir, "pb.lock")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	lf.Plugins = append(lf.Plugins, config.PluginPin{
+		Ref:        "ghcr.io/acme/removed:v1.0.0",
+		Scheme:     "oci",
+		Digest:     "sha256:" + strings.Repeat("d", 64),
+		Provenance: config.ProvenanceRecord{Type: config.ProvNone},
+	})
+	lfBytes, err := config.FormatLock(lf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(wsDir, "pb.lock"), lfBytes, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Removed plugin in pb.lock MUST be rejected by targeted Update.
+	if err := Update(ctx, Options{WorkingDir: wsDir, CacheDir: cacheDir, ClientOptions: proxyOpts, Getenv: func(string) string { return "" }}, []string{"ghcr.io/acme/removed:v1.0.0"}); err == nil || !strings.Contains(err.Error(), "not a declared generate plugin") {
+		t.Fatalf("Update(removed lock plugin) = %v, want undeclared plugin error", err)
+	}
+	// Sibling member's declared plugin MUST remain updatable when running `pb dep update <plugin>` from inside member `a/`.
+	sibOCIHandler := ocitest.NewReferrersHandler()
+	sibOCIRT := ocitest.NewHostBoundTransport("oci.pb.invalid", sibOCIHandler)
+	sibPlugRef := "oci.pb.invalid/acme/sibgen:v1.0.0"
+	sibPlugTree := t.TempDir()
+	pbtest.WriteFilesIn(t, sibPlugTree, map[string]string{"bin/gen": "#!/bin/sh\n"})
+	if _, err := gen.PushPlugin(ctx, gen.PushPluginOptions{
+		Reference:  sibPlugRef,
+		Entrypoint: []string{"/bin/gen"},
+		Platforms:  map[string]string{runtime.GOOS + "/" + runtime.GOARCH: sibPlugTree},
+		Transport:  sibOCIRT,
+		Getenv:     func(string) string { return "" },
+	}); err != nil {
+		t.Fatalf("PushPlugin(sibPlugRef): %v", err)
+	}
+	pbtest.WriteFilesIn(t, wsDir, map[string]string{
+		"b/pb.yaml": "module: github.com/acme/b\ndeps:\n  example.com/acme/shared: v1.0.0\ngenerate:\n  plugins:\n    - ref: " + sibPlugRef + "\n      out: gen\n",
+	})
+	if err := Update(ctx, Options{WorkingDir: aDir, CacheDir: cacheDir, ClientOptions: proxyOpts, OCITransport: sibOCIRT, Getenv: func(string) string { return "" }}, []string{sibPlugRef}); err != nil {
+		t.Fatalf("Update from member a/ for plugin declared in sibling b/ failed: %v", err)
+	}
+	// Restore b/pb.yaml without plugin before the bulk Update test below.
+	pbtest.WriteFilesIn(t, wsDir, map[string]string{
+		"b/pb.yaml": "module: github.com/acme/b\ndeps:\n  example.com/acme/shared: v1.0.0\n",
+	})
+	// `:tag@sha256:...` routes to ValidateOCIPluginRef (mentioning `@digest`, not module path).
+	if err := Update(ctx, Options{WorkingDir: wsDir, CacheDir: cacheDir, ClientOptions: proxyOpts, Getenv: func(string) string { return "" }}, []string{"ghcr.io/acme/p:v1.0.0@sha256:" + strings.Repeat("a", 64)}); err == nil || !strings.Contains(err.Error(), "@digest") {
+		t.Fatalf("Update(plugin:tag@sha256) = %v, want OCI @digest validation error", err)
+	}
+	// Trailing `@` fails closed.
+	if err := Update(ctx, Options{WorkingDir: wsDir, CacheDir: cacheDir, ClientOptions: proxyOpts, Getenv: func(string) string { return "" }}, []string{"example.com/acme/shared@"}); !errors.Is(err, mod.ErrInvalidVersion) {
+		t.Fatalf("Update(trailing @) = %v, want ErrInvalidVersion", err)
+	}
+
+	// Bulk Update memoizes Latest across workspace members `a` and `b`.
+	counter := &countingRoundTripper{base: proxyOpts.HTTPClient.Transport}
+	countedOpts := *proxyOpts
+	countedOpts.HTTPClient = &http.Client{Transport: counter}
+	if err := Update(ctx, Options{WorkingDir: wsDir, CacheDir: cacheDir, ClientOptions: &countedOpts, Getenv: func(string) string { return "" }}, nil); err != nil {
+		t.Fatalf("bulk Update(wsDir): %v", err)
+	}
+	if got := counter.latests.Load(); got != 1 {
+		t.Fatalf("bulk Update called /@latest %d times for 1 shared dep across 2 workspace members, want 1", got)
+	}
+	for _, mem := range []string{"a", "b"} {
+		pm, err := config.ParseManifest(mustReadFile(t, filepath.Join(wsDir, mem, "pb.yaml")))
+		if err != nil || pm.Deps["example.com/acme/shared"] != "v2.0.0" {
+			t.Fatalf("%s/pb.yaml after bulk Update = %v (err=%v), want v2.0.0", mem, pm.Deps, err)
+		}
+	}
+}
+
+func mustReadFile(t *testing.T, p string) []byte {
+	t.Helper()
+	b, err := os.ReadFile(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
 }

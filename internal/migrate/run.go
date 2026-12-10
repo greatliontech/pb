@@ -339,7 +339,7 @@ func buildLayout(src *bufSource, baseModulePath string) (*migLayout, error) {
 		return nil, err
 	}
 	if baseModulePath == "" {
-		return nil, ErrNoModulePath
+		return nil, fmt.Errorf("%w (pass --module <module-path>)", ErrNoModulePath)
 	}
 	if err := config.ValidateModulePath(baseModulePath); err != nil {
 		return nil, err
@@ -637,7 +637,7 @@ func Run(ctx context.Context, opts Options) error {
 	if modulePath == "" {
 		modulePath, err = fetch.OriginPath(ctx, rootDir, rawGetenv)
 		if err != nil {
-			return err
+			return fmt.Errorf("%w (pass --module <module-path>)", err)
 		}
 	} else if err := config.ValidateModulePath(modulePath); err != nil {
 		return fmt.Errorf("--module %q: %v", modulePath, err)

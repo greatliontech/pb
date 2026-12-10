@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -58,7 +59,7 @@ func InitManifest(ctx context.Context, dir, explicitModule string, getenv func(s
 		var err error
 		modPath, err = fetch.OriginPath(ctx, dir, getenv)
 		if err != nil {
-			return "", fmt.Errorf("cannot derive module path from Git origin (pass `pb init <module-path>` explicitly): %w", err)
+			return "", fmt.Errorf("%w (pass `pb init <module-path>` explicitly)", err)
 		}
 	}
 
@@ -144,33 +145,6 @@ func restoreManifestBackups(backups []manifestBackup) {
 	}
 }
 
-func resolveEnvAndLayout(opts Options) (*fetch.BootstrappedEnv, *config.ProjectLayout, func(string) string, string, error) {
-	getenv := opts.Getenv
-	workDir := opts.WorkingDir
-	if workDir == "" {
-		wd, err := os.Getwd()
-		if err != nil {
-			return nil, nil, nil, "", err
-		}
-		workDir = wd
-	}
-	layout, err := config.Discover(workDir)
-	if err != nil {
-		return nil, nil, nil, "", err
-	}
-	env, err := fetch.BootstrapEnv(fetch.BootstrapOptions{
-		MachineSettings: opts.MachineSettings,
-		TrustedRoot:     opts.TrustedRoot,
-		Cache:           opts.Cache,
-		CacheDir:        opts.CacheDir,
-		Getenv:          getenv,
-	})
-	if err != nil {
-		return nil, nil, nil, "", err
-	}
-	return env, layout, getenv, workDir, nil
-}
-
 // Verify recomputes cached digests and provenance offline against `pb.lock`
 // and the active `trust` policy (`REQ-mod-minimal-deps`).
 func Verify(ctx context.Context, opts Options) error {
@@ -186,11 +160,7 @@ func Verify(ctx context.Context, opts Options) error {
 		return fmt.Errorf("%s does not exist (run `pb dep tidy` or `pb dep download` first)", layout.LockPath)
 	}
 
-	members := layout.Members
-	if layout.Mode == config.ModeStandalone {
-		members = []config.MemberManifest{{UseDir: ".", Manifest: layout.RootManifest}}
-	}
-	replacements, err := mod.ComposeReplacements(layout.RootDir, layout.Work, members)
+	scope, err := resolveProjectScope(layout, true)
 	if err != nil {
 		return err
 	}
@@ -198,7 +168,7 @@ func Verify(ctx context.Context, opts Options) error {
 	client := opts.Client
 	if client == nil {
 		client, err = fetch.NewClientFromSettings(
-			env.MachineSettings, env.Cache, env.TrustedRoot, layout.EffectiveTrust, replacements, opts.ClientOptions, getenv,
+			env.MachineSettings, env.Cache, env.TrustedRoot, layout.EffectiveTrust, scope.replacements, opts.ClientOptions, getenv,
 		)
 		if err != nil {
 			return err
@@ -291,20 +261,19 @@ func Get(ctx context.Context, opts Options, args []string) (retErr error) {
 		return err
 	}
 
-	targetManifest, targetManifestPath, members, err := selectTargetManifestForGet(layout)
+	scope, err := resolveProjectScope(layout, true)
 	if err != nil {
 		return err
 	}
-	replacements, err := mod.ComposeReplacements(layout.RootDir, layout.Work, members)
+	targetIdx, err := selectTargetUnitIndexForGet(layout, scope.units)
 	if err != nil {
 		return err
 	}
-	ownedModules := make(map[string]bool, len(members))
-	for _, mm := range members {
-		if mm.Manifest != nil && mm.Manifest.Module != "" {
-			ownedModules[mm.Manifest.Module] = true
-		}
-	}
+	targetUnit := scope.units[targetIdx]
+	targetManifest := targetUnit.manifest
+	targetManifestPath := targetUnit.manifestPath
+	replacements := scope.replacements
+	ownedModules := scope.ownedModules
 
 	client := opts.Client
 	if client == nil {
@@ -329,21 +298,50 @@ func Get(ctx context.Context, opts Options, args []string) (retErr error) {
 		}
 	}
 
+	loader := newModuleLoader(ctx, client, replacements, existingModPins, existingRulePins, nil, true, false)
+	mvsLoad := loader.mvsLoad
+
+	currentReqs, err := mod.DepsToRequirements(targetManifest.Deps)
+	if err != nil {
+		return fmt.Errorf("%s: %w", targetManifestPath, err)
+	}
+
 	var getReqs []mod.GetRequest
+	var unversionedDirReplaces []string
+	seenArgs := make(map[string]bool, len(args))
 	for _, rawSpec := range args {
-		modPath, query, hasAt := strings.Cut(strings.TrimSpace(rawSpec), "@")
+		spec := strings.TrimSpace(rawSpec)
+		modPath, query, hasAt := strings.Cut(spec, "@")
 		if err := config.ValidateModulePath(modPath); err != nil {
 			return err
 		}
+		if hasAt && query == "" {
+			return fmt.Errorf("%w: missing version or query after '@' in %q", mod.ErrInvalidVersion, rawSpec)
+		}
+		if targetManifest.Module != "" && modPath == targetManifest.Module {
+			return fmt.Errorf("%w: module %q cannot depend on itself", config.ErrInvalidSchema, modPath)
+		}
+		if seenArgs[modPath] {
+			return fmt.Errorf("duplicate module argument %q", modPath)
+		}
+		seenArgs[modPath] = true
+
 		if hasAt && query == "none" {
 			getReqs = append(getReqs, mod.GetRequest{Path: modPath, None: true})
 			continue
 		}
-		if !hasAt || query == "" {
+		if !hasAt {
 			query = "latest"
 		}
 		if v, vErr := mod.ParseVersion(query); vErr == nil {
 			getReqs = append(getReqs, mod.GetRequest{Path: modPath, Version: v})
+			continue
+		}
+		if rr, ok := replacements[modPath]; ok && rr.IsDir() {
+			if query != "latest" {
+				return fmt.Errorf("cannot resolve query %q for %q: replaced by local directory %s (pass an explicit version such as %s@v0.0.0)", query, modPath, rr.RawDir, modPath)
+			}
+			unversionedDirReplaces = append(unversionedDirReplaces, modPath)
 			continue
 		}
 		queryModPath := modPath
@@ -357,25 +355,21 @@ func Get(ctx context.Context, opts Options, args []string) (retErr error) {
 		getReqs = append(getReqs, mod.GetRequest{Path: modPath, Version: vi.Version})
 	}
 
-	loader := newModuleLoader(ctx, client, replacements, existingModPins, existingRulePins, nil, true, false)
-	mvsLoad := loader.mvsLoad
+	ownerName := targetUnit.ownerName()
 
-	currentReqs, err := mod.DepsToRequirements(targetManifest.Deps)
-	if err != nil {
-		return fmt.Errorf("%s: %w", targetManifestPath, err)
+	// Seed unversioned local dir-replace targets at `v0.0.0` in the candidate
+	// graph used for direct-import discovery (local dir-replace loading ignores
+	// version), then run `ApplyGet` on explicit requests first so redundant
+	// indirect floors are pruned BEFORE deriving the post-request workspace MVS
+	// floor for each unversioned dir-replaced target.
+	candGetReqs := slices.Clone(getReqs)
+	v0, _ := mod.ParseVersion("v0.0.0")
+	for _, p := range unversionedDirReplaces {
+		candGetReqs = append(candGetReqs, mod.GetRequest{Path: p, Version: v0})
 	}
-
-	ownerName := targetManifest.Module
-	if ownerName == "" {
-		ownerName = layout.ActiveMember
-		if ownerName == "" {
-			ownerName = "."
-		}
-	}
-
 	directUsed, err := computeDirectUsedModules(
-		layout.RootDir, members, filepath.Dir(targetManifestPath), targetManifest, ownerName,
-		currentReqs, getReqs, ownedModules, loader,
+		scope.units, targetIdx,
+		currentReqs, candGetReqs, ownedModules, loader,
 	)
 	if err != nil {
 		return err
@@ -384,6 +378,77 @@ func Get(ctx context.Context, opts Options, args []string) (retErr error) {
 	updatedReqs, err := mod.ApplyGet(ownerName, currentReqs, directUsed, getReqs, ownedModules, mvsLoad)
 	if err != nil {
 		return err
+	}
+
+	if len(unversionedDirReplaces) > 0 {
+		targetMerged := make(map[string]mod.Version, len(updatedReqs)+len(unversionedDirReplaces))
+		for _, r := range updatedReqs {
+			targetMerged[r.Path] = r.Version
+		}
+		for _, p := range unversionedDirReplaces {
+			if _, exists := targetMerged[p]; !exists {
+				targetMerged[p] = v0
+			}
+		}
+		targetPostReqs := make([]mod.Requirement, 0, len(targetMerged))
+		for _, p := range slices.Sorted(maps.Keys(targetMerged)) {
+			targetPostReqs = append(targetPostReqs, mod.Requirement{Path: p, Version: targetMerged[p]})
+		}
+		wsPostRoots := make([]mod.RootModule, 0, len(scope.units))
+		for i, u := range scope.units {
+			reqs := targetPostReqs
+			if i != targetIdx {
+				var rErr error
+				reqs, rErr = mod.DepsToRequirements(u.manifest.Deps)
+				if rErr != nil {
+					return fmt.Errorf("%s: %w", u.manifestPath, rErr)
+				}
+			}
+			wsPostRoots = append(wsPostRoots, mod.RootModule{Name: u.ownerName(), Requirements: reqs})
+		}
+		postList, _, bErr := mod.BuildList(wsPostRoots, ownedModules, mvsLoad)
+		if bErr != nil {
+			return bErr
+		}
+		postSelected := make(map[string]mod.Version, len(postList))
+		for _, r := range postList {
+			postSelected[r.Path] = r.Version
+		}
+		for _, p := range unversionedDirReplaces {
+			ver := postSelected[p]
+			if !ver.IsValid() {
+				ver = v0
+			}
+			getReqs = append(getReqs, mod.GetRequest{Path: p, Version: ver})
+		}
+		updatedReqs, err = mod.ApplyGet(ownerName, updatedReqs, directUsed, getReqs, ownedModules, mvsLoad)
+		if err != nil {
+			return err
+		}
+	}
+
+	// In multi-member workspaces, verify that no sibling member forces any
+	// requested downgrade or `@none` target above its requested version before
+	// mutating `pb.yaml` (`REQ-mod-minimal-deps`).
+	if len(scope.units) > 1 {
+		wsRoots := make([]mod.RootModule, 0, len(scope.units))
+		for i, u := range scope.units {
+			reqs := updatedReqs
+			if i != targetIdx {
+				var rErr error
+				reqs, rErr = mod.DepsToRequirements(u.manifest.Deps)
+				if rErr != nil {
+					return fmt.Errorf("%s: %w", u.manifestPath, rErr)
+				}
+			}
+			wsRoots = append(wsRoots, mod.RootModule{
+				Name:         u.ownerName(),
+				Requirements: reqs,
+			})
+		}
+		if err := mod.VerifyGetAcrossRoots(wsRoots, getReqs, ownedModules, mvsLoad); err != nil {
+			return err
+		}
 	}
 
 	// Minimize `updatedReqs` while keeping explicitly requested non-`@none` direct additions.
@@ -455,58 +520,6 @@ func shouldAdvanceVersion(cur string, candidate mod.Version) bool {
 	return mod.Compare(candidate, curV) > 0
 }
 
-type manifestUnit struct {
-	manifestPath string
-	manifest     *config.Manifest
-}
-
-type projectScope struct {
-	units        []manifestUnit
-	members      []config.MemberManifest
-	ownedModules map[string]bool
-	replacements map[string]mod.ResolvedReplace
-}
-
-func resolveProjectScope(layout *config.ProjectLayout) (*projectScope, error) {
-	var units []manifestUnit
-	var members []config.MemberManifest
-	if layout.Mode == config.ModeStandalone {
-		members = []config.MemberManifest{{UseDir: ".", Manifest: layout.RootManifest}}
-		units = []manifestUnit{{
-			manifestPath: filepath.Join(layout.RootDir, config.ManifestFileName),
-			manifest:     layout.RootManifest,
-		}}
-	} else {
-		members = layout.Members
-		for _, mm := range layout.Members {
-			if layout.ActiveMember != "." && mm.UseDir != layout.ActiveMember {
-				continue
-			}
-			units = append(units, manifestUnit{
-				manifestPath: filepath.Join(layout.RootDir, filepath.FromSlash(mm.UseDir), config.ManifestFileName),
-				manifest:     mm.Manifest,
-			})
-		}
-	}
-
-	replacements, err := mod.ComposeReplacements(layout.RootDir, layout.Work, members)
-	if err != nil {
-		return nil, err
-	}
-	ownedModules := make(map[string]bool, len(members))
-	for _, mm := range members {
-		if mm.Manifest != nil && mm.Manifest.Module != "" {
-			ownedModules[mm.Manifest.Module] = true
-		}
-	}
-	return &projectScope{
-		units:        units,
-		members:      members,
-		ownedModules: ownedModules,
-		replacements: replacements,
-	}, nil
-}
-
 // OutdatedKind classifies a checked dependency entry reported by `Outdated`.
 type OutdatedKind string
 
@@ -570,7 +583,7 @@ func Outdated(ctx context.Context, opts Options) ([]OutdatedItem, error) {
 	if err != nil {
 		return nil, err
 	}
-	scope, err := resolveProjectScope(layout)
+	scope, err := resolveProjectScope(layout, false)
 	if err != nil {
 		return nil, err
 	}
@@ -627,37 +640,24 @@ func Outdated(ctx context.Context, opts Options) ([]OutdatedItem, error) {
 			add(OutdatedKindRuleset, p, imp.Version)
 			hasModOrRuleset = true
 		}
-		if u.manifest.Generate != nil {
-			collectPlugins := func(jc config.GenerateJob) error {
-				for _, pl := range jc.Plugins {
-					if pl.Ref == "" {
-						continue
-					}
-					repo, tag, sErr := fetch.SplitOCIPluginRef(pl.Ref)
-					if sErr != nil {
-						return sErr
-					}
-					if !fetch.IsPluginVersionTag(tag) {
-						continue
-					}
-					add(OutdatedKindPlugin, repo, tag)
-					hasPlugin = true
-				}
-				return nil
+		var pluginErr error
+		u.manifest.ForEachPluginSpec(func(pl config.PluginSpec) {
+			if pluginErr != nil || pl.Ref == "" {
+				return
 			}
-			if err := collectPlugins(u.manifest.Generate.GenerateJob); err != nil {
-				return nil, err
+			repo, tag, sErr := fetch.SplitOCIPluginRef(pl.Ref)
+			if sErr != nil {
+				pluginErr = sErr
+				return
 			}
-			jobNames := make([]string, 0, len(u.manifest.Generate.Jobs))
-			for name := range u.manifest.Generate.Jobs {
-				jobNames = append(jobNames, name)
+			if !fetch.IsPluginVersionTag(tag) {
+				return
 			}
-			slices.Sort(jobNames)
-			for _, name := range jobNames {
-				if err := collectPlugins(u.manifest.Generate.Jobs[name]); err != nil {
-					return nil, err
-				}
-			}
+			add(OutdatedKindPlugin, repo, tag)
+			hasPlugin = true
+		})
+		if pluginErr != nil {
+			return nil, pluginErr
 		}
 	}
 
@@ -761,12 +761,11 @@ func Update(ctx context.Context, opts Options, args []string) (retErr error) {
 	if err != nil {
 		return err
 	}
-	scope, err := resolveProjectScope(layout)
+	scope, err := resolveProjectScope(layout, false)
 	if err != nil {
 		return err
 	}
 	units := scope.units
-	members := scope.members
 	replacements := scope.replacements
 	ownedModules := scope.ownedModules
 
@@ -787,25 +786,12 @@ func Update(ctx context.Context, opts Options, args []string) (retErr error) {
 		existingLock = parsed
 	}
 	declaredPlugins := make(map[string]bool)
-	noteJobPlugins := func(jc config.GenerateJob) {
-		for _, pl := range jc.Plugins {
+	for _, mm := range scope.members {
+		mm.Manifest.ForEachPluginSpec(func(pl config.PluginSpec) {
 			if pl.Ref != "" {
 				declaredPlugins[pl.Ref] = true
 			}
-		}
-	}
-	for _, mm := range members {
-		if mm.Manifest != nil && mm.Manifest.Generate != nil {
-			noteJobPlugins(mm.Manifest.Generate.GenerateJob)
-			for _, j := range mm.Manifest.Generate.Jobs {
-				noteJobPlugins(j)
-			}
-		}
-	}
-	if existingLock != nil {
-		for _, pp := range existingLock.Plugins {
-			declaredPlugins[pp.Ref] = true
-		}
+		})
 	}
 
 	refreshMods := make(map[string]bool)
@@ -822,30 +808,39 @@ func Update(ctx context.Context, opts Options, args []string) (retErr error) {
 		pullFlag = "always"
 		pullSet = true
 
+		latestCache := make(map[string]mod.Version)
+		resolveLatest := func(modPath string) (mod.Version, error) {
+			if v, ok := latestCache[modPath]; ok {
+				return v, nil
+			}
+			vi, lErr := client.Latest(ctx, modPath)
+			if lErr != nil {
+				return mod.Version{}, lErr
+			}
+			latestCache[modPath] = vi.Version
+			return vi.Version, nil
+		}
+
 		for _, u := range units {
 			changed := false
-			for depPath, curVer := range u.manifest.Deps {
+			for _, depPath := range slices.Sorted(maps.Keys(u.manifest.Deps)) {
+				curVer := u.manifest.Deps[depPath]
 				if ownedModules[depPath] {
 					continue
 				}
 				if _, ok := replacements[depPath]; ok {
 					continue
 				}
-				vi, lErr := client.Latest(ctx, depPath)
+				latestVer, lErr := resolveLatest(depPath)
 				if lErr != nil {
 					return lErr
 				}
-				if shouldAdvanceVersion(curVer, vi.Version) {
-					u.manifest.Deps[depPath] = vi.Version.String()
+				if shouldAdvanceVersion(curVer, latestVer) {
+					u.manifest.Deps[depPath] = latestVer.String()
 					changed = true
 				}
 			}
-			rsAliases := make([]string, 0, len(u.manifest.Rulesets))
-			for alias := range u.manifest.Rulesets {
-				rsAliases = append(rsAliases, alias)
-			}
-			slices.Sort(rsAliases)
-			for _, alias := range rsAliases {
+			for _, alias := range slices.Sorted(maps.Keys(u.manifest.Rulesets)) {
 				target := u.manifest.Rulesets[alias]
 				p := target.Path
 				if config.IsLocalOrAbsPath(p) || ownedModules[p] {
@@ -854,12 +849,12 @@ func Update(ctx context.Context, opts Options, args []string) (retErr error) {
 				if _, ok := replacements[p]; ok {
 					continue
 				}
-				vi, lErr := client.Latest(ctx, p)
+				latestVer, lErr := resolveLatest(p)
 				if lErr != nil {
 					return lErr
 				}
-				if shouldAdvanceVersion(target.Version, vi.Version) {
-					target.Version = vi.Version.String()
+				if shouldAdvanceVersion(target.Version, latestVer) {
+					target.Version = latestVer.String()
 					u.manifest.Rulesets[alias] = target
 					changed = true
 				}
@@ -873,8 +868,10 @@ func Update(ctx context.Context, opts Options, args []string) (retErr error) {
 	} else {
 		for _, rawArg := range args {
 			arg := strings.TrimSpace(rawArg)
-			// Check if `arg` names an OCI plugin `<registry>/<repo>:<tag>`.
-			if strings.Contains(arg, ":") && !strings.Contains(arg, "@") {
+			modPath, query, hasAt := strings.Cut(arg, "@")
+			// Any target with `:` before `@` (e.g. `<registry>/<repo>:<tag>` or `<repo>:<tag>@sha256:...`)
+			// names an OCI plugin ref rather than a module path (`REQ-mod-path-syntax`).
+			if strings.Contains(modPath, ":") {
 				if err := config.ValidateOCIPluginRef(arg); err != nil {
 					return err
 				}
@@ -884,9 +881,11 @@ func Update(ctx context.Context, opts Options, args []string) (retErr error) {
 				refreshPlugins[arg] = true
 				continue
 			}
-			modPath, query, hasAt := strings.Cut(arg, "@")
 			if err := config.ValidateModulePath(modPath); err != nil {
 				return err
+			}
+			if hasAt && query == "" {
+				return fmt.Errorf("%w: missing version or query after '@' in %q", mod.ErrInvalidVersion, rawArg)
 			}
 			if ownedModules[modPath] {
 				return fmt.Errorf("cannot update %q: owned workspace module", modPath)
@@ -1057,40 +1056,38 @@ func Update(ctx context.Context, opts Options, args []string) (retErr error) {
 	return nil
 }
 
-func selectTargetManifestForGet(layout *config.ProjectLayout) (*config.Manifest, string, []config.MemberManifest, error) {
+func selectTargetUnitIndexForGet(layout *config.ProjectLayout, units []projectUnit) (int, error) {
 	if layout.Mode == config.ModeStandalone {
-		return layout.RootManifest, filepath.Join(layout.RootDir, config.ManifestFileName), []config.MemberManifest{{
-			UseDir:   ".",
-			Manifest: layout.RootManifest,
-		}}, nil
+		return 0, nil
 	}
 	if layout.ActiveMember == "." {
-		for _, mm := range layout.Members {
-			if mm.UseDir == "." {
-				return mm.Manifest, filepath.Join(layout.RootDir, config.ManifestFileName), layout.Members, nil
+		for i, u := range units {
+			if u.useDir == "." {
+				return i, nil
 			}
 		}
-		return nil, "", nil, errors.New("run `pb dep get` inside a specific workspace member directory")
+		return -1, errors.New("run `pb dep get` inside a specific workspace member directory")
 	}
-	for _, mm := range layout.Members {
-		if mm.UseDir == layout.ActiveMember {
-			return mm.Manifest, filepath.Join(layout.RootDir, filepath.FromSlash(mm.UseDir), config.ManifestFileName), layout.Members, nil
+	for i, u := range units {
+		if u.useDir == layout.ActiveMember {
+			return i, nil
 		}
 	}
-	return nil, "", nil, fmt.Errorf("active workspace member %q not found", layout.ActiveMember)
+	return -1, fmt.Errorf("active workspace member %q not found", layout.ActiveMember)
 }
 
 func computeDirectUsedModules(
-	rootDir string,
-	members []config.MemberManifest,
-	moduleDir string,
-	m *config.Manifest,
-	ownerName string,
+	units []projectUnit,
+	targetIdx int,
 	currentReqs []mod.Requirement,
 	getReqs []mod.GetRequest,
 	ownedModules map[string]bool,
 	loader *moduleLoader,
 ) (map[string]bool, error) {
+	targetUnit := units[targetIdx]
+	m := targetUnit.manifest
+	ownerName := targetUnit.ownerName()
+
 	directUsed := make(map[string]bool)
 
 	// Any explicit `inputs[].module` in `m` counts as direct usage.
@@ -1100,76 +1097,12 @@ func computeDirectUsedModules(
 		}
 	}
 
-	ownProtos := make(map[string][]string)
-	ownedProtoByImport := make(map[string]string)
-	ownedImportByHost := make(map[string]string)
-	if m.Module != "" {
-		scannedOwn, hostPaths, _, err := scanModuleDir(moduleDir, m.Root, true, true, false, true)
-		if err != nil {
-			return nil, fmt.Errorf("%s: %w", m.Module, err)
-		}
-		ownProtos = scannedOwn
-		for imp := range ownProtos {
-			ownedProtoByImport[imp] = m.Module
-			if hp := hostPaths[imp]; hp != "" {
-				ownedImportByHost[canonicalHostFilePath(hp)] = imp
-			}
-		}
-	}
-
-	sibProtosByMod := make(map[string]map[string][]string)
-	for _, mm := range members {
-		if mm.Manifest == nil || mm.Manifest.Module == "" || mm.Manifest.Module == m.Module {
-			continue
-		}
-		sibDir := filepath.Join(rootDir, filepath.FromSlash(mm.UseDir))
-		sibProtos, sibHosts, _, sErr := scanModuleDir(sibDir, mm.Manifest.Root, true, false, false, true)
-		if sErr != nil {
-			return nil, fmt.Errorf("%s: %w", mm.Manifest.Module, sErr)
-		}
-		sibProtosByMod[mm.Manifest.Module] = sibProtos
-		for imp := range sibProtos {
-			ownedProtoByImport[imp] = mm.Manifest.Module
-			if hp := sibHosts[imp]; hp != "" {
-				ownedImportByHost[canonicalHostFilePath(hp)] = imp
-			}
-		}
-	}
-
-	unitAux, err := scanUnitLocalInputs(moduleDir, m, ownedImportByHost)
+	wsIdx, err := scanWorkspaceProtos(units, targetIdx)
 	if err != nil {
-		return nil, fmt.Errorf("%s: %w", ownerName, err)
+		return nil, err
 	}
-	if len(ownProtos) == 0 && len(unitAux.entries) == 0 {
+	if len(wsIdx.unitProtos[targetIdx]) == 0 && len(wsIdx.unitAux[targetIdx].entries) == 0 {
 		return directUsed, nil
-	}
-
-	unitPathFiles := make(map[string]auxFileDeps, len(unitAux.pathFiles))
-	for p, afd := range unitAux.pathFiles {
-		if ownedProtoByImport[p] == "" {
-			unitPathFiles[p] = afd
-		}
-	}
-	workspaceDSFiles := make(map[string]auxFileDeps, len(unitAux.dsFiles))
-	for p, afd := range unitAux.dsFiles {
-		if ownedProtoByImport[p] == "" {
-			workspaceDSFiles[p] = afd
-		}
-	}
-	for _, mm := range members {
-		if mm.Manifest == nil {
-			continue
-		}
-		sibDir := filepath.Join(rootDir, filepath.FromSlash(mm.UseDir))
-		sibAux, sErr := scanUnitLocalInputs(sibDir, mm.Manifest, ownedImportByHost)
-		if sErr != nil || sibAux == nil {
-			continue
-		}
-		for p, afd := range sibAux.dsFiles {
-			if ownedProtoByImport[p] == "" {
-				workspaceDSFiles[p] = mergeAuxFileDeps(workspaceDSFiles[p], afd)
-			}
-		}
 	}
 
 	noneSet := make(map[string]bool)
@@ -1209,11 +1142,9 @@ func computeDirectUsedModules(
 		}
 	}
 
-	for sibMod, sibProtos := range sibProtosByMod {
-		if !noneSet[sibMod] {
-			for imp := range sibProtos {
-				addActive(imp, sibMod)
-			}
+	for imp, ownerMod := range wsIdx.ownedProtoByImport {
+		if ownerMod != m.Module && !noneSet[ownerMod] {
+			addActive(imp, ownerMod)
 		}
 	}
 	for _, req := range postCandList {
@@ -1234,15 +1165,15 @@ func computeDirectUsedModules(
 		if fallbackProviders != nil {
 			return fallbackProviders, nil
 		}
-		fallbackProviders = make(map[string][]string)
+		fb := make(map[string][]string)
 		addFallback := func(imp, modPath string) {
-			if !slices.Contains(fallbackProviders[imp], modPath) {
-				fallbackProviders[imp] = append(fallbackProviders[imp], modPath)
+			if !slices.Contains(fb[imp], modPath) {
+				fb[imp] = append(fb[imp], modPath)
 			}
 		}
-		for modPath, sibProtos := range sibProtosByMod {
-			for imp := range sibProtos {
-				addFallback(imp, modPath)
+		for imp, ownerMod := range wsIdx.ownedProtoByImport {
+			if ownerMod != m.Module {
+				addFallback(imp, ownerMod)
 			}
 		}
 		preCandList, _, bErr := mod.BuildList([]mod.RootModule{{Name: ownerName, Requirements: currentReqs}}, ownedModules, loader.mvsLoad)
@@ -1274,108 +1205,60 @@ func computeDirectUsedModules(
 				addFallback(imp, req.Path)
 			}
 		}
+		fallbackProviders = fb
 		return fallbackProviders, nil
 	}
 
-	type auxItem struct {
-		path          string
-		allowUnitPath bool
-	}
-	var auxQueue []auxItem
-	visitedAux := make(map[auxItem]bool)
-	enqueueAux := func(p string, allowUP bool) {
-		if p == "" {
-			return
-		}
-		it := auxItem{path: p, allowUnitPath: allowUP}
-		if !visitedAux[it] {
-			visitedAux[it] = true
-			auxQueue = append(auxQueue, it)
-		}
-	}
-
-	resolveDirectImport := func(imp string, allowUnitPath bool) error {
-		if _, isOwn := ownProtos[imp]; isOwn || schema.IsWellKnownImport(imp) {
-			return nil
-		}
+	resolveForGet := func(imp string, unitPathIdx int, isOptional bool) (string, bool, bool, error) {
 		provs := activeProviders[imp]
 		if len(provs) > 1 {
 			slices.Sort(provs)
-			return fmt.Errorf("ambiguous import %q provided by %s", imp, strings.Join(provs, ", "))
+			return "", false, false, fmt.Errorf("%w %q provided by %s", errAmbiguousImport, imp, strings.Join(provs, ", "))
 		}
 		if len(provs) == 1 {
-			directUsed[provs[0]] = true
-			return nil
+			return provs[0], false, false, nil
 		}
 		if len(noneSet) > 0 {
 			fb, fErr := ensureFallbackProviders()
 			if fErr != nil {
-				return fErr
+				return "", false, false, fErr
 			}
 			fbProvs := fb[imp]
 			if len(fbProvs) > 1 {
 				slices.Sort(fbProvs)
-				return fmt.Errorf("ambiguous import %q provided by %s", imp, strings.Join(fbProvs, ", "))
+				return "", false, false, fmt.Errorf("%w %q provided by %s", errAmbiguousImport, imp, strings.Join(fbProvs, ", "))
 			}
 			if len(fbProvs) == 1 {
-				directUsed[fbProvs[0]] = true
-				return nil
+				return fbProvs[0], false, false, nil
 			}
 		}
-		if allowUnitPath {
-			if _, inPath := unitPathFiles[imp]; inPath {
-				enqueueAux(imp, true)
-				return nil
+		if unitPathIdx >= 0 {
+			if _, inPath := wsIdx.unitPathFiles[unitPathIdx][imp]; inPath {
+				return "", true, false, nil
 			}
 		}
-		if _, inDS := workspaceDSFiles[imp]; inDS {
-			_, inOwnDS := unitAux.dsFiles[imp]
-			enqueueAux(imp, allowUnitPath && inOwnDS)
+		if _, inDS := wsIdx.workspaceDSFiles[imp]; inDS {
+			return "", false, true, nil
 		}
-		return nil
+		if !isOptional && wsIdx.siblingDSErr != nil {
+			return "", false, false, wsIdx.siblingDSErr
+		}
+		return "", false, false, nil
 	}
 
-	for _, imps := range ownProtos {
-		for _, imp := range imps {
-			if err := resolveDirectImport(imp, true); err != nil {
-				return nil, err
-			}
-		}
-	}
-	for _, ae := range unitAux.entries {
-		if _, isOwn := ownProtos[ae]; isOwn || schema.IsWellKnownImport(ae) {
-			continue
-		}
-		if sibOwner := ownedProtoByImport[ae]; sibOwner != "" {
-			if sibOwner != m.Module {
-				directUsed[sibOwner] = true
-			}
-			continue
-		}
-		enqueueAux(ae, true)
-	}
-	for head := 0; head < len(auxQueue); head++ {
-		curAux := auxQueue[head]
-		var afd auxFileDeps
-		if curAux.allowUnitPath {
-			if pf, inPath := unitPathFiles[curAux.path]; inPath {
-				afd = pf
-			} else {
-				afd = workspaceDSFiles[curAux.path]
-			}
-		} else {
-			afd = workspaceDSFiles[curAux.path]
-		}
-		for _, imp := range afd.reqDeps {
-			if err := resolveDirectImport(imp, curAux.allowUnitPath); err != nil {
-				return nil, err
-			}
-		}
-		for _, optImp := range afd.optDeps {
-			if err := resolveDirectImport(optImp, curAux.allowUnitPath); err != nil {
-				return nil, err
-			}
-		}
+	err = wsIdx.walkUnitDirectClosure(
+		targetIdx,
+		targetUnit,
+		resolveForGet,
+		func(modPath, _ string) {
+			directUsed[modPath] = true
+		},
+		func(sibMod, _ string) {
+			directUsed[sibMod] = true
+		},
+	)
+	if err != nil {
+		return nil, err
 	}
 	return directUsed, nil
 }

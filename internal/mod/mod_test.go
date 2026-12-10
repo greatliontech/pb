@@ -350,6 +350,31 @@ func TestReplacementsMVSMinimalDepsAndGet(t *testing.T) {
 	if !errors.As(err, &blocked) || blocked.Actual.String() != "v1.2.0" || blocked.Chain[0] != "." || blocked.Chain[len(blocked.Chain)-1] != "github.com/acme/c@v1.2.0" {
 		t.Fatalf("unexpected @none DowngradeBlockedError after pruning d: %+v (err=%v)", blocked, err)
 	}
+
+	// 7. VerifyGetAcrossRoots catches workspace sibling blocking downgrade and `@none`, and succeeds when all roots agree.
+	wsRootsBlocked := []mod.RootModule{
+		{Name: "github.com/acme/app-a", Requirements: []mod.Requirement{{Path: "github.com/acme/c", Version: mustVer(t, "v1.2.0")}}},
+		{Name: "github.com/acme/app-b", Requirements: []mod.Requirement{{Path: "github.com/acme/d", Version: mustVer(t, "v1.0.0")}}},
+	}
+	err = mod.VerifyGetAcrossRoots(wsRootsBlocked, []mod.GetRequest{{Path: "github.com/acme/c", Version: mustVer(t, "v1.2.0")}}, nil, loader)
+	if !errors.As(err, &blocked) || blocked.Actual.String() != "v2.1.0" || blocked.Chain[0] != "github.com/acme/app-b" || blocked.Chain[len(blocked.Chain)-1] != "github.com/acme/c@v2.1.0" {
+		t.Fatalf("VerifyGetAcrossRoots downgrade expected sibling block, got %+v (err=%v)", blocked, err)
+	}
+	wsRootsNoneBlocked := []mod.RootModule{
+		{Name: "github.com/acme/app-a", Requirements: nil},
+		{Name: "github.com/acme/app-b", Requirements: []mod.Requirement{{Path: "github.com/acme/b", Version: mustVer(t, "v1.0.0")}}},
+	}
+	err = mod.VerifyGetAcrossRoots(wsRootsNoneBlocked, []mod.GetRequest{{Path: "github.com/acme/c", None: true}}, nil, loader)
+	if !errors.As(err, &blocked) || blocked.Wanted != "none" || blocked.Actual.String() != "v1.2.0" || blocked.Chain[0] != "github.com/acme/app-b" {
+		t.Fatalf("VerifyGetAcrossRoots @none expected sibling block, got %+v (err=%v)", blocked, err)
+	}
+	wsRootsOK := []mod.RootModule{
+		{Name: "github.com/acme/app-a", Requirements: []mod.Requirement{{Path: "github.com/acme/c", Version: mustVer(t, "v1.2.0")}}},
+		{Name: "github.com/acme/app-b", Requirements: []mod.Requirement{{Path: "github.com/acme/b", Version: mustVer(t, "v1.0.0")}}},
+	}
+	if err := mod.VerifyGetAcrossRoots(wsRootsOK, []mod.GetRequest{{Path: "github.com/acme/c", Version: mustVer(t, "v1.2.0")}}, nil, loader); err != nil {
+		t.Fatalf("VerifyGetAcrossRoots should allow matching downgrade across roots, got %v", err)
+	}
 }
 
 func TestPureMVSProperty(t *testing.T) {

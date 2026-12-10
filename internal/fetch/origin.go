@@ -33,7 +33,7 @@ import (
 )
 
 // ErrNoModulePath indicates no module path was provided and none could be derived from Git `origin`.
-var ErrNoModulePath = errors.New("no module path: pass --module")
+var ErrNoModulePath = errors.New("cannot derive module path from Git origin")
 
 const (
 	maxMetaResponseBytes = 1 << 20 // 1 MiB cap for ?pb-get=1 HTML head discovery
@@ -416,7 +416,11 @@ func OriginPath(ctx context.Context, dir string, getenv func(string) string) (st
 	if getenv == nil {
 		getenv = os.Getenv
 	}
-	absDir, err := config.EvalExistingPath(dir)
+	absRaw, err := filepath.Abs(dir)
+	if err != nil {
+		return "", fmt.Errorf("%w: %v", ErrNoModulePath, err)
+	}
+	absDir, err := config.EvalExistingPath(absRaw)
 	if err != nil {
 		return "", fmt.Errorf("%w: %v", ErrNoModulePath, err)
 	}
@@ -434,9 +438,13 @@ func OriginPath(ctx context.Context, dir string, getenv func(string) string) (st
 		return "", fmt.Errorf("%w: bare Git repository has no worktree", ErrNoModulePath)
 	}
 
-	wtRoot, err := config.EvalExistingPath(layout.WorktreeRoot)
+	wtAbs, err := filepath.Abs(layout.WorktreeRoot)
 	if err != nil {
-		wtRoot = filepath.Clean(layout.WorktreeRoot)
+		wtAbs = filepath.Clean(layout.WorktreeRoot)
+	}
+	wtRoot, err := config.EvalExistingPath(wtAbs)
+	if err != nil {
+		wtRoot = wtAbs
 	}
 	rel, err := filepath.Rel(wtRoot, absDir)
 	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {

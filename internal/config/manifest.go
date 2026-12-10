@@ -278,6 +278,23 @@ func (m *Manifest) ForEachInputSpec(fn func(InputSpec)) {
 	}
 }
 
+// ForEachPluginSpec visits every declared PluginSpec across `generate.plugins`
+// and `generate.jobs.<name>.plugins` (with named jobs visited in deterministic
+// lexical order).
+func (m *Manifest) ForEachPluginSpec(fn func(PluginSpec)) {
+	if m == nil || m.Generate == nil {
+		return
+	}
+	for _, p := range m.Generate.Plugins {
+		fn(p)
+	}
+	for _, jobName := range slices.Sorted(maps.Keys(m.Generate.Jobs)) {
+		for _, p := range m.Generate.Jobs[jobName].Plugins {
+			fn(p)
+		}
+	}
+}
+
 // ExternalManifest holds the distribution-only projection `{module, root, deps}`
 // loaded from fetched external dependencies (REQ-cfg-external-projection).
 type ExternalManifest struct {

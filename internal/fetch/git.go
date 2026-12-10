@@ -82,6 +82,63 @@ func NewDirectGitSource(opts DirectGitOptions) *DirectGitSource {
 	return &DirectGitSource{opts: opts}
 }
 
+type gitDialConfig struct {
+	rootCAs            *x509.CertPool
+	sshCarrier         transport.Carrier
+	allowFile          bool
+	useHTTPSCreds      bool
+	enableHostGitCreds bool
+	netrc              *HTTPSNetrc
+	getenv             func(string) string
+}
+
+func dialGitTransport(ctx context.Context, rawAddr string, cfg gitDialConfig) (transport.Peer, error) {
+	httpSettings := transport.DefaultHTTPClientSettings()
+	httpSettings.UserAgent = "pb"
+	httpSettings.RootCAs = cfg.rootCAs
+	httpSettings.AllowCleartextCreds = false
+	httpOpts := transport.DefaultHTTPCarrierOptions()
+	httpOpts.StaticMode = transport.HTTPStaticDisabled
+	httpOpts.FollowRedirects = transport.RedirectInitial
+
+	httpCarrier, err := transport.NewHTTPCarrierFromSettings(httpSettings, httpOpts)
+	if err != nil {
+		return nil, err
+	}
+	entries := []transport.CarrierEntry{
+		{Name: "https", Carrier: httpCarrier},
+	}
+	schemes := []string{"https", "ssh"}
+	if cfg.allowFile {
+		entries = append(entries, transport.CarrierEntry{
+			Name:    "file",
+			Carrier: gitdir.NewLocalCarrier(gitdir.DefaultLocalCarrierOptions()),
+		})
+		schemes = append(schemes, "file")
+	}
+	if cfg.sshCarrier != nil {
+		entries = append(entries, transport.CarrierEntry{Name: "ssh", Carrier: cfg.sshCarrier})
+	}
+
+	dialOpts := transport.DefaultDialOptions()
+	dialOpts.UserInitiated = true
+	dialOpts.Format = object.FormatUnset
+	dialOpts.Carriers = transport.NewCarrierSet(entries...)
+	dialOpts.SchemePolicy = transport.AllowSchemes(schemes...)
+	if cfg.useHTTPSCreds {
+		if cfg.enableHostGitCreds {
+			creds, cErr := buildHTTPSGitCredentialSources(ctx, cfg.netrc, cfg.getenv)
+			if cErr != nil {
+				return nil, cErr
+			}
+			dialOpts.Credentials = creds
+		} else if credSrc := cfg.netrc.GitCredentialSource(); credSrc != nil {
+			dialOpts.Credentials = []credential.Source{credSrc}
+		}
+	}
+	return transport.Dial(ctx, rawAddr, dialOpts)
+}
+
 func (s *DirectGitSource) dialModule(ctx context.Context, modulePath string, origin Origin, fallbackUseSSH bool) (transport.Peer, error) {
 	useSSH := fallbackUseSSH
 	ep := origin.SSHEndpoint
@@ -101,42 +158,6 @@ func (s *DirectGitSource) dialModule(ctx context.Context, modulePath string, ori
 		return s.opts.CustomDial(ctx, origin, useSSH)
 	}
 
-	httpSettings := transport.DefaultHTTPClientSettings()
-	httpSettings.UserAgent = "pb"
-	httpSettings.RootCAs = s.opts.RootCAs
-	httpSettings.AllowCleartextCreds = false
-	httpOpts := transport.DefaultHTTPCarrierOptions()
-	httpOpts.StaticMode = transport.HTTPStaticDisabled
-	httpOpts.FollowRedirects = transport.RedirectInitial
-
-	httpCarrier, err := transport.NewHTTPCarrierFromSettings(httpSettings, httpOpts)
-	if err != nil {
-		return nil, err
-	}
-	entries := []transport.CarrierEntry{
-		{Name: "https", Carrier: httpCarrier},
-	}
-	if s.opts.SSHCarrier != nil {
-		entries = append(entries, transport.CarrierEntry{Name: "ssh", Carrier: s.opts.SSHCarrier})
-	}
-
-	dialOpts := transport.DefaultDialOptions()
-	dialOpts.UserInitiated = true
-	dialOpts.Format = object.FormatUnset
-	dialOpts.Carriers = transport.NewCarrierSet(entries...)
-	dialOpts.SchemePolicy = transport.AllowSchemes("https", "ssh")
-	if !useSSH {
-		if s.opts.EnableHostGitCreds {
-			creds, cErr := buildHTTPSGitCredentialSources(ctx, s.opts.Netrc, s.opts.Getenv)
-			if cErr != nil {
-				return nil, cErr
-			}
-			dialOpts.Credentials = creds
-		} else if credSrc := s.opts.Netrc.GitCredentialSource(); credSrc != nil {
-			dialOpts.Credentials = []credential.Source{credSrc}
-		}
-	}
-
 	rawAddr := origin.HTTPSDialURL
 	if useSSH {
 		if s.opts.SSHCarrier == nil {
@@ -146,7 +167,14 @@ func (s *DirectGitSource) dialModule(ctx context.Context, modulePath string, ori
 	} else if s.opts.HTTPSDialURLMapper != nil {
 		rawAddr = s.opts.HTTPSDialURLMapper(origin)
 	}
-	return transport.Dial(ctx, rawAddr, dialOpts)
+	return dialGitTransport(ctx, rawAddr, gitDialConfig{
+		rootCAs:            s.opts.RootCAs,
+		sshCarrier:         s.opts.SSHCarrier,
+		useHTTPSCreds:      !useSSH,
+		enableHostGitCreds: s.opts.EnableHostGitCreds,
+		netrc:              s.opts.Netrc,
+		getenv:             s.opts.Getenv,
+	})
 }
 
 // ProbeRepo checks whether `origin` answers `git-upload-pack` reference discovery (`REQ-mod-origin-discovery`).
@@ -405,6 +433,11 @@ func (s *DirectGitSource) ResolveRevision(ctx context.Context, modulePath string
 	defer func() { _ = peer.Close() }()
 
 	lopts := transport.DefaultListRefsOptions()
+	lopts.RefPrefixes = []string{"refs/tags/", "refs/heads/", "HEAD"}
+	explicitFullRef := strings.HasPrefix(rev, "refs/")
+	if explicitFullRef && !strings.HasPrefix(rev, "refs/tags/") && !strings.HasPrefix(rev, "refs/heads/") {
+		lopts.RefPrefixes = append(lopts.RefPrefixes, rev)
+	}
 	res, err := peer.ListRefs(ctx, lopts)
 	if err != nil {
 		return VersionInfo{}, err
@@ -423,15 +456,29 @@ func (s *DirectGitSource) ResolveRevision(ctx context.Context, modulePath string
 
 	var wants []object.ID
 	seenWants := make(map[object.ID]bool)
-	var targetRefID object.ID
+	var exactRefID, headRefID, tagRefID object.ID
 	for _, r := range res.Refs {
-		if r.ID.IsSet() && !seenWants[r.ID] {
+		if r.Unborn || !r.ID.IsSet() {
+			continue
+		}
+		name := r.Name.String()
+		allowed := name == "HEAD" || strings.HasPrefix(name, "refs/heads/") || strings.HasPrefix(name, "refs/tags/") || (explicitFullRef && name == rev)
+		if !allowed {
+			continue
+		}
+		if !seenWants[r.ID] {
 			seenWants[r.ID] = true
 			wants = append(wants, r.ID)
 		}
-		name := r.Name.String()
-		if r.ID.IsSet() && (name == rev || name == "refs/heads/"+rev || name == "refs/tags/"+rev) {
-			targetRefID = r.ID
+		if name == rev {
+			exactRefID = r.ID
+		} else if !explicitFullRef && rev != "HEAD" {
+			switch name {
+			case "refs/heads/" + rev:
+				headRefID = r.ID
+			case "refs/tags/" + rev:
+				tagRefID = r.ID
+			}
 		}
 	}
 	if len(wants) == 0 {
@@ -442,12 +489,37 @@ func (s *DirectGitSource) ResolveRevision(ctx context.Context, modulePath string
 	}
 
 	var commitObj object.Commit
-	if targetRefID.IsSet() {
-		commitObj, _, err = peelToCommit(ctx, quar.UnionView(), targetRefID)
+	switch {
+	case exactRefID.IsSet():
+		commitObj, _, err = peelToCommit(ctx, quar.UnionView(), exactRefID)
 		if err != nil {
 			return VersionInfo{}, err
 		}
-	} else {
+	case headRefID.IsSet() && tagRefID.IsSet():
+		headCommit, _, hErr := peelToCommit(ctx, quar.UnionView(), headRefID)
+		if hErr != nil {
+			return VersionInfo{}, hErr
+		}
+		tagCommit, _, tErr := peelToCommit(ctx, quar.UnionView(), tagRefID)
+		if tErr != nil {
+			return VersionInfo{}, tErr
+		}
+		if headCommit.ID() != tagCommit.ID() {
+			return VersionInfo{}, fmt.Errorf("%w: revision %q matches both refs/heads/%s (%s) and refs/tags/%s (%s) in %s (specify the full ref name)",
+				ErrAmbiguousRevision, rev, rev, headCommit.ID(), rev, tagCommit.ID(), origin.CanonicalRepoURL)
+		}
+		commitObj = tagCommit
+	case tagRefID.IsSet():
+		commitObj, _, err = peelToCommit(ctx, quar.UnionView(), tagRefID)
+		if err != nil {
+			return VersionInfo{}, err
+		}
+	case headRefID.IsSet():
+		commitObj, _, err = peelToCommit(ctx, quar.UnionView(), headRefID)
+		if err != nil {
+			return VersionInfo{}, err
+		}
+	default:
 		resolvedID, rErr := object.ResolvePrefixKind(ctx, quar.UnionView(), strings.ToLower(rev), object.KindCommit)
 		if rErr != nil {
 			return VersionInfo{}, fmt.Errorf("%w: revision %q not found in %s: %v", ErrVersionNotFound, rev, origin.CanonicalRepoURL, rErr)
@@ -495,7 +567,13 @@ func (s *DirectGitSource) ResolveRevision(ctx context.Context, modulePath string
 			continue
 		}
 		c, _, resolvedTagName, lErr := evaluateReleaseTagLayout(ctx, quar.UnionView(), origin, tv, byName)
-		if lErr != nil || resolvedTagName != tagNamespace+tv.String() {
+		if lErr != nil {
+			if errors.Is(lErr, ErrVersionNotFound) {
+				continue
+			}
+			return VersionInfo{}, lErr
+		}
+		if resolvedTagName != tagNamespace+tv.String() {
 			continue
 		}
 		if c.ID() == commitObj.ID() {
@@ -1011,7 +1089,7 @@ func evaluateReleaseTagLayout(
 
 	// Ambiguity check (`REQ-mod-git-layouts`): fail if BOTH `<subpath>/vX.Y.Z` and `vX.Y.Z` claim a `<subpath>/pb.yaml` release!
 	if hasSub && hasRoot && rootHasManifest {
-		return nil, nil, "", fmt.Errorf("%w: ambiguous tags %q and %q both contain %s/%s at %s", ErrVersionNotFound, subTagName, ver.String(), origin.Subpath, config.ManifestFileName, origin.CanonicalRepoURL)
+		return nil, nil, "", fmt.Errorf("%w: ambiguous tags %q and %q both contain %s/%s at %s", ErrAmbiguousLayout, subTagName, ver.String(), origin.Subpath, config.ManifestFileName, origin.CanonicalRepoURL)
 	}
 	if hasSub {
 		return subCommit, subTag, subTagName, nil
@@ -1266,18 +1344,6 @@ func DialRemoteRepo(
 		return nil, fmt.Errorf("disallowed Git remote scheme %q in %q (allowed: https, ssh, file)", parsedAddr.Kind(), parsedAddr.Redacted())
 	}
 
-	httpSettings := transport.DefaultHTTPClientSettings()
-	httpSettings.UserAgent = "pb"
-	httpSettings.RootCAs = co.RootCAs
-	httpSettings.AllowCleartextCreds = false
-	httpOpts := transport.DefaultHTTPCarrierOptions()
-	httpOpts.StaticMode = transport.HTTPStaticDisabled
-	httpOpts.FollowRedirects = transport.RedirectInitial
-
-	httpCarrier, err := transport.NewHTTPCarrierFromSettings(httpSettings, httpOpts)
-	if err != nil {
-		return nil, err
-	}
 	isFileURL := parsedAddr.Kind() == transport.AddressFile || parsedAddr.Kind() == transport.AddressLocal
 	isHTTPSURL := parsedAddr.Kind() == transport.AddressHTTPS
 
@@ -1363,27 +1429,19 @@ func DialRemoteRepo(
 		}
 	}
 
-	entries := []transport.CarrierEntry{
-		{Name: "https", Carrier: httpCarrier},
-		{Name: "file", Carrier: gitdir.NewLocalCarrier(gitdir.DefaultLocalCarrierOptions())},
+	var dialSSH transport.Carrier
+	if !isFileURL && !isHTTPSURL {
+		dialSSH = sshCarrier
 	}
-	if !isFileURL && !isHTTPSURL && sshCarrier != nil {
-		entries = append(entries, transport.CarrierEntry{Name: "ssh", Carrier: sshCarrier})
-	}
-
-	dialOpts := transport.DefaultDialOptions()
-	dialOpts.UserInitiated = true
-	dialOpts.Format = object.FormatUnset
-	dialOpts.Carriers = transport.NewCarrierSet(entries...)
-	dialOpts.SchemePolicy = transport.AllowSchemes("https", "ssh", "file")
-	if isHTTPSURL {
-		creds, cErr := buildHTTPSGitCredentialSources(ctx, netrc, getenv)
-		if cErr != nil {
-			return nil, cErr
-		}
-		dialOpts.Credentials = creds
-	}
-	return transport.Dial(ctx, rawRepoURL, dialOpts)
+	return dialGitTransport(ctx, rawRepoURL, gitDialConfig{
+		rootCAs:            co.RootCAs,
+		sshCarrier:         dialSSH,
+		allowFile:          true,
+		useHTTPSCreds:      isHTTPSURL,
+		enableHostGitCreds: true,
+		netrc:              netrc,
+		getenv:             getenv,
+	})
 }
 
 func collectAncestorCommitIDs(ctx context.Context, r object.Reader, tip object.Commit) (map[object.ID]bool, error) {
