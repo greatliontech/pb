@@ -132,7 +132,7 @@ func TestParseManifestRulesetsResilientFlowForms(t *testing.T) {
 			raw: "module: github.com/acme/app\n" +
 				"rulesets: {\n" +
 				"  org: \"./rules\\\n" +
-				"\"\n" +
+				"  \"\n" +
 				"}\n" +
 				"lint:\n" +
 				"  enable: [\n",
@@ -542,6 +542,48 @@ func TestParseManifestRulesetsResilientFlowForms(t *testing.T) {
 				t.Helper()
 				if tr == nil || tr.Posture != config.PostureRequireProvenance || len(tr.Modules) != 1 {
 					t.Fatalf("unexpected trust config: %+v", tr)
+				}
+			},
+		},
+		{
+			name: "paired_unclosed_flow_quotes_around_trust_recovers_both_trust_and_rulesets",
+			raw: "breaking:\n" +
+				"  enable: [ \"]\n" +
+				"lint:\n" +
+				"  enable: [\n" +
+				"trust: {\n" +
+				"  posture: require-provenance,\n" +
+				"  modules: [{ prefix: github.com/acme/, issuer: https://token.actions.githubusercontent.com, san: https://github.com/acme/* }]\n" +
+				"} # trust done\n" +
+				"module: github.com/acme/app\n" +
+				"breaking:\n" +
+				"  enable: [ \"]\n" +
+				"rulesets:\n" +
+				"  org: ./rules\n",
+			wantRulesets: map[string]config.RulesetTarget{
+				"org": {Path: "./rules"},
+			},
+			checkTrust: func(t *testing.T, tr *config.TrustConfig) {
+				t.Helper()
+				if tr == nil || tr.Posture != config.PostureRequireProvenance || len(tr.Modules) != 1 {
+					t.Fatalf("expected valid trust recovered despite surrounding paired unclosed quotes, got %+v", tr)
+				}
+			},
+		},
+		{
+			name: "hex_escape_newline_in_breaking_does_not_swallow_trust_or_rulesets",
+			raw: "breaking:\n" +
+				"  enable: [ \"\\x5\n" +
+				"trust: { posture: require-provenance } # \" ]\n" +
+				"rulesets:\n" +
+				"  org: ./rules\n",
+			wantRulesets: map[string]config.RulesetTarget{
+				"org": {Path: "./rules"},
+			},
+			checkTrust: func(t *testing.T, tr *config.TrustConfig) {
+				t.Helper()
+				if tr == nil || tr.Posture != config.PostureRequireProvenance {
+					t.Fatalf("expected valid trust recovered despite \\x5\\n escape in breaking, got %+v", tr)
 				}
 			},
 		},

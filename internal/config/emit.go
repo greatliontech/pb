@@ -80,7 +80,7 @@ func buildYAMLAnnotations(src []byte, doc *ast.MappingNode) *yamlAnn {
 }
 
 func newYAMLCommentTable(src []byte) *yamlCommentTable {
-	norm := strings.ReplaceAll(string(src), "\r\n", "\n")
+	norm := string(normalizeYAMLNewlines(src))
 	rawLines := strings.Split(norm, "\n")
 	blankBefore := make([]bool, len(rawLines)+2)
 	lineByteStart := make([]int, len(rawLines)+2)
@@ -101,7 +101,7 @@ func newYAMLCommentTable(src []byte) *yamlCommentTable {
 		return lineByteStart[p.line] + runeColByteIndex(rawLines[p.line-1], p.col)
 	}
 
-	tokens := lexer.Tokenize(string(src))
+	tokens := lexer.Tokenize(norm)
 	var comments []yamlComment
 	for _, tk := range tokens {
 		if tk == nil || tk.Position == nil || tk.Type != yamltoken.CommentType {

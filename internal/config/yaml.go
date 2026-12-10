@@ -14,6 +14,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/goccy/go-yaml/ast"
+	"github.com/goccy/go-yaml/lexer"
 	"github.com/goccy/go-yaml/parser"
 	"github.com/goccy/go-yaml/token"
 )
@@ -27,15 +28,19 @@ var (
 
 // Doc parses data as UTF-8 YAML containing at most one mapping document and
 // rejects NUL bytes, anchors, aliases, merge keys, explicit tags, non-string
-// mapping keys, duplicate mapping keys, and unquoted YAML null tokens.
+// mapping keys, duplicate mapping keys, invalid quoted hex escapes, literal
+// tabs inside double-quoted content, under-indented quoted continuation lines,
+// and unquoted YAML null tokens.
 func Doc(data []byte) (*ast.MappingNode, error) {
 	return DocWithOptions(data, false)
 }
 
 // DocWithOptions parses data as UTF-8 YAML containing at most one mapping document,
 // rejecting NUL bytes, anchors, aliases, merge keys, explicit tags, non-string
-// mapping keys, duplicate mapping keys, and unquoted null keys. When allowNullValues
-// is false, unquoted YAML null values and empty mapping/sequence values are also rejected.
+// mapping keys, duplicate mapping keys, invalid quoted hex escapes, literal tabs
+// inside double-quoted content, under-indented quoted continuation lines, and
+// unquoted null keys. When allowNullValues is false, unquoted YAML null values
+// and empty mapping/sequence values are also rejected.
 func DocWithOptions(data []byte, allowNullValues bool) (*ast.MappingNode, error) {
 	if !utf8.Valid(data) {
 		return nil, fmt.Errorf("%w: input is not valid UTF-8", ErrForbiddenYAML)
@@ -43,15 +48,21 @@ func DocWithOptions(data []byte, allowNullValues bool) (*ast.MappingNode, error)
 	if bytes.IndexByte(data, 0) >= 0 {
 		return nil, fmt.Errorf("%w: input contains NUL byte", ErrForbiddenYAML)
 	}
-	file, err := parser.ParseBytes(data, 0, parser.AllowDuplicateMapKey())
+	norm := string(normalizeYAMLNewlines(data))
+	tokens := lexer.Tokenize(norm)
+	file, err := parser.Parse(tokens, 0, parser.AllowDuplicateMapKey())
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrInvalidSchema, err)
 	}
-	if len(file.Docs) == 0 {
-		return nil, nil
-	}
 	if len(file.Docs) > 1 {
 		return nil, fmt.Errorf("%w: expected a single YAML document, found %d", ErrForbiddenYAML, len(file.Docs))
+	}
+	quotedMinIndent, err := scanQuotedTokens(norm, tokens)
+	if err != nil {
+		return nil, err
+	}
+	if len(file.Docs) == 0 {
+		return nil, nil
 	}
 	body := file.Docs[0].Body
 	if body == nil {
@@ -60,7 +71,7 @@ func DocWithOptions(data []byte, allowNullValues bool) (*ast.MappingNode, error)
 	if allowNullValues && IsUnquotedNullNode(body) {
 		return nil, nil
 	}
-	if err := checkNode(body, allowNullValues); err != nil {
+	if err := checkNode(body, allowNullValues, 0, false, quotedMinIndent); err != nil {
 		return nil, err
 	}
 	m, ok := body.(*ast.MappingNode)
@@ -70,10 +81,30 @@ func DocWithOptions(data []byte, allowNullValues bool) (*ast.MappingNode, error)
 	return m, nil
 }
 
+// normalizeYAMLNewlines converts CRLF and bare CR line breaks to LF per YAML 1.2.2 §5.4.
+func normalizeYAMLNewlines(data []byte) []byte {
+	if bytes.IndexByte(data, '\r') < 0 {
+		return data
+	}
+	out := make([]byte, 0, len(data))
+	for i := 0; i < len(data); i++ {
+		if data[i] == '\r' {
+			if i+1 < len(data) && data[i+1] == '\n' {
+				i++
+			}
+			out = append(out, '\n')
+			continue
+		}
+		out = append(out, data[i])
+	}
+	return out
+}
+
 // checkNode recursively rejects anchors, aliases, merge keys, explicit tags,
-// non-string mapping keys, duplicate mapping keys, and (when !allowNullValues)
+// non-string mapping keys, duplicate mapping keys, decoded NUL bytes,
+// under-indented quoted continuation lines, and (when !allowNullValues)
 // unquoted null tokens and empty values.
-func checkNode(node ast.Node, allowNullValues bool) error {
+func checkNode(node ast.Node, allowNullValues bool, minIndent int, inFlow bool, quotedMinIndent map[*token.Token]int) error {
 	switch n := node.(type) {
 	case nil:
 		return nil
@@ -91,20 +122,21 @@ func checkNode(node ast.Node, allowNullValues bool) error {
 		}
 		return fmt.Errorf("%w: unquoted YAML null values are forbidden", ErrForbiddenYAML)
 	case *ast.MappingNode:
+		flow := inFlow || n.IsFlowStyle
 		seen := make(map[string]struct{}, len(n.Values))
 		for _, kv := range n.Values {
-			if err := checkNode(kv.Key, false); err != nil {
+			entryMinIndent := minIndent
+			if !flow {
+				if kt := kv.Key.GetToken(); kt != nil && kt.Position != nil && kt.Position.Column > 0 {
+					entryMinIndent = max(minIndent, kt.Position.Column)
+				}
+			}
+			if err := checkNode(kv.Key, false, entryMinIndent, flow, quotedMinIndent); err != nil {
 				return err
 			}
-			if _, ok := kv.Key.(*ast.StringNode); !ok {
+			ks, ok := kv.Key.(*ast.StringNode)
+			if !ok {
 				return fmt.Errorf("%w: mapping keys must be strings, got %q", ErrForbiddenYAML, kv.Key.GetToken().Value)
-			}
-			ks := kv.Key.(*ast.StringNode)
-			if strings.IndexByte(ks.Value, 0) >= 0 {
-				return fmt.Errorf("%w: mapping key contains decoded NUL byte", ErrForbiddenYAML)
-			}
-			if ks.GetToken() != nil && isUnquotedNullSpelling(ks.GetToken()) {
-				return fmt.Errorf("%w: unquoted YAML null key %q is forbidden", ErrForbiddenYAML, ks.Value)
 			}
 			if _, dup := seen[ks.Value]; dup {
 				return fmt.Errorf("%w: duplicate mapping key %q", ErrForbiddenYAML, ks.Value)
@@ -113,16 +145,23 @@ func checkNode(node ast.Node, allowNullValues bool) error {
 			if kv.Value == nil && !allowNullValues {
 				return fmt.Errorf("%w: key %q has an empty/null value", ErrForbiddenYAML, ks.Value)
 			}
-			if err := checkNode(kv.Value, allowNullValues); err != nil {
+			if err := checkNode(kv.Value, allowNullValues, entryMinIndent, flow, quotedMinIndent); err != nil {
 				return err
 			}
 		}
 	case *ast.SequenceNode:
+		flow := inFlow || n.IsFlowStyle
+		itemMinIndent := minIndent
+		if !flow {
+			if st := n.GetToken(); st != nil && st.Position != nil && st.Position.Column > 0 {
+				itemMinIndent = max(minIndent, st.Position.Column)
+			}
+		}
 		for _, item := range n.Values {
 			if item == nil && !allowNullValues {
 				return fmt.Errorf("%w: sequence contains an empty/null item", ErrForbiddenYAML)
 			}
-			if err := checkNode(item, allowNullValues); err != nil {
+			if err := checkNode(item, allowNullValues, itemMinIndent, flow, quotedMinIndent); err != nil {
 				return err
 			}
 		}
@@ -130,8 +169,17 @@ func checkNode(node ast.Node, allowNullValues bool) error {
 		if strings.IndexByte(n.Value, 0) >= 0 {
 			return fmt.Errorf("%w: string scalar contains decoded NUL byte", ErrForbiddenYAML)
 		}
-		if !allowNullValues {
-			if tok := n.GetToken(); tok != nil && isUnquotedNullSpelling(tok) {
+		if tok := n.GetToken(); tok != nil {
+			if tok.Type == token.DoubleQuoteType || tok.Type == token.SingleQuoteType {
+				minCont, ok := quotedMinIndent[tok]
+				if !ok {
+					return fmt.Errorf("%w: could not align quoted scalar in source", ErrInvalidSchema)
+				}
+				if minCont < minIndent {
+					return fmt.Errorf("%w: quoted scalar has non-indented continuation line", ErrInvalidSchema)
+				}
+			}
+			if !allowNullValues && isUnquotedNullSpelling(tok) {
 				return fmt.Errorf("%w: unquoted YAML null spelling %q is forbidden", ErrForbiddenYAML, tok.Value)
 			}
 		}
@@ -141,6 +189,225 @@ func checkNode(node ast.Node, allowNullValues bool) error {
 		}
 	}
 	return nil
+}
+
+// scanQuotedTokens walks goccy/go-yaml's actual token stream in lockstep with
+// the LF-normalized source, matching every non-quoted token's verbatim origin
+// bytes and re-scanning every quoted scalar directly from src. Anchoring to
+// the real token stream prevents decoy quotes inside plain scalars from ever
+// misaligning validation, rejects unconsumed source tails if the lexer skips
+// tokens, and returns the minimum continuation-line space indent for each
+// quoted *token.Token (math.MaxInt when single-line or blank-only).
+func scanQuotedTokens(src string, tokens token.Tokens) (map[*token.Token]int, error) {
+	var (
+		minIndents map[*token.Token]int
+		seenHeader bool
+		seenEnd    bool
+	)
+	pos := 0
+	for _, tk := range tokens {
+		if tk == nil {
+			continue
+		}
+		if tk.Type != token.CommentType && tk.Type != token.SpaceType {
+			if seenEnd {
+				return nil, fmt.Errorf("%w: expected a single YAML document", ErrForbiddenYAML)
+			}
+			switch tk.Type {
+			case token.DocumentHeaderType:
+				if seenHeader {
+					return nil, fmt.Errorf("%w: expected a single YAML document", ErrForbiddenYAML)
+				}
+				seenHeader = true
+			case token.DocumentEndType:
+				seenEnd = true
+			}
+		}
+		if tk.Type == token.DoubleQuoteType || tk.Type == token.SingleQuoteType {
+			for pos < len(src) && isYAMLWS(src[pos]) {
+				pos++
+			}
+			quote := byte('"')
+			if tk.Type == token.SingleQuoteType {
+				quote = '\''
+			}
+			if pos >= len(src) || src[pos] != quote {
+				return nil, fmt.Errorf("%w: could not align quoted scalar in source", ErrInvalidSchema)
+			}
+			end, minCont, err := scanRawQuotedScalar(src, pos, quote)
+			if err != nil {
+				return nil, err
+			}
+			if minIndents == nil {
+				minIndents = make(map[*token.Token]int)
+			}
+			minIndents[tk] = minCont
+			pos = end
+			continue
+		}
+		nextPos, ok := matchTokenOrigin(src, pos, tk.Origin)
+		if !ok {
+			return nil, fmt.Errorf("%w: could not align YAML token stream in source", ErrInvalidSchema)
+		}
+		pos = nextPos
+	}
+	for pos < len(src) {
+		if !isYAMLWS(src[pos]) {
+			return nil, fmt.Errorf("%w: unconsumed YAML content after token stream", ErrInvalidSchema)
+		}
+		pos++
+	}
+	return minIndents, nil
+}
+
+// matchTokenOrigin verifies that every non-whitespace byte of orig appears in
+// order in src starting at pos, skipping only ASCII whitespace/LF runs that
+// goccy/go-yaml may trim between tokens.
+func matchTokenOrigin(src string, pos int, orig string) (int, bool) {
+	for oi := 0; oi < len(orig); oi++ {
+		if isYAMLWS(orig[oi]) {
+			continue
+		}
+		for pos < len(src) && isYAMLWS(src[pos]) {
+			pos++
+		}
+		if pos >= len(src) || src[pos] != orig[oi] {
+			return pos, false
+		}
+		pos++
+	}
+	return pos, true
+}
+
+func isYAMLWS(b byte) bool {
+	return b == ' ' || b == '\t' || b == '\n'
+}
+
+func isYAMLDocumentMarker(rest string) bool {
+	if len(rest) < 3 {
+		return false
+	}
+	if !((rest[0] == '-' && rest[1] == '-' && rest[2] == '-') ||
+		(rest[0] == '.' && rest[1] == '.' && rest[2] == '.')) {
+		return false
+	}
+	return len(rest) == 3 || rest[3] == ' ' || rest[3] == '\t' || rest[3] == '\n'
+}
+
+// scanRawQuotedScalar scans a single- or double-quoted scalar directly from
+// LF-normalized src starting at start (where src[start] == quote), rejecting
+// literal tabs in double-quoted content, invalid \x/\u/\U hex escapes, and
+// YAML 1.2.2 c-forbidden document markers on continuation lines, while
+// computing the minimum leading ASCII-space indent of non-blank continuation
+// lines.
+func scanRawQuotedScalar(src string, start int, quote byte) (end int, minContIndent int, err error) {
+	i := start + 1
+	minContIndent = math.MaxInt
+	leadingContWS := false
+
+	for i < len(src) {
+		ch := src[i]
+		if quote == '\'' {
+			if ch == '\'' {
+				if i+1 < len(src) && src[i+1] == '\'' {
+					i += 2
+					continue
+				}
+				return i + 1, minContIndent, nil
+			}
+			if ch != '\n' {
+				i++
+				continue
+			}
+		} else {
+			if leadingContWS {
+				if ch == ' ' || ch == '\t' {
+					i++
+					continue
+				}
+				leadingContWS = false
+			}
+			if ch == '"' {
+				return i + 1, minContIndent, nil
+			}
+			if ch == '\t' {
+				return 0, 0, fmt.Errorf("%w: literal tab inside double-quoted scalar is forbidden (use \\t escape)", ErrForbiddenYAML)
+			}
+			if ch == '\\' {
+				if i+1 >= len(src) {
+					return 0, 0, fmt.Errorf("%w: unterminated quoted scalar", ErrInvalidSchema)
+				}
+				esc := src[i+1]
+				if esc == '\t' {
+					return 0, 0, fmt.Errorf("%w: literal tab inside double-quoted scalar is forbidden (use \\t escape)", ErrForbiddenYAML)
+				}
+				if esc == '\n' {
+					// Escaped line break: fall through to continuation-line checks.
+					i++
+				} else {
+					var hexLen int
+					switch esc {
+					case 'x':
+						hexLen = 2
+					case 'u':
+						hexLen = 4
+					case 'U':
+						hexLen = 8
+					}
+					if hexLen > 0 {
+						if i+1+hexLen >= len(src) {
+							return 0, 0, fmt.Errorf("%w: invalid \\%c escape in double-quoted scalar", ErrInvalidSchema, esc)
+						}
+						for k := 0; k < hexLen; k++ {
+							if !isASCIIHex(src[i+2+k]) {
+								return 0, 0, fmt.Errorf("%w: invalid \\%c escape in double-quoted scalar", ErrInvalidSchema, esc)
+							}
+						}
+						i += 2 + hexLen
+						continue
+					}
+					i += 2
+					continue
+				}
+			} else if ch != '\n' {
+				i++
+				continue
+			}
+		}
+
+		// Continuation onto the next line (src[i] == '\n'): enforce YAML 1.2.2
+		// c-forbidden document markers and record leading ASCII-space indent.
+		i++
+		if i >= len(src) {
+			return 0, 0, fmt.Errorf("%w: unterminated quoted scalar", ErrInvalidSchema)
+		}
+		if isYAMLDocumentMarker(src[i:]) {
+			return 0, 0, fmt.Errorf("%w: document separator marker inside quoted scalar", ErrInvalidSchema)
+		}
+		spaces := 0
+		for i+spaces < len(src) && src[i+spaces] == ' ' {
+			spaces++
+		}
+		if i+spaces >= len(src) {
+			return 0, 0, fmt.Errorf("%w: unterminated quoted scalar", ErrInvalidSchema)
+		}
+		if src[i+spaces] == '\n' {
+			// Blank line (empty or spaces-only); keep scanning from the trailing LF.
+			i += spaces
+			leadingContWS = true
+			continue
+		}
+		if spaces < minContIndent {
+			minContIndent = spaces
+		}
+		i += spaces
+		leadingContWS = true
+	}
+	return 0, 0, fmt.Errorf("%w: unterminated quoted scalar", ErrInvalidSchema)
+}
+
+func isASCIIHex(b byte) bool {
+	return (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
 }
 
 // IsUnquotedNullNode reports whether n is nil, an *ast.NullNode, or an unquoted

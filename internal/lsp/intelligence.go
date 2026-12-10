@@ -552,24 +552,6 @@ func trackedTopLevelKey(line string) string {
 	}
 }
 
-// hasColZeroQuotedLineBreak reports whether a quoted YAML scalar's raw source
-// crosses a column-0 non-blank line. Inside a flow collection (`inFlow`), a
-// lone closing quote at column 0 (`"./rules\\\n"`) is permitted; all other
-// column-0 continuations are rejected so unclosed quotes cannot pair across
-// top-level sections.
-func hasColZeroQuotedLineBreak(origin string, inFlow bool) bool {
-	s := strings.TrimSpace(origin)
-	for i := 0; i+1 < len(s); i++ {
-		if s[i] == '\n' && s[i+1] != ' ' && s[i+1] != '\t' && s[i+1] != '\n' {
-			if inFlow && i+1 == len(s)-1 {
-				continue
-			}
-			return true
-		}
-	}
-	return false
-}
-
 // scanTrackedYAMLSection tokenizes `src[lineStarts[start]:]` with a fresh
 // YAML 1.2 lexer (`goccy/go-yaml/lexer`) for a candidate column-0 `rulesets:`
 // or `trust:` section and validates the isolated slice directly via
@@ -661,9 +643,6 @@ func scanTrackedYAMLSection(src string, lineStarts []int, start int) (key string
 		if tk.Type == yamltoken.InvalidType {
 			invalid = true
 			continue
-		}
-		if (tk.Type == yamltoken.DoubleQuoteType || tk.Type == yamltoken.SingleQuoteType) && hasColZeroQuotedLineBreak(tk.Origin, len(flowStack) > 0) {
-			invalid = true
 		}
 	}
 	if len(flowStack) != 0 || invalid || end <= start {

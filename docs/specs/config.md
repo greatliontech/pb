@@ -4,7 +4,7 @@
 
 ## Strict YAML contract rules
 
-**REQ-cfg-strict-yaml** (wire): Every `pb` YAML file (`pb.yaml`, `pb.work`, `pb.lock`, `*.rules.yaml`, `*.test.yaml`, and machine `config.yaml`) MUST be valid UTF-8 YAML containing a single mapping document and rejecting anchors, aliases, merge keys (`<<`), explicit YAML tags, non-string mapping keys, duplicate mapping keys, unknown keys for its schema, NUL bytes, and unquoted YAML null spellings (`null`, `Null`, `NULL`, `~`).
+**REQ-cfg-strict-yaml** (wire): Every `pb` YAML file (`pb.yaml`, `pb.work`, `pb.lock`, `*.rules.yaml`, `*.test.yaml`, and machine `config.yaml`) MUST be valid UTF-8 YAML containing a single mapping document and rejecting anchors, aliases, merge keys (`<<`), explicit YAML tags, non-string mapping keys, duplicate mapping keys, unknown keys for its schema, NUL bytes, literal tab characters inside double-quoted scalar content (requiring `\t` escapes), and unquoted YAML null spellings (`null`, `Null`, `NULL`, `~`).
 
 **REQ-cfg-canonical-emission** (behavior): Tooling that writes `pb.yaml`, `pb.work`, `pb.lock`, `*.rules.yaml`, `*.test.yaml`, or `pb/config.yaml` MUST emit UTF-8 with `\n` line endings, two-space block indentation, keys in the schema's canonical order, map entries sorted in raw-byte key order unless ordered by declaration semantics, plain scalars wherever every YAML 1.1/1.2 schema reads the plain token back as identical text without numeric/boolean/null coercion and double-quoted (or block-literal where multiline) scalars otherwise, and byte-identical output on re-emission.
 

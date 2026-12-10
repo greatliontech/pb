@@ -113,6 +113,470 @@ func TestStrictYAMLRejections(t *testing.T) {
 	}
 }
 
+func TestStrictYAMLQuotedContinuationIndent(t *testing.T) {
+	t.Parallel()
+
+	const (
+		errIndent = "non-indented continuation line"
+		errHexX   = `invalid \x escape`
+		errHexU   = `invalid \u escape`
+		errHexBig = `invalid \U escape`
+		errDocSep = "document separator marker"
+		errLitTab = "literal tab inside double-quoted scalar"
+	)
+
+	rejected := []struct {
+		name    string
+		raw     string
+		wantErr error
+		wantSub string
+	}{
+		{"dq_lf_col0", "a: \"hello\nworld\"\n", config.ErrInvalidSchema, errIndent},
+		{"sq_lf_col0", "a: 'hello\nworld'\n", config.ErrInvalidSchema, errIndent},
+		{"dq_crlf_col0", "a: \"hello\r\nworld\"\r\n", config.ErrInvalidSchema, errIndent},
+		{"sq_crlf_col0", "a: 'hello\r\nworld'\r\n", config.ErrInvalidSchema, errIndent},
+		{"dq_cr_col0", "a: \"hello\rworld\"\r", config.ErrInvalidSchema, errIndent},
+		{"sq_cr_col0", "a: 'hello\rworld'\r", config.ErrInvalidSchema, errIndent},
+		{"dq_blank_lf_then_col0", "a: \"hello\n\nworld\"\n", config.ErrInvalidSchema, errIndent},
+		{"sq_blank_lf_then_col0", "a: 'hello\n\nworld'\n", config.ErrInvalidSchema, errIndent},
+		{"dq_blank_crlf_then_col0", "a: \"hello\r\n\r\nworld\"\r\n", config.ErrInvalidSchema, errIndent},
+		{"dq_spaces_line_then_col0", "a: \"hello\n  \nworld\"\n", config.ErrInvalidSchema, errIndent},
+		{"dq_col0_closing_quote", "a: \"hello\n\"\n", config.ErrInvalidSchema, errIndent},
+		{"sq_col0_closing_quote", "a: 'hello\n'\n", config.ErrInvalidSchema, errIndent},
+		{"dq_flow_backslash_col0_closing_quote", "a: [ \"hello\\\n\" ]\n", config.ErrInvalidSchema, errIndent},
+		{"dq_bare_tab_lf", "a: \"hello\n\tworld\"\n", config.ErrInvalidSchema, "tab character"},
+		{"dq_backslash_crlf_tab", "a: \"hello\\\r\n\tworld\"\r\n", config.ErrInvalidSchema, "tab character"},
+		{"dq_blank_tab_only_line", "a: \"hello\n\t\n  world\"\n", config.ErrInvalidSchema, "tab character"},
+		{"flow_map_dq_key_col0", "a: { \"hello\nworld\": 1 }\n", config.ErrInvalidSchema, errIndent},
+		{"flow_map_sq_key_col0", "a: { 'hello\nworld': 1 }\n", config.ErrInvalidSchema, errIndent},
+		{"flow_seq_single_pair_col0", "a: [ k: \"hello\nworld\" ]\n", config.ErrInvalidSchema, errIndent},
+		{"root_flow_escaped_nl_doc_start_marker", "{\n\"a\": \"hello\\\n---\nworld\"\n}\n", config.ErrInvalidSchema, errDocSep},
+		{"root_flow_escaped_nl_doc_end_marker", "{\n\"a\": \"hello\\\n...\nworld\"\n}\n", config.ErrInvalidSchema, errDocSep},
+		{"root_flow_escaped_nl_doc_start_marker_space", "{\n\"a\": \"hello\\\n--- trailing\nworld\"\n}\n", config.ErrInvalidSchema, errDocSep},
+		{
+			"nested_block_map_swallows_trust_posture",
+			"module: github.com/acme/app\ntrust:\n  modules:\n    - prefix: \"github.com/acme/\n  posture: require-provenance # \"\n",
+			config.ErrInvalidSchema,
+			errIndent,
+		},
+		{
+			"nested_block_flow_seq_swallows_lint_sibling",
+			"module: github.com/acme/app\nlint:\n  enable: [ \"a\n  disallow_comment_ignores: true # \" ]\n",
+			config.ErrInvalidSchema,
+			errIndent,
+		},
+		{
+			"nested_block_seq_item_aligned_with_dash",
+			"lint:\n  enable:\n    - \"hello\n    world\"\n",
+			config.ErrInvalidSchema,
+			errIndent,
+		},
+		{
+			"paired_unclosed_flow_quotes_across_trust",
+			"breaking:\n  enable: [ \"]\nlint:\n  enable: [\ntrust: {\n  posture: require-provenance\n}\nbreaking:\n  enable: [ \"]\nrulesets:\n  org: ./rules\n",
+			config.ErrInvalidSchema,
+			errIndent,
+		},
+		{
+			"hex_x_newline_swallows_trust",
+			"breaking:\n  enable: [ \"\\x5\ntrust: { posture: require-provenance } # \" ]\nrulesets:\n  org: ./rules\n",
+			config.ErrInvalidSchema,
+			errHexX,
+		},
+		{
+			"hex_x_cr_swallows_trust",
+			"breaking:\n  enable: [ \"\\x5\rtrust: { posture: require-provenance } # \" ]\rrulesets:\r  org: ./rules\r",
+			config.ErrInvalidSchema,
+			errHexX,
+		},
+		{
+			"hex_u_newline_swallows_trust",
+			"breaking:\n  enable: [ \"\\u005\ntrust: { posture: require-provenance } # \" ]\nrulesets:\n  org: ./rules\n",
+			config.ErrInvalidSchema,
+			errHexU,
+		},
+		{
+			"hex_u_crlf_swallows_trust",
+			"breaking:\r\n  enable: [ \"\\u05\r\ntrust: { posture: require-provenance } # \" ]\r\nrulesets:\r\n  org: ./rules\r\n",
+			config.ErrInvalidSchema,
+			errHexU,
+		},
+		{
+			"hex_U_newline_swallows_trust",
+			"breaking:\n  enable: [ \"\\U0000005\ntrust: { posture: require-provenance } # \" ]\nrulesets:\n  org: ./rules\n",
+			config.ErrInvalidSchema,
+			errHexBig,
+		},
+		{"hex_x_non_hex_digit", "a: \"\\x5g\"\n", config.ErrInvalidSchema, errHexX},
+		{"hex_x_one_digit_swallows_quote", "a: \"\\x4\"\nb: 1 # \"\n", config.ErrInvalidSchema, errHexX},
+		{"hex_x_truncated_at_eof", "a: \"\\x\"", config.ErrInvalidSchema, errHexX},
+		{"hex_u_non_hex_digit", "a: \"\\u000g\"\n", config.ErrInvalidSchema, errHexU},
+		{"hex_U_non_hex_digit", "a: \"\\U0000000g\"\n", config.ErrInvalidSchema, errHexBig},
+		{
+			"hex_x_after_tabs_and_escaped_crlf",
+			"a: \"foo\\\r\n  bar\" # comment\r\nb: [\t'x\t', \"\\x5\ntrust: 1 # \"]\n",
+			config.ErrInvalidSchema,
+			errHexX,
+		},
+		{"dq_literal_tab_middle", "a: \"x\ty\"\n", config.ErrForbiddenYAML, errLitTab},
+		{"dq_literal_tab_leading_open_line", "a: \"\tfoo\"\n", config.ErrForbiddenYAML, errLitTab},
+		{"dq_literal_tab_trailing", "a: \"x\t\"\n", config.ErrForbiddenYAML, errLitTab},
+		{"dq_backslash_literal_tab", "a: \"hello\\\tworld\"\n", config.ErrForbiddenYAML, errLitTab},
+		{"dq_literal_tab_before_blank_and_next_key", "a: \"x\ty\"\n\nb: \"z\"\n", config.ErrForbiddenYAML, errLitTab},
+		{
+			"dq_literal_tabs_teleport_past_trust",
+			"lint:\n  params:\n    R:\n      a: \"x" + strings.Repeat("\t", 37) + "y\"\ntrust:\n  posture: require-provenance\nrulesets:\n  org: ./rules\n",
+			config.ErrForbiddenYAML,
+			errLitTab,
+		},
+		{
+			"dq_literal_tab_line_desync_bypass",
+			"lint:\n  params:\n    R:\n      a: \"x\ty\"\n       # \"ok\"\n      b: \"\\x5\ntrust: { posture: require-provenance } # \"\n",
+			config.ErrForbiddenYAML,
+			errLitTab,
+		},
+		{
+			"unspaced_flow_colon_literal_tab_teleport_past_trust",
+			"lint:\n  params:\n    R: {a:\"x" + strings.Repeat("\t", 47) + "y\", x: \"ok\"\ntrust:\n  posture: require-provenance\n}\nrulesets:\n  org: ./rules\n",
+			config.ErrForbiddenYAML,
+			errLitTab,
+		},
+		{
+			"unspaced_flow_colon_hex_x_decoy_bypass",
+			"{a:\"\\x5\", x: \"} # \"\n",
+			config.ErrInvalidSchema,
+			errHexX,
+		},
+		{
+			"unspaced_flow_colon_hex_u_decoy_bypass",
+			"{a:\"\\u005\", x: \"} # \"\n",
+			config.ErrInvalidSchema,
+			errHexU,
+		},
+		{
+			"unmatched_brace_in_flow_seq_decoy_swallows_trust",
+			"lint:\n  enable: [ foo}\"ok\", \"hello\ntrust: { posture: require-provenance } # \" ]\nrulesets:\n  org: ./rules\n",
+			config.ErrInvalidSchema,
+			errIndent,
+		},
+		{
+			"unmatched_brace_in_flow_seq_sq_decoy_swallows_trust",
+			"lint:\n  enable: [ foo}'ok', 'hello\ntrust: { posture: require-provenance } # ' ]\nrulesets:\n  org: ./rules\n",
+			config.ErrInvalidSchema,
+			errIndent,
+		},
+		{
+			"unmatched_bracket_in_flow_map_decoy_swallows_trust",
+			"lint:\n  params:\n    R: { foo]\"ok\": 1, k: \"hello\ntrust: { posture: require-provenance } # \" }\nrulesets:\n  org: ./rules\n",
+			config.ErrInvalidSchema,
+			errIndent,
+		},
+		{
+			"flow_map_colon_space_in_value_decoy_swallows_trust",
+			"lint:\n  params:\n    R: { k: foo: \"ok\", x: \"hello\ntrust: { posture: require-provenance } # \" }\nrulesets:\n  org: ./rules\n",
+			config.ErrInvalidSchema,
+			errIndent,
+		},
+		{
+			"block_key_brackets_quote_decoy_before_bad_flow_value",
+			"foo[\"a\"]: [ \"hello\nworld\" ]\n",
+			config.ErrInvalidSchema,
+			errIndent,
+		},
+		{
+			"multiline_plain_leading_quote_decoy_before_bad_quoted",
+			"a: [\n  foo\n  \"not_a_quote, \"hello\nworld\"\n]\n",
+			config.ErrInvalidSchema,
+			errIndent,
+		},
+		{"eof_explicit_tag_bare", "!!str", config.ErrInvalidSchema, "unconsumed YAML content"},
+		{"eof_explicit_tag_custom", "!custom", config.ErrInvalidSchema, "unconsumed YAML content"},
+		{"eof_explicit_tag_after_doc_header", "---\n!!str", config.ErrInvalidSchema, "unconsumed YAML content"},
+		{"eof_explicit_tag_after_comment", "# comment\n!!str", config.ErrInvalidSchema, "unconsumed YAML content"},
+		{"eof_explicit_tag_as_value", "a: !!str", config.ErrInvalidSchema, "unconsumed YAML content"},
+		{"multi_doc_consecutive_headers", "---\n---\n", config.ErrForbiddenYAML, "single YAML document"},
+		{"multi_doc_consecutive_headers_swallows_trust", "---\n---\ntrust:\n  posture: require-provenance\n", config.ErrForbiddenYAML, "single YAML document"},
+		{"multi_doc_consecutive_headers_with_comment", "---\n# comment\n---\na: 1\n", config.ErrForbiddenYAML, "single YAML document"},
+		{"multi_doc_header_end_then_mapping", "---\n...\nmodule: github.com/acme/app\n", config.ErrForbiddenYAML, "single YAML document"},
+		{"multi_doc_leading_end_then_mapping", "...\nmodule: github.com/acme/app\n", config.ErrForbiddenYAML, "single YAML document"},
+		{"multi_doc_malformed_end_adjacent_key", "...module: github.com/acme/app\n", config.ErrForbiddenYAML, "single YAML document"},
+		{"multi_doc_consecutive_ends", "...\n...\n", config.ErrForbiddenYAML, "single YAML document"},
+		{"multi_doc_content_then_header_empty", "a: 1\n---\n", config.ErrForbiddenYAML, "single YAML document"},
+	}
+	for _, tc := range rejected {
+		t.Run("reject_"+tc.name, func(t *testing.T) {
+			t.Parallel()
+			_, err := config.Doc([]byte(tc.raw))
+			if !errors.Is(err, tc.wantErr) {
+				t.Fatalf("Doc(%q) err = %v, want %v", tc.name, err, tc.wantErr)
+			}
+			if !strings.Contains(err.Error(), tc.wantSub) {
+				t.Fatalf("Doc(%q) err = %q, want substring %q", tc.name, err.Error(), tc.wantSub)
+			}
+			// Verify allowNullValues=true enforces the exact same quoted-scalar guards.
+			_, errNull := config.DocWithOptions([]byte(tc.raw), true)
+			if !errors.Is(errNull, tc.wantErr) || !strings.Contains(errNull.Error(), tc.wantSub) {
+				t.Fatalf("DocWithOptions(%q, true) err = %v, want %v containing %q", tc.name, errNull, tc.wantErr, tc.wantSub)
+			}
+		})
+	}
+	// Verify ParseManifest rejects every trust-swallowing / trust-teleporting attack.
+	for _, tc := range []struct {
+		raw     string
+		wantErr error
+	}{
+		{"breaking:\n  enable: [ \"]\nlint:\n  enable: [\ntrust: {\n  posture: require-provenance\n}\nbreaking:\n  enable: [ \"]\nrulesets:\n  org: ./rules\n", config.ErrInvalidSchema},
+		{"breaking:\n  enable: [ \"\\x5\ntrust: { posture: require-provenance } # \" ]\nrulesets:\n  org: ./rules\n", config.ErrInvalidSchema},
+		{"module: github.com/acme/app\ntrust:\n  modules:\n    - prefix: \"github.com/acme/\n  posture: require-provenance # \"\n", config.ErrInvalidSchema},
+		{"module: github.com/acme/app\nlint:\n  enable: [ \"a\n  disallow_comment_ignores: true # \" ]\n", config.ErrInvalidSchema},
+		{"lint:\n  params:\n    R:\n      a: \"x" + strings.Repeat("\t", 37) + "y\"\ntrust:\n  posture: require-provenance\nrulesets:\n  org: ./rules\n", config.ErrForbiddenYAML},
+		{"lint:\n  params:\n    R:\n      a: \"x\ty\"\n       # \"ok\"\n      b: \"\\x5\ntrust: { posture: require-provenance } # \"\n", config.ErrForbiddenYAML},
+		{"lint:\n  params:\n    R: {a:\"x" + strings.Repeat("\t", 47) + "y\", x: \"ok\"\ntrust:\n  posture: require-provenance\n}\nrulesets:\n  org: ./rules\n", config.ErrForbiddenYAML},
+		{"lint:\n  enable: [ foo}\"ok\", \"hello\ntrust: { posture: require-provenance } # \" ]\nrulesets:\n  org: ./rules\n", config.ErrInvalidSchema},
+		{"lint:\n  params:\n    R: { foo]\"ok\": 1, k: \"hello\ntrust: { posture: require-provenance } # \" }\nrulesets:\n  org: ./rules\n", config.ErrInvalidSchema},
+		{"lint:\n  params:\n    R: { k: foo: \"ok\", x: \"hello\ntrust: { posture: require-provenance } # \" }\nrulesets:\n  org: ./rules\n", config.ErrInvalidSchema},
+	} {
+		if m, err := config.ParseManifest([]byte(tc.raw)); !errors.Is(err, tc.wantErr) {
+			t.Fatalf("ParseManifest(%q) = (%+v, %v), want %v", tc.raw, m, err, tc.wantErr)
+		}
+	}
+
+	accepted := []struct {
+		name string
+		raw  string
+	}{
+		{"dq_lf_indented", "a: \"hello\n  world\"\n"},
+		{"sq_lf_indented", "a: 'hello\n  world'\n"},
+		{"dq_crlf_indented", "a: \"hello\r\n  world\"\r\n"},
+		{"dq_cr_indented", "a: \"hello\r  world\"\r"},
+		{"dq_blank_lf_then_indented", "a: \"hello\n\n  world\"\n"},
+		{"dq_blank_crlf_then_indented", "a: \"hello\r\n\r\n  world\"\r\n"},
+		{"dq_blank_cr_then_indented", "a: \"hello\r\r  world\"\r"},
+		{"dq_space_tab_indented", "a: \"hello\n \tworld\"\n"},
+		{"dq_space_tab_blank_line", "a: \"hello\n \t\n  world\"\n"},
+		{"dq_escaped_tab_and_sq_literal_tab", "a: \"x\\ty\"\nb: 'x\ty'\n"},
+		{"dq_flow_backslash_indented_closing_quote", "a: [ \"hello\\\n  \" ]\n"},
+		{"dq_escaped_newline_single_line", "a: \"hello\\nworld\"\n"},
+		{"col0_single_line_quoted_keys", "a: 1\n\"b\": 2\n'c': 3\nd: {\n\"e\": \"f\"\n}\n"},
+		{"flow_map_dq_key_indented", "a: { \"hello\n  world\": 1 }\n"},
+		{"flow_map_sq_key_indented", "a: { 'hello\n  world': 1 }\n"},
+		{"root_flow_map_col0_continuation", "{\n\"a\": \"hello\nworld\"\n}\n"},
+		{"root_flow_map_four_dashes_not_marker", "{\n\"a\": \"hello\\\n----\nworld\"\n}\n"},
+		{"root_flow_map_indented_three_dashes", "{\n\"a\": \"hello\\\n ---\nworld\"\n}\n"},
+		{"tab_indented_json_multiline", "{\n\t\"a\": \"b\",\n\t\"c\": \"d\"\n}\n"},
+		{"tab_indented_json_empty_key", "{\n\t\"a\": \"b\",\n\t\"\": 1\n}\n"},
+		{"tab_after_spaces_following_nested_key", "a: [\n  {\n    \"deep\": \"v\"\n  },\n  \t\"x\"\n]\n"},
+		{"mixed_tabs_same_line_after_nested_key", "{\n  \"a\": {\n    \"deep\": \"v\"\n  },\n\t\"b\":\t\"c\"\n}\n"},
+		{"json_adjacent_colons_no_spaces", "{\"a\":\"b\",\"c\":\"d\"}\n"},
+		{"flow_seq_single_pair_mapping_indented", "a: [ k: \"hello\n  world\" ]\n"},
+		{"flow_seq_single_pair_in_root_flow", "{ \"a\": [ k: \"hello\nworld\" ] }\n"},
+		{"nested_block_seq_item_more_indented_than_dash", "lint:\n  enable:\n    - \"hello\n     world\"\n"},
+		{"valid_hex_escapes_and_surrogates", "a: \"\\x41\\x6a\\xAF\\u0042\\u00aF\\U00000043\\U0001F680\\uD83D\\uDE80\"\n"},
+		{"tabs_escaped_crlf_comments_and_unicode_alignment", "a: \"foo\\\r\n  bar\" # 🚀 comment\r\nb: [\t'x\t', 'it''s', \"hello\n  world\" ]\r\nc: |\n  \"not a quote\\xZZ\"\nd: \"after_literal\"\n"},
+		{"plain_key_with_brackets_and_quotes_before_flow", "foo[\"a\"]: [ \"baz\" ]\n"},
+		{"plain_scalars_with_embedded_quotes_in_flow", "a: [ it's, a \"b, \"real\", 'also' ]\n"},
+		{"multiline_plain_scalar_leading_quote_cont", "a: [\n  foo\n  \"not_a_quote, \"real\"\n]\n"},
+		{"unspaced_flow_colon_valid", "{a:\"b\", c:'d'}\n"},
+		{"flow_map_colon_space_in_value_before_sq", "{ k: foo: \"bar\", x: 'single' }\n"},
+	}
+	for _, tc := range accepted {
+		t.Run("accept_"+tc.name, func(t *testing.T) {
+			t.Parallel()
+			doc, err := config.Doc([]byte(tc.raw))
+			if err != nil || doc == nil {
+				t.Fatalf("Doc(%q) unexpected error: %v", tc.name, err)
+			}
+		})
+	}
+	// Verify ParseManifest rejects EOF explicit tags and multi-doc streams rather than returning an empty manifest.
+	for _, bad := range []struct {
+		raw     string
+		wantErr error
+	}{
+		{"!!str", config.ErrInvalidSchema},
+		{"---\n---\ntrust:\n  posture: require-provenance\n", config.ErrForbiddenYAML},
+		{"---\n...\nmodule: github.com/acme/app\n", config.ErrForbiddenYAML},
+		{"...module: github.com/acme/app\n", config.ErrForbiddenYAML},
+	} {
+		if m, err := config.ParseManifest([]byte(bad.raw)); !errors.Is(err, bad.wantErr) {
+			t.Fatalf("ParseManifest(%q) = (%+v, %v), want %v", bad.raw, m, err, bad.wantErr)
+		}
+	}
+	// Verify empty, whitespace-only, comment-only, and single-doc marker inputs remain valid.
+	for _, emptyRaw := range []string{"", "   \n\t\n", "# comment only\n", "---\n", "---\n...\n", "...\n"} {
+		if doc, err := config.Doc([]byte(emptyRaw)); err != nil || doc != nil {
+			t.Fatalf("Doc(%q) = (%v, %v), want (nil, nil)", emptyRaw, doc, err)
+		}
+	}
+	for _, singleDoc := range []string{"---\na: 1\n...\n# trailing\n", "a: 1\n...\n", "---\na: 1\n"} {
+		if doc, err := config.Doc([]byte(singleDoc)); err != nil || doc == nil {
+			t.Fatalf("Doc(%q) = (%v, %v), want non-nil doc", singleDoc, doc, err)
+		}
+	}
+	if doc, err := config.DocWithOptions([]byte("null\n"), true); err != nil || doc != nil {
+		t.Fatalf("DocWithOptions(\"null\\n\", true) = (%v, %v), want (nil, nil)", doc, err)
+	}
+	// Verify valid pb.yaml manifest using a YAML 1.2.2 single-pair flow mapping in lint.inputs.
+	if m, err := config.ParseManifest([]byte("lint:\n  inputs: [ path: \"proto\\\n    /v1\" ]\n")); err != nil || m == nil {
+		t.Fatalf("ParseManifest(single-pair flow mapping in lint.inputs) failed: %v", err)
+	}
+}
+
+func TestFormatManifestSourceCRLFMultilineQuotedComments(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name string
+		eol  string
+	}{
+		{"crlf", "\r\n"},
+		{"cr", "\r"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			raw := strings.ReplaceAll(
+				"module: github.com/acme/app\n"+
+					"lint:\n"+
+					"  params:\n"+
+					"    R:\n"+
+					"      msg: \"hello\n"+
+					"        world\"\n"+
+					"  # comment on enable\n"+
+					"  enable:\n"+
+					"    - RULE_A\n",
+				"\n", tc.eol,
+			)
+			out, err := config.FormatManifestSource([]byte(raw))
+			if err != nil {
+				t.Fatalf("FormatManifestSource(%s): %v", tc.name, err)
+			}
+			got := string(out)
+			wantSeq := "  # comment on enable\n  enable:\n"
+			if !strings.Contains(got, wantSeq) {
+				t.Fatalf("FormatManifestSource(%s) lost or misattached comment before enable:\n%s", tc.name, got)
+			}
+		})
+	}
+}
+
+func TestStrictYAMLQuotedScalarProperty(t *testing.T) {
+	t.Parallel()
+
+	rapid.Check(t, func(rt *rapid.T) {
+		// Structure determines exact YAML 1.2.2 minIndent for the target quoted scalar.
+		// 0: root block map (minIndent=1)
+		// 1: nested block map at col 3 (minIndent=3)
+		// 2: block sequence item with '-' at col 5 (minIndent=5)
+		// 3: mapping inside block sequence with key at col 7 (minIndent=7)
+		// 4: multi-entry root flow map with optional tab indentation (minIndent=0)
+		// 5: nested flow map inside root block map (minIndent=1)
+		// 6: single-pair flow mapping inside flow sequence inside root block map (minIndent=1)
+		// 7: flow seq with unmatched-brace decoy plain scalar before quoted scalar (minIndent=1)
+		// 8: flow map with colon-space decoy plain value & unspaced key:"..." (minIndent=1)
+		shape := rapid.IntRange(0, 8).Draw(rt, "shape")
+		quote := rapid.SampledFrom([]string{`"`, `'`}).Draw(rt, "quote")
+		eol := rapid.SampledFrom([]string{"\n", "\r\n", "\r"}).Draw(rt, "eol")
+		prefix := rapid.SampledFrom([]string{
+			"",
+			"pre: \"foo\\\n  bar\" # 🚀\n",
+			"pre: |\n  \"ignored\\xZZ\"\n",
+		}).Draw(rt, "prefix")
+		useTabLead := rapid.Bool().Draw(rt, "useTabLead")
+		if shape == 4 {
+			prefix = ""
+		}
+		blankCount := rapid.IntRange(0, 2).Draw(rt, "blankCount")
+		contIndent := rapid.IntRange(0, 9).Draw(rt, "contIndent")
+		// contentMode: 0=plain, 1=validHex, 2=invalidHex, 3=escapedNL, 4=escapedNLDocMarker, 5=literalTab
+		contentMode := 0
+		if quote == `"` {
+			contentMode = rapid.IntRange(0, 5).Draw(rt, "contentMode")
+		}
+
+		var bodyMid string
+		switch contentMode {
+		case 1:
+			bodyMid = rapid.SampledFrom([]string{`\x41`, `\x7a`, `\u0042`, `\u00aF`, `\U00000043`, `\uD83D\uDE80`}).Draw(rt, "validHex")
+		case 2:
+			bodyMid = rapid.SampledFrom([]string{`\x5g`, `\u005g`, `\U0000005g`, "\\x5\n", "\\u005\n", "\\U0000005\n"}).Draw(rt, "invalidHex")
+		case 3:
+			bodyMid = `\`
+		case 4:
+			bodyMid = "\\"
+		case 5:
+			bodyMid = "\t"
+		}
+
+		blanks := strings.Repeat(strings.Repeat(" ", rapid.IntRange(0, 3).Draw(rt, "blankSpaces"))+"\n", blankCount)
+		tail := strings.Repeat(" ", contIndent) + "tail"
+		if contentMode == 4 {
+			// Place a c-forbidden document marker directly after escaped line break (col 0).
+			blanks = ""
+			tail = rapid.SampledFrom([]string{"---", "..."}).Draw(rt, "docMarker") + "\n" + strings.Repeat(" ", max(contIndent, 1)) + "tail"
+		}
+		val := quote + "head" + bodyMid + "\n" + blanks + tail + quote
+
+		var doc strings.Builder
+		var minIndent int
+		doc.WriteString(prefix)
+		tabOrSpace := " "
+		if useTabLead {
+			tabOrSpace = "\t"
+		}
+		switch shape {
+		case 0:
+			minIndent = 1
+			doc.WriteString("k:" + tabOrSpace + val + "\n")
+		case 1:
+			minIndent = 3
+			doc.WriteString("outer:\n  k:" + tabOrSpace + val + "\n")
+		case 2:
+			minIndent = 5
+			doc.WriteString("outer:\n  list:\n    -" + tabOrSpace + val + "\n")
+		case 3:
+			minIndent = 7
+			doc.WriteString("outer:\n  list:\n    - k: " + val + "\n")
+		case 4:
+			minIndent = 0
+			lead := ""
+			if useTabLead {
+				lead = "\t"
+			}
+			doc.WriteString("{\n" + lead + "\"first\": \"ok\",\n" + lead + "\"k\":" + tabOrSpace + val + "\n}\n")
+		case 5:
+			minIndent = 1
+			doc.WriteString("outer: { " + val + ": \"ok\" }\n")
+		case 6:
+			minIndent = 1
+			doc.WriteString("outer: [ k:" + tabOrSpace + val + " ]\n")
+		case 7:
+			minIndent = 1
+			doc.WriteString("outer: [ foo}\"ok\", " + val + " ]\n")
+		case 8:
+			minIndent = 1
+			doc.WriteString("outer: { d: foo: \"ok\", k:" + val + " }\n")
+		}
+
+		raw := strings.ReplaceAll(doc.String(), "\n", eol)
+		wantOK := contentMode != 2 && contentMode != 4 && contentMode != 5 && contIndent >= minIndent
+		_, err := config.Doc([]byte(raw))
+		if wantOK && err != nil {
+			rt.Fatalf("Doc unexpectedly rejected valid YAML (shape=%d minIndent=%d contIndent=%d contentMode=%d):\nerr=%v\nraw=%q",
+				shape, minIndent, contIndent, contentMode, err, raw)
+		}
+		if !wantOK {
+			wantErr := config.ErrInvalidSchema
+			if contentMode == 5 {
+				wantErr = config.ErrForbiddenYAML
+			}
+			if !errors.Is(err, wantErr) {
+				rt.Fatalf("Doc failed to reject invalid YAML (shape=%d minIndent=%d contIndent=%d contentMode=%d):\nerr=%v want=%v\nraw=%q",
+					shape, minIndent, contIndent, contentMode, err, wantErr, raw)
+			}
+		}
+	})
+}
+
 func drawParamValue(rt *rapid.T, label string, depth int) config.ParamValue {
 	maxKind := 7
 	if depth >= 2 {
