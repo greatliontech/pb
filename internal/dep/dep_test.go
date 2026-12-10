@@ -2278,8 +2278,8 @@ generate:
 	}
 	crossSecDir := t.TempDir()
 	pbtest.WriteFilesIn(t, crossSecDir, map[string]string{
-		"pb.yaml":       "module: github.com/acme/consumer\nrulesets:\n  s: github.com/acme/signed@v1.2.0\n",
-		"pb.lock":       string(modsOnlyLockBytes),
+		"pb.yaml":        "module: github.com/acme/consumer\nrulesets:\n  s: github.com/acme/signed@v1.2.0\n",
+		"pb.lock":        string(modsOnlyLockBytes),
 		"app/v1/a.proto": "syntax = \"proto3\";\npackage app.v1;\nmessage A {}\n",
 	})
 	if _, err := check.Lint(ctx, check.LintOptions{
@@ -2397,11 +2397,11 @@ generate:
 	//     when `a` has been edited to unresolved unsigned v0.9.0!
 	wsDir := t.TempDir()
 	pbtest.WriteFilesIn(t, wsDir, map[string]string{
-		"pb.work":          "use:\n  - a\n  - b\n",
-		"a/pb.yaml":        "module: github.com/acme/ws_a\nrulesets:\n  s: github.com/acme/signed@v1.0.0\n",
-		"a/a.proto":        "syntax = \"proto3\";\npackage ws.a;\nmessage A {}\n",
-		"b/pb.yaml":        "module: github.com/acme/ws_b\nrulesets:\n  s: github.com/acme/signed@v1.2.0\n",
-		"b/b.proto":        "syntax = \"proto3\";\npackage ws.b;\nmessage B {}\n",
+		"pb.work":   "use:\n  - a\n  - b\n",
+		"a/pb.yaml": "module: github.com/acme/ws_a\nrulesets:\n  s: github.com/acme/signed@v1.0.0\n",
+		"a/a.proto": "syntax = \"proto3\";\npackage ws.a;\nmessage A {}\n",
+		"b/pb.yaml": "module: github.com/acme/ws_b\nrulesets:\n  s: github.com/acme/signed@v1.2.0\n",
+		"b/b.proto": "syntax = \"proto3\";\npackage ws.b;\nmessage B {}\n",
 	})
 	if _, err := TidyProject(ctx, TidyOptions{
 		WorkingDir:    wsDir,

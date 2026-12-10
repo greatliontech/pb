@@ -273,6 +273,9 @@ func (r *sandboxRunner) execSandbox(
 	defer cancel()
 
 	if err := sb.Start(runCtx); err != nil {
+		if errors.Is(runCtx.Err(), context.DeadlineExceeded) && ctx.Err() == nil && errors.Is(err, context.DeadlineExceeded) {
+			return nil, fmt.Errorf("%w: %s exceeded wall-clock timeout (%s): %w", ErrBoundExceeded, label, limits.Timeout, err)
+		}
 		return nil, fmt.Errorf("%w: starting %s: %w", ErrRunner, label, err)
 	}
 	defer func() { _ = sb.Destroy() }()

@@ -954,17 +954,62 @@ generate:
 	if _, err := fakeSB.RunOCI(ctx, img, sandbox.Strong, defaultPluginLimits(), nil); !errors.Is(err, sandbox.ErrWeakerThanRequired) {
 		t.Fatalf("expected OS host under min_tier=Strong to fail with ErrWeakerThanRequired, got %v", err)
 	}
+
+	// Verify wall-clock timeout during `sb.Start(runCtx)` (e.g. slow Windows AppContainer launch)
+	// maps to `ErrBoundExceeded` (and not `ErrRunner`) when parent `ctx` is live, including for
+	// wrapped `context.DeadlineExceeded` errors, while keeping `ErrRunner` for parent timeouts,
+	// non-deadline errors (e.g. `sandbox.ErrUndeliverable`) racing with timeout, and synthetic
+	// `context.DeadlineExceeded` returned while `runCtx` is still live.
+	makeStartSB := func(fn func(context.Context) error) *sandboxRunner {
+		return &sandboxRunner{
+			Reach: fakeSB.Reach,
+			Create: func(spec sandbox.Spec) (sandbox.Sandbox, error) {
+				return &stubSandbox{spec: spec, tier: sandbox.OS, onStart: fn}, nil
+			},
+		}
+	}
+	shortLimits := defaultPluginLimits()
+	shortLimits.Timeout = 10 * time.Millisecond
+	wrappedStartTimeoutSB := makeStartSB(func(runCtx context.Context) error {
+		<-runCtx.Done()
+		return fmt.Errorf("sandbox: launch aborted: %w", runCtx.Err())
+	})
+	if _, err := wrappedStartTimeoutSB.RunOCI(ctx, img, sandbox.OS, shortLimits, nil); !errors.Is(err, ErrBoundExceeded) || errors.Is(err, ErrRunner) {
+		t.Fatalf("expected wrapped Start wall-clock timeout to return ErrBoundExceeded (not ErrRunner), got %v", err)
+	}
+	parentCtx, parentCancel := context.WithDeadline(ctx, time.Now().Add(-time.Second))
+	defer parentCancel()
+	if _, err := wrappedStartTimeoutSB.RunOCI(parentCtx, img, sandbox.OS, defaultPluginLimits(), nil); !errors.Is(err, ErrRunner) || errors.Is(err, ErrBoundExceeded) {
+		t.Fatalf("expected parent ctx deadline during Start to return ErrRunner (not ErrBoundExceeded), got %v", err)
+	}
+	undeliverableRaceSB := makeStartSB(func(runCtx context.Context) error {
+		<-runCtx.Done()
+		return sandbox.ErrUndeliverable
+	})
+	if _, err := undeliverableRaceSB.RunOCI(ctx, img, sandbox.OS, shortLimits, nil); !errors.Is(err, ErrRunner) || !errors.Is(err, sandbox.ErrUndeliverable) || errors.Is(err, ErrBoundExceeded) {
+		t.Fatalf("expected ErrUndeliverable racing with runCtx deadline to stay ErrRunner+ErrUndeliverable, got %v", err)
+	}
+	spuriousDeadlineSB := makeStartSB(func(context.Context) error {
+		return context.DeadlineExceeded
+	})
+	if _, err := spuriousDeadlineSB.RunOCI(ctx, img, sandbox.OS, defaultPluginLimits(), nil); !errors.Is(err, ErrRunner) || errors.Is(err, ErrBoundExceeded) {
+		t.Fatalf("expected DeadlineExceeded while runCtx is live to stay ErrRunner (not ErrBoundExceeded), got %v", err)
+	}
 }
 
 type stubSandbox struct {
 	spec     sandbox.Spec
 	tier     sandbox.Isolation
 	startErr error
+	onStart  func(context.Context) error
 	exit     sandbox.ExitStatus
 	stats    sandbox.Stats
 }
 
-func (s *stubSandbox) Start(context.Context) error {
+func (s *stubSandbox) Start(ctx context.Context) error {
+	if s.onStart != nil {
+		return s.onStart(ctx)
+	}
 	if s.startErr != nil {
 		return s.startErr
 	}

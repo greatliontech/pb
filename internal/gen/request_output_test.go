@@ -3548,13 +3548,13 @@ func TestCleanGitMetadataPreservationAndDotGitGuards(t *testing.T) {
 	{
 		base := t.TempDir()
 		pbtest.WriteFilesIn(t, base, map[string]string{
-			"gen/.gitkeep":         "root-keep\n",
-			"gen/a/.gitignore":     "mid-ignore\n",
-			"gen/a/b/.gitkeep":     "nested-keep\n",
-			"gen/a/b/.gitignore":   "nested-ignore\n",
-			"gen/a/b/stale.go":     "package b\n",
-			"gen/dead/.gitkeep":    "dead-keep\n",
-			"gen/dead/stale.go":    "package dead\n",
+			"gen/.gitkeep":       "root-keep\n",
+			"gen/a/.gitignore":   "mid-ignore\n",
+			"gen/a/b/.gitkeep":   "nested-keep\n",
+			"gen/a/b/.gitignore": "nested-ignore\n",
+			"gen/a/b/stale.go":   "package b\n",
+			"gen/dead/.gitkeep":  "dead-keep\n",
+			"gen/dead/stale.go":  "package dead\n",
 		})
 		st, err := newOutputStaging(
 			outputSafetyGuards{BaseDir: base, ResolutionRoots: []string{base}},
@@ -4518,12 +4518,12 @@ generate:
       opt: out_file=loose.json
       clean: false
 `, pluginBin, pluginBin),
-			"acme/v1/demo.proto":           "edition = \"2023\";\npackage acme.v1;\nmessage Demo { string id = 1; }\n",
-			"gen/clean/.gitignore":         "*.pb.go\n",
-			"gen/clean/stale.go":           "package stale\n",
-			"gen/clean/dead/.gitkeep":      "",
-			"gen/loose/bystander.txt":      "keep-me\n",
-			"gen/loose/loose.json":         "{\"stale\": true}\n",
+			"acme/v1/demo.proto":      "edition = \"2023\";\npackage acme.v1;\nmessage Demo { string id = 1; }\n",
+			"gen/clean/.gitignore":    "*.pb.go\n",
+			"gen/clean/stale.go":      "package stale\n",
+			"gen/clean/dead/.gitkeep": "",
+			"gen/loose/bystander.txt": "keep-me\n",
+			"gen/loose/loose.json":    "{\"stale\": true}\n",
 		})
 
 		// Check=true on drifted tree MUST return ErrDrift + exact Drifts with zero disk changes.
@@ -5250,9 +5250,9 @@ generate:
 		//     MUST report exact missing/extra drifts cleanly on BOTH case-sensitive and case-insensitive filesystems!
 		baseCleanCases := t.TempDir()
 		pbtest.WriteFilesIn(t, baseCleanCases, map[string]string{
-			"gen/Foo.go":        "package gen\n",
-			"gen/bar.go/x.txt":  "old dir entry\n",
-			"gen/bin.dat":       string([]byte{0x00, 0x01, 0x02}),
+			"gen/Foo.go":       "package gen\n",
+			"gen/bar.go/x.txt": "old dir entry\n",
+			"gen/bin.dat":      string([]byte{0x00, 0x01, 0x02}),
 		})
 		stCC, err := newOutputStaging(outputSafetyGuards{BaseDir: baseCleanCases, ResolutionRoots: []string{baseCleanCases}}, true, []config.PluginSpec{{Ref: "ghcr.io/a/p:v1", Out: "gen", Clean: true}})
 		if err != nil {

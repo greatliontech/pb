@@ -1494,11 +1494,11 @@ generate:
     - local: %q
       out: gen
 `, pluginBin),
-		"acme/v1/a.proto":     "edition = \"2023\";\npackage acme.v1;\nmessage A {}\n",
-		"gen/.gitignore":      "*.tmp\n",
-		"gen/a.txt":           "hello\nstale\n",
-		"gen/extra.txt":       "remove me\n",
-		"gen/dead/.gitkeep":   "",
+		"acme/v1/a.proto":   "edition = \"2023\";\npackage acme.v1;\nmessage A {}\n",
+		"gen/.gitignore":    "*.tmp\n",
+		"gen/a.txt":         "hello\nstale\n",
+		"gen/extra.txt":     "remove me\n",
+		"gen/dead/.gitkeep": "",
 	})
 	envMap := sb.EnvMap()
 

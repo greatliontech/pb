@@ -1357,11 +1357,11 @@ func matchIgnoreIndices(cur, prev []IgnoreEntry, seqLen int) []int {
 }
 
 type checkBodyFields struct {
-	inputs []InputSpec
-	enable []string
+	inputs  []InputSpec
+	enable  []string
 	exclude []string
-	params map[string]map[string]ParamValue
-	ignore []IgnoreEntry
+	params  map[string]map[string]ParamValue
+	ignore  []IgnoreEntry
 }
 
 func emitCheckBody(
