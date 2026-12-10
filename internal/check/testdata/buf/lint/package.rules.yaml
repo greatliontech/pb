@@ -25,13 +25,13 @@ rules:
     message: files declare a syntax
   - id: DIRECTORY_SAME_PACKAGE
     kind: lint
-    target: set
+    target: file
     severity: error
     tags:
       - MINIMAL
       - BASIC
       - STANDARD
-    cel: unique(files.map(f, dir(f))).size() == unique(files.map(f, dir(f) + '\n' + f.package)).size()
+    cel: files.all(f, dir(f) != dir(file) || f.package == file.package)
     message: files in one directory declare one package
   - id: PACKAGE_SAME_DIRECTORY
     kind: lint
@@ -55,13 +55,13 @@ rules:
     message: a file's directory matches its package
   - id: PACKAGE_NO_IMPORT_CYCLE
     kind: lint
-    target: set
+    target: package
     severity: error
     tags:
       - MINIMAL
       - BASIC
       - STANDARD
-    cel: packageCycles(files).size() == 0
+    cel: "!packageCycles(files).exists(c, pkg in c)"
     message: packages import no cycle
   - id: PACKAGE_VERSION_SUFFIX
     kind: lint

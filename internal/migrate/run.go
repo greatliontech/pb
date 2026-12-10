@@ -220,7 +220,8 @@ type migLayout struct {
 	Rel                  string
 	SingleModule         bool
 	SingleIncludeDir     string                      // rooted include dir in single-module mode ("." or `root: <subdir>`)
-	Modules              map[string]*config.Manifest //manifestDir ("." in single-module, `<rootedDir>` in multi-module) -> Manifest
+	Modules              map[string]*config.Manifest // manifestDir ("." in single-module, `<rootedDir>` in multi-module) -> Manifest
+	MemberManifestDir    map[string]string           // rooted buf member dir (`src.Rooted(d.bufDir)`) -> manifest key in `Modules`
 	RootConsumer         *config.Manifest            // non-nil only in multi-module mode when `generate` is present
 	Workspace            *config.WorkFile            // non-nil ONLY when `len(decls) > 1` (`REQ-mig-invocation`)
 	OrderedModuleDirs    []string                    // rooted module directories in declaration order
@@ -245,6 +246,16 @@ func (l *migLayout) manifestFor(rootedModuleDir string) *config.Manifest {
 		return l.Modules["."]
 	}
 	return l.Modules[rootedModuleDir]
+}
+
+func (l *migLayout) memberManifestDir(rootedBufDir string) string {
+	if l.SingleModule {
+		return "."
+	}
+	if mDir, ok := l.MemberManifestDir[rootedBufDir]; ok {
+		return mDir
+	}
+	return rootedBufDir
 }
 
 func (l *migLayout) resolveBSRModulePath(bsrName string) (string, bool) {
@@ -347,10 +358,11 @@ func buildLayout(src *bufSource, baseModulePath string) (*migLayout, error) {
 
 	single := len(decls) == 1
 	l := &migLayout{
-		Rel:          src.Rel,
-		SingleModule: single,
-		Modules:      make(map[string]*config.Manifest, len(decls)),
-		Names:        make(map[string]string),
+		Rel:               src.Rel,
+		SingleModule:      single,
+		Modules:           make(map[string]*config.Manifest, len(decls)),
+		MemberManifestDir: make(map[string]string, len(decls)),
+		Names:             make(map[string]string),
 	}
 	if !single {
 		l.Workspace = &config.WorkFile{}
@@ -362,7 +374,9 @@ func buildLayout(src *bufSource, baseModulePath string) (*migLayout, error) {
 
 	for _, d := range decls {
 		rootedDir := src.Rooted(d.dir)
+		rootedBufDir := src.Rooted(d.bufDir)
 		if single {
+			l.MemberManifestDir[rootedBufDir] = "."
 			rootSub := "."
 			if rootedDir != "." {
 				validRoot, rErr := config.ValidateRootSubdir(rootedDir)
@@ -395,6 +409,7 @@ func buildLayout(src *bufSource, baseModulePath string) (*migLayout, error) {
 					return nil, fmt.Errorf("%s: %w", d.from, vErr)
 				}
 			}
+			l.MemberManifestDir[rootedBufDir] = rootedDir
 			l.OrderedModuleDirs = append(l.OrderedModuleDirs, rootedDir)
 			l.OrderedModulePaths = append(l.OrderedModulePaths, mp)
 			l.Modules[rootedDir] = &config.Manifest{
@@ -747,18 +762,27 @@ func Run(ctx context.Context, opts Options) error {
 
 	if l.RootConsumer != nil {
 		b, fErr := config.FormatManifest(l.RootConsumer)
+		if fErr == nil {
+			b = append([]byte(config.ManifestSchemaHeader), b...)
+		}
 		if err := addPlanned(config.ManifestFileName, b, fErr); err != nil {
 			return err
 		}
 	}
 	for _, dir := range slices.Sorted(maps.Keys(l.Modules)) {
 		b, fErr := config.FormatManifest(l.Modules[dir])
+		if fErr == nil {
+			b = append([]byte(config.ManifestSchemaHeader), b...)
+		}
 		if err := addPlanned(path.Join(dir, config.ManifestFileName), b, fErr); err != nil {
 			return err
 		}
 	}
 	if l.Workspace != nil {
 		b, fErr := config.FormatWork(l.Workspace)
+		if fErr == nil {
+			b = append([]byte(config.WorkSchemaHeader), b...)
+		}
 		if err := addPlanned(config.WorkFileName, b, fErr); err != nil {
 			return err
 		}
@@ -996,9 +1020,6 @@ func rewriteOwnedProtoComments(rootDir, cfgDir string, src *bufSource, l *migLay
 			}
 			for _, line := range res.Displaced {
 				facts = append(facts, unmapped(fmt.Sprintf("%s:%d", pf.rootRel, line), "displaced comment position: pb reads the leading // comment block directly above the finding's declaration line"))
-			}
-			for _, line := range res.Unplaced {
-				facts = append(facts, unmapped(fmt.Sprintf("%s:%d", pf.rootRel, line), "names a package or set rule whose finding has no line number; use lint.ignore"))
 			}
 			for _, line := range res.Block {
 				facts = append(facts, unmapped(fmt.Sprintf("%s:%d", pf.rootRel, line), "directive inside /* ... */ block comment; pb reads // line comments only"))

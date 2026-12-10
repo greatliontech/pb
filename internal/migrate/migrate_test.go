@@ -1011,14 +1011,30 @@ message bad_name {}
 		t.Fatalf("--no-rewrite-comments modified a.proto:\n%s", string(gotProto))
 	}
 
-	// Verify `v1` `allow_comment_ignores: false` -> `lint.disallow_comment_ignores: true` + comments untouched,
-	// and `RewriteComments` edge cases (inert trailing/breaking, block comment, displaced, unplaced, unknown).
+	// Verify `RewriteComments` edge cases: file-level (`FILE_LOWER_SNAKE_CASE`, `DIRECTORY_SAME_PACKAGE`)
+	// at first code line vs mid-file, package-level (`PACKAGE_SAME_DIRECTORY`, `PACKAGE_NO_IMPORT_CYCLE`)
+	// above `package` vs elsewhere, entity-level (`RPC_REQUEST_RESPONSE_UNIQUE`) above `rpc`,
+	// category tags (`MINIMAL`, `STANDARD`, `DEFAULT`, `COMMENTS`), inert trailing/breaking/orphaned
+	// directives, block comment, displaced, and unknown.
 	rc := rewriteComments([]byte(`// buf:lint:ignore FILE_LOWER_SNAKE_CASE
+// buf:lint:ignore DIRECTORY_SAME_PACKAGE
+// buf:lint:ignore MINIMAL
+// buf:lint:ignore DEFAULT
+// buf:lint:ignore COMMENTS
 syntax = "proto3";
+// buf:lint:ignore PACKAGE_SAME_DIRECTORY
+// buf:lint:ignore PACKAGE_NO_IMPORT_CYCLE
+// buf:lint:ignore MINIMAL
+// buf:lint:ignore STANDARD
+// buf:lint:ignore COMMENTS
 package acme.v1; // buf:lint:ignore PACKAGE_DEFINED
 
 /* buf:lint:ignore MESSAGE_PASCAL_CASE */
 // buf:lint:ignore PACKAGE_SAME_DIRECTORY
+// buf:lint:ignore DIRECTORY_SAME_PACKAGE
+// buf:lint:ignore MINIMAL
+// buf:lint:ignore STANDARD
+// buf:lint:ignore COMMENTS
 // buf:lint:ignore PROTOVALIDATE
 message msg_one {
   // buf:breaking:ignore FIELD_NO_DELETE
@@ -1027,15 +1043,35 @@ message msg_one {
     1;
 }
 
+service S {
+  // buf:lint:ignore RPC_REQUEST_RESPONSE_UNIQUE
+  rpc Get(msg_one) returns (msg_one);
+}
+
 // buf:lint:ignore ENUM_PASCAL_CASE
 `))
-	if rc.Rewritten != 3 || len(rc.Block) != 1 || len(rc.Unplaced) != 1 || len(rc.Unknown) != 1 || len(rc.Displaced) != 1 || rc.Inert != 3 {
+	if rc.Rewritten != 17 || len(rc.Block) != 1 || len(rc.Unknown) != 1 || len(rc.Displaced) != 6 || rc.Inert != 3 {
 		t.Fatalf("unexpected RewriteComments classification: %+v", rc)
+	}
+	if !slices.Equal(rc.Displaced, []int{5, 11, 15, 16, 17, 24}) {
+		t.Fatalf("expected displaced lines [5 11 15 16 17 24], got %v", rc.Displaced)
+	}
+	gotRC := string(rc.Text)
+	for _, wantLine := range []string{
+		"// pb:ignore buf:FILE_LOWER_SNAKE_CASE",
+		"// pb:ignore buf:DIRECTORY_SAME_PACKAGE",
+		"// pb:ignore buf:PACKAGE_SAME_DIRECTORY",
+		"// pb:ignore buf:PACKAGE_NO_IMPORT_CYCLE",
+		"// pb:ignore buf:RPC_REQUEST_RESPONSE_UNIQUE",
+	} {
+		if !strings.Contains(gotRC, wantLine) {
+			t.Fatalf("expected rewritten comment %q in:\n%s", wantLine, gotRC)
+		}
 	}
 
 	// Verify `v1` `allow_comment_ignores: false` -> `lint.disallow_comment_ignores: true`,
 	// `service_suffix: "API: v1"` YAML round-trip, `ignore` on module root -> `enable: []`,
-	// and `ignore_only` on `TargetSet` rule (`PACKAGE_NO_DELETE`) at module root (`exclude`) vs subpath (`ErrUnmapped`).
+	// and uniform `ignore_only` translation at both module root (`**`) and subpaths (`acme/v1/**`).
 	v1Dir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(v1Dir, "buf.yaml"), []byte(`version: v1
 lint:
@@ -1071,8 +1107,8 @@ breaking:
 		t.Fatalf("expected breaking.enable: [] when ignoring module root, got %+v", v1M.Breaking)
 	}
 
-	// Subpath `ignore_only` on `DIRECTORY_SAME_PACKAGE` (`TargetSet`) reports unmapped (`ErrUnmapped`),
-	// whereas module-root `.` maps `TargetSet` to `exclude` and `TargetPackage` (`PACKAGE_NO_DELETE`) to `ignore: [{paths: [**], rules: [buf:PACKAGE_NO_DELETE]}]`.
+	// Module-root `.` and subpath `ignore_only` map uniformly to `ignore: [{paths: [...], rules: [buf:...]}]`,
+	// including `DIRECTORY_SAME_PACKAGE`, `PACKAGE_NO_IMPORT_CYCLE`, and `PACKAGE_NO_DELETE`.
 	setRootDir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(setRootDir, "buf.yaml"), []byte(`version: v2
 lint:
@@ -1093,12 +1129,14 @@ breaking:
 		ClientOptions: clientOpts,
 		Getenv:        func(string) string { return "" },
 	}); err != nil {
-		t.Fatalf("Run(TargetSet/TargetPackage at .): %v", err)
+		t.Fatalf("Run(ignore_only at .): %v", err)
 	}
 	srMB, _ := os.ReadFile(filepath.Join(setRootDir, "pb.yaml"))
 	srM, err := config.ParseManifest(srMB)
-	if err != nil || srM.Lint == nil || !slices.Contains(srM.Lint.Exclude, "buf:DIRECTORY_SAME_PACKAGE") {
-		t.Fatalf("expected buf:DIRECTORY_SAME_PACKAGE in lint.exclude, got %v %+v", err, srM)
+	if err != nil || srM.Lint == nil || len(srM.Lint.Ignore) != 1 ||
+		!slices.Equal(srM.Lint.Ignore[0].Paths, []string{"**"}) ||
+		!slices.Equal(srM.Lint.Ignore[0].Rules, []string{"buf:DIRECTORY_SAME_PACKAGE"}) {
+		t.Fatalf("expected buf:DIRECTORY_SAME_PACKAGE in lint.ignore [**], got %v %+v", err, srM)
 	}
 	if srM.Breaking == nil || len(srM.Breaking.Ignore) != 1 ||
 		!slices.Equal(srM.Breaking.Ignore[0].Paths, []string{"**"}) ||
@@ -1112,6 +1150,7 @@ lint:
   use: [MINIMAL]
   ignore_only:
     DIRECTORY_SAME_PACKAGE: [acme/v1]
+    PACKAGE_NO_IMPORT_CYCLE: [acme/v1/legacy.proto]
 `), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -1121,8 +1160,17 @@ lint:
 		CacheDir:      cacheDir,
 		ClientOptions: clientOpts,
 		Getenv:        func(string) string { return "" },
-	}); !errors.Is(err, ErrUnmapped) {
-		t.Fatalf("expected ErrUnmapped for subpath ignore_only on TargetSet rule, got %v", err)
+	}); err != nil {
+		t.Fatalf("Run(subpath ignore_only): %v", err)
+	}
+	subMB, _ := os.ReadFile(filepath.Join(setSubDir, "pb.yaml"))
+	subM, err := config.ParseManifest(subMB)
+	if err != nil || subM.Lint == nil || len(subM.Lint.Ignore) != 2 ||
+		!slices.Equal(subM.Lint.Ignore[0].Paths, []string{"acme/v1/**"}) ||
+		!slices.Equal(subM.Lint.Ignore[0].Rules, []string{"buf:DIRECTORY_SAME_PACKAGE"}) ||
+		!slices.Equal(subM.Lint.Ignore[1].Paths, []string{"acme/v1/legacy.proto"}) ||
+		!slices.Equal(subM.Lint.Ignore[1].Rules, []string{"buf:PACKAGE_NO_IMPORT_CYCLE"}) {
+		t.Fatalf("unexpected subpath ignore_only translation: %v %+v", err, subM)
 	}
 }
 
@@ -2418,6 +2466,633 @@ plugins:
 	if string(gotProto) != origProto {
 		t.Fatalf(".proto comments must not be rewritten after context cancellation:\n%s", string(gotProto))
 	}
+}
+
+// Witnesses: REQ-mig-invocation, REQ-mig-deps, REQ-mig-generation, REQ-mig-rules-and-comments
+func TestMigrateHardeningAndEdgeCases(t *testing.T) {
+	ctx := context.Background()
+	_, clientOpts := startMockModuleProxy(
+		t,
+		loadBufRulesProxyModule(t, "v0.4.0"),
+		loadPBRulesProxyModule(t, "v0.1.1"),
+		mockProxyModule{
+			modPath: "github.com/googleapis/googleapis",
+			version: "v0.0.0-20260101000000-0123456789ab",
+			files: map[string]string{
+				"google/api/annotations.proto": "syntax = \"proto3\";\npackage google.api;\nmessage HttpRule {}\n",
+			},
+		},
+		mockProxyModule{
+			modPath: "github.com/acme/lockedonly",
+			version: "v1.0.0",
+			files: map[string]string{
+				"acme/locked/v1/l.proto": "syntax = \"proto3\";\npackage acme.locked.v1;\nmessage L {}\n",
+			},
+		},
+		mockProxyModule{
+			modPath: "github.com/acme/modb",
+			version: "v1.0.0",
+			files: map[string]string{
+				"acme/modb/v1/b.proto": "syntax = \"proto3\";\npackage acme.modb.v1;\nmessage B {}\n",
+			},
+		},
+		mockProxyModule{
+			modPath: "github.com/acme/modc",
+			version: "v1.0.0",
+			files: map[string]string{
+				"acme/modc/v1/c.proto": "syntax = \"proto3\";\npackage acme.modc.v1;\nmessage C {}\n",
+			},
+		},
+	)
+
+	ociRT := startMockOCIRegistry(t, "ghcr.io/greatliontech/pb-plugins/protocolbuffers/go:v1.36.5")
+
+	// 1. Local plugin wrapper commands and repo-relative script/flag args are rejected as unmapped
+	// without leaking `trust.allow_local: true`; standalone binaries and module/abs paths pass.
+	t.Run("unportable_local_plugin_classification", func(t *testing.T) {
+		unportable := [][]string{
+			{"go", "tool", "protoc-gen-go"},
+			{"go", "-C", "tools", "tool", "protoc-gen-go"},
+			{"go", "-C", "", "tool", "protoc-gen-go"},
+			{"go", "run", "./cmd/protoc-gen-custom"},
+			{"npx", "protoc-gen-es"},
+			{"bunx", "protoc-gen-es"},
+			{"bun", "x", "protoc-gen-es"},
+			{"pnpm", "exec", "protoc-gen-es"},
+			{"pnpm", "protoc-gen-es"},
+			{"pnpm", "-C", "web", "exec", "protoc-gen-es"},
+			{"yarn", "protoc-gen-es"},
+			{"npm", "exec", "protoc-gen-es"},
+			{"npm", "x", "protoc-gen-es"},
+			{"npm", "-w", "web", "exec", "protoc-gen-es"},
+			{"npm", "--workspace", "web", "exec", "protoc-gen-es"},
+			{"npm", "--prefix", "web", "run-script", "gen"},
+			{"poetry", "-C", "py", "run", "protoc-gen-mypy"},
+			{"uv", "--project", "py", "run", "protoc-gen-mypy"},
+			{"pipenv", "run", "protoc-gen-mypy"},
+			{"bundle", "exec", "grpc_tools_ruby_protoc_plugin"},
+			{"cargo", "+nightly", "run", "--bin", "protoc-gen-custom"},
+			{"deno", "run", "/abs/path/plugin.ts"},
+			{"deno", "--config", "/abs/deno.json", "run", "/abs/plugin.ts"},
+			{"deno", "-c", "/abs/deno.json", "run", "/abs/plugin.ts"},
+			{"deno", "-c", "/abs/deno.json", "scripts/plugin.ts"},
+			{"deno", "-c", "/abs/deno.json", "https://example.com/plugin.ts"},
+			{"deno", "-c", "deno.json", "/abs/plugin.ts"},
+			{"deno", "--config", "/abs/deno.json", "scripts/plugin.ts"},
+			{"deno", "--config=deno.json", "/abs/plugin.ts"},
+			{"deno", "-c=deno.json", "/abs/plugin.ts"},
+			{"deno", "-c=", "/abs/plugin.ts"},
+			{"deno", "-c", "", "/abs/plugin.ts"},
+			{"bun", "-c", "/abs/bunfig.toml", "protoc-gen-es"},
+			{"bun", "--cwd", "/abs/dir", "scripts/plugin.ts"},
+			{"bun", "--cwd=web", "/abs/plugin.ts"},
+			{"deno", "task", "gen"},
+			{"deno", "https://example.com/plugin.ts"},
+			{"node", "scripts/gen.js"},
+			{"node", "", "/abs/plugin.js"},
+			{"node", `C:scripts\gen.js`},
+			{"python3", "./tools/gen.py"},
+			{"protoc-gen-custom", "--config=./cfg.yaml"},
+			{"protoc-gen-custom", "--config", "../cfg.yaml"},
+			{"protoc-gen-custom", "--", "--config=./cfg.yaml"},
+			{`C:\tools\npx.cmd`, "protoc-gen-es"},
+		}
+		for _, argv := range unportable {
+			if reason := unportableLocalPluginReason(argv); reason == "" {
+				t.Errorf("expected unportableLocalPluginReason(%v) != empty", argv)
+			}
+		}
+
+		portable := [][]string{
+			{"protoc-gen-custom"},
+			{"./bin/protoc-gen-custom", "--format=md"},
+			{"python3", "-m", "protoc_gen_foo"},
+			{"python3", "-m", "protoc_gen_foo", "--format", "json"},
+			{"node", "/abs/path/to/plugin.js"},
+			{"node", "/abs/path/to/plugin.js", "--mode", "strict"},
+			{"node", `C:\tools\plugin.js`, "--mode", "strict"},
+			{"sh", "-c", `exec /usr/local/bin/plugin "$@"`, "_", "arg"},
+			{"node", "-e", "-1", "arg"},
+			{"deno", "-c", "/abs/deno.json", "/abs/plugin.ts"},
+			{"deno", "-c=/abs/deno.json", "/abs/plugin.ts"},
+			{"bun", "--config", "/abs/bunfig.toml", "/abs/plugin.ts"},
+			{"bun", "--cwd=/abs/dir", "/abs/plugin.ts"},
+			{"protoc-gen-custom", "--mode", "strict"},
+		}
+		for _, argv := range portable {
+			if reason := unportableLocalPluginReason(argv); reason != "" {
+				t.Errorf("expected portable command %v, got reason %q", argv, reason)
+			}
+		}
+
+		// End-to-end: wrapper command alongside a surviving remote plugin returns ErrUnmapped
+		// and must keep the remote plugin without emitting `trust.allow_local: true`.
+		wrapDir := t.TempDir()
+		pbtest.WriteFilesIn(t, wrapDir, map[string]string{
+			"buf.yaml":        "version: v2\n",
+			"acme/v1/a.proto": "syntax = \"proto3\";\npackage acme.v1;\nmessage A {}\n",
+			"buf.gen.yaml": `version: v2
+plugins:
+  - remote: buf.build/protocolbuffers/go:v1.36.5
+    out: gen/go
+  - local: ["go", "tool", "protoc-gen-go"]
+    out: gen/go
+`,
+		})
+		var rep bytes.Buffer
+		err := Run(ctx, Options{
+			Dir:           wrapDir,
+			ModulePath:    "github.com/acme/wrap",
+			Out:           &rep,
+			CacheDir:      t.TempDir(),
+			ClientOptions: clientOpts,
+			OCITransport:  ociRT,
+			Getenv:        func(string) string { return "" },
+		})
+		if !errors.Is(err, ErrUnmapped) {
+			t.Fatalf("expected ErrUnmapped for go tool wrapper, got %v\n%s", err, rep.String())
+		}
+		mb, rErr := os.ReadFile(filepath.Join(wrapDir, "pb.yaml"))
+		if rErr != nil {
+			t.Fatal(rErr)
+		}
+		m, pErr := config.ParseManifest(mb)
+		if pErr != nil {
+			t.Fatalf("ParseManifest: %v\n%s", pErr, string(mb))
+		}
+		if m.Generate == nil || len(m.Generate.Plugins) != 1 {
+			t.Fatalf("expected surviving remote plugin in generate.plugins, got %+v", m.Generate)
+		}
+		if m.Trust != nil && m.Trust.AllowLocal {
+			t.Fatalf("rejected wrapper plugin must not enable trust.allow_local:\n%s", string(mb))
+		}
+
+		// End-to-end: empty `local[1:]` argument must report ErrUnmapped without crashing FormatManifest
+		// or leaking `trust.allow_local: true`.
+		emptyArgDir := t.TempDir()
+		pbtest.WriteFilesIn(t, emptyArgDir, map[string]string{
+			"buf.yaml":        "version: v2\n",
+			"acme/v1/a.proto": "syntax = \"proto3\";\npackage acme.v1;\nmessage A {}\n",
+			"buf.gen.yaml": `version: v2
+plugins:
+  - remote: buf.build/protocolbuffers/go:v1.36.5
+    out: gen/go
+  - local: ["protoc-gen-custom", "--prefix", ""]
+    out: gen/custom
+`,
+		})
+		var emptyRep bytes.Buffer
+		emptyErr := Run(ctx, Options{
+			Dir:           emptyArgDir,
+			ModulePath:    "github.com/acme/emptyarg",
+			Out:           &emptyRep,
+			CacheDir:      t.TempDir(),
+			ClientOptions: clientOpts,
+			OCITransport:  ociRT,
+			Getenv:        func(string) string { return "" },
+		})
+		if !errors.Is(emptyErr, ErrUnmapped) {
+			t.Fatalf("expected ErrUnmapped for empty local arg, got %v\n%s", emptyErr, emptyRep.String())
+		}
+		emb, rErr := os.ReadFile(filepath.Join(emptyArgDir, "pb.yaml"))
+		if rErr != nil {
+			t.Fatal(rErr)
+		}
+		em, pErr := config.ParseManifest(emb)
+		if pErr != nil {
+			t.Fatalf("ParseManifest(emptyarg): %v\n%s", pErr, string(emb))
+		}
+		if em.Generate == nil || len(em.Generate.Plugins) != 1 || (em.Trust != nil && em.Trust.AllowLocal) {
+			t.Fatalf("expected surviving remote plugin without allow_local, got gen=%+v trust=%+v", em.Generate, em.Trust)
+		}
+	})
+
+	// 2. Dropped local plugin with invalid `out: ../escape` alongside a surviving remote plugin
+	// must NOT leak `trust.allow_local: true` (a surviving plugin guarantees `AttachGenerate` runs).
+	t.Run("dropped_local_plugin_invalid_out_no_trust_leak", func(t *testing.T) {
+		dir := t.TempDir()
+		pbtest.WriteFilesIn(t, dir, map[string]string{
+			"buf.yaml":        "version: v2\n",
+			"acme/v1/a.proto": "syntax = \"proto3\";\npackage acme.v1;\nmessage A {}\n",
+			"buf.gen.yaml": `version: v2
+plugins:
+  - remote: buf.build/protocolbuffers/go:v1.36.5
+    out: gen/go
+  - local: protoc-gen-custom
+    out: ../escape
+`,
+		})
+		var rep bytes.Buffer
+		err := Run(ctx, Options{
+			Dir:           dir,
+			ModulePath:    "github.com/acme/badout",
+			Out:           &rep,
+			CacheDir:      t.TempDir(),
+			ClientOptions: clientOpts,
+			OCITransport:  ociRT,
+			Getenv:        func(string) string { return "" },
+		})
+		if !errors.Is(err, ErrUnmapped) {
+			t.Fatalf("expected ErrUnmapped for escaping out, got %v\n%s", err, rep.String())
+		}
+		mb, rErr := os.ReadFile(filepath.Join(dir, "pb.yaml"))
+		if rErr != nil {
+			t.Fatal(rErr)
+		}
+		m, pErr := config.ParseManifest(mb)
+		if pErr != nil {
+			t.Fatalf("ParseManifest: %v\n%s", pErr, string(mb))
+		}
+		if m.Generate == nil || len(m.Generate.Plugins) != 1 {
+			t.Fatalf("expected surviving remote plugin in generate.plugins, got %+v", m.Generate)
+		}
+		if m.Trust != nil && m.Trust.AllowLocal {
+			t.Fatalf("dropped local plugin with invalid out must not enable trust.allow_local:\n%s", string(mb))
+		}
+	})
+
+	// 3. `protoc_builtin` checks Catalog before recommending a `pb-plugins` repository.
+	t.Run("protoc_builtin_catalog_check", func(t *testing.T) {
+		dir := t.TempDir()
+		pbtest.WriteFilesIn(t, dir, map[string]string{
+			"buf.yaml":        "version: v2\n",
+			"acme/v1/a.proto": "syntax = \"proto3\";\npackage acme.v1;\nmessage A {}\n",
+			"buf.gen.yaml": `version: v2
+plugins:
+  - protoc_builtin: rust
+    out: gen/rust
+  - protoc_builtin: cpp
+    out: gen/cpp
+`,
+		})
+		var rep bytes.Buffer
+		err := Run(ctx, Options{
+			Dir:           dir,
+			ModulePath:    "github.com/acme/builtins",
+			Out:           &rep,
+			CacheDir:      t.TempDir(),
+			ClientOptions: clientOpts,
+			Getenv:        func(string) string { return "" },
+		})
+		if !errors.Is(err, ErrUnmapped) {
+			t.Fatalf("expected ErrUnmapped for protoc_builtin, got %v", err)
+		}
+		out := rep.String()
+		if strings.Contains(out, "pb-plugins/protocolbuffers/rust") {
+			t.Fatalf("must not recommend uncatalogued pb-plugins/protocolbuffers/rust:\n%s", out)
+		}
+		if strings.Contains(out, "--plugin") {
+			t.Fatalf("must not suggest unusable --plugin flag for protoc_builtin:\n%s", out)
+		}
+		if !strings.Contains(out, "ghcr.io/greatliontech/pb-plugins/protocolbuffers/cpp") {
+			t.Fatalf("expected catalogued cpp recommendation in report:\n%s", out)
+		}
+	})
+
+	// 4. v1beta1 workspace members with `build.roots: [proto]` preserve both `deps` and `buf.lock` entries
+	// in both multi-module and single-directory workspaces, and emit `$schema` headers idempotently.
+	t.Run("v1beta1_workspace_build_roots_deps_and_schema_headers", func(t *testing.T) {
+		multiDir := t.TempDir()
+		pbtest.WriteFilesIn(t, multiDir, map[string]string{
+			"buf.work.yaml": "version: v1\ndirectories:\n  - svc-a\n  - svc-b\n",
+			"svc-a/buf.yaml": `version: v1beta1
+build:
+  roots:
+    - proto
+deps:
+  - buf.build/googleapis/googleapis
+`,
+			"svc-a/buf.lock": `version: v1beta1
+deps:
+  - remote: buf.build
+    owner: googleapis
+    repository: googleapis
+    commit: 0123456789abcdef0123456789abcdef
+  - remote: buf.build
+    owner: acme
+    repository: lockedonly
+    commit: fedcba9876543210fedcba9876543210
+`,
+			"svc-a/proto/a/v1/a.proto": "syntax = \"proto3\";\npackage a.v1;\nimport \"google/api/annotations.proto\";\nimport \"acme/locked/v1/l.proto\";\nmessage A { google.api.HttpRule r = 1; acme.locked.v1.L l = 2; }\n",
+			"svc-b/buf.yaml":           "version: v1\n",
+			"svc-b/b/v1/b.proto":       "syntax = \"proto3\";\npackage b.v1;\nmessage B {}\n",
+		})
+		var rep bytes.Buffer
+		if err := Run(ctx, Options{
+			Dir:           multiDir,
+			ModulePath:    "github.com/acme/v1beta1ws",
+			Out:           &rep,
+			CacheDir:      t.TempDir(),
+			ClientOptions: clientOpts,
+			Replacements: Replacements{
+				Deps: map[string]depOverride{
+					"buf.build/acme/lockedonly": {Path: "github.com/acme/lockedonly", Version: "v1.0.0"},
+				},
+			},
+			Getenv: func(string) string { return "" },
+		}); err != nil {
+			t.Fatalf("Run(v1beta1 multi-module): %v\n%s", err, rep.String())
+		}
+
+		// Verify `$schema` headers and `pb fmt` idempotency on `pb.work` and member `pb.yaml`.
+		workRaw, err := os.ReadFile(filepath.Join(multiDir, "pb.work"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.HasPrefix(string(workRaw), config.WorkSchemaHeader) {
+			t.Fatalf("pb.work missing schema header:\n%s", string(workRaw))
+		}
+		if fmtWork, fErr := config.FormatWorkSource(workRaw); fErr != nil || !bytes.Equal(fmtWork, workRaw) {
+			t.Fatalf("pb.work is not pb fmt idempotent: err=%v\ngot:\n%s\nwant:\n%s", fErr, string(fmtWork), string(workRaw))
+		}
+
+		aRaw, err := os.ReadFile(filepath.Join(multiDir, "svc-a", "proto", "pb.yaml"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.HasPrefix(string(aRaw), config.ManifestSchemaHeader) {
+			t.Fatalf("svc-a/proto/pb.yaml missing schema header:\n%s", string(aRaw))
+		}
+		if fmtA, fErr := config.FormatManifestSource(aRaw); fErr != nil || !bytes.Equal(fmtA, aRaw) {
+			t.Fatalf("svc-a/proto/pb.yaml is not pb fmt idempotent: err=%v\ngot:\n%s\nwant:\n%s", fErr, string(fmtA), string(aRaw))
+		}
+		aM, err := config.ParseManifest(aRaw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if aM.Deps["github.com/googleapis/googleapis"] == "" || aM.Deps["github.com/acme/lockedonly"] == "" {
+			t.Fatalf("v1beta1 member svc-a/proto/pb.yaml dropped deps/lock entries: %+v", aM.Deps)
+		}
+
+		bRaw, err := os.ReadFile(filepath.Join(multiDir, "svc-b", "pb.yaml"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		bM, err := config.ParseManifest(bRaw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(bM.Deps) != 0 {
+			t.Fatalf("svc-b should not inherit svc-a deps, got %+v", bM.Deps)
+		}
+
+		// Single-directory `buf.work.yaml` with `v1beta1` `build.roots: [proto]` collapses into root `pb.yaml`.
+		singleDir := t.TempDir()
+		pbtest.WriteFilesIn(t, singleDir, map[string]string{
+			"buf.work.yaml": "version: v1\ndirectories:\n  - svc-a\n",
+			"svc-a/buf.yaml": `version: v1beta1
+build:
+  roots:
+    - proto
+deps:
+  - buf.build/googleapis/googleapis
+`,
+			"svc-a/buf.lock": `version: v1beta1
+deps:
+  - remote: buf.build
+    owner: acme
+    repository: lockedonly
+    commit: fedcba9876543210fedcba9876543210
+`,
+			"svc-a/proto/a/v1/a.proto": "syntax = \"proto3\";\npackage a.v1;\nimport \"google/api/annotations.proto\";\nimport \"acme/locked/v1/l.proto\";\nmessage A { google.api.HttpRule r = 1; acme.locked.v1.L l = 2; }\n",
+		})
+		if err := Run(ctx, Options{
+			Dir:           singleDir,
+			ModulePath:    "github.com/acme/v1beta1single",
+			CacheDir:      t.TempDir(),
+			ClientOptions: clientOpts,
+			Replacements: Replacements{
+				Deps: map[string]depOverride{
+					"buf.build/acme/lockedonly": {Path: "github.com/acme/lockedonly", Version: "v1.0.0"},
+				},
+			},
+			Getenv: func(string) string { return "" },
+		}); err != nil {
+			t.Fatalf("Run(v1beta1 single-dir work): %v", err)
+		}
+		rootRaw, err := os.ReadFile(filepath.Join(singleDir, "pb.yaml"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		rootM, err := config.ParseManifest(rootRaw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if rootM.Root != "svc-a/proto" || rootM.Deps["github.com/googleapis/googleapis"] == "" || rootM.Deps["github.com/acme/lockedonly"] == "" {
+			t.Fatalf("single-dir v1beta1 workspace dropped root or deps: root=%q deps=%+v", rootM.Root, rootM.Deps)
+		}
+	})
+
+	// 5. Private BSR host with port (`host:port/org/repo`) in `deps` and v1 `plugin:`.
+	t.Run("private_bsr_host_with_port", func(t *testing.T) {
+		f, err := parseBufFile([]byte(`version: v2
+deps:
+  - bsr.acme.internal:8443/org/alpha
+  - bsr.acme.internal:8443/org/beta:main
+`))
+		if err != nil || len(f.Deps) != 2 {
+			t.Fatalf("expected two distinct host:port deps to parse, got f=%+v err=%v", f, err)
+		}
+		if _, err := parseBufFile([]byte(`version: v2
+deps:
+  - bsr.acme.internal:8443/org/alpha:main
+  - bsr.acme.internal:8443/org/alpha:dev
+`)); !errors.Is(err, ErrInvalidBuf) {
+			t.Fatalf("expected duplicate host:port dep to fail with ErrInvalidBuf, got %v", err)
+		}
+
+		for _, good := range []string{
+			"bsr.acme.internal:8443/org/plug:v1.0.0",
+			"bsr.acme.internal:8443/org/plug",
+			"buf.build/protocolbuffers/go:v1.36.5",
+		} {
+			if !isV1PluginRef(good) {
+				t.Errorf("expected isV1PluginRef(%q) == true", good)
+			}
+		}
+		for _, bad := range []string{
+			"bsr.acme.internal:8443/org/plug:",
+			"bsr.acme.internal:8443/org/plug: ",
+			"bsr.acme.internal:8443/org/plug:v1.0.0 bad",
+			"buf.build/org/plug: v1.0.0",
+			"bsr.acme.internal:8443/org/plug:v1:extra",
+			"bsr.acme.internal:8443/org:bad/plug",
+			"bsr.acme.internal:abc/org/plug",
+			"bsr.acme.internal:0/org/plug",
+			"bsr.acme.internal:08443/org/plug",
+			"bsr.acme.internal:99999/org/plug",
+			":8443/org/plug",
+			"./bin/protoc-gen-foo",
+			"../bin/protoc-gen-foo",
+			"tools/bin/protoc-gen-foo",
+			"buf.build/./plug",
+			"buf.build/org/..",
+			"go",
+			"a/b",
+		} {
+			if isV1PluginRef(bad) {
+				t.Errorf("expected isV1PluginRef(%q) == false", bad)
+			}
+			if isV2RemoteRef(bad) {
+				t.Errorf("expected isV2RemoteRef(%q) == false", bad)
+			}
+		}
+	})
+
+	// 6. Managed mode: path-scoped disable without `module:` preserves module-wide disables,
+	// partial-axis module disables, module-scoped overrides, and nested path disable ordering,
+	// AND emits native YAML `value: true` + clean single-quoted CEL without `\"` / `\\\\`.
+	t.Run("managed_path_disable_preserves_module_exemptions_and_yaml_style", func(t *testing.T) {
+		dir := t.TempDir()
+		pbtest.WriteFilesIn(t, dir, map[string]string{
+			"buf.yaml": `version: v2
+deps:
+  - buf.build/googleapis/googleapis
+  - buf.build/acme/modb
+  - buf.build/acme/modc
+`,
+			"acme/v1/a.proto": `syntax = "proto3";
+package acme.v1;
+import "google/api/annotations.proto";
+import "acme/modb/v1/b.proto";
+import "acme/modc/v1/c.proto";
+message A {
+  google.api.HttpRule r = 1;
+  acme.modb.v1.B b = 2;
+  acme.modc.v1.C c = 3;
+}
+`,
+			"buf.gen.yaml": `version: v2
+managed:
+  enabled: true
+  disable:
+    - module: buf.build/googleapis/googleapis
+    - module: buf.build/acme/modb
+      file_option: java_package_prefix
+    - path: legacy/v1/deep.proto
+      file_option: java_package_prefix
+    - path: legacy/v1
+      file_option: java_package_suffix
+  override:
+    - file_option: cc_enable_arenas
+      value: FALSE
+    - file_option: java_string_check_utf8
+      value: True
+    - file_option: java_package_suffix
+      value: proto
+    - module: buf.build/acme/modc
+      file_option: java_package
+      value: org.custom
+plugins:
+  - local: protoc-gen-custom
+    out: gen/out
+`,
+		})
+		var rep bytes.Buffer
+		if err := Run(ctx, Options{
+			Dir:           dir,
+			ModulePath:    "github.com/acme/mgpath",
+			Out:           &rep,
+			CacheDir:      t.TempDir(),
+			ClientOptions: clientOpts,
+			Replacements: Replacements{
+				Deps: map[string]depOverride{
+					"buf.build/acme/modb": {Path: "github.com/acme/modb", Version: "v1.0.0"},
+					"buf.build/acme/modc": {Path: "github.com/acme/modc", Version: "v1.0.0"},
+				},
+			},
+			Getenv: func(string) string { return "" },
+		}); err != nil {
+			t.Fatalf("Run(managed path disable): %v\n%s", err, rep.String())
+		}
+
+		mb, err := os.ReadFile(filepath.Join(dir, "pb.yaml"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		rawYAML := string(mb)
+
+		// Verify native YAML bool (`value: false` / `value: true` including normalized YAML 1.2 `FALSE`/`True`)
+		// and clean single-quoted CEL (no double-quoted escaping).
+		if !strings.Contains(rawYAML, "option: cc_enable_arenas\n      value: false\n") {
+			t.Fatalf("expected normalized native YAML value: false for cc_enable_arenas:\n%s", rawYAML)
+		}
+		if !strings.Contains(rawYAML, "option: java_string_check_utf8\n      value: true\n") {
+			t.Fatalf("expected normalized native YAML value: true for java_string_check_utf8:\n%s", rawYAML)
+		}
+		if !strings.Contains(rawYAML, "option: java_multiple_files\n      value: true\n") {
+			t.Fatalf("expected native YAML value: true for java_multiple_files:\n%s", rawYAML)
+		}
+		if strings.Contains(rawYAML, `value: "true"`) || strings.Contains(rawYAML, `value: "True"`) || strings.Contains(rawYAML, `value: "FALSE"`) {
+			t.Fatalf("managed bool option must not be quoted as string:\n%s", rawYAML)
+		}
+		if strings.Contains(rawYAML, `cel: "`) || strings.Contains(rawYAML, `\\\\`) {
+			t.Fatalf("managed CEL expressions must emit clean single-quoted YAML without double-quoted escaping:\n%s", rawYAML)
+		}
+		if !strings.Contains(rawYAML, `cel: 'file.package == "" ?`) {
+			t.Fatalf("expected single-quoted CEL scalar in migrated pb.yaml:\n%s", rawYAML)
+		}
+		if fmtRaw, fErr := config.FormatManifestSource(mb); fErr != nil || !bytes.Equal(fmtRaw, mb) {
+			t.Fatalf("migrated managed pb.yaml must be pb fmt idempotent: err=%v", fErr)
+		}
+
+		m, err := config.ParseManifest(mb)
+		if err != nil {
+			t.Fatalf("ParseManifest: %v\n%s", err, rawYAML)
+		}
+		// Inspect emitted `java_package` overrides on `legacy/v1/**` and `legacy/v1/deep.proto`.
+		var legacyIdx, deepIdx int
+		legacyIdx, deepIdx = -1, -1
+		var foundGenericLegacy, foundModCLegacy bool
+		for i, ov := range m.Generate.Overrides {
+			if ov.Option != "java_package" {
+				continue
+			}
+			if slices.Equal(ov.Files, []string{"legacy/v1/**"}) {
+				if legacyIdx < 0 {
+					legacyIdx = i
+				}
+				if !ov.Preserve && ov.Module == "" {
+					foundGenericLegacy = true
+					for _, wantExcept := range []string{
+						"github.com/acme/modb",
+						"github.com/acme/modc",
+						"github.com/googleapis/googleapis",
+					} {
+						if !slices.Contains(ov.Except, wantExcept) {
+							t.Fatalf("generic legacy/v1/** java_package override missing except %q: %+v", wantExcept, ov)
+						}
+					}
+				}
+				if ov.Module == "github.com/googleapis/googleapis" && !ov.Preserve {
+					t.Fatalf("googleapis must never have java_package resurrected on legacy/v1/**: %+v", ov)
+				}
+				if ov.Module == "github.com/acme/modb" && !ov.Preserve {
+					t.Fatalf("modb (prefix disabled globally, suffix disabled on legacy/v1) must not have java_package resurrected: %+v", ov)
+				}
+				if ov.Module == "github.com/acme/modc" && ov.HasValue && ov.Value == "org.custom" {
+					foundModCLegacy = true
+				}
+			}
+			if slices.Equal(ov.Files, []string{"legacy/v1/deep.proto"}) {
+				if deepIdx < 0 {
+					deepIdx = i
+				}
+				if !ov.Preserve && ov.Module == "" {
+					t.Fatalf("nested legacy/v1/deep.proto (both prefix and suffix disabled) must not emit generic override: %+v", ov)
+				}
+			}
+		}
+		if !foundGenericLegacy {
+			t.Fatalf("expected generic surviving java_package override on legacy/v1/** with except list:\n%s", rawYAML)
+		}
+		if !foundModCLegacy {
+			t.Fatalf("expected modc explicit java_package=org.custom preserved on legacy/v1/**:\n%s", rawYAML)
+		}
+		if legacyIdx < 0 || deepIdx < 0 || legacyIdx >= deepIdx {
+			t.Fatalf("broader path disable legacy/v1/** (idx=%d) must precede narrower legacy/v1/deep.proto (idx=%d)", legacyIdx, deepIdx)
+		}
+	})
 }
 
 type roundTripFunc func(*http.Request) (*http.Response, error)

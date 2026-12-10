@@ -386,19 +386,19 @@ func translateUseAndOptions(g kindGovernance, reportFacts bool) (enable []string
 	return enable, exclude, params, disallowComments, facts, nil
 }
 
-func translateIgnoresForModule(g kindGovernance, d declaredModule) (ignore []config.IgnoreEntry, extraExclude []string, disabled bool, facts []Fact, err error) {
+func translateIgnoresForModule(g kindGovernance, d declaredModule) (ignore []config.IgnoreEntry, disabled bool, facts []Fact, err error) {
 	if g.sec == nil {
-		return nil, nil, false, nil, nil
+		return nil, false, nil, nil
 	}
 	for _, spelled := range g.sec.Ignore {
 		key := g.from + ".ignore " + spelled
 		_, at, pErr := placeIgnorePath(g, spelled, key)
 		if pErr != nil {
-			return nil, nil, false, nil, pErr
+			return nil, false, nil, pErr
 		}
 		if at == placedModuleRoot {
 			facts = append(facts, mapped(key, string(g.kind)+".enable: [] ("+string(g.kind)+" disabled for "+d.dir+")"))
-			return nil, nil, true, facts, nil
+			return nil, true, facts, nil
 		}
 	}
 
@@ -406,14 +406,14 @@ func translateIgnoresForModule(g kindGovernance, d declaredModule) (ignore []con
 		key := g.from + ".ignore " + spelled
 		rel, at, pErr := placeIgnorePath(g, spelled, key)
 		if pErr != nil {
-			return nil, nil, false, nil, pErr
+			return nil, false, nil, pErr
 		}
 		if at != placedWithin {
 			continue
 		}
 		pat := bufSubpathGlob(rel)
 		if _, gErr := glob.Compile(pat); gErr != nil {
-			return nil, nil, false, nil, fmt.Errorf("%s: %w", key, gErr)
+			return nil, false, nil, fmt.Errorf("%s: %w", key, gErr)
 		}
 		ignore = append(ignore, config.IgnoreEntry{Paths: []string{pat}})
 		facts = append(facts, mapped(key, string(g.kind)+".ignore: ["+pat+"]"))
@@ -422,11 +422,6 @@ func translateIgnoresForModule(g kindGovernance, d declaredModule) (ignore []con
 	var byRulePaths map[string][]string
 	for _, id := range slices.Sorted(maps.Keys(g.sec.IgnoreOnly)) {
 		qSel, ok := qualifiedRuleOrTag(g.kind, id)
-		bare := strings.TrimPrefix(qSel, rulesetAlias+":")
-		isSingleRule := false
-		if ok {
-			_, isSingleRule = rulesetRules[bare]
-		}
 		for _, spelled := range g.sec.IgnoreOnly[id] {
 			key := g.from + ".ignore_only." + id + " " + spelled
 			if !ok {
@@ -437,55 +432,17 @@ func translateIgnoresForModule(g kindGovernance, d declaredModule) (ignore []con
 			}
 			rel, at, pErr := placeIgnorePath(g, spelled, key)
 			if pErr != nil {
-				return nil, nil, false, nil, pErr
+				return nil, false, nil, pErr
 			}
 			if at == placedElsewhere {
 				continue
 			}
-			if at == placedModuleRoot {
-				// Module-wide ignore_only: for a TargetSet rule, `exclude` suppresses it across the module;
-				// for tags containing TargetSet rules, add those TargetSet rules to `exclude` AND emit `"**"`.
-				if isSingleRule && targetSetRule(bare) {
-					extraExclude = append(extraExclude, qSel)
-					facts = append(facts, mapped(key, string(g.kind)+".exclude: "+qSel))
-					continue
+			pat := "**"
+			if at == placedWithin {
+				pat = bufSubpathGlob(rel)
+				if _, gErr := glob.Compile(pat); gErr != nil {
+					return nil, false, nil, fmt.Errorf("%s: %w", key, gErr)
 				}
-				if !isSingleRule {
-					for _, taggedID := range rulesetTagged[g.kind][bare] {
-						if targetSetRule(taggedID) {
-							extraExclude = append(extraExclude, rulesetAlias+":"+taggedID)
-						}
-					}
-				}
-				if byRulePaths == nil {
-					byRulePaths = make(map[string][]string)
-				}
-				if !slices.Contains(byRulePaths[qSel], "**") {
-					byRulePaths[qSel] = append(byRulePaths[qSel], "**")
-				}
-				facts = append(facts, mapped(key, string(g.kind)+".ignore: {paths: [**], rules: ["+qSel+"]}"))
-				continue
-			}
-
-			// Subpath ignore_only (`at == placedWithin`): `TargetSet` rules carry no single file path.
-			if isSingleRule && targetSetRule(bare) {
-				facts = append(facts, unmapped(key, qSel+" targets the whole schema set (no per-file path): exclude the rule or ignore at the module root"))
-				continue
-			}
-			if !isSingleRule {
-				var setRulesInTag []string
-				for _, taggedID := range rulesetTagged[g.kind][bare] {
-					if targetSetRule(taggedID) {
-						setRulesInTag = append(setRulesInTag, rulesetAlias+":"+taggedID)
-					}
-				}
-				if len(setRulesInTag) > 0 {
-					facts = append(facts, unmapped(key, qSel+" includes set-targeted rule(s) "+strings.Join(setRulesInTag, ", ")+" whose findings carry no file path"))
-				}
-			}
-			pat := bufSubpathGlob(rel)
-			if _, gErr := glob.Compile(pat); gErr != nil {
-				return nil, nil, false, nil, fmt.Errorf("%s: %w", key, gErr)
 			}
 			if byRulePaths == nil {
 				byRulePaths = make(map[string][]string)
@@ -504,7 +461,7 @@ func translateIgnoresForModule(g kindGovernance, d declaredModule) (ignore []con
 			Rules: []string{qSel},
 		})
 	}
-	return ignore, extraExclude, false, facts, nil
+	return ignore, false, facts, nil
 }
 
 // resolveRules populates `Lint` and `Breaking` on every declared module's `config.Manifest` in `l`,
@@ -574,7 +531,7 @@ func resolveRules(src *bufSource, l *migLayout) ([]Fact, error) {
 			if tErr != nil {
 				return nil, tErr
 			}
-			ignore, extraExclude, disabled, igFacts, iErr := translateIgnoresForModule(g, d)
+			ignore, disabled, igFacts, iErr := translateIgnoresForModule(g, d)
 			if iErr != nil {
 				return nil, iErr
 			}
@@ -606,7 +563,6 @@ func resolveRules(src *bufSource, l *migLayout) ([]Fact, error) {
 				topUsed[kind] = true
 			}
 
-			exclude = append(exclude, extraExclude...)
 			slices.Sort(exclude)
 			exclude = slices.Compact(exclude)
 			if len(exclude) == 0 {
@@ -694,7 +650,6 @@ type commentRewrite struct {
 	Rewritten int
 	Displaced []int // 1-based lines of rewritten directives in displaced comment positions
 	Block     []int // 1-based lines of `/* buf:lint:ignore ... */` block comments
-	Unplaced  []int // 1-based lines of directives naming `package` or `set` rules
 	Unknown   []int // 1-based lines of directives naming rules absent from `buf-rules`
 	Inert     int   // count of trailing/orphaned/breaking directives Buf itself never honored
 }
@@ -740,6 +695,7 @@ func rewriteComments(src []byte) commentRewrite {
 		continued := leading && i > 0 && scanned[i-1].Code && !lineEndsStatement(src, scanned[i-1])
 		nothing := leading && lineDeclaresNoEntity(src, scanned[j])
 		atFirstCode := leading && j == firstCode
+		atPackage := leading && lineIsPackageDecl(src, scanned[j])
 
 		for k := i; k < j; k++ {
 			cl := scanned[k]
@@ -786,27 +742,15 @@ func rewriteComments(src []byte) commentRewrite {
 				continue
 			}
 
-			hasUnplaced := false
 			hasDisplaced := false
 			for _, qID := range qIDs {
-				res.Rewritten++
 				bare := strings.TrimPrefix(qID, rulesetAlias+":")
-				displaced := continued
-				switch {
-				case positionless(bare):
-					hasUnplaced = true
-					displaced = false
-				case fileRule(bare):
-					displaced = displaced || !atFirstCode
-				default:
-					displaced = displaced || nothing
-				}
-				if displaced {
+				res.Rewritten++
+				hasFile, hasPkg, hasEntity := lintSelectorTargets(bare)
+				placed := (hasFile && atFirstCode) || (hasPkg && atPackage) || (hasEntity && !nothing)
+				if continued || !placed {
 					hasDisplaced = true
 				}
-			}
-			if hasUnplaced {
-				res.Unplaced = append(res.Unplaced, k+1)
 			}
 			if hasDisplaced {
 				res.Displaced = append(res.Displaced, k+1)
@@ -903,6 +847,24 @@ func parseIgnoreDirective(comment []byte, form string) (lead int, id string, ok 
 		return lead, "", true
 	}
 	return lead, string(fields[0]), true
+}
+
+func lineIsPackageDecl(src []byte, ln check.ProtoLine) bool {
+	if ln.First < 0 {
+		return false
+	}
+	code := src[ln.First:ln.End]
+	if !bytes.HasPrefix(code, []byte("package")) {
+		return false
+	}
+	if len(code) == len("package") {
+		return true
+	}
+	switch code[len("package")] {
+	case ' ', '\t', '/':
+		return true
+	}
+	return false
 }
 
 func lineDeclaresNoEntity(src []byte, ln check.ProtoLine) bool {

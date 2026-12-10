@@ -269,7 +269,7 @@ func ValidateOCIPluginRef(ref string) error {
 	if !ok || rest == "" {
 		return fmt.Errorf("%w: plugin ref %q must be <registry>/<repository>:<tag>", ErrInvalidPath, ref)
 	}
-	if err := validateRegistryHost(host); err != nil {
+	if err := ValidateRegistryHost(host); err != nil {
 		return fmt.Errorf("%w: plugin ref %q: %v", ErrInvalidPath, ref, err)
 	}
 	lastColon := strings.LastIndexByte(rest, ':')
@@ -303,7 +303,9 @@ func ValidateOCIPluginRef(ref string) error {
 	return nil
 }
 
-func validateRegistryHost(host string) error {
+// ValidateRegistryHost validates a lowercase registry or BSR authority (`host` or `host:port`),
+// requiring either `localhost`, a dot-qualified DNS hostname, or an explicit canonical port in `1..65535`.
+func ValidateRegistryHost(host string) error {
 	name := host
 	minLabels := 2
 	if h, port, hasPort := strings.Cut(host, ":"); hasPort {

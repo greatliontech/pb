@@ -189,11 +189,12 @@ func resolveDeps(ctx context.Context, d discovery, src *bufSource, lock *bufLock
 		}
 	}
 	for _, dir := range slices.Sorted(maps.Keys(src.Members)) {
+		mDir := l.memberManifestDir(src.Rooted(dir))
 		for i, dep := range src.Members[dir].Deps {
 			specs = append(specs, depSpec{
 				raw:       dep,
 				source:    fmt.Sprintf("%s/%s deps[%d] %s", dir, BufFileName, i, dep),
-				memberDir: src.Rooted(dir),
+				memberDir: mDir,
 			})
 		}
 	}
@@ -213,11 +214,12 @@ func resolveDeps(ctx context.Context, d discovery, src *bufSource, lock *bufLock
 		}
 	}
 	for _, dir := range slices.Sorted(maps.Keys(src.MemberLocks)) {
+		mDir := l.memberManifestDir(src.Rooted(dir))
 		for i, dep := range src.MemberLocks[dir].Deps {
 			locked = append(locked, lockSpec{
 				from:      fmt.Sprintf("%s deps[%d] %s %s", path.Join(dir, BufLockFileName), i, dep.Name, dep.Commit),
 				dep:       dep,
-				memberDir: src.Rooted(dir),
+				memberDir: mDir,
 			})
 		}
 	}

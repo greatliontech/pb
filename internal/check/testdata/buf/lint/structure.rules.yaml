@@ -22,6 +22,8 @@ functions:
     cel: core.rpcResponseStandardName(method, allowEmpty)
   - name: rpcRequestResponseUnique
     params:
+      - name: method
+        type: google.protobuf.MethodDescriptorProto
       - name: files
         type: list(google.protobuf.FileDescriptorProto)
       - name: allowSame
@@ -31,7 +33,7 @@ functions:
       - name: allowEmptyResponses
         type: bool
     returns: bool
-    cel: core.rpcRequestResponseUnique(files, allowSame, allowEmptyRequests, allowEmptyResponses)
+    cel: core.rpcRequestResponseUnique(method, files, allowSame, allowEmptyRequests, allowEmptyResponses)
 rules:
   - id: ENUM_FIRST_VALUE_ZERO
     kind: lint
@@ -128,7 +130,7 @@ rules:
       cel: "params.allow_empty ? 'a response is named after its rpc, MethodResponse or ServiceMethodResponse, or google.protobuf.Empty' : 'a response is named after its rpc, MethodResponse or ServiceMethodResponse'"
   - id: RPC_REQUEST_RESPONSE_UNIQUE
     kind: lint
-    target: set
+    target: method
     severity: error
     tags:
       - STANDARD
@@ -142,6 +144,6 @@ rules:
       - name: allow_empty_responses
         type: bool
         default: false
-    cel: rpcRequestResponseUnique(files, params.allow_same, params.allow_empty_requests, params.allow_empty_responses)
+    cel: rpcRequestResponseUnique(method, files, params.allow_same, params.allow_empty_requests, params.allow_empty_responses)
     message:
       cel: "'every request and response is used by one rpc' + (params.allow_same ? '; one rpc may use one type for both' : '') + (params.allow_empty_requests && params.allow_empty_responses ? '; google.protobuf.Empty is free' : (params.allow_empty_requests ? '; google.protobuf.Empty is free as a request' : (params.allow_empty_responses ? '; google.protobuf.Empty is free as a response' : '')))"

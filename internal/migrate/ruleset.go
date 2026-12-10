@@ -1,7 +1,6 @@
 package migrate
 
 import (
-	"sort"
 	"strings"
 
 	"github.com/greatliontech/pb/internal/check"
@@ -22,19 +21,37 @@ type rulesetRule struct {
 	tags   string // space-separated Buf categories
 }
 
-func fileRule(id string) bool {
-	r, ok := rulesetRules[id]
-	return ok && r.target == check.TargetFile
-}
-
-func positionless(id string) bool {
-	r, ok := rulesetRules[id]
-	return ok && (r.target == check.TargetPackage || r.target == check.TargetSet)
-}
-
-func targetSetRule(id string) bool {
-	r, ok := rulesetRules[id]
-	return ok && r.target == check.TargetSet
+// lintSelectorTargets reports which comment-anchor target classes (file, package, entity)
+// are covered by a canonical lint rule ID or lint category tag in `rulesetRules`.
+func lintSelectorTargets(bare string) (hasFile, hasPkg, hasEntity bool) {
+	classify := func(t check.Target) {
+		switch t {
+		case check.TargetFile:
+			hasFile = true
+		case check.TargetPackage:
+			hasPkg = true
+		default:
+			hasEntity = true
+		}
+	}
+	if r, ok := rulesetRules[bare]; ok && r.kind == check.KindLint {
+		classify(r.target)
+		return hasFile, hasPkg, hasEntity
+	}
+	if rulesetTags[check.KindLint][bare] {
+		for _, r := range rulesetRules {
+			if r.kind != check.KindLint {
+				continue
+			}
+			for _, tag := range strings.Fields(r.tags) {
+				if tag == bare {
+					classify(r.target)
+					break
+				}
+			}
+		}
+	}
+	return hasFile, hasPkg, hasEntity
 }
 
 // rulesetRules catalogs the 113 canonical Buf lint and breaking rules declared by `github.com/greatliontech/buf-rules`
@@ -47,7 +64,7 @@ var rulesetRules = map[string]rulesetRule{
 	"COMMENT_ONEOF":                                  {check.KindLint, check.TargetOneof, "COMMENTS"},
 	"COMMENT_RPC":                                    {check.KindLint, check.TargetMethod, "COMMENTS"},
 	"COMMENT_SERVICE":                                {check.KindLint, check.TargetService, "COMMENTS"},
-	"DIRECTORY_SAME_PACKAGE":                         {check.KindLint, check.TargetSet, "MINIMAL BASIC STANDARD"},
+	"DIRECTORY_SAME_PACKAGE":                         {check.KindLint, check.TargetFile, "MINIMAL BASIC STANDARD"},
 	"ENUM_FIRST_VALUE_ZERO":                          {check.KindLint, check.TargetEnum, "BASIC STANDARD"},
 	"ENUM_NO_ALLOW_ALIAS":                            {check.KindLint, check.TargetEnum, "BASIC STANDARD"},
 	"ENUM_NO_DELETE":                                 {check.KindBreaking, check.TargetEnum, "FILE"},
@@ -123,7 +140,7 @@ var rulesetRules = map[string]rulesetRule{
 	"PACKAGE_LOWER_SNAKE_CASE":                       {check.KindLint, check.TargetFile, "BASIC STANDARD"},
 	"PACKAGE_MESSAGE_NO_DELETE":                      {check.KindBreaking, check.TargetMessage, "PACKAGE"},
 	"PACKAGE_NO_DELETE":                              {check.KindBreaking, check.TargetPackage, "PACKAGE"},
-	"PACKAGE_NO_IMPORT_CYCLE":                        {check.KindLint, check.TargetSet, "MINIMAL BASIC STANDARD"},
+	"PACKAGE_NO_IMPORT_CYCLE":                        {check.KindLint, check.TargetPackage, "MINIMAL BASIC STANDARD"},
 	"PACKAGE_SAME_CSHARP_NAMESPACE":                  {check.KindLint, check.TargetPackage, "BASIC STANDARD"},
 	"PACKAGE_SAME_DIRECTORY":                         {check.KindLint, check.TargetPackage, "MINIMAL BASIC STANDARD"},
 	"PACKAGE_SAME_GO_PACKAGE":                        {check.KindLint, check.TargetPackage, "BASIC STANDARD"},
@@ -140,7 +157,7 @@ var rulesetRules = map[string]rulesetRule{
 	"RPC_NO_DELETE":                                  {check.KindBreaking, check.TargetMethod, "FILE PACKAGE"},
 	"RPC_NO_SERVER_STREAMING":                        {check.KindLint, check.TargetMethod, "UNARY_RPC"},
 	"RPC_PASCAL_CASE":                                {check.KindLint, check.TargetMethod, "BASIC STANDARD"},
-	"RPC_REQUEST_RESPONSE_UNIQUE":                    {check.KindLint, check.TargetSet, "STANDARD"},
+	"RPC_REQUEST_RESPONSE_UNIQUE":                    {check.KindLint, check.TargetMethod, "STANDARD"},
 	"RPC_REQUEST_STANDARD_NAME":                      {check.KindLint, check.TargetMethod, "STANDARD"},
 	"RPC_RESPONSE_STANDARD_NAME":                     {check.KindLint, check.TargetMethod, "STANDARD"},
 	"RPC_SAME_CLIENT_STREAMING":                      {check.KindBreaking, check.TargetMethod, "FILE PACKAGE WIRE_JSON WIRE"},
@@ -155,23 +172,15 @@ var rulesetRules = map[string]rulesetRule{
 	"SYNTAX_SPECIFIED":                               {check.KindLint, check.TargetFile, "BASIC STANDARD"},
 }
 
-var rulesetTags, rulesetTagged = func() (map[check.Kind]map[string]bool, map[check.Kind]map[string][]string) {
+var rulesetTags = func() map[check.Kind]map[string]bool {
 	tags := map[check.Kind]map[string]bool{}
-	tagged := map[check.Kind]map[string][]string{}
-	for id, r := range rulesetRules {
+	for _, r := range rulesetRules {
 		if tags[r.kind] == nil {
 			tags[r.kind] = map[string]bool{}
-			tagged[r.kind] = map[string][]string{}
 		}
 		for _, t := range strings.Fields(r.tags) {
 			tags[r.kind][t] = true
-			tagged[r.kind][t] = append(tagged[r.kind][t], id)
 		}
 	}
-	for _, byTag := range tagged {
-		for _, ids := range byTag {
-			sort.Strings(ids)
-		}
-	}
-	return tags, tagged
+	return tags
 }()

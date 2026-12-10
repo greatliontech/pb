@@ -602,7 +602,7 @@ func parseBufFile(data []byte) (*bufFile, error) {
 
 	seenDeps := make(map[string]bool, len(f.Deps))
 	for _, d := range f.Deps {
-		name, _, _ := strings.Cut(d, ":")
+		name, _ := bsrSplit(d)
 		if seenDeps[name] {
 			return nil, r.named(fmt.Errorf("%w: dependency %q declared twice", ErrInvalidBuf, name))
 		}
@@ -796,11 +796,15 @@ func (r *bufReader) readInput(n ast.Node, where string) (bufInput, error) {
 	return in, nil
 }
 
-func isV2RemoteRef(s string) bool {
+func isBSRPluginRef(s string, requireSemver bool) bool {
 	name := s
 	if colon := strings.LastIndexByte(s, ':'); colon > strings.LastIndexByte(s, '/') {
 		name = s[:colon]
-		if !semver.IsValid(s[colon+1:]) {
+		tag := s[colon+1:]
+		if strings.TrimSpace(tag) == "" || strings.ContainsAny(tag, " \t\r\n") {
+			return false
+		}
+		if requireSemver && !semver.IsValid(tag) {
 			return false
 		}
 	}
@@ -809,28 +813,25 @@ func isV2RemoteRef(s string) bool {
 		return false
 	}
 	for _, part := range parts {
-		if strings.TrimSpace(part) == "" {
+		if strings.TrimSpace(part) == "" || strings.ContainsAny(part, " \t\r\n") {
 			return false
 		}
 	}
-	return !strings.Contains(parts[2], ":")
+	if parts[1] == "." || parts[1] == ".." || parts[2] == "." || parts[2] == ".." {
+		return false
+	}
+	if strings.Contains(parts[1], ":") || strings.Contains(parts[2], ":") {
+		return false
+	}
+	return config.ValidateRegistryHost(strings.ToLower(parts[0])) == nil
+}
+
+func isV2RemoteRef(s string) bool {
+	return isBSRPluginRef(s, true)
 }
 
 func isV1PluginRef(s string) bool {
-	name, version, cut := strings.Cut(s, ":")
-	if cut && version == "" {
-		return false
-	}
-	parts := strings.Split(name, "/")
-	if len(parts) != 3 {
-		return false
-	}
-	for _, part := range parts {
-		if strings.TrimSpace(part) == "" {
-			return false
-		}
-	}
-	return true
+	return isBSRPluginRef(s, false)
 }
 
 func (r *bufReader) readPlugin(n ast.Node, where string) (bufPlugin, error) {

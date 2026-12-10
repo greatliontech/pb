@@ -47,7 +47,7 @@ pb generate --locked
 | Known BSR `deps` (`buf.build/googleapis/googleapis`, `buf.build/bufbuild/protovalidate`, Envoy, xDS, gRPC, OpenTelemetry, etc.) | Mapped to canonical Git module paths and pinned in `pb.lock` (`wellknowntypes`, `gofeatures`, and `csharpfeatures` drop cleanly because `pb` embeds WKTs) |
 | `buf.gen.yaml` & `buf.gen.<name>.yaml` | Default `generate` section in `pb.yaml` plus `generate.jobs.<name>` for named templates |
 | Remote BSR plugins (73 catalogued plugins: `protocolbuffers/*`, `connectrpc/*`, `grpc/*`, `bufbuild/*`, `grpc-ecosystem/*`, `anthropics/*`, `apple/*`, `pluginrpc/*`, `community/*`) | Mapped to `ghcr.io/greatliontech/pb-plugins/<owner>/<plugin>:<tag>` OCI plugin refs and digest-pinned in `pb.lock` |
-| Local plugins (`local:` / `path:`) | Mapped to `generate.plugins[].local` with `trust.allow_local: true` |
+| Local plugins (`local:` / `path:`) | Standalone binaries map to `generate.plugins[].local` with `trust.allow_local: true`. Package-manager wrappers (`go tool`, `npx`, `bunx`, `uv run`, `poetry run`, etc.) and repo-relative script arguments are reported as unmapped `!!` facts because `pb` runs local plugins inside a networkless sandbox with an empty temporary working directory |
 | Managed mode (`enabled: true`, prefixes, suffixes, `override`, `disable`, `except`) | Translated to explicit `value`, `cel`, and `preserve: true` entries in `generate.overrides` |
 
 ### Notable Differences & Unmapped (`!!`) Features
@@ -148,6 +148,7 @@ generate:
 <summary>View exact unpruned <code>pb migrate</code> output for <code>managed.enabled: true</code></summary>
 
 ```yaml title="migrated/pb.yaml"
+# yaml-language-server: $schema=https://greatliontech.github.io/pb/schemas/pb.schema.json
 module: github.com/acme/orders
 root: proto
 deps:
@@ -182,7 +183,7 @@ generate:
       except:
         - github.com/googleapis/googleapis
       option: cc_enable_arenas
-      value: "true"
+      value: true
     - files:
         - "**"
       except:
@@ -194,7 +195,7 @@ generate:
       except:
         - github.com/googleapis/googleapis
       option: java_multiple_files
-      value: "true"
+      value: true
     - files:
         - "**"
       except:

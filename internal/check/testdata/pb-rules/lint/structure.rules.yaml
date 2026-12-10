@@ -64,6 +64,8 @@ functions:
     cel: method == null || (allowEmpty && method.output_type == '.google.protobuf.Empty') || method.output_type.substring(method.output_type.lastIndexOf('.') + 1) == method.name + 'Response' || method.output_type.substring(method.output_type.lastIndexOf('.') + 1) == parent(method).name + method.name + 'Response'
   - name: rpcRequestResponseUnique
     params:
+      - name: method
+        type: google.protobuf.MethodDescriptorProto
       - name: files
         type: list(google.protobuf.FileDescriptorProto)
       - name: allowSame
@@ -73,7 +75,28 @@ functions:
       - name: allowEmptyResponses
         type: bool
     returns: bool
-    cel: cel.bind(ms, files.map(f, services(f).map(s, s.method)).flatten(2), (allowSame || ms.all(m, m.input_type != m.output_type || (m.input_type == '.google.protobuf.Empty' && allowEmptyRequests && allowEmptyResponses))) && unique(ms.map(m, [m.input_type, m.output_type]).flatten(1)).all(t, ms.filter(m, m.input_type == t || m.output_type == t).size() == 1 || (t == '.google.protobuf.Empty' && (allowEmptyRequests || allowEmptyResponses) && ((allowEmptyRequests && allowEmptyResponses) || ((allowEmptyRequests || ms.filter(m, m.input_type == t).size() <= 1) && (allowEmptyResponses || ms.filter(m, m.output_type == t).size() <= 1))))))
+    cel: |-
+      method == null ||
+      cel.bind(req, method.input_type,
+      cel.bind(resp, method.output_type,
+      cel.bind(reqChecked, !(allowEmptyRequests && req == '.google.protobuf.Empty'),
+      cel.bind(respChecked, !(allowEmptyResponses && resp == '.google.protobuf.Empty'),
+        (allowSame || !reqChecked || !respChecked || req != resp) &&
+        cel.bind(selfFile, file(method).name,
+        cel.bind(selfSvc, parent(method).name,
+          files.all(f, services(f).all(s, s.method.all(m,
+            (f.name == selfFile && s.name == selfSvc && m.name == method.name) ||
+            (
+              (!reqChecked ||
+                ((allowEmptyRequests && m.input_type == '.google.protobuf.Empty') || m.input_type != req) &&
+                ((allowEmptyResponses && m.output_type == '.google.protobuf.Empty') || m.output_type != req)) &&
+              (!respChecked ||
+                ((allowEmptyRequests && m.input_type == '.google.protobuf.Empty') || m.input_type != resp) &&
+                ((allowEmptyResponses && m.output_type == '.google.protobuf.Empty') || m.output_type != resp))
+            )
+          )))
+        ))
+      ))))
 rules:
   - id: PACKAGE_DEFINED
     kind: lint
@@ -95,11 +118,11 @@ rules:
       cel: "'file ' + file.name + ' in directory ' + (dir(file) == '' ? '(root)' : dir(file)) + ' must match package ' + file.package"
   - id: DIRECTORY_SAME_PACKAGE
     kind: lint
-    target: set
+    target: file
     severity: error
     tags:
       - STRUCTURE
-    cel: unique(files.map(f, dir(f))).size() == unique(files.map(f, dir(f) + '\n' + f.package)).size()
+    cel: files.all(f, dir(f) != dir(file) || f.package == file.package)
     message: files in the same directory must declare the same package
   - id: PACKAGE_SAME_DIRECTORY
     kind: lint
@@ -112,13 +135,13 @@ rules:
       cel: "'all files in package ' + (pkg == '' ? '(unnamed)' : pkg) + ' must live in one directory'"
   - id: PACKAGE_NO_IMPORT_CYCLE
     kind: lint
-    target: set
+    target: package
     severity: error
     tags:
       - STRUCTURE
-    cel: packageCycles(files).size() == 0
+    cel: "!packageCycles(files).exists(c, pkg in c)"
     message:
-      cel: "'package import cycle detected: ' + packageCycles(files).map(c, '[' + c.join(', ') + ']').join(', ')"
+      cel: "'package import cycle detected: ' + packageCycles(files).filter(c, pkg in c).map(c, '[' + c.join(', ') + ']').join(', ')"
   - id: PACKAGE_VERSION_SUFFIX
     kind: lint
     target: file
@@ -210,7 +233,7 @@ rules:
       cel: "'rpc ' + method.name + ' response type must be ' + method.name + 'Response or ' + parent(method).name + method.name + 'Response' + (params.allow_empty ? ' (or google.protobuf.Empty)' : '')"
   - id: RPC_REQUEST_RESPONSE_UNIQUE
     kind: lint
-    target: set
+    target: method
     severity: error
     tags:
       - STRUCTURE
@@ -224,6 +247,6 @@ rules:
       - name: allow_empty_responses
         type: bool
         default: false
-    cel: rpcRequestResponseUnique(files, params.allow_same, params.allow_empty_requests, params.allow_empty_responses)
+    cel: rpcRequestResponseUnique(method, files, params.allow_same, params.allow_empty_requests, params.allow_empty_responses)
     message:
       cel: "'every RPC request and response message must be unique across methods' + (params.allow_same ? ' (same message allowed on one RPC)' : '')"

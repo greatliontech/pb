@@ -124,8 +124,12 @@ type LintConfig struct {
 }
 
 // ManifestSchemaHeader is the yaml-language-server schema directive emitted on
-// freshly initialized `pb.yaml` manifests (`pb init`).
+// freshly initialized or migrated `pb.yaml` manifests (`pb init`, `pb migrate`).
 const ManifestSchemaHeader = "# yaml-language-server: $schema=https://greatliontech.github.io/pb/schemas/pb.schema.json\n"
+
+// WorkSchemaHeader is the yaml-language-server schema directive emitted on
+// freshly generated `pb.work` workspace files (`pb migrate`).
+const WorkSchemaHeader = "# yaml-language-server: $schema=https://greatliontech.github.io/pb/schemas/pb.work.schema.json\n"
 
 // BreakingConfig configures `breaking` inside `pb.yaml`.
 type BreakingConfig struct {

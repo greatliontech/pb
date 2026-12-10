@@ -379,12 +379,28 @@ func translateGenJob(
 				kept = false
 				break
 			}
+			if reason := unportableLocalPluginReason(p.Local); reason != "" {
+				report(unmapped(key+".local "+strings.Join(p.Local, " "), reason))
+				kept = false
+				break
+			}
+			if slices.ContainsFunc(p.Local, func(s string) bool {
+				return s == "" || strings.ContainsFunc(s, func(r rune) bool { return r < 0x20 || r == 0x7f })
+			}) {
+				report(unmapped(key+".local "+strings.Join(p.Local, " "), "pb.yaml local plugin arguments must be non-empty single-line strings without control characters"))
+				kept = false
+				break
+			}
 			spec.Local = slices.Clone(p.Local)
-			usedLocal = true
 			report(mapped(key+".local "+strings.Join(p.Local, " "), targetPrefix+".plugins.local: "+strings.Join(p.Local, " ")))
 
 		case p.ProtocBuiltin != "":
-			report(unmapped(key+".protoc_builtin "+p.ProtocBuiltin, "pb executes standalone plugins without external protoc builtins; use an OCI plugin from ghcr.io/greatliontech/pb-plugins/protocolbuffers/"+p.ProtocBuiltin))
+			bsr := "buf.build/protocolbuffers/" + p.ProtocBuiltin
+			if inPluginCatalog(bsr) {
+				report(unmapped(key+".protoc_builtin "+p.ProtocBuiltin, "pb executes standalone plugins without external protoc builtins; use OCI plugin "+catalogRepository(bsr)))
+			} else {
+				report(unmapped(key+".protoc_builtin "+p.ProtocBuiltin, "pb executes standalone plugins without external protoc builtins; configure a standalone OCI or local plugin in pb.yaml"))
+			}
 			kept = false
 
 		default:
@@ -419,6 +435,9 @@ func translateGenJob(
 			report(mapped(key+".include_wkt true", targetPrefix+".plugins.include_wkt: true"))
 		}
 		if kept {
+			if len(spec.Local) > 0 {
+				usedLocal = true
+			}
 			plugins = append(plugins, spec)
 		}
 
@@ -1201,6 +1220,60 @@ func translateManagedOverrides(fileName, targetPrefix string, m *bufManaged, l *
 
 	// Apply path-scoped `disable` entries using `preserve: true` (restoring `.proto` authored options)
 	// or recomputed remaining axis overrides (`REQ-mig-generation`, `REQ-codegen-overrides`).
+	// Process broadest-to-narrowest so more specific path/module disables win over broader ones,
+	// and filter surviving rules against every covering path disable simultaneously.
+	slices.SortStableFunc(pathDisables, func(a, b managedDisableRule) int {
+		if a.path != b.path {
+			if pathContains(a.path, b.path) {
+				return -1
+			}
+			if pathContains(b.path, a.path) {
+				return 1
+			}
+			da, db := strings.Count(a.path, "/"), strings.Count(b.path, "/")
+			if da != db {
+				return da - db
+			}
+			if a.path < b.path {
+				return -1
+			}
+			return 1
+		}
+		if (a.module == "") != (b.module == "") {
+			if a.module == "" {
+				return -1
+			}
+			return 1
+		}
+		if a.module < b.module {
+			return -1
+		}
+		if a.module > b.module {
+			return 1
+		}
+		return 0
+	})
+
+	droppedByPathDisables := func(r managedRule, targetScope overrideScope) bool {
+		for _, other := range pathDisables {
+			if !other.drops(r) {
+				continue
+			}
+			otherScope := overrideScope{module: other.module, path: other.path}
+			if otherScope.contains(targetScope) {
+				return true
+			}
+		}
+		return false
+	}
+
+	type pathOptKey struct {
+		module  string
+		path    string
+		baseOpt string
+	}
+	emittedPathOpts := make(map[pathOptKey]bool)
+
 	for _, pd := range pathDisables {
 		pdScope := overrideScope{module: pd.module, path: pd.path}
 		var targetBaseOpts []string
@@ -1227,20 +1300,81 @@ func translateManagedOverrides(fileName, targetPrefix string, m *bufManaged, l *
 		}
 
 		for _, baseOpt := range targetBaseOpts {
-			// Collect active rules for `(pd.module, pd.path)` that survive `genericDisables`, `byModule[pd.module]`, AND `pd`.
+			k := pathOptKey{module: pd.module, path: pd.path, baseOpt: baseOpt}
+			if emittedPathOpts[k] {
+				report(mapped(pd.key, fmt.Sprintf("%s.overrides: merged into files [%s] option %s", targetPrefix, scopePathGlob(pd.path), baseOpt)))
+				continue
+			}
+			emittedPathOpts[k] = true
+
+			// Collect modules that need special handling on `(pd.path, baseOpt)` when `pd.module == ""`:
+			// modules with module-wide disables touching `baseOpt`, modules with covering module-scoped
+			// path disables touching `baseOpt`, and modules with module-scoped rules touching `baseOpt`.
+			specialModSet := make(map[string]bool)
+			if pd.module == "" {
+				for modPath, ds := range byModule {
+					for _, d := range ds {
+						if d.option == "" {
+							specialModSet[modPath] = true
+							break
+						}
+						dBase := d.option
+						if b, _, isAxis := derivedAxisOf(d.option); isAxis {
+							dBase = b
+						}
+						if dBase == baseOpt {
+							specialModSet[modPath] = true
+							break
+						}
+					}
+				}
+				for _, other := range pathDisables {
+					if other.module == "" {
+						continue
+					}
+					if other.path != pd.path && !pathContains(other.path, pd.path) {
+						continue
+					}
+					if other.option == "" {
+						specialModSet[other.module] = true
+						continue
+					}
+					dBase := other.option
+					if b, _, isAxis := derivedAxisOf(other.option); isAxis {
+						dBase = b
+					}
+					if dBase == baseOpt {
+						specialModSet[other.module] = true
+					}
+				}
+				for _, r := range genericRules {
+					if r.baseOption() == baseOpt && r.sc.module != "" {
+						if _, ok := r.sc.meet(pdScope); ok {
+							specialModSet[r.sc.module] = true
+						}
+					}
+				}
+			}
+			specialMods := slices.Sorted(maps.Keys(specialModSet))
+
+			// Collect active rules for `(pd.module, pd.path)` that survive `genericDisables`,
+			// module disables, and every covering `pathDisable`.
 			var surviving []managedRule
 			for _, r := range genericRules {
 				if r.baseOption() != baseOpt {
 					continue
 				}
-				if pd.module != "" && !admitted(r, byModule[pd.module]) {
-					continue
-				}
-				if pd.drops(r) {
+				if pd.module == "" && r.sc.module != "" {
 					continue
 				}
 				inter, ok := r.sc.meet(pdScope)
 				if !ok {
+					continue
+				}
+				if inter.module != "" && !admitted(r, byModule[inter.module]) {
+					continue
+				}
+				if droppedByPathDisables(r, inter) {
 					continue
 				}
 				rCopy := r
@@ -1252,10 +1386,47 @@ func translateManagedOverrides(fileName, targetPrefix string, m *bufManaged, l *
 			pres := pdScope.toSpec(baseOpt)
 			pres.Preserve = true
 			out = append(out, emittedOverride{spec: pres, scope: pdScope, key: pd.key})
-			if len(surviving) == 0 {
+
+			var remOut []emittedOverride
+			if len(surviving) > 0 {
+				remOut, _ = evalManagedRuleSequence(targetPrefix, surviving, pd.module)
+				if pd.module == "" && len(specialMods) > 0 {
+					for idx := range remOut {
+						if remOut[idx].spec.Module == "" {
+							remOut[idx].spec.Except = slices.Clone(specialMods)
+						}
+					}
+				}
+			}
+			if pd.module == "" && len(specialMods) > 0 {
+				for _, modPath := range specialMods {
+					modScope := overrideScope{module: modPath, path: pd.path}
+					var modSurviving []managedRule
+					for _, r := range genericRules {
+						if r.baseOption() != baseOpt || !admitted(r, byModule[modPath]) {
+							continue
+						}
+						inter, ok := r.sc.meet(modScope)
+						if !ok {
+							continue
+						}
+						if droppedByPathDisables(r, inter) {
+							continue
+						}
+						rCopy := r
+						rCopy.sc = inter
+						modSurviving = append(modSurviving, rCopy)
+					}
+					if len(modSurviving) > 0 {
+						modRemOut, _ := evalManagedRuleSequence(targetPrefix, modSurviving, modPath)
+						remOut = append(remOut, modRemOut...)
+					}
+				}
+			}
+
+			if len(remOut) == 0 {
 				report(mapped(pd.key, fmt.Sprintf("%s.overrides: files [%s] option %s preserve: true", targetPrefix, strings.Join(pres.Files, ", "), baseOpt)))
 			} else {
-				remOut, _ := evalManagedRuleSequence(targetPrefix, surviving, pd.module)
 				out = append(out, remOut...)
 				report(mapped(pd.key, fmt.Sprintf("%s.overrides: files [%s] option %s preserve: true + surviving rules", targetPrefix, strings.Join(pres.Files, ", "), baseOpt)))
 			}
@@ -1323,6 +1494,16 @@ func evalManagedRuleSequence(targetPrefix string, rules []managedRule, forModule
 		case mgRuleValue:
 			s := r.sc.toSpec(r.option)
 			s.Value = r.value
+			if isManagedBoolOption(r.option) {
+				switch strings.ToLower(r.value) {
+				case "true":
+					s.Value = "true"
+					s.ValueKind = config.ScalarBool
+				case "false":
+					s.Value = "false"
+					s.ValueKind = config.ScalarBool
+				}
+			}
 			s.HasValue = true
 			emit(emittedOverride{spec: s, scope: r.sc, key: r.key}, r.note)
 			settle(r.key)
@@ -1403,4 +1584,179 @@ func evalManagedRuleSequence(targetPrefix string, rules []managedRule, forModule
 		}
 	}
 	return out, facts
+}
+
+func isManagedBoolOption(opt string) bool {
+	switch opt {
+	case "cc_enable_arenas", "java_multiple_files", "java_string_check_utf8", "deprecated":
+		return true
+	default:
+		return false
+	}
+}
+
+// unportableLocalPluginReason classifies Buf `local` / `path` plugin commands that
+// cannot succeed inside `pb`'s networkless sandbox with an isolated empty temporary
+// working directory (`REQ-mig-generation`, `REQ-codegen-sandbox-runner`).
+func unportableLocalPluginReason(argv []string) string {
+	if len(argv) == 0 {
+		return ""
+	}
+	base := strings.ToLower(path.Base(strings.ReplaceAll(strings.TrimSpace(argv[0]), `\`, "/")))
+	for _, ext := range []string{".exe", ".cmd", ".bat", ".com"} {
+		base = strings.TrimSuffix(base, ext)
+	}
+
+	sub := ""
+	skipNextWrapperFlagVal := false
+	for _, a := range argv[1:] {
+		if skipNextWrapperFlagVal {
+			skipNextWrapperFlagVal = false
+			continue
+		}
+		if base == "cargo" && strings.HasPrefix(a, "+") {
+			continue
+		}
+		if strings.HasPrefix(a, "-") {
+			switch a {
+			case "-C", "--dir", "--prefix", "--project", "--directory", "--cwd", "--manifest-path", "-w", "--workspace", "--config":
+				skipNextWrapperFlagVal = true
+			case "-c":
+				if base == "deno" || base == "bun" {
+					skipNextWrapperFlagVal = true
+				}
+			}
+			continue
+		}
+		sub = a
+		break
+	}
+
+	const sandboxHint = "pb executes local plugins inside a networkless sandbox with an empty temp working directory; use an OCI plugin from " + catalogRegistry + "/... or a standalone pre-built binary"
+
+	switch base {
+	case "npx", "bunx", "pnpx", "uvx", "pipx":
+		return fmt.Sprintf("wrapper command %q requires network/package-manager resolution (%s)", base, sandboxHint)
+	case "go":
+		if sub == "tool" || sub == "run" {
+			return fmt.Sprintf("wrapper command %q requires repo go.mod/module access (%s)", "go "+sub, sandboxHint)
+		}
+	case "bun":
+		if sub == "x" || sub == "run" {
+			return fmt.Sprintf("wrapper command %q requires repo package.json/node_modules access (%s)", "bun "+sub, sandboxHint)
+		}
+	case "deno":
+		if sub == "run" || sub == "task" {
+			return fmt.Sprintf("wrapper command %q requires repo/network access (%s)", "deno "+sub, sandboxHint)
+		}
+	case "pnpm":
+		if sub != "" {
+			return fmt.Sprintf("wrapper command %q requires repo workspace/node_modules access (%s)", "pnpm "+sub, sandboxHint)
+		}
+	case "yarn":
+		if sub != "" {
+			return fmt.Sprintf("wrapper command %q requires repo workspace/node_modules access (%s)", "yarn "+sub, sandboxHint)
+		}
+	case "npm":
+		if sub == "exec" || sub == "x" || sub == "run" || sub == "run-script" {
+			return fmt.Sprintf("wrapper command %q requires repo package.json/node_modules access (%s)", "npm "+sub, sandboxHint)
+		}
+	case "poetry":
+		if sub == "run" {
+			return fmt.Sprintf("wrapper command %q requires repo pyproject.toml/venv access (%s)", "poetry run", sandboxHint)
+		}
+	case "uv":
+		if sub == "run" || sub == "tool" {
+			return fmt.Sprintf("wrapper command %q requires repo pyproject.toml/venv access (%s)", "uv "+sub, sandboxHint)
+		}
+	case "pipenv":
+		if sub == "run" {
+			return fmt.Sprintf("wrapper command %q requires repo Pipfile/venv access (%s)", "pipenv run", sandboxHint)
+		}
+	case "bundle":
+		if sub == "exec" {
+			return fmt.Sprintf("wrapper command %q requires repo Gemfile access (%s)", "bundle exec", sandboxHint)
+		}
+	case "cargo":
+		if sub == "run" {
+			return fmt.Sprintf("wrapper command %q requires repo Cargo.toml access (%s)", "cargo run", sandboxHint)
+		}
+	}
+
+	isInterpreter := false
+	switch base {
+	case "node", "bun", "deno", "python", "python3", "ruby", "perl", "sh", "bash", "zsh", "pwsh", "powershell", "tsx", "ts-node":
+		isInterpreter = true
+	}
+	isRelPathPrefix := func(s string) bool {
+		return strings.HasPrefix(s, "./") || strings.HasPrefix(s, "../") || strings.HasPrefix(s, `.\`) || strings.HasPrefix(s, `..\`)
+	}
+	isAbsPath := func(s string) bool {
+		if strings.HasPrefix(s, "/") || strings.HasPrefix(s, `\`) {
+			return true
+		}
+		return len(s) >= 3 && ((s[0] >= 'A' && s[0] <= 'Z') || (s[0] >= 'a' && s[0] <= 'z')) && s[1] == ':' && (s[2] == '/' || s[2] == '\\')
+	}
+	scriptConsumed := false
+	afterDoubleDash := false
+	expectPathFlagVal := false
+	for _, a := range argv[1:] {
+		if isRelPathPrefix(a) {
+			return fmt.Sprintf("relative path argument %q cannot resolve inside the isolated sandbox temp working directory (%s)", a, sandboxHint)
+		}
+		if expectPathFlagVal {
+			expectPathFlagVal = false
+			if !isAbsPath(a) {
+				return fmt.Sprintf("non-absolute path argument %q for %q cannot resolve inside the isolated sandbox temp working directory (%s)", a, base, sandboxHint)
+			}
+			continue
+		}
+		if a == "--" && !afterDoubleDash {
+			afterDoubleDash = true
+			continue
+		}
+		if strings.HasPrefix(a, "-") {
+			if flagName, flagVal, hasEq := strings.Cut(a, "="); hasEq {
+				if isRelPathPrefix(flagVal) {
+					return fmt.Sprintf("relative path flag %q cannot resolve inside the isolated sandbox temp working directory (%s)", a, sandboxHint)
+				}
+				if !afterDoubleDash && isInterpreter && !scriptConsumed {
+					if (base == "deno" || base == "bun") && (flagName == "-c" || flagName == "--config" || flagName == "--cwd") && !isAbsPath(flagVal) {
+						return fmt.Sprintf("non-absolute path flag %q for %q cannot resolve inside the isolated sandbox temp working directory (%s)", a, base, sandboxHint)
+					}
+					if flagName == "--eval" || flagName == "--print" {
+						scriptConsumed = true
+					}
+				}
+			} else if !afterDoubleDash && isInterpreter && !scriptConsumed {
+				switch a {
+				case "-c":
+					if base == "deno" || base == "bun" {
+						expectPathFlagVal = true
+					} else {
+						scriptConsumed = true
+					}
+				case "--config", "--cwd":
+					if base == "deno" || base == "bun" {
+						expectPathFlagVal = true
+					}
+				case "-e", "--eval", "-p", "--print", "-m", "-Command":
+					scriptConsumed = true
+				}
+			}
+			if !afterDoubleDash {
+				continue
+			}
+		}
+		if isInterpreter && !scriptConsumed {
+			scriptConsumed = true
+			if strings.Contains(a, "://") {
+				return fmt.Sprintf("remote script URL %q cannot be fetched inside the networkless sandbox (%s)", a, sandboxHint)
+			}
+			if !isAbsPath(a) {
+				return fmt.Sprintf("relative script argument %q for %q cannot resolve inside the isolated sandbox temp working directory (%s)", a, base, sandboxHint)
+			}
+		}
+	}
+	return ""
 }
