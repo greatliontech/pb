@@ -123,11 +123,14 @@ trust:
       posture: require-provenance
       issuer: https://token.actions.githubusercontent.com
       san: https://github.com/acme/protoc-gen-custom/.github/workflows/release.yml@refs/tags/**
-    # Internal OCI plugin signed with a static PKIX public key (`cosign sign --key`; YAML `|-` block input is canonicalized by `pb fmt`)
+    # Internal OCI plugin signed with a static PKIX public key (`cosign sign --key`)
     - prefix: ghcr.io/acme/protoc-gen-acme
       posture: require-provenance
       keys:
-        - "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAAAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=\n-----END PUBLIC KEY-----"
+        - |-
+          -----BEGIN PUBLIC KEY-----
+          MCowBQYDK2VwAyEAAAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=
+          -----END PUBLIC KEY-----
 ```
 
 ### Policy Evaluation Rules

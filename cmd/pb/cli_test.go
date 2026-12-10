@@ -153,8 +153,8 @@ func TestCommandSurfaceAndLifecycle(t *testing.T) {
 		t.Fatalf("pb init explicit failed: %+v", r1)
 	}
 	rawM, _ := os.ReadFile(filepath.Join(explicitDir, "pb.yaml"))
-	if string(rawM) != "module: github.com/acme/explicit\n" {
-		t.Fatalf("pb.yaml = %q, want canonical module header", string(rawM))
+	if string(rawM) != config.ManifestSchemaHeader+"module: github.com/acme/explicit\n" {
+		t.Fatalf("pb.yaml = %q, want canonical module header with $schema", string(rawM))
 	}
 	// Second `pb init` must fail closed!
 	rDup := execCLI(t, explicitDir, baseEnv, "", nil, nil, "init", "github.com/acme/explicit")
@@ -171,8 +171,8 @@ func TestCommandSurfaceAndLifecycle(t *testing.T) {
 		t.Fatalf("pb init from Git origin failed: %+v", rOrigin)
 	}
 	derivedBytes, _ := os.ReadFile(filepath.Join(subModDir, "pb.yaml"))
-	if string(derivedBytes) != "module: github.com/acme/mono/apis/payments\n" {
-		t.Fatalf("derived pb.yaml = %q, want github.com/acme/mono/apis/payments", string(derivedBytes))
+	if string(derivedBytes) != config.ManifestSchemaHeader+"module: github.com/acme/mono/apis/payments\n" {
+		t.Fatalf("derived pb.yaml = %q, want github.com/acme/mono/apis/payments with $schema", string(derivedBytes))
 	}
 
 	// 4. `pb dep {get, graph, why, update, download, verify, tidy}` + `--locked`.

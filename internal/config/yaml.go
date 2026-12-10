@@ -48,6 +48,7 @@ func DocWithOptions(data []byte, allowNullValues bool) (*ast.MappingNode, error)
 	if bytes.IndexByte(data, 0) >= 0 {
 		return nil, fmt.Errorf("%w: input contains NUL byte", ErrForbiddenYAML)
 	}
+	data = stripUTF8BOM(data)
 	norm := string(normalizeYAMLNewlines(data))
 	tokens := lexer.Tokenize(norm)
 	file, err := parser.Parse(tokens, 0, parser.AllowDuplicateMapKey())
@@ -79,6 +80,11 @@ func DocWithOptions(data []byte, allowNullValues bool) (*ast.MappingNode, error)
 		return nil, fmt.Errorf("%w: top-level YAML node must be a mapping", ErrInvalidSchema)
 	}
 	return m, nil
+}
+
+// stripUTF8BOM strips a single leading UTF-8 BOM (EF BB BF) when present.
+func stripUTF8BOM(data []byte) []byte {
+	return bytes.TrimPrefix(data, []byte{0xEF, 0xBB, 0xBF})
 }
 
 // normalizeYAMLNewlines converts CRLF and bare CR line breaks to LF per YAML 1.2.2 §5.4.
@@ -437,9 +443,22 @@ func isUnquotedNullSpelling(tok *token.Token) bool {
 }
 
 var (
-	canonicalUintRE = regexp.MustCompile(`^(0|[1-9][0-9]*)$`)
-	canonicalIntRE  = regexp.MustCompile(`^-?(0|[1-9][0-9]*)$`)
+	canonicalUintRE       = regexp.MustCompile(`^(0|[1-9][0-9]*)$`)
+	canonicalIntRE        = regexp.MustCompile(`^-?(0|[1-9][0-9]*)$`)
+	canonicalFloatRE      = regexp.MustCompile(`^-?(0|[1-9][0-9]*)(\.[0-9]+([eE][+-]?[0-9]+)?|[eE][+-]?[0-9]+)$`)
+	unquotedNumericLikeRE = regexp.MustCompile(`(?i)^([+-]?[0-9][0-9_]*|[+-]?0x[0-9a-f_]+|[+-]?0o[0-7_]+|[+-]?0b[01_]+|[+-]?(([0-9][0-9_]*\.[0-9_]*|\.[0-9][0-9_]*)([eE][+-]?[0-9_]+)?|[0-9][0-9_]*[eE][+-]?[0-9_]+)|[+-]?\.(inf|nan))$`)
 )
+
+func parseCanonicalFloat(tok string) (float64, bool) {
+	if !canonicalFloatRE.MatchString(tok) {
+		return 0, false
+	}
+	fv, err := strconv.ParseFloat(tok, 64)
+	if err != nil || math.IsNaN(fv) || math.IsInf(fv, 0) {
+		return 0, false
+	}
+	return fv, true
+}
 
 // StrictUint parses an unquoted canonical non-negative decimal integer token
 // (rejecting quoted strings, floats like 1.0, leading zeros like 01, or signs).
@@ -473,6 +492,117 @@ func StrictBool(n ast.Node, where string) (bool, error) {
 	default:
 		return false, fmt.Errorf("%w: %s must be spelled true or false, got %q", ErrInvalidSchema, where, bn.GetToken().Value)
 	}
+}
+
+// ScalarKind classifies a YAML scalar for canonical emission on fields that
+// accept string, boolean, or numeric values (`generate.overrides[].value` and
+// `generate.plugins[].opt`). Zero value (`ScalarString`) formats as a string.
+type ScalarKind uint8
+
+// Supported ScalarKind values.
+const (
+	ScalarString ScalarKind = iota
+	ScalarBool
+	ScalarInt
+	ScalarUint
+	ScalarFloat
+)
+
+// TypedTextScalar extracts a canonical string representation together with the
+// authored YAML scalar kind, enforcing strict lowercase booleans (`true`/`false`),
+// canonical base-10 integers within int64/uint64 range, and finite floats.
+// Unquoted YAML null nodes, non-canonical bools/ints, and non-finite floats
+// return `"", ScalarString, false`.
+func TypedTextScalar(n ast.Node) (string, ScalarKind, bool) {
+	if IsUnquotedNullNode(n) {
+		return "", ScalarString, false
+	}
+	switch v := n.(type) {
+	case *ast.StringNode:
+		if tok := v.GetToken(); tok != nil && tok.Type == token.StringType {
+			if fv, ok := parseCanonicalFloat(tok.Value); ok {
+				return FormatFloat(fv), ScalarFloat, true
+			}
+			if unquotedNumericLikeRE.MatchString(tok.Value) {
+				// Reject overflowing or non-canonical numeric/inf/nan tokens lexed as plain strings.
+				return "", ScalarString, false
+			}
+		}
+		return v.Value, ScalarString, true
+	case *ast.LiteralNode:
+		if v.Value == nil {
+			return "", ScalarString, false
+		}
+		return v.Value.Value, ScalarString, true
+	case *ast.BoolNode:
+		if v.GetToken() == nil {
+			return "", ScalarString, false
+		}
+		switch v.GetToken().Value {
+		case "true":
+			return "true", ScalarBool, true
+		case "false":
+			return "false", ScalarBool, true
+		default:
+			return "", ScalarString, false
+		}
+	case *ast.IntegerNode:
+		if v.GetToken() == nil {
+			return "", ScalarString, false
+		}
+		tok := v.GetToken().Value
+		if !canonicalIntRE.MatchString(tok) {
+			return "", ScalarString, false
+		}
+		if strings.HasPrefix(tok, "-") {
+			iv, err := strconv.ParseInt(tok, 10, 64)
+			if err != nil {
+				return "", ScalarString, false
+			}
+			return strconv.FormatInt(iv, 10), ScalarInt, true
+		}
+		if iv, err := strconv.ParseInt(tok, 10, 64); err == nil {
+			return strconv.FormatInt(iv, 10), ScalarInt, true
+		}
+		if uv, err := strconv.ParseUint(tok, 10, 64); err == nil {
+			return strconv.FormatUint(uv, 10), ScalarUint, true
+		}
+		return "", ScalarString, false
+	case *ast.FloatNode:
+		if v.GetToken() == nil {
+			return "", ScalarString, false
+		}
+		fv, ok := parseCanonicalFloat(v.GetToken().Value)
+		if !ok {
+			return "", ScalarString, false
+		}
+		return FormatFloat(fv), ScalarFloat, true
+	}
+	return "", ScalarString, false
+}
+
+// spellTypedScalar formats `val` preserving native unquoted boolean/numeric
+// scalars when `kind` is non-string and `val` matches that literal syntax.
+func spellTypedScalar(val string, kind ScalarKind) string {
+	switch kind {
+	case ScalarBool:
+		if val == "true" || val == "false" {
+			return val
+		}
+	case ScalarInt:
+		if n, err := strconv.ParseInt(val, 10, 64); err == nil {
+			return strconv.FormatInt(n, 10)
+		}
+	case ScalarUint:
+		if u, err := strconv.ParseUint(val, 10, 64); err == nil {
+			return strconv.FormatUint(u, 10)
+		}
+	case ScalarFloat:
+		if f, err := strconv.ParseFloat(val, 64); err == nil && !math.IsNaN(f) && !math.IsInf(f, 0) {
+			return FormatFloat(f)
+		}
+	}
+	return Spell(val)
 }
 
 // TextScalar extracts a string value from a plain, quoted, or block string node,
@@ -633,12 +763,21 @@ func ParseParamValue(n ast.Node, where string) (ParamValue, error) {
 		}
 		return ParamValue{Kind: ParamUint, Uint: uv}, nil
 	case *ast.FloatNode:
-		fv, err := strconv.ParseFloat(v.GetToken().Value, 64)
-		if err != nil || math.IsNaN(fv) || math.IsInf(fv, 0) {
-			return ParamValue{}, fmt.Errorf("%w: %s: invalid float %q", ErrInvalidSchema, where, v.GetToken().Value)
+		tok := v.GetToken().Value
+		fv, ok := parseCanonicalFloat(tok)
+		if !ok {
+			return ParamValue{}, fmt.Errorf("%w: %s: invalid float %q", ErrInvalidSchema, where, tok)
 		}
 		return ParamValue{Kind: ParamDouble, Double: fv}, nil
 	case *ast.StringNode:
+		if tok := v.GetToken(); tok != nil && tok.Type == token.StringType {
+			if fv, ok := parseCanonicalFloat(tok.Value); ok {
+				return ParamValue{Kind: ParamDouble, Double: fv}, nil
+			}
+			if unquotedNumericLikeRE.MatchString(tok.Value) {
+				return ParamValue{}, fmt.Errorf("%w: %s: non-canonical or out-of-range numeric literal %q (quote as string if text was intended)", ErrInvalidSchema, where, tok.Value)
+			}
+		}
 		return ParamValue{Kind: ParamString, Str: v.Value}, nil
 	case *ast.LiteralNode:
 		return ParamValue{Kind: ParamString, Str: v.Value.Value}, nil
@@ -763,41 +902,70 @@ func isYAMLWordFold(v string) bool {
 }
 
 // Spell formats a YAML string scalar as plain text when every YAML 1.1/1.2
-// schema reads it back identically as a string, and double-quoted otherwise.
+// schema reads it back identically as a string, single-quoted ('...') when it
+// is printable single-line containing `"` or `\` without `'`, and double-quoted
+// otherwise (`REQ-cfg-canonical-emission`).
 func Spell(v string) string {
 	if v == "" || v[0] == ' ' || v[len(v)-1] == ' ' {
-		return strconv.Quote(v)
+		return quoteYAMLScalar(v)
 	}
 	if isSafePlainASCII(v) {
 		if isYAMLWordFold(v) {
-			return strconv.Quote(v)
+			return quoteYAMLScalar(v)
 		}
 		return v
 	}
 	return spellViaParser(v)
 }
 
+func quoteYAMLScalar(v string) string {
+	if shouldSingleQuoteYAML(v) {
+		return "'" + v + "'"
+	}
+	return strconv.Quote(v)
+}
+
+// isYAMLNonPrintable reports whether r is forbidden as raw unescaped text in
+// YAML 1.2.2 plain, single-quoted, or block-literal scalars (C0 controls, DEL,
+// C1 controls U+0080..U+009F including NEL, Unicode line/paragraph separators,
+// and BOM).
+func isYAMLNonPrintable(r rune) bool {
+	return r < 0x20 || (r >= 0x7f && r <= 0x9f) || r == 0x2028 || r == 0x2029 || r == '\ufeff'
+}
+
+func shouldSingleQuoteYAML(v string) bool {
+	if v == "" || !strings.ContainsAny(v, "\"\\") || strings.ContainsRune(v, '\'') {
+		return false
+	}
+	for _, r := range v {
+		if isYAMLNonPrintable(r) {
+			return false
+		}
+	}
+	return true
+}
+
 func spellViaParser(v string) string {
 	for _, r := range v {
-		if r < 0x20 || r == 0x7f || r == 0x85 || r == 0x2028 || r == 0x2029 {
+		if isYAMLNonPrintable(r) {
 			return strconv.Quote(v)
 		}
 	}
 	if v == "" || v[0] == ' ' || v[len(v)-1] == ' ' || yamlLikeRE.MatchString(v) {
-		return strconv.Quote(v)
+		return quoteYAMLScalar(v)
 	}
 	doc, err := parser.ParseBytes([]byte("- "+v+"\n"), 0)
 	if err != nil || len(doc.Docs) != 1 {
-		return strconv.Quote(v)
+		return quoteYAMLScalar(v)
 	}
 	seq, ok := doc.Docs[0].Body.(*ast.SequenceNode)
 	if !ok || len(seq.Values) != 1 {
-		return strconv.Quote(v)
+		return quoteYAMLScalar(v)
 	}
 	if s, ok := seq.Values[0].(*ast.StringNode); ok && s.Value == v && (s.GetToken() == nil || !isUnquotedNullSpelling(s.GetToken())) {
 		return v
 	}
-	return strconv.Quote(v)
+	return quoteYAMLScalar(v)
 }
 
 // validateParamValue rejects uninitialized ParamKind values and NaN/Inf floats.

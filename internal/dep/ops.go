@@ -66,7 +66,8 @@ func InitManifest(ctx context.Context, dir, explicitModule string, getenv func(s
 	if err != nil {
 		return "", err
 	}
-	if err := config.WriteAtomicRegularFileMkdir(dest, formatted, 0o644); err != nil {
+	withSchema := append([]byte(config.ManifestSchemaHeader), formatted...)
+	if err := config.WriteAtomicRegularFileMkdir(dest, withSchema, 0o644); err != nil {
 		return "", err
 	}
 	return modPath, nil

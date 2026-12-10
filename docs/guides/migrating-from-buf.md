@@ -188,7 +188,7 @@ generate:
       except:
         - github.com/googleapis/googleapis
       option: csharp_namespace
-      cel: "file.package == \"\" ? optional.none() : optional.of(file.package.split(\".\").map(p, case(p, \"pascal\")).join(\".\"))"
+      cel: 'file.package == "" ? optional.none() : optional.of(file.package.split(".").map(p, case(p, "pascal")).join("."))'
     - files:
         - "**"
       except:
@@ -200,43 +200,43 @@ generate:
       except:
         - github.com/googleapis/googleapis
       option: java_outer_classname
-      cel: "cel.bind(idx, file.name.lastIndexOf(\"/\"), case(idx < 0 ? file.name : file.name.substring(idx + 1), \"pascal\"))"
+      cel: 'cel.bind(idx, file.name.lastIndexOf("/"), case(idx < 0 ? file.name : file.name.substring(idx + 1), "pascal"))'
     - files:
         - "**"
       except:
         - github.com/googleapis/googleapis
       option: java_package
-      cel: "file.package == \"\" ? optional.none() : optional.of(\"com.\" + file.package)"
+      cel: 'file.package == "" ? optional.none() : optional.of("com." + file.package)'
     - files:
         - "**"
       except:
         - github.com/googleapis/googleapis
       option: objc_class_prefix
-      cel: "file.package == \"\" ? optional.none() : cel.bind(parts, file.package.split(\".\"), cel.bind(kept, size(parts) >= 2 && parts[size(parts) - 1].matches(\"^v(0*[1-9][0-9]{0,8})(test.*|(p(0*[1-9][0-9]{0,8}))?(alpha|beta)(0*[1-9][0-9]{0,8})?)?$\") ? parts.slice(0, size(parts) - 1) : parts, cel.bind(init, kept.filter(p, p != \"\").map(p, p.substring(0, 1).upperAscii()).join(\"\"), size(init) == 0 ? optional.none() : cel.bind(padded, size(init) == 1 ? init + \"XX\" : (size(init) == 2 ? init + \"X\" : init), optional.of(padded == \"GPB\" ? \"GPX\" : padded)))))"
+      cel: 'file.package == "" ? optional.none() : cel.bind(parts, file.package.split("."), cel.bind(kept, size(parts) >= 2 && parts[size(parts) - 1].matches("^v(0*[1-9][0-9]{0,8})(test.*|(p(0*[1-9][0-9]{0,8}))?(alpha|beta)(0*[1-9][0-9]{0,8})?)?$") ? parts.slice(0, size(parts) - 1) : parts, cel.bind(init, kept.filter(p, p != "").map(p, p.substring(0, 1).upperAscii()).join(""), size(init) == 0 ? optional.none() : cel.bind(padded, size(init) == 1 ? init + "XX" : (size(init) == 2 ? init + "X" : init), optional.of(padded == "GPB" ? "GPX" : padded)))))'
     - files:
         - "**"
       except:
         - github.com/googleapis/googleapis
       option: php_metadata_namespace
-      cel: "file.package == \"\" ? optional.none() : optional.of(file.package.split(\".\").map(p, cel.bind(w, case(p, \"pascal\"), w.lowerAscii() in [\"abstract\", \"and\", \"array\", \"arithmeticerror\", \"as\", \"assertionerror\", \"bool\", \"break\", \"callable\", \"case\", \"catch\", \"class\", \"clone\", \"closure\", \"const\", \"continue\", \"declare\", \"default\", \"die\", \"directory\", \"divisionbyzeroerror\", \"do\", \"echo\", \"else\", \"elseif\", \"empty\", \"enddeclare\", \"endfor\", \"endforeach\", \"endif\", \"endswitch\", \"endwhile\", \"error\", \"errorexception\", \"eval\", \"exception\", \"exit\", \"extends\", \"false\", \"final\", \"finally\", \"float\", \"fn\", \"for\", \"foreach\", \"function\", \"generator\", \"global\", \"goto\", \"if\", \"implements\", \"include\", \"include_once\", \"instanceof\", \"insteadof\", \"int\", \"interface\", \"isset\", \"iterable\", \"list\", \"match\", \"namespace\", \"new\", \"null\", \"or\", \"parseerror\", \"print\", \"private\", \"protected\", \"public\", \"require\", \"require_once\", \"return\", \"static\", \"string\", \"switch\", \"throw\", \"throwable\", \"trait\", \"true\", \"try\", \"typeerror\", \"unset\", \"use\", \"var\", \"void\", \"while\", \"xor\", \"yield\"] ? w + \"_\" : w)).join(\"\\\\\") + \"\\\\GPBMetadata\")"
+      cel: 'file.package == "" ? optional.none() : optional.of(file.package.split(".").map(p, cel.bind(w, case(p, "pascal"), w.lowerAscii() in ["abstract", "and", "array", "arithmeticerror", "as", "assertionerror", "bool", "break", "callable", "case", "catch", "class", "clone", "closure", "const", "continue", "declare", "default", "die", "directory", "divisionbyzeroerror", "do", "echo", "else", "elseif", "empty", "enddeclare", "endfor", "endforeach", "endif", "endswitch", "endwhile", "error", "errorexception", "eval", "exception", "exit", "extends", "false", "final", "finally", "float", "fn", "for", "foreach", "function", "generator", "global", "goto", "if", "implements", "include", "include_once", "instanceof", "insteadof", "int", "interface", "isset", "iterable", "list", "match", "namespace", "new", "null", "or", "parseerror", "print", "private", "protected", "public", "require", "require_once", "return", "static", "string", "switch", "throw", "throwable", "trait", "true", "try", "typeerror", "unset", "use", "var", "void", "while", "xor", "yield"] ? w + "_" : w)).join("\\") + "\\GPBMetadata")'
     - files:
         - "**"
       except:
         - github.com/googleapis/googleapis
       option: php_namespace
-      cel: "file.package == \"\" ? optional.none() : optional.of(file.package.split(\".\").map(p, cel.bind(w, case(p, \"pascal\"), w.lowerAscii() in [\"abstract\", \"and\", \"array\", \"arithmeticerror\", \"as\", \"assertionerror\", \"bool\", \"break\", \"callable\", \"case\", \"catch\", \"class\", \"clone\", \"closure\", \"const\", \"continue\", \"declare\", \"default\", \"die\", \"directory\", \"divisionbyzeroerror\", \"do\", \"echo\", \"else\", \"elseif\", \"empty\", \"enddeclare\", \"endfor\", \"endforeach\", \"endif\", \"endswitch\", \"endwhile\", \"error\", \"errorexception\", \"eval\", \"exception\", \"exit\", \"extends\", \"false\", \"final\", \"finally\", \"float\", \"fn\", \"for\", \"foreach\", \"function\", \"generator\", \"global\", \"goto\", \"if\", \"implements\", \"include\", \"include_once\", \"instanceof\", \"insteadof\", \"int\", \"interface\", \"isset\", \"iterable\", \"list\", \"match\", \"namespace\", \"new\", \"null\", \"or\", \"parseerror\", \"print\", \"private\", \"protected\", \"public\", \"require\", \"require_once\", \"return\", \"static\", \"string\", \"switch\", \"throw\", \"throwable\", \"trait\", \"true\", \"try\", \"typeerror\", \"unset\", \"use\", \"var\", \"void\", \"while\", \"xor\", \"yield\"] ? w + \"_\" : w)).join(\"\\\\\"))"
+      cel: 'file.package == "" ? optional.none() : optional.of(file.package.split(".").map(p, cel.bind(w, case(p, "pascal"), w.lowerAscii() in ["abstract", "and", "array", "arithmeticerror", "as", "assertionerror", "bool", "break", "callable", "case", "catch", "class", "clone", "closure", "const", "continue", "declare", "default", "die", "directory", "divisionbyzeroerror", "do", "echo", "else", "elseif", "empty", "enddeclare", "endfor", "endforeach", "endif", "endswitch", "endwhile", "error", "errorexception", "eval", "exception", "exit", "extends", "false", "final", "finally", "float", "fn", "for", "foreach", "function", "generator", "global", "goto", "if", "implements", "include", "include_once", "instanceof", "insteadof", "int", "interface", "isset", "iterable", "list", "match", "namespace", "new", "null", "or", "parseerror", "print", "private", "protected", "public", "require", "require_once", "return", "static", "string", "switch", "throw", "throwable", "trait", "true", "try", "typeerror", "unset", "use", "var", "void", "while", "xor", "yield"] ? w + "_" : w)).join("\\"))'
     - files:
         - "**"
       except:
         - github.com/googleapis/googleapis
       option: ruby_package
-      cel: "file.package == \"\" ? optional.none() : optional.of(file.package.split(\".\").map(p, case(p, \"pascal\")).join(\"::\"))"
+      cel: 'file.package == "" ? optional.none() : optional.of(file.package.split(".").map(p, case(p, "pascal")).join("::"))'
     - files:
         - "**"
       except:
         - github.com/googleapis/googleapis
       option: go_package
-      cel: "cel.bind(base, dir(file) == \"\" ? \"github.com/acme/orders/gen/go\" : \"github.com/acme/orders/gen/go/\" + dir(file), cel.bind(parts, file.package == \"\" ? [] : file.package.split(\".\"), size(parts) >= 2 && parts[size(parts) - 1].matches(\"^v(0*[1-9][0-9]{0,8})(test.*|(p(0*[1-9][0-9]{0,8}))?(alpha|beta)(0*[1-9][0-9]{0,8})?)?$\") ? base + \";\" + parts[size(parts) - 2] + parts[size(parts) - 1] : base))"
+      cel: 'cel.bind(base, dir(file) == "" ? "github.com/acme/orders/gen/go" : "github.com/acme/orders/gen/go/" + dir(file), cel.bind(parts, file.package == "" ? [] : file.package.split("."), size(parts) >= 2 && parts[size(parts) - 1].matches("^v(0*[1-9][0-9]{0,8})(test.*|(p(0*[1-9][0-9]{0,8}))?(alpha|beta)(0*[1-9][0-9]{0,8})?)?$") ? base + ";" + parts[size(parts) - 2] + parts[size(parts) - 1] : base))'
 ```
 
 </details>

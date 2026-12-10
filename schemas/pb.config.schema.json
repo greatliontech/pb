@@ -24,7 +24,7 @@
     },
     "netrc": {
       "$ref": "#/$defs/nonWhitespaceLine",
-      "description": "Custom .netrc file path for HTTPS module and proxy authentication (PBNETRC)."
+      "description": "Custom .netrc file path for HTTPS module and proxy authentication; relative paths resolve against config.yaml's directory (PBNETRC)."
     },
     "ssh": {
       "$ref": "#/$defs/nonWhitespaceLine",

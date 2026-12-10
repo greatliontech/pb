@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 )
 
@@ -306,7 +307,8 @@ func validateRegistryHost(host string) error {
 	name := host
 	minLabels := 2
 	if h, port, hasPort := strings.Cut(host, ":"); hasPort {
-		if h == "" || !isCanonicalDigits(port) {
+		p, err := strconv.Atoi(port)
+		if h == "" || !isCanonicalDigits(port) || err != nil || p < 1 || p > 65535 {
 			return fmt.Errorf("invalid registry host:port %q", host)
 		}
 		name = h
@@ -318,6 +320,40 @@ func validateRegistryHost(host string) error {
 		return nil
 	}
 	return validateDNSLabels(name, minLabels)
+}
+
+// ValidateTrustPrefix validates a `trust.modules[].prefix` or
+// `trust.plugins[].prefix` segment prefix, rejecting whitespace, leading `/`,
+// empty segments (`//`), `.` / `..` segments, and backslashes while permitting
+// an optional single trailing `/`.
+func ValidateTrustPrefix(prefix string) error {
+	if prefix == "" {
+		return fmt.Errorf("%w: trust prefix must not be empty", ErrInvalidPath)
+	}
+	if strings.HasPrefix(prefix, "/") {
+		return fmt.Errorf("%w: trust prefix %q must not start with '/'", ErrInvalidPath, prefix)
+	}
+	for _, r := range prefix {
+		if r <= 0x20 || r == 0x7f || r == '\\' {
+			return fmt.Errorf("%w: trust prefix %q contains invalid character %q", ErrInvalidPath, prefix, r)
+		}
+	}
+	trimmed := strings.TrimSuffix(prefix, "/")
+	if trimmed == "" {
+		return fmt.Errorf("%w: trust prefix %q must not be empty", ErrInvalidPath, prefix)
+	}
+	for seg := range strings.SplitSeq(trimmed, "/") {
+		if seg == "" || seg == "." || seg == ".." {
+			return fmt.Errorf("%w: trust prefix %q contains invalid path segment %q", ErrInvalidPath, prefix, seg)
+		}
+	}
+	return nil
+}
+
+// CanonicalTrustPrefix returns the canonical deduplication key for a validated
+// trust rule prefix by stripping an optional single trailing `/`.
+func CanonicalTrustPrefix(prefix string) string {
+	return strings.TrimSuffix(prefix, "/")
 }
 
 // ValidateH1Digest validates `h1:<44-char canonical standard base64 SHA-256>`.

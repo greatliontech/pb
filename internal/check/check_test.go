@@ -4154,6 +4154,7 @@ rules:
     cel: pkg == "acme.v1"
     message: package must be acme.v1
     fix:
+      span: declaration
       replacement_cel: '"package acme.v1;"'
   - id: MSG_PASCAL
     kind: lint
@@ -4244,6 +4245,98 @@ rules:
 	}
 	if string(afterBytes) != "syntax = \"proto3\";\npackage packages.v1;\nmessage GoodName {}\n" {
 		t.Fatalf("unexpected fixed file:\n%s", string(afterBytes))
+	}
+
+	// 4. `fix.span: package` on `target: file` replaces only the package identifier span (not the entire file),
+	// and `fix.span: declaration` on `target: message` replaces the full message declaration span.
+	spanRuleYAML := `celEnv: 1
+rules:
+  - id: FILE_PKG_SPAN
+    kind: lint
+    target: file
+    severity: error
+    cel: file.package == "acme.v1"
+    message: package must be acme.v1
+    fix:
+      span: package
+      replacement_cel: '"acme.v1"'
+  - id: MSG_DECL_SPAN
+    kind: lint
+    target: message
+    severity: error
+    cel: message.name == "GoodName"
+    message: message must be GoodName
+    fix:
+      span: declaration
+      replacement_cel: '"message GoodName {}"'
+`
+	if err := os.WriteFile(filepath.Join(rulesDir, "r.rules.yaml"), []byte(spanRuleYAML), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(protoPath, []byte("syntax = \"proto3\";\npackage Acme.V1;\nmessage BadName { string keep = 1; }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	spanRep, err := Lint(ctx, LintOptions{WorkingDir: dir, Fix: true})
+	if err != nil {
+		t.Fatalf("Lint(--fix with explicit fix.span): %v", err)
+	}
+	if len(spanRep.Findings) != 0 {
+		t.Fatalf("expected 0 remaining findings after explicit fix.span, got %+v", spanRep.Findings)
+	}
+	spanAfter, err := os.ReadFile(protoPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantSpanAfter := "syntax = \"proto3\";\npackage acme.v1;\nmessage GoodName {}\n"
+	if string(spanAfter) != wantSpanAfter {
+		t.Fatalf("fix.span result =\n%q\nwant:\n%q", string(spanAfter), wantSpanAfter)
+	}
+
+	// 5. `breaking.disallow_comment_ignores: true` must disable inline `// pb:ignore` on breaking rules.
+	baseDir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(baseDir, "acme/v1"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(baseDir, "pb.yaml"), []byte("module: github.com/acme/utf8fix\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(baseDir, "acme/v1/svc.proto"), []byte("syntax = \"proto3\";\npackage acme.v1;\nmessage GoodName {\n  string id = 1;\n}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	brkRuleYAML := `celEnv: 1
+rules:
+  - id: FIELD_SAME_TYPE
+    kind: breaking
+    target: field
+    severity: error
+    cel: old == null || new == null || old.type == new.type
+    message: field type changed
+`
+	if err := os.WriteFile(filepath.Join(rulesDir, "r.rules.yaml"), []byte(brkRuleYAML), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(protoPath, []byte("syntax = \"proto3\";\npackage acme.v1;\nmessage GoodName {\n  // pb:ignore r:FIELD_SAME_TYPE\n  int32 id = 1;\n}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// Default (disallow_comment_ignores: false): `// pb:ignore` suppresses the breaking finding.
+	allowRep, err := Breaking(ctx, BreakingOptions{WorkingDir: dir, Against: baseDir})
+	if err != nil {
+		t.Fatalf("Breaking(allow comment ignores): %v", err)
+	}
+	if len(allowRep.Findings) != 0 {
+		t.Fatalf("expected 0 breaking findings when comment ignores allowed, got %+v", allowRep.Findings)
+	}
+	// With `breaking.disallow_comment_ignores: true`: `// pb:ignore` MUST NOT suppress the breaking finding.
+	disallowPBYAML := "module: github.com/acme/utf8fix\nrulesets:\n  r: ./rules\nbreaking:\n  disallow_comment_ignores: true\n"
+	if err := os.WriteFile(filepath.Join(dir, "pb.yaml"), []byte(disallowPBYAML), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	disallowRep, err := Breaking(ctx, BreakingOptions{WorkingDir: dir, Against: baseDir})
+	if err != nil {
+		t.Fatalf("Breaking(disallow_comment_ignores: true): %v", err)
+	}
+	if len(disallowRep.Findings) != 1 || disallowRep.Findings[0].Rule != "r:FIELD_SAME_TYPE" {
+		t.Fatalf("expected 1 r:FIELD_SAME_TYPE finding when breaking.disallow_comment_ignores: true, got %+v", disallowRep.Findings)
 	}
 }
 

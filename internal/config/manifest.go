@@ -123,24 +123,30 @@ type LintConfig struct {
 	DisallowCommentIgnores bool
 }
 
+// ManifestSchemaHeader is the yaml-language-server schema directive emitted on
+// freshly initialized `pb.yaml` manifests (`pb init`).
+const ManifestSchemaHeader = "# yaml-language-server: $schema=https://greatliontech.github.io/pb/schemas/pb.schema.json\n"
+
 // BreakingConfig configures `breaking` inside `pb.yaml`.
 type BreakingConfig struct {
-	Against   string
-	Inputs    []InputSpec
-	Enable    []string
-	HasEnable bool
-	Exclude   []string
-	Severity  map[string]string
-	Params    map[string]map[string]ParamValue
-	Ignore    []IgnoreEntry
+	Against                string
+	Inputs                 []InputSpec
+	Enable                 []string
+	HasEnable              bool
+	Exclude                []string
+	Severity               map[string]string
+	Params                 map[string]map[string]ParamValue
+	Ignore                 []IgnoreEntry
+	DisallowCommentIgnores bool
 }
 
 // PluginSpec configures one plugin execution in `generate`.
 type PluginSpec struct {
-	Ref            string   // oci scheme (`<registry>/<repo>:<tag>`)
-	Local          []string // local scheme (executable + optional args)
+	Ref            string       // oci scheme (`<registry>/<repo>:<tag>`)
+	Local          []string     // local scheme (executable + optional args)
 	Out            string
-	Opt            []string // optional plugin parameter scalars (joined with `,` on the wire)
+	Opt            []string     // optional plugin parameter scalars (joined with `,` on the wire)
+	OptKinds       []ScalarKind // optional YAML scalar kind per Opt entry (0 = ScalarString)
 	Files          []string
 	IncludeImports bool
 	IncludeWKT     bool
@@ -155,14 +161,15 @@ func (p PluginSpec) Parameter() string {
 
 // OverrideSpec configures one declarative or CEL file-option override.
 type OverrideSpec struct {
-	Files    []string
-	Module   string
-	Except   []string
-	Option   string
-	Preserve bool
-	Value    string
-	HasValue bool
-	CEL      string
+	Files     []string
+	Module    string
+	Except    []string
+	Option    string
+	Preserve  bool
+	Value     string
+	ValueKind ScalarKind // YAML scalar kind when HasValue is true (0 = ScalarString)
+	HasValue  bool
+	CEL       string
 }
 
 // GenerateJob configures either the default `generate` block or a named job under `generate.jobs.<name>`.
@@ -326,6 +333,9 @@ func ParseExternalManifest(data []byte) (*ExternalManifest, error) {
 	if err != nil {
 		return nil, err
 	}
+	if _, self := out.Deps[out.Module]; self {
+		return nil, fmt.Errorf("%w: pb.yaml: module %q cannot depend on itself", ErrInvalidSchema, out.Module)
+	}
 	return out, nil
 }
 
@@ -435,6 +445,9 @@ func ParseManifestWithDoc(data []byte) (*Manifest, *ast.MappingNode, error) {
 		return nil, nil, fmt.Errorf("%w: pb.yaml: root is permitted only when module is set", ErrInvalidSchema)
 	}
 	if m.Module != "" {
+		if _, self := m.Deps[m.Module]; self {
+			return nil, nil, fmt.Errorf("%w: pb.yaml: module %q cannot depend on itself", ErrInvalidSchema, m.Module)
+		}
 		if _, self := m.Replace[m.Module]; self {
 			return nil, nil, fmt.Errorf("%w: pb.yaml: module %q cannot replace itself", ErrInvalidSchema, m.Module)
 		}
@@ -662,6 +675,18 @@ func parseRulesetImports(n ast.Node, where string) ([]RulesetImport, error) {
 	return out, nil
 }
 
+func isValidRuleSelector(s string) bool {
+	if s == "" {
+		return false
+	}
+	for _, r := range s {
+		if r <= 0x20 || r == 0x7f {
+			return false
+		}
+	}
+	return true
+}
+
 func parseSeverityMap(n ast.Node, where string) (map[string]string, error) {
 	mp, ok := n.(*ast.MappingNode)
 	if !ok {
@@ -670,7 +695,7 @@ func parseSeverityMap(n ast.Node, where string) (map[string]string, error) {
 	out := make(map[string]string, len(mp.Values))
 	for _, kv := range mp.Values {
 		rule := kv.Key.(*ast.StringNode).Value
-		if rule == "" || strings.ContainsAny(rule, " \t\r\n") {
+		if !isValidRuleSelector(rule) {
 			return nil, fmt.Errorf("%w: %s: invalid rule selector %q", ErrInvalidSchema, where, rule)
 		}
 		sev, err := SingleLine(kv.Value, where+"."+rule)
@@ -693,7 +718,7 @@ func parseRuleParamsMap(n ast.Node, where string) (map[string]map[string]ParamVa
 	out := make(map[string]map[string]ParamValue, len(mp.Values))
 	for _, kv := range mp.Values {
 		selector := kv.Key.(*ast.StringNode).Value
-		if selector == "" || strings.ContainsAny(selector, " \t\r\n") {
+		if !isValidRuleSelector(selector) {
 			return nil, fmt.Errorf("%w: %s: invalid rule/tag selector %q", ErrInvalidSchema, where, selector)
 		}
 		inner, ok := kv.Value.(*ast.MappingNode)
@@ -913,6 +938,14 @@ func parseBreakingConfig(n ast.Node) (*BreakingConfig, error) {
 			bc.Ignore = ig
 			return nil
 		}},
+		Field{Name: "disallow_comment_ignores", Read: func(v ast.Node) error {
+			b, err := StrictBool(v, "breaking.disallow_comment_ignores")
+			if err != nil {
+				return err
+			}
+			bc.DisallowCommentIgnores = b
+			return nil
+		}},
 	)
 	if err != nil {
 		return nil, err
@@ -1061,8 +1094,9 @@ func parsePluginSpecs(n ast.Node, where string) ([]PluginSpec, error) {
 						return fmt.Errorf("%w: %s.opt must be a non-empty list", ErrInvalidSchema, iw)
 					}
 					opts := make([]string, 0, len(seq.Values))
+					kinds := make([]ScalarKind, 0, len(seq.Values))
 					for idx, elem := range seq.Values {
-						s, ok := TextScalar(elem, true)
+						s, kind, ok := TypedTextScalar(elem)
 						if !ok {
 							return fmt.Errorf("%w: %s.opt[%d] must be a scalar", ErrInvalidSchema, iw, idx)
 						}
@@ -1070,17 +1104,21 @@ func parsePluginSpecs(n ast.Node, where string) ([]PluginSpec, error) {
 							return fmt.Errorf("%w: %s.opt[%d] must not be empty", ErrInvalidSchema, iw, idx)
 						}
 						opts = append(opts, s)
+						kinds = append(kinds, kind)
 					}
 					p.Opt = opts
+					p.OptKinds = kinds
 					return nil
 				}
-				s, ok := TextScalar(v, true)
+				s, kind, ok := TypedTextScalar(v)
 				if !ok {
 					return fmt.Errorf("%w: %s.opt must be a scalar or non-empty list", ErrInvalidSchema, iw)
 				}
-				if s != "" {
-					p.Opt = []string{s}
+				if s == "" {
+					return fmt.Errorf("%w: %s.opt must not be empty", ErrInvalidSchema, iw)
 				}
+				p.Opt = []string{s}
+				p.OptKinds = []ScalarKind{kind}
 				return nil
 			}},
 			Field{Name: "files", Read: func(v ast.Node) error {
@@ -1197,11 +1235,11 @@ func parseOverrideSpecs(n ast.Node, where string) ([]OverrideSpec, error) {
 				return nil
 			}},
 			Field{Name: "value", Read: func(v ast.Node) error {
-				s, ok := TextScalar(v, true)
+				s, kind, ok := TypedTextScalar(v)
 				if !ok {
 					return fmt.Errorf("%w: %s.value must be a scalar", ErrInvalidSchema, iw)
 				}
-				ov.Value, ov.HasValue = s, true
+				ov.Value, ov.ValueKind, ov.HasValue = s, kind, true
 				return nil
 			}},
 			Field{Name: "cel", Read: func(v ast.Node) error {
@@ -1341,6 +1379,9 @@ func parseTrustRules(n ast.Node, where string, isPlugin bool) ([]TrustRule, erro
 				if err != nil {
 					return err
 				}
+				if err := ValidateTrustPrefix(s); err != nil {
+					return fmt.Errorf("%w: %s.prefix: %v", ErrInvalidSchema, iw, err)
+				}
 				r.Prefix = s
 				return nil
 			}},
@@ -1406,10 +1447,11 @@ func parseTrustRules(n ast.Node, where string, isPlugin bool) ([]TrustRule, erro
 		if err != nil {
 			return nil, err
 		}
-		if _, dup := seenPrefixes[r.Prefix]; dup {
+		canonPrefix := CanonicalTrustPrefix(r.Prefix)
+		if _, dup := seenPrefixes[canonPrefix]; dup {
 			return nil, fmt.Errorf("%w: %s: duplicate trust prefix %q", ErrInvalidSchema, iw, r.Prefix)
 		}
-		seenPrefixes[r.Prefix] = struct{}{}
+		seenPrefixes[canonPrefix] = struct{}{}
 		hasOIDC := r.Issuer != "" || r.SAN != ""
 		if hasOIDC && (r.Issuer == "" || r.SAN == "") {
 			return nil, fmt.Errorf("%w: %s: issuer and san must both be set when matching OIDC identity", ErrInvalidSchema, iw)
@@ -1509,5 +1551,5 @@ func isEmptyLintConfig(lc *LintConfig) bool {
 func isEmptyBreakingConfig(bc *BreakingConfig) bool {
 	return bc.Against == "" && len(bc.Inputs) == 0 && !bc.HasEnable &&
 		len(bc.Exclude) == 0 && len(bc.Severity) == 0 && len(bc.Params) == 0 &&
-		len(bc.Ignore) == 0
+		len(bc.Ignore) == 0 && !bc.DisallowCommentIgnores
 }

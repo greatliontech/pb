@@ -83,13 +83,20 @@
       "required": ["path", "alias"],
       "properties": {
         "path": {
+          "description": "Local directory path or canonical module path of the imported helper ruleset.",
           "oneOf": [
             { "$ref": "#/$defs/localOrAbsDir" },
             { "$ref": "#/$defs/modulePath" }
           ]
         },
-        "version": { "$ref": "#/$defs/semver" },
-        "alias": { "$ref": "#/$defs/identifier" }
+        "version": {
+          "$ref": "#/$defs/semver",
+          "description": "SemVer release or pseudo-version for external module rulesets (omit for local directories or workspace/replaced modules)."
+        },
+        "alias": {
+          "$ref": "#/$defs/identifier",
+          "description": "Namespace prefix used to call imported functions (<alias>.<fn>)."
+        }
       },
       "if": {
         "properties": { "path": { "$ref": "#/$defs/localOrAbsDir" } }
@@ -103,8 +110,14 @@
       "additionalProperties": false,
       "required": ["name", "type"],
       "properties": {
-        "name": { "$ref": "#/$defs/identifier" },
-        "type": { "$ref": "#/$defs/singleLineNonEmpty" }
+        "name": {
+          "$ref": "#/$defs/identifier",
+          "description": "Parameter identifier bound inside the function's CEL body."
+        },
+        "type": {
+          "$ref": "#/$defs/singleLineNonEmpty",
+          "description": "celEnv: 1 type expression (for example string, list(string), or google.protobuf.DescriptorProto)."
+        }
       }
     },
     "functionSpec": {
@@ -112,13 +125,23 @@
       "additionalProperties": false,
       "required": ["name", "returns", "cel"],
       "properties": {
-        "name": { "$ref": "#/$defs/identifier" },
+        "name": {
+          "$ref": "#/$defs/identifier",
+          "description": "Unique non-recursive helper function name within this ruleset."
+        },
         "params": {
           "type": "array",
-          "items": { "$ref": "#/$defs/funcParam" }
+          "items": { "$ref": "#/$defs/funcParam" },
+          "description": "Ordered typed parameters accepted by this function."
         },
-        "returns": { "$ref": "#/$defs/singleLineNonEmpty" },
-        "cel": { "$ref": "#/$defs/nonEmptyCEL" }
+        "returns": {
+          "$ref": "#/$defs/singleLineNonEmpty",
+          "description": "Declared celEnv: 1 return type."
+        },
+        "cel": {
+          "$ref": "#/$defs/nonEmptyCEL",
+          "description": "CEL expression computing the function return value."
+        }
       }
     },
     "ruleParamSpec": {
@@ -126,9 +149,18 @@
       "additionalProperties": false,
       "required": ["name", "type", "default"],
       "properties": {
-        "name": { "$ref": "#/$defs/identifier" },
-        "type": { "$ref": "#/$defs/singleLineNonEmpty" },
-        "default": { "$ref": "#/$defs/paramValue" }
+        "name": {
+          "$ref": "#/$defs/identifier",
+          "description": "Parameter name exposed as params.<name> inside rule expressions."
+        },
+        "type": {
+          "$ref": "#/$defs/singleLineNonEmpty",
+          "description": "YAML-instantiable celEnv: 1 type expression (bool, int, uint, double, string, dyn, list(T), map(K, V))."
+        },
+        "default": {
+          "$ref": "#/$defs/paramValue",
+          "description": "Default parameter value matching the declared type."
+        }
       }
     },
     "ruleSpec": {
@@ -136,13 +168,18 @@
       "additionalProperties": false,
       "required": ["id", "kind", "target", "severity", "cel", "message"],
       "properties": {
-        "id": { "$ref": "#/$defs/ruleOrTagID" },
+        "id": {
+          "$ref": "#/$defs/ruleOrTagID",
+          "description": "Unique rule identifier within this ruleset (no whitespace or ':')."
+        },
         "kind": {
           "type": "string",
-          "enum": ["lint", "breaking"]
+          "enum": ["lint", "breaking"],
+          "description": "Whether this rule evaluates a single schema (lint) or compares old vs new schemas (breaking)."
         },
         "target": {
           "type": "string",
+          "description": "Protobuf schema entity granularity evaluated by this rule.",
           "enum": [
             "set",
             "package",
@@ -159,21 +196,28 @@
         },
         "severity": {
           "type": "string",
-          "enum": ["error", "warning"]
+          "enum": ["error", "warning"],
+          "description": "Default diagnostic severity (error fails the command; warning reports without failing)."
         },
         "tags": {
           "type": "array",
           "minItems": 1,
           "uniqueItems": true,
-          "items": { "$ref": "#/$defs/ruleOrTagID" }
+          "items": { "$ref": "#/$defs/ruleOrTagID" },
+          "description": "Optional tags grouping this rule for enable, exclude, severity, params, and ignore selectors."
         },
         "params": {
           "type": "array",
           "minItems": 1,
-          "items": { "$ref": "#/$defs/ruleParamSpec" }
+          "items": { "$ref": "#/$defs/ruleParamSpec" },
+          "description": "Optional typed rule parameters overridable from pb.yaml."
         },
-        "cel": { "$ref": "#/$defs/nonEmptyCEL" },
+        "cel": {
+          "$ref": "#/$defs/nonEmptyCEL",
+          "description": "Boolean celEnv: 1 predicate; returning false reports a finding."
+        },
         "message": {
+          "description": "Static single-line diagnostic text or dynamic {cel: <string-expr>} message.",
           "oneOf": [
             { "$ref": "#/$defs/singleLineNonEmpty" },
             {
@@ -181,7 +225,10 @@
               "additionalProperties": false,
               "required": ["cel"],
               "properties": {
-                "cel": { "$ref": "#/$defs/nonEmptyCEL" }
+                "cel": {
+                  "$ref": "#/$defs/nonEmptyCEL",
+                  "description": "celEnv: 1 string expression evaluated only when the rule predicate returns false."
+                }
               }
             }
           ]
@@ -190,11 +237,78 @@
           "type": "object",
           "additionalProperties": false,
           "required": ["replacement_cel"],
+          "description": "Optional deterministic quick-fix text replacement (lint rules on non-set targets only).",
           "properties": {
-            "replacement_cel": { "$ref": "#/$defs/nonEmptyCEL" }
+            "span": {
+              "type": "string",
+              "enum": ["name", "declaration", "package", "file"],
+              "description": "Source span replaced by replacement_cel (defaults by target: name for declarations, package for package, file for file)."
+            },
+            "replacement_cel": {
+              "$ref": "#/$defs/nonEmptyCEL",
+              "description": "celEnv: 1 string expression computing the replacement source text."
+            }
           }
         }
-      }
+      },
+      "allOf": [
+        {
+          "if": { "required": ["fix"] },
+          "then": {
+            "properties": {
+              "kind": { "const": "lint" },
+              "target": { "not": { "const": "set" } }
+            }
+          }
+        },
+        {
+          "if": {
+            "required": ["fix"],
+            "properties": { "target": { "const": "file" } }
+          },
+          "then": {
+            "properties": {
+              "fix": {
+                "properties": {
+                  "span": { "enum": ["file", "package"] }
+                }
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "required": ["fix"],
+            "properties": { "target": { "const": "package" } }
+          },
+          "then": {
+            "properties": {
+              "fix": {
+                "properties": {
+                  "span": { "enum": ["package", "declaration"] }
+                }
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "required": ["fix"],
+            "properties": {
+              "target": { "not": { "enum": ["file", "package", "set"] } }
+            }
+          },
+          "then": {
+            "properties": {
+              "fix": {
+                "properties": {
+                  "span": { "enum": ["name", "declaration"] }
+                }
+              }
+            }
+          }
+        }
+      ]
     }
   }
 }

@@ -17,9 +17,9 @@ Jump to: [Strict YAML Grammar](#strict-yaml-grammar--canonical-emission) · [Pro
 
 Every `pb` YAML file (`pb.yaml`, `pb.work`, `pb.lock`, `*.rules.yaml`, `*.test.yaml`, and `pb/config.yaml`) enforces identical wire-format rules:
 
-1. **Single mapping document**: Valid UTF-8 YAML containing one mapping document.
+1. **Single mapping document**: Valid UTF-8 YAML containing one mapping document (a single leading UTF-8 BOM is tolerated on input and stripped by `pb fmt`).
 2. **Forbidden constructs**: YAML anchors (`&`), aliases (`*`), merge keys (`<<`), explicit type tags (`!!str`), non-string mapping keys, duplicate mapping keys, unknown keys for the file's schema, NUL bytes, and unquoted YAML null tokens (`null`, `Null`, `NULL`, `~`) are rejected at parse time.
-3. **Canonical formatting (`pb fmt`)**: UTF-8 with `\n` line endings, two-space block indentation, schema-canonical key order, raw-byte lexical sorting of map keys (where order is not declaration-significant) and set-like lists (`use`, `enable`, `exclude`, `ignore[].paths`, `ignore[].rules`), unquoted plain scalars wherever YAML 1.1/1.2 parsers read identical text without boolean/numeric/null coercion (double-quoted or `|` / `|-` block literals otherwise), and idempotent re-emission while preserving `#` comments. (`pb fmt` rejects `pb.lock` because `pb dep` emits canonical lockfiles automatically.)
+3. **Canonical formatting (`pb fmt`)**: UTF-8 (without BOM) with `\n` line endings, two-space block indentation, pinned document preamble comments (`# yaml-language-server: ...` directives and detached top-of-file comment blocks separated from the first key by a blank line), schema-canonical key order, raw-byte lexical sorting of map keys (where order is not declaration-significant) and set-like lists (`use`, `enable`, `exclude`, `ignore[].paths`, `ignore[].rules`), unquoted plain scalars wherever YAML 1.1/1.2 parsers read identical text without boolean/numeric/null coercion, `|` / `|-` block literals for multiline strings, single-quoted (`'...'`) scalars for non-plain single-line strings containing `"` or `\` without `'` or control characters, double-quoted scalars otherwise, preserved native boolean and numeric scalars on `generate.overrides[].value` and `generate.plugins[].opt`, and idempotent re-emission while preserving `#` comments. (`pb fmt` rejects `pb.lock` because `pb dep` emits canonical lockfiles automatically.)
 
 ---
 
@@ -173,11 +173,11 @@ generate:
 | `severity` | `lint`, `breaking` | `map<selector, "error"\|"warning">` | Override effective diagnostic severity per rule or tag selector (`error` causes exit `1`, while `warning` prints without failing). |
 | `params` | `lint`, `breaking` | `map<selector, map<param, value>>` | Typed rule parameter overrides keyed by `<alias>:<ID>`, `<alias>:<TAG>`, or bare `<ID>` / `<TAG>`. Exact rule-ID keys take precedence over tag keys. |
 | `ignore` | `lint`, `breaking` | `(string \| {paths, rules?})[]` | Suppress findings on matching import-path globs globally, accepting either scalar glob shorthand (`- legacy/**`, normalized to `- paths: [legacy/**]` by `pb fmt`) or `{` `paths`: `["internal/**"]`, `rules`: `["buf:PACKAGE_VERSION_SUFFIX"]` `}` mappings (`rules` optional). |
-| `disallow_comment_ignores` | `lint` | `bool` | When `true`, ignore inline `// pb:ignore <RULE>` source comments so only `lint.ignore` in `pb.yaml` can suppress findings. |
+| `disallow_comment_ignores` | `lint`, `breaking` | `bool` | When `true`, ignore inline `// pb:ignore <RULE>` source comments so only `ignore` in `pb.yaml` can suppress findings in that section. |
 
 #### Inline Source Suppressions (`// pb:ignore`)
 
-Unless `lint.disallow_comment_ignores: true` is set, a line comment `// pb:ignore <RULE> [reason]` on the flagged declaration's line or in its contiguous leading `//` comment block suppresses matching `lint` and non-`[base]` `breaking` findings (`<alias>:<ID>`, `<alias>:<TAG>`, or unambiguous bare `<ID>` / `<TAG>`). Suppress multiple rules on one declaration by stacking multiple `// pb:ignore <RULE>` comment lines. Directives inside `/* ... */` block comments or string literals are ignored, and ambiguous bare `<RULE>` selectors fail closed.
+Unless `disallow_comment_ignores: true` is set in the active `lint` or `breaking` section, a line comment `// pb:ignore <RULE> [reason]` on the flagged declaration's line or in its contiguous leading `//` comment block suppresses matching `lint` and non-`[base]` `breaking` findings (`<alias>:<ID>`, `<alias>:<TAG>`, or unambiguous bare `<ID>` / `<TAG>`). Suppress multiple rules on one declaration by stacking multiple `// pb:ignore <RULE>` comment lines. Directives inside `/* ... */` block comments or string literals are ignored, and ambiguous bare `<RULE>` selectors fail closed.
 
 ```protobuf title="legacy.proto"
 syntax = "proto3";
@@ -214,7 +214,7 @@ Each plugin entry specifies **exactly one** of `ref` or `local`, plus required `
 | `ref` | `string` | 1 of 2 | Lowercase OCI plugin image reference `<registry>/<repo>:<tag>` (`localhost`, `<host>:<port>`, or dotted DNS `<host>`, requiring an explicit `:<tag>`). `@digest` and Docker Hub single-segment `docker.io/ubuntu:tag` short names are forbidden because `pb.lock` pins digests. |
 | `local` | `string \| string[]` | 1 of 2 | Host plugin executable or `[cmd, arg1, ...]` argv vector. Requires `trust.allow_local: true`. Runs inside `sandbox` with network denied, scrubbed env, an empty temp working directory (only `argv[0]` resolves relative to the manifest directory, so pass flags or absolute paths in `argv[1:]`), and resource bounds enforced (without a container rootfs), and never writes `pb.lock` pins. |
 | `out` | `string` | Yes | Clean relative output directory (`gen/go`, `.`, etc.). Confined via `os.Root` and committed atomically after all plugins succeed. |
-| `opt` | `string \| bool \| number \| (string \| bool \| number)[]` | No | Plugin `parameter` option: accepts **either a single scalar** (`opt: paths=source_relative`) **or a non-empty list of scalars** joined with `,` in declaration order (e.g. `opt: [paths=source_relative, default_api_level=API_OPAQUE]`). |
+| `opt` | `string \| bool \| number \| (string \| bool \| number)[]` | No | Plugin `parameter` option: accepts **either a single non-empty scalar** (`opt: paths=source_relative`) **or a non-empty list of non-empty scalars** joined with `,` in declaration order (e.g. `opt: [paths=source_relative, default_api_level=API_OPAQUE]`). Native YAML booleans and numbers are preserved as native YAML scalars by `pb fmt`. |
 | `files` | `string[]` | No | Non-empty list of path globs restricting `file_to_generate` for this plugin. |
 | `include_imports` | `bool` | No | Include transitive non-WKT imports in `file_to_generate`. |
 | `include_wkt` | `bool` | No | Include Google Well-Known Types in `file_to_generate` (requires `include_imports: true`). |
@@ -315,7 +315,7 @@ generate:
 > [!IMPORTANT]
 > When no explicit `{issuer, san}` or `keys` is configured (including under default `allow-unsigned` with no `trust` block), `pb` derives default OIDC workflow identities automatically for canonical GitHub (`https://github.com/<owner>/<repo>/.github/workflows/*@refs/**`) and GitLab (`https://gitlab.com/<ns>/<proj>//.gitlab-ci.yml@refs/**`) modules/rulesets and for official `ghcr.io/greatliontech/pb-plugins/*` OCI plugins (`https://github.com/greatliontech/pb-plugins/.github/workflows/publish.yaml@refs/heads/main`). Third-party OCI plugins have no implicit default OIDC identity: every third-party `trust.plugins` rule with `require-provenance` **must** declare `{issuer, san}` or `keys`.
 
-Multiline YAML `|-` block scalars are accepted on input and normalized to quoted `\n` strings by `pb fmt`. Pinned public-key verification (OpenSSH key in `trust.modules[].keys`, PEM PKIX `PUBLIC KEY` SPKI block in `trust.plugins[].keys`):
+Multiline PEM PKIX and armored OpenPGP keys are emitted cleanly as YAML `|-` block literals by `pb fmt`. Pinned public-key verification (OpenSSH key in `trust.modules[].keys`, PEM PKIX `PUBLIC KEY` SPKI block in `trust.plugins[].keys`):
 
 ```yaml title="trust-keys/pb.yaml"
 module: github.com/acme/orders
@@ -334,7 +334,10 @@ trust:
     - prefix: ghcr.io/acme/protoc-gen-acme
       posture: require-provenance
       keys:
-        - "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAAAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=\n-----END PUBLIC KEY-----"
+        - |-
+          -----BEGIN PUBLIC KEY-----
+          MCowBQYDK2VwAyEAAAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=
+          -----END PUBLIC KEY-----
 ```
 
 ---
@@ -495,7 +498,7 @@ rules:
 | `params` | `rules[]` | `RuleParamSpec[]` | No | Typed rule parameters declaring `name`, `type`, and `default`, bound in CEL as `params.<name>`. |
 | `cel` | `rules[]` | `string` | Yes | Boolean `celEnv: 1` invariant (`true` passes, while `false` reports a finding). |
 | `message` | `rules[]` | `string \| {cel: string}` | Yes | Static single-line message or `{cel: <string-expr>}` evaluated on failure. |
-| `fix` | `rules[]` | `object` | No | Deterministic text replacement mapping with `replacement_cel` (`kind: lint` only, forbidden on `target: set`). |
+| `fix` | `rules[]` | `object` | No | Deterministic text replacement mapping with optional `span` (`name`, `declaration`, `package`, or `file`, defaulting by target) and `replacement_cel` (`kind: lint` only, forbidden on `target: set`). |
 
 ---
 

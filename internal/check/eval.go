@@ -607,16 +607,34 @@ func locateFinding(sources *cachedProtoSource, rule *ResolvedRule, act EntityAct
 	}
 
 	if res.HasFix && ps != nil && act.Path != "" && !act.Base {
-		if edit, ok := computeQuickFixEdit(ps, rule.Target, act, res.Replacement); ok {
+		fixSpan := ""
+		if rule.Fix != nil {
+			fixSpan = rule.Fix.Span
+		}
+		if edit, ok := computeQuickFixEdit(ps, rule.Target, fixSpan, act, res.Replacement); ok {
 			f.Fix = &edit
 		}
 	}
 	return f
 }
 
-func computeQuickFixEdit(ps *parsedProtoSource, target Target, act EntityActivation, replacement string) (TextEdit, bool) {
+func resolveFixSpan(target Target, spanMode string) string {
+	if spanMode != "" {
+		return spanMode
+	}
 	switch target {
 	case TargetFile:
+		return config.FixSpanFile
+	case TargetPackage:
+		return config.FixSpanPackage
+	default:
+		return config.FixSpanName
+	}
+}
+
+func computeQuickFixEdit(ps *parsedProtoSource, target Target, spanMode string, act EntityActivation, replacement string) (TextEdit, bool) {
+	switch resolveFixSpan(target, spanMode) {
+	case config.FixSpanFile:
 		endLine := len(ps.lines)
 		endCol := 1
 		if endLine > 0 {
@@ -636,13 +654,8 @@ func computeQuickFixEdit(ps *parsedProtoSource, target Target, act EntityActivat
 			NewText:   replacement,
 		}, true
 
-	case TargetPackage:
+	case config.FixSpanPackage:
 		for pkgDecl := range ps.syntaxTree(act.Path).View().Packages() {
-			trimmed := strings.TrimSpace(replacement)
-			if rest, ok := strings.CutPrefix(trimmed, "package"); ok && len(rest) > 0 &&
-				(rest[0] == ' ' || rest[0] == '\t' || rest[0] == '\r' || rest[0] == '\n' || rest[0] == '/') {
-				return ps.spanToTextEdit(act.Path, pkgDecl.Node().Span(), replacement)
-			}
 			q, ok := pkgDecl.Name()
 			if !ok {
 				return TextEdit{}, false
@@ -651,7 +664,38 @@ func computeQuickFixEdit(ps *parsedProtoSource, target Target, act EntityActivat
 		}
 		return TextEdit{}, false
 
-	default:
+	case config.FixSpanDeclaration:
+		if target == TargetPackage {
+			for pkgDecl := range ps.syntaxTree(act.Path).View().Packages() {
+				return ps.spanToTextEdit(act.Path, pkgDecl.Node().Span(), replacement)
+			}
+			return TextEdit{}, false
+		}
+		desc := act.Located()
+		if desc == nil {
+			return TextEdit{}, false
+		}
+		declLoc := desc.ParentFile().SourceLocations().ByDescriptor(desc)
+		if len(declLoc.Path) == 0 {
+			return TextEdit{}, false
+		}
+		sl, sc, sb, okS := ps.resolvePos(declLoc.StartLine, declLoc.StartColumn)
+		el, ec, eb, okE := ps.resolvePos(declLoc.EndLine, declLoc.EndColumn)
+		if !okS || !okE || eb < sb {
+			return TextEdit{}, false
+		}
+		return TextEdit{
+			Path:      act.Path,
+			StartLine: sl,
+			StartCol:  sc,
+			EndLine:   el,
+			EndCol:    ec,
+			StartByte: sb,
+			EndByte:   eb,
+			NewText:   replacement,
+		}, true
+
+	default: // config.FixSpanName
 		desc := act.Located()
 		if desc == nil {
 			return TextEdit{}, false

@@ -421,9 +421,15 @@ trust:
       issuer: https://token.actions.githubusercontent.com
       san: https://github.com/acme/*
     - prefix: ghcr.io/greatliontech/pb-plugins
-    - prefix: ghcr.io/greatliontech/pb-plugins/
-      posture: require-provenance
     - prefix: ghcr.io/greatliontech/pb-plugins/protocolbuffers/go
+      posture: require-provenance
+`,
+			`module: github.com/acme/payments
+breaking:
+  disallow_comment_ignores: true
+trust:
+  plugins:
+    - prefix: ghcr.io/greatliontech/pb-plugins/
       posture: require-provenance
 `,
 			`module: github.com/acme/payments
@@ -455,6 +461,30 @@ generate:
       option: go_package
       value: example.com/pkg
 `,
+			},
+			{
+				name: "plugin_opt_empty_scalar_rejected",
+				yml:  "module: github.com/acme/payments\ngenerate:\n  plugins:\n    - local: protoc-gen-go\n      out: gen\n      opt: \"\"\n",
+			},
+			{
+				name: "plugin_ref_port_zero_rejected",
+				yml:  "module: github.com/acme/payments\ngenerate:\n  plugins:\n    - ref: localhost:0/acme/p:v1\n      out: gen\n",
+			},
+			{
+				name: "plugin_ref_port_overflow_rejected",
+				yml:  "module: github.com/acme/payments\ngenerate:\n  plugins:\n    - ref: localhost:65536/acme/p:v1\n      out: gen\n",
+			},
+			{
+				name: "trust_prefix_double_slash_rejected",
+				yml:  "module: github.com/acme/payments\ntrust:\n  modules:\n    - prefix: github.com/acme//\n      posture: allow-unsigned\n",
+			},
+			{
+				name: "trust_prefix_whitespace_rejected",
+				yml:  "module: github.com/acme/payments\ntrust:\n  modules:\n    - prefix: \"github.com/acme \"\n      posture: allow-unsigned\n",
+			},
+			{
+				name: "severity_key_control_char_rejected",
+				yml:  "module: github.com/acme/payments\nlint:\n  severity:\n    \"FOO\\f\": warning\n",
 			},
 			{
 				name: "root_without_module_rejected",
@@ -673,7 +703,17 @@ rules:
     message:
       cel: '"bad message " + message.name'
     fix:
+      span: name
       replacement_cel: 'message.name + params.suffix'
+  - id: PKG_FIX
+    kind: lint
+    target: file
+    severity: error
+    cel: 'file.package == "acme"'
+    message: bad pkg
+    fix:
+      span: package
+      replacement_cel: '"acme"'
 `
 		if _, err := config.ParseRuleFile([]byte(validRules)); err != nil {
 			t.Fatalf("ParseRuleFile(valid) failed: %v", err)
@@ -688,6 +728,11 @@ rules:
 			"celEnv: 1\nimports:\n  - path: ./local\n    version: v1.0.0\n    alias: l\nrules: []\n",
 			"celEnv: 1\nimports:\n  - path: github.com/acme/rules\n    version: v1.0.0-01\n    alias: l\nrules: []\n",
 			"celEnv: 1\nimports:\n  - path: \"bad\\\\path\"\n    alias: l\nrules: []\n",
+			"celEnv: 1\nrules:\n  - id: X\n    kind: breaking\n    target: message\n    severity: error\n    cel: 'true'\n    message: x\n    fix:\n      replacement_cel: '\"A\"'\n",
+			"celEnv: 1\nrules:\n  - id: X\n    kind: lint\n    target: set\n    severity: error\n    cel: 'true'\n    message: x\n    fix:\n      replacement_cel: '\"A\"'\n",
+			"celEnv: 1\nrules:\n  - id: X\n    kind: lint\n    target: message\n    severity: error\n    cel: 'true'\n    message: x\n    fix:\n      span: package\n      replacement_cel: '\"A\"'\n",
+			"celEnv: 1\nrules:\n  - id: X\n    kind: lint\n    target: file\n    severity: error\n    cel: 'true'\n    message: x\n    fix:\n      span: name\n      replacement_cel: '\"A\"'\n",
+			"celEnv: 1\nrules:\n  - id: X\n    kind: lint\n    target: package\n    severity: error\n    cel: 'true'\n    message: x\n    fix:\n      span: file\n      replacement_cel: '\"A\"'\n",
 		} {
 			if _, err := config.ParseRuleFile([]byte(bad)); err == nil {
 				t.Fatalf("expected ParseRuleFile(%q) to fail", bad)
@@ -743,6 +788,10 @@ cases:
 			"cases:\n  - name: dotdot_proto\n    files:\n      \"a/../b.proto\": hi\n",
 			"cases:\n  - name: drive_proto\n    files:\n      \"C:/a.proto\": hi\n",
 			"cases:\n  - name: overflow_line\n    files:\n      a.proto: \"syntax = \\\"proto3\\\";\"\n    want:\n      - rule: R\n        line: 2147483648\n        message: boom\n",
+			"cases:\n  - name: lint_with_old_deps\n    files:\n      a.proto: \"syntax = \\\"proto3\\\";\"\n    old_deps_files:\n      d.proto: \"syntax = \\\"proto3\\\";\"\n",
+			"cases:\n  - name: lint_with_new_deps\n    files:\n      a.proto: \"syntax = \\\"proto3\\\";\"\n    new_deps_files:\n      d.proto: \"syntax = \\\"proto3\\\";\"\n",
+			"cases:\n  - name: breaking_with_deps_files\n    old_files:\n      a.proto: \"syntax = \\\"proto3\\\";\"\n    deps_files:\n      d.proto: \"syntax = \\\"proto3\\\";\"\n",
+			"cases:\n  - name: breaking_with_want_fixed\n    old_files:\n      a.proto: \"syntax = \\\"proto3\\\";\"\n    want_fixed:\n      a.proto: \"syntax = \\\"proto3\\\";\"\n",
 		} {
 			if _, err := config.ParseTestSuite([]byte(bad)); err == nil {
 				t.Fatalf("expected ParseTestSuite(%q) to fail", bad)

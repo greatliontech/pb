@@ -118,9 +118,17 @@
     "ociPluginRef": {
       "type": "string",
       "minLength": 5,
-      "pattern": "^(localhost(:(0|[1-9][0-9]*))?|[a-z0-9]([a-z0-9-]*[a-z0-9])?(:(0|[1-9][0-9]*)|(\\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+(:(0|[1-9][0-9]*))?))(/[a-z0-9._-]+)+:[A-Za-z0-9._-]+$",
+      "pattern": "^(localhost(:([1-9][0-9]{0,3}|[1-5][0-9]{4}|6[0-4][0-9]{3}|65[0-4][0-9]{2}|655[0-2][0-9]|6553[0-5]))?|[a-z0-9]([a-z0-9-]*[a-z0-9])?(:([1-9][0-9]{0,3}|[1-5][0-9]{4}|6[0-4][0-9]{3}|65[0-4][0-9]{2}|655[0-2][0-9]|6553[0-5])|(\\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+(:([1-9][0-9]{0,3}|[1-5][0-9]{4}|6[0-4][0-9]{3}|65[0-4][0-9]{2}|655[0-2][0-9]|6553[0-5]))?))(/[a-z0-9._-]+)+:[A-Za-z0-9._-]+$",
       "not": {
         "pattern": "(^[^/]+/(.*/)?\\.\\.?(/|:)|^docker\\.io/[^/:]+:)"
+      }
+    },
+    "trustPrefix": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "^[^/\\\\ \\t\\x00-\\x1f\\x7f]+(/[^/\\\\ \\t\\x00-\\x1f\\x7f]+)*/?$",
+      "not": {
+        "pattern": "(^|/)\\.\\.?($|/)"
       }
     },
     "globList": {
@@ -162,10 +170,22 @@
       "type": "object",
       "additionalProperties": false,
       "properties": {
-        "module": { "$ref": "#/$defs/modulePath" },
-        "path": { "$ref": "#/$defs/cleanRelDir" },
-        "descriptor_set": { "$ref": "#/$defs/cleanSubpath" },
-        "files": { "$ref": "#/$defs/globList" }
+        "module": {
+          "$ref": "#/$defs/modulePath",
+          "description": "Owned workspace module or direct/transitive dependency module path to include as inputs."
+        },
+        "path": {
+          "$ref": "#/$defs/cleanRelDir",
+          "description": "Relative directory containing standalone .proto files to include as inputs."
+        },
+        "descriptor_set": {
+          "$ref": "#/$defs/cleanSubpath",
+          "description": "Relative path to a pre-compiled FileDescriptorSet (.binpb) file to include as inputs."
+        },
+        "files": {
+          "$ref": "#/$defs/globList",
+          "description": "Optional non-empty list of path globs restricting which files from this input source are selected."
+        }
       },
       "oneOf": [
         { "required": ["module"] },
@@ -190,7 +210,7 @@
       "propertyNames": {
         "type": "string",
         "minLength": 1,
-        "pattern": "^[^ \\t\\r\\n]+$"
+        "pattern": "^[^ \\t\\x00-\\x1f\\x7f]+$"
       },
       "additionalProperties": {
         "type": "string",
@@ -202,7 +222,7 @@
       "propertyNames": {
         "type": "string",
         "minLength": 1,
-        "pattern": "^[^ \\t\\r\\n]+$"
+        "pattern": "^[^ \\t\\x00-\\x1f\\x7f]+$"
       },
       "additionalProperties": {
         "type": "object",
@@ -222,11 +242,15 @@
           "additionalProperties": false,
           "required": ["paths"],
           "properties": {
-            "paths": { "$ref": "#/$defs/globList" },
+            "paths": {
+              "$ref": "#/$defs/globList",
+              "description": "Path globs or directory prefixes of files to suppress."
+            },
             "rules": {
               "type": "array",
               "minItems": 1,
-              "items": { "$ref": "#/$defs/singleLineNonEmpty" }
+              "items": { "$ref": "#/$defs/singleLineNonEmpty" },
+              "description": "Optional list of rule IDs or tags to suppress on the matched paths (omit to suppress all rules)."
             }
           }
         }
@@ -239,50 +263,80 @@
         "inputs": {
           "type": "array",
           "minItems": 1,
-          "items": { "$ref": "#/$defs/inputSpec" }
+          "items": { "$ref": "#/$defs/inputSpec" },
+          "description": "Explicit input sources to lint instead of the manifest's own files."
         },
         "enable": {
           "type": "array",
-          "items": { "$ref": "#/$defs/singleLineNonEmpty" }
+          "items": { "$ref": "#/$defs/singleLineNonEmpty" },
+          "description": "Rule IDs or tags to enable (defaults to all imported lint rules; empty list disables all rules)."
         },
         "exclude": {
           "type": "array",
           "minItems": 1,
-          "items": { "$ref": "#/$defs/singleLineNonEmpty" }
+          "items": { "$ref": "#/$defs/singleLineNonEmpty" },
+          "description": "Rule IDs or tags excluded from the enabled lint set."
         },
-        "severity": { "$ref": "#/$defs/severityMap" },
-        "params": { "$ref": "#/$defs/ruleParamsMap" },
+        "severity": {
+          "$ref": "#/$defs/severityMap",
+          "description": "Per-rule or per-tag severity overrides (error or warning)."
+        },
+        "params": {
+          "$ref": "#/$defs/ruleParamsMap",
+          "description": "Typed parameter overrides keyed by rule ID or tag."
+        },
         "ignore": {
           "type": "array",
-          "items": { "$ref": "#/$defs/ignoreEntry" }
+          "items": { "$ref": "#/$defs/ignoreEntry" },
+          "description": "Path-based or rule-scoped lint suppressions."
         },
-        "disallow_comment_ignores": { "type": "boolean" }
+        "disallow_comment_ignores": {
+          "type": "boolean",
+          "description": "When true, ignore inline // pb:ignore comments during lint evaluation."
+        }
       }
     },
     "breakingConfig": {
       "type": "object",
       "additionalProperties": false,
       "properties": {
-        "against": { "$ref": "#/$defs/singleLineNonEmpty" },
+        "against": {
+          "$ref": "#/$defs/singleLineNonEmpty",
+          "description": "Default baseline target (Git ref, <module>@<version>, pinned, local dir, .binpb, or remote Git ref)."
+        },
         "inputs": {
           "type": "array",
           "minItems": 1,
-          "items": { "$ref": "#/$defs/inputSpec" }
+          "items": { "$ref": "#/$defs/inputSpec" },
+          "description": "Explicit input sources to compare against the baseline instead of the manifest's own files."
         },
         "enable": {
           "type": "array",
-          "items": { "$ref": "#/$defs/singleLineNonEmpty" }
+          "items": { "$ref": "#/$defs/singleLineNonEmpty" },
+          "description": "Rule IDs or tags to enable (defaults to all imported breaking rules; empty list disables all rules)."
         },
         "exclude": {
           "type": "array",
           "minItems": 1,
-          "items": { "$ref": "#/$defs/singleLineNonEmpty" }
+          "items": { "$ref": "#/$defs/singleLineNonEmpty" },
+          "description": "Rule IDs or tags excluded from the enabled breaking set."
         },
-        "severity": { "$ref": "#/$defs/severityMap" },
-        "params": { "$ref": "#/$defs/ruleParamsMap" },
+        "severity": {
+          "$ref": "#/$defs/severityMap",
+          "description": "Per-rule or per-tag severity overrides (error or warning)."
+        },
+        "params": {
+          "$ref": "#/$defs/ruleParamsMap",
+          "description": "Typed parameter overrides keyed by rule ID or tag."
+        },
         "ignore": {
           "type": "array",
-          "items": { "$ref": "#/$defs/ignoreEntry" }
+          "items": { "$ref": "#/$defs/ignoreEntry" },
+          "description": "Path-based or rule-scoped breaking-change suppressions."
+        },
+        "disallow_comment_ignores": {
+          "type": "boolean",
+          "description": "When true, ignore inline // pb:ignore comments during breaking-change evaluation."
         }
       }
     },
@@ -291,8 +345,12 @@
       "additionalProperties": false,
       "required": ["out"],
       "properties": {
-        "ref": { "$ref": "#/$defs/ociPluginRef" },
+        "ref": {
+          "$ref": "#/$defs/ociPluginRef",
+          "description": "Version-tagged OCI plugin image reference (<registry>/<repo>:<tag>)."
+        },
         "local": {
+          "description": "Host executable path or argv list (requires trust.allow_local: true).",
           "oneOf": [
             { "$ref": "#/$defs/singleLineNonEmpty" },
             {
@@ -302,10 +360,14 @@
             }
           ]
         },
-        "out": { "$ref": "#/$defs/cleanRelDir" },
+        "out": {
+          "$ref": "#/$defs/cleanRelDir",
+          "description": "Relative output directory for files generated by this plugin."
+        },
         "opt": {
+          "description": "Plugin parameter scalar or non-empty list of scalars joined with ',' on the wire.",
           "oneOf": [
-            { "type": "string" },
+            { "type": "string", "minLength": 1 },
             { "type": "boolean" },
             { "type": "number" },
             {
@@ -321,10 +383,22 @@
             }
           ]
         },
-        "files": { "$ref": "#/$defs/globList" },
-        "include_imports": { "type": "boolean" },
-        "include_wkt": { "type": "boolean" },
-        "clean": { "type": "boolean" }
+        "files": {
+          "$ref": "#/$defs/globList",
+          "description": "Optional non-empty list of path globs restricting which files are passed to this plugin."
+        },
+        "include_imports": {
+          "type": "boolean",
+          "description": "When true, also generate code for imported non-WKT .proto dependencies."
+        },
+        "include_wkt": {
+          "type": "boolean",
+          "description": "When true, also generate code for google/protobuf/*.proto well-known types (requires include_imports: true)."
+        },
+        "clean": {
+          "type": "boolean",
+          "description": "When true, clean this plugin's output directory before writing freshly generated files."
+        }
       },
       "oneOf": [
         { "required": ["ref"] },
@@ -349,17 +423,31 @@
       "required": ["files", "option"],
       "not": { "required": ["module", "except"] },
       "properties": {
-        "files": { "$ref": "#/$defs/globList" },
-        "module": { "$ref": "#/$defs/modulePath" },
+        "files": {
+          "$ref": "#/$defs/globList",
+          "description": "Non-empty list of file path globs matched by this override."
+        },
+        "module": {
+          "$ref": "#/$defs/modulePath",
+          "description": "Optional module path restricting this override to files owned by that module."
+        },
         "except": {
           "type": "array",
           "minItems": 1,
           "uniqueItems": true,
-          "items": { "$ref": "#/$defs/modulePath" }
+          "items": { "$ref": "#/$defs/modulePath" },
+          "description": "Optional list of module paths excluded from this override."
         },
-        "option": { "$ref": "#/$defs/singleLineNonEmpty" },
-        "preserve": { "const": true },
+        "option": {
+          "$ref": "#/$defs/singleLineNonEmpty",
+          "description": "FileOptions field or feature path to override (for example go_package or features.(pb.go).api_level)."
+        },
+        "preserve": {
+          "const": true,
+          "description": "Keep the file's authored option value instead of overriding it."
+        },
         "value": {
+          "description": "Static scalar value assigned to the target option.",
           "oneOf": [
             { "type": "string" },
             { "type": "boolean" },
@@ -369,7 +457,8 @@
         "cel": {
           "type": "string",
           "minLength": 1,
-          "pattern": "\\S"
+          "pattern": "\\S",
+          "description": "celEnv: 1 expression computing the option value (or optional.none() to leave unchanged)."
         }
       },
       "oneOf": [
@@ -386,17 +475,23 @@
         "inputs": {
           "type": "array",
           "minItems": 1,
-          "items": { "$ref": "#/$defs/inputSpec" }
+          "items": { "$ref": "#/$defs/inputSpec" },
+          "description": "Explicit input sources for this generation job."
         },
-        "clean": { "type": "boolean" },
+        "clean": {
+          "type": "boolean",
+          "description": "When true, clean every plugin output directory in this job before writing."
+        },
         "plugins": {
           "type": "array",
           "minItems": 1,
-          "items": { "$ref": "#/$defs/pluginSpec" }
+          "items": { "$ref": "#/$defs/pluginSpec" },
+          "description": "Ordered list of OCI or local plugins to execute."
         },
         "overrides": {
           "type": "array",
-          "items": { "$ref": "#/$defs/overrideSpec" }
+          "items": { "$ref": "#/$defs/overrideSpec" },
+          "description": "In-memory FileOptions overrides applied before invoking plugins."
         }
       }
     },
@@ -411,21 +506,28 @@
         "inputs": {
           "type": "array",
           "minItems": 1,
-          "items": { "$ref": "#/$defs/inputSpec" }
+          "items": { "$ref": "#/$defs/inputSpec" },
+          "description": "Explicit input sources for the default generation job."
         },
-        "clean": { "type": "boolean" },
+        "clean": {
+          "type": "boolean",
+          "description": "When true, clean every default-job plugin output directory before writing."
+        },
         "plugins": {
           "type": "array",
           "minItems": 1,
-          "items": { "$ref": "#/$defs/pluginSpec" }
+          "items": { "$ref": "#/$defs/pluginSpec" },
+          "description": "Ordered list of OCI or local plugins in the default job."
         },
         "overrides": {
           "type": "array",
-          "items": { "$ref": "#/$defs/overrideSpec" }
+          "items": { "$ref": "#/$defs/overrideSpec" },
+          "description": "In-memory FileOptions overrides applied in the default job."
         },
         "jobs": {
           "type": "object",
           "minProperties": 1,
+          "description": "Named generation jobs selectable via pb generate --job <name> or --all-jobs.",
           "propertyNames": {
             "type": "string",
             "pattern": "^[A-Za-z0-9_-]+$"
@@ -462,16 +564,27 @@
         }
       },
       "properties": {
-        "prefix": { "$ref": "#/$defs/singleLineNonEmpty" },
+        "prefix": {
+          "$ref": "#/$defs/trustPrefix",
+          "description": "Longest-prefix module or OCI repository path matched by this trust rule."
+        },
         "posture": {
           "type": "string",
-          "enum": ["allow-unsigned", "require-provenance"]
+          "enum": ["allow-unsigned", "require-provenance"],
+          "description": "Cryptographic verification requirement for matching targets (defaults to require-provenance)."
         },
-        "issuer": { "$ref": "#/$defs/singleLineNonEmpty" },
-        "san": { "$ref": "#/$defs/singleLineNonEmpty" },
+        "issuer": {
+          "$ref": "#/$defs/singleLineNonEmpty",
+          "description": "Sigstore OIDC token issuer URL glob (must be paired with san)."
+        },
+        "san": {
+          "$ref": "#/$defs/singleLineNonEmpty",
+          "description": "Sigstore certificate Subject Alternative Name glob (must be paired with issuer)."
+        },
         "keys": {
           "type": "array",
           "minItems": 1,
+          "description": "Pinned public keys verifying matching targets (SSH/OpenPGP for modules, PEM PKIX for plugins).",
           "items": {
             "type": "string",
             "minLength": 1,
@@ -508,20 +621,27 @@
       "properties": {
         "posture": {
           "type": "string",
-          "enum": ["allow-unsigned", "require-provenance"]
+          "enum": ["allow-unsigned", "require-provenance"],
+          "description": "Default provenance posture for modules, rulesets, and plugins without a more specific rule."
         },
-        "allow_local": { "type": "boolean" },
+        "allow_local": {
+          "type": "boolean",
+          "description": "When true, permit local host plugin execution (runs inside sandbox without an OCI container rootfs or pb.lock pins)."
+        },
         "min_tier": {
           "type": "string",
-          "enum": ["OS", "Strong"]
+          "enum": ["OS", "Strong"],
+          "description": "Minimum sandbox isolation tier required for OCI plugin execution."
         },
         "modules": {
           "type": "array",
-          "items": { "$ref": "#/$defs/moduleTrustRule" }
+          "items": { "$ref": "#/$defs/moduleTrustRule" },
+          "description": "Prefix-scoped trust rules for external modules and rulesets."
         },
         "plugins": {
           "type": "array",
-          "items": { "$ref": "#/$defs/pluginTrustRule" }
+          "items": { "$ref": "#/$defs/pluginTrustRule" },
+          "description": "Prefix-scoped trust rules for OCI plugins."
         }
       }
     }

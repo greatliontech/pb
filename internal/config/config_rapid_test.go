@@ -111,6 +111,71 @@ func TestConfigRoundTripCanonicalIdempotenceAndStrictRejectionRapid(t *testing.T
 		})
 	})
 
+	t.Run("SpellAndMultilineScalarRoundTrip", func(t *testing.T) {
+		rapid.Check(t, func(rt *rapid.T) {
+			alphabet := []string{
+				"a", " ", "  ", "\"", "'", "\\", ":", "#", "!", "?", "\n", "\n\n", "\t",
+				"---", "\u0080", "\u0085", "\u009b", "\u2028", "\u2029", "\ufeff",
+				"true", "null", "0", "-", "[", "]",
+			}
+			n := rapid.IntRange(0, 18).Draw(rt, "len")
+			var b bytes.Buffer
+			for range n {
+				b.WriteString(rapid.SampledFrom(alphabet).Draw(rt, "tok"))
+			}
+			s := b.String()
+			docSrc := []byte("k: " + config.Spell(s) + "\n")
+			doc, err := config.Doc(docSrc)
+			if err != nil {
+				rt.Fatalf("Doc(Spell(%q)) failed: %v\nsrc: %s", s, err, docSrc)
+			}
+			got, ok := config.TextScalar(doc.Values[0].Value, false)
+			if !ok || got != s {
+				rt.Fatalf("Spell(%q) round-trip mismatch: got=%q (ok=%v) via %s", s, got, ok, docSrc)
+			}
+
+			// Exercise block-literal (`|`, `|-`, `|2`, `|2-`) emission across:
+			// 1) map value (`FormatTestSuiteSource` fixture),
+			// 2) map value inside a sequence mapping item (`ParamString` default),
+			// 3) sequence scalar item (`ParamList` `- |2-` / `- |-`),
+			// 4) nested map value inside a sequence mapping item (`ParamMap`).
+			tsIn := []byte("cases:\n  - name: rt\n    files:\n      a.proto: " + config.Spell(s) + "\n")
+			tsOut, err := config.FormatTestSuiteSource(tsIn)
+			if err != nil {
+				rt.Fatalf("FormatTestSuiteSource(%q) failed: %v\nin:\n%s", s, err, tsIn)
+			}
+			tsParsed, err := config.ParseTestSuite(tsOut)
+			if err != nil {
+				rt.Fatalf("ParseTestSuite(%q) failed: %v\nout:\n%s", s, err, tsOut)
+			}
+			if gotTS := tsParsed.Cases[0].Files["a.proto"]; gotTS != s {
+				rt.Fatalf("TestSuite block-literal round-trip mismatch for %q: got %q\nout:\n%s", s, gotTS, tsOut)
+			}
+
+			rfIn := []byte(
+				"celEnv: 1\nrules:\n  - id: R\n    kind: lint\n    target: file\n    severity: error\n" +
+					"    params:\n" +
+					"      - name: p_str\n        type: string\n        default: " + config.Spell(s) + "\n" +
+					"      - name: p_list\n        type: list(string)\n        default:\n          - " + config.Spell(s) + "\n" +
+					"      - name: p_map\n        type: map(string, string)\n        default:\n          k: " + config.Spell(s) + "\n" +
+					"    cel: 'true'\n    message: m\n",
+			)
+			rfOut, err := config.FormatRuleFileSource(rfIn)
+			if err != nil {
+				rt.Fatalf("FormatRuleFileSource(%q) failed: %v\nin:\n%s", s, err, rfIn)
+			}
+			rfParsed, err := config.ParseRuleFile(rfOut)
+			if err != nil {
+				rt.Fatalf("ParseRuleFile(%q) failed: %v\nout:\n%s", s, err, rfOut)
+			}
+			params := rfParsed.Rules[0].Params
+			if params[0].Default.Str != s || params[1].Default.List[0].Str != s || params[2].Default.Map["k"].Str != s {
+				rt.Fatalf("RuleFile block-literal round-trip mismatch for %q:\nstr=%q\nlist=%q\nmap=%q\nout:\n%s",
+					s, params[0].Default.Str, params[1].Default.List[0].Str, params[2].Default.Map["k"].Str, rfOut)
+			}
+		})
+	})
+
 	t.Run("StrictYAMLAndSchemaHazardRejectionPermutations", func(t *testing.T) {
 		rapid.Check(t, func(rt *rapid.T) {
 			modPath := pbtest.GenModulePath().Draw(rt, "mod")

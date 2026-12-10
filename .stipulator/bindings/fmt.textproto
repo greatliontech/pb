@@ -93,8 +93,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-fmt-layout-and-comments"
-  content_hash: "b6904ffce0db5e85c0c7d1e666b79b03afcc7a903ee5accc30480435734ba5be"
-  source_hash: "28ec4472f766a7187b225338c5d2196ff34b11ca015a24cb76995a2528418117"
+  content_hash: "90ebd504d2b24429e5ea12195de600da2a83e731bcf48fafd36b31c3d1764aa8"
+  source_hash: "5cd8a8c9750c56ab95a2a060beb6dbb614208154b167b62fdbe2ee805446ce3a"
   backend: "go"
   symbol: "github.com/greatliontech/pb/internal/format.Format"
   role: BINDING_ROLE_IMPLEMENTS
@@ -103,8 +103,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-fmt-layout-and-comments"
-  content_hash: "b6904ffce0db5e85c0c7d1e666b79b03afcc7a903ee5accc30480435734ba5be"
-  source_hash: "28ec4472f766a7187b225338c5d2196ff34b11ca015a24cb76995a2528418117"
+  content_hash: "90ebd504d2b24429e5ea12195de600da2a83e731bcf48fafd36b31c3d1764aa8"
+  source_hash: "5cd8a8c9750c56ab95a2a060beb6dbb614208154b167b62fdbe2ee805446ce3a"
   backend: "go"
   symbol: "github.com/greatliontech/pb/internal/format.Unified"
   role: BINDING_ROLE_IMPLEMENTS
@@ -113,8 +113,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-fmt-layout-and-comments"
-  content_hash: "b6904ffce0db5e85c0c7d1e666b79b03afcc7a903ee5accc30480435734ba5be"
-  source_hash: "28ec4472f766a7187b225338c5d2196ff34b11ca015a24cb76995a2528418117"
+  content_hash: "90ebd504d2b24429e5ea12195de600da2a83e731bcf48fafd36b31c3d1764aa8"
+  source_hash: "5cd8a8c9750c56ab95a2a060beb6dbb614208154b167b62fdbe2ee805446ce3a"
   backend: "go"
   symbol: "github.com/greatliontech/pb/internal/format.TestCorpus"
   role: BINDING_ROLE_TESTS
@@ -123,8 +123,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-fmt-layout-and-comments"
-  content_hash: "b6904ffce0db5e85c0c7d1e666b79b03afcc7a903ee5accc30480435734ba5be"
-  source_hash: "28ec4472f766a7187b225338c5d2196ff34b11ca015a24cb76995a2528418117"
+  content_hash: "90ebd504d2b24429e5ea12195de600da2a83e731bcf48fafd36b31c3d1764aa8"
+  source_hash: "5cd8a8c9750c56ab95a2a060beb6dbb614208154b167b62fdbe2ee805446ce3a"
   backend: "go"
   symbol: "github.com/greatliontech/pb/internal/format.TestUnified"
   role: BINDING_ROLE_TESTS
@@ -133,8 +133,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-fmt-layout-and-comments"
-  content_hash: "b6904ffce0db5e85c0c7d1e666b79b03afcc7a903ee5accc30480435734ba5be"
-  source_hash: "28ec4472f766a7187b225338c5d2196ff34b11ca015a24cb76995a2528418117"
+  content_hash: "90ebd504d2b24429e5ea12195de600da2a83e731bcf48fafd36b31c3d1764aa8"
+  source_hash: "5cd8a8c9750c56ab95a2a060beb6dbb614208154b167b62fdbe2ee805446ce3a"
   backend: "go"
   symbol: "github.com/greatliontech/pb/internal/format.TestYAMLFormattingPreservesCommentsAndCanonicalizesOrder"
   role: BINDING_ROLE_TESTS

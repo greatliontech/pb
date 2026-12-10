@@ -41,8 +41,26 @@ type nodeComments struct {
 
 type yamlCommentTable struct {
 	endLineByTk map[yamlPos]int
+	blankBefore []bool
 	comments    []yamlComment
 	cursor      int
+}
+
+func (ct *yamlCommentTable) hasBlankBefore(line int) bool {
+	return line >= 2 && line < len(ct.blankBefore) && ct.blankBefore[line]
+}
+
+// hasBlankBetween reports whether any line strictly between `prevLine` and
+// `nextLine` (inclusive of `nextLine`'s preceding line) was blank, capturing
+// blank-line separators even when a `---` document start marker sits between
+// a top-of-file header comment and the first mapping key.
+func (ct *yamlCommentTable) hasBlankBetween(prevLine, nextLine int) bool {
+	for l := prevLine + 2; l <= nextLine; l++ {
+		if ct.hasBlankBefore(l) {
+			return true
+		}
+	}
+	return false
 }
 
 func tokenPos(tk *yamltoken.Token) yamlPos {
@@ -80,7 +98,7 @@ func buildYAMLAnnotations(src []byte, doc *ast.MappingNode) *yamlAnn {
 }
 
 func newYAMLCommentTable(src []byte) *yamlCommentTable {
-	norm := string(normalizeYAMLNewlines(src))
+	norm := string(normalizeYAMLNewlines(stripUTF8BOM(src)))
 	rawLines := strings.Split(norm, "\n")
 	blankBefore := make([]bool, len(rawLines)+2)
 	lineByteStart := make([]int, len(rawLines)+2)
@@ -151,6 +169,7 @@ func newYAMLCommentTable(src []byte) *yamlCommentTable {
 
 	return &yamlCommentTable{
 		endLineByTk: endLineByTk,
+		blankBefore: blankBefore,
 		comments:    comments,
 	}
 }
@@ -255,11 +274,12 @@ func (ct *yamlCommentTable) nodeBounds(n ast.Node) (startPos yamlPos, lastLine i
 // yamlAnn stores pre-extracted comments per AST node in source order so schema-driven
 // reordering and map/list sorting carry every node's own comments with it.
 type yamlAnn struct {
-	kv        map[*ast.MappingValueNode]nodeComments
-	seqItem   map[ast.Node]nodeComments
-	docHead   []yamlComment
-	docInline string
-	eof       []yamlComment
+	kv                map[*ast.MappingValueNode]nodeComments
+	seqItem           map[ast.Node]nodeComments
+	docHead           []yamlComment
+	docHeadBlankAfter bool
+	docInline         string
+	eof               []yamlComment
 }
 
 func (a *yamlAnn) kvOf(kv *ast.MappingValueNode) nodeComments {
@@ -283,23 +303,97 @@ func (a *yamlAnn) seqElemAt(seq *ast.SequenceNode, i int) nodeComments {
 	return a.seqItem[seq.Values[i]]
 }
 
+func isYAMLDirectiveComment(text string) bool {
+	body := strings.TrimSpace(strings.TrimPrefix(text, "#"))
+	return strings.HasPrefix(strings.ToLower(body), "yaml-language-server:")
+}
+
+func extractDocPreamble(leading []yamlComment, blankAfterLast bool) (docHead []yamlComment, blankAfter bool, keyHead []yamlComment) {
+	if len(leading) == 0 {
+		return nil, false, nil
+	}
+	if blankAfterLast {
+		return leading, true, nil
+	}
+	lastDir := -1
+	for i := range leading {
+		if isYAMLDirectiveComment(leading[i].text) {
+			lastDir = i
+		}
+	}
+	lastBlankSplit := -1
+	for i := 1; i < len(leading); i++ {
+		if leading[i].blankBefore {
+			lastBlankSplit = i
+		}
+	}
+	if lastDir >= 0 {
+		if lastBlankSplit > lastDir {
+			kh := slices.Clone(leading[lastBlankSplit:])
+			kh[0].blankBefore = false
+			return leading[:lastBlankSplit], true, kh
+		}
+		return leading[:lastDir+1], false, leading[lastDir+1:]
+	}
+	if lastBlankSplit > 0 {
+		kh := slices.Clone(leading[lastBlankSplit:])
+		kh[0].blankBefore = false
+		return leading[:lastBlankSplit], true, kh
+	}
+	return nil, false, leading
+}
+
+func propagateBlankGaps(ct *yamlCommentTable, cs []yamlComment) []yamlComment {
+	if len(cs) < 2 {
+		return cs
+	}
+	out := slices.Clone(cs)
+	for i := 1; i < len(out); i++ {
+		if !out[i].blankBefore && ct.hasBlankBetween(out[i-1].pos.line, out[i].pos.line) {
+			out[i].blankBefore = true
+		}
+	}
+	return out
+}
+
 func annotateYAMLDoc(doc *ast.MappingNode, ct *yamlCommentTable) *yamlAnn {
 	ann := &yamlAnn{
 		kv:      make(map[*ast.MappingValueNode]nodeComments),
 		seqItem: make(map[ast.Node]nodeComments),
 	}
 	if doc != nil {
-		var docFoot []yamlComment
-		ann.docInline, ann.docHead, docFoot = ann.walkMapping(doc, ct, 0, yamlPos{})
+		var firstKeyHead []yamlComment
+		if len(doc.Values) > 0 {
+			firstKeyPos, _ := ct.nodeBounds(doc.Values[0].Key)
+			leading, _ := ct.claimBefore(firstKeyPos, 0)
+			leading = propagateBlankGaps(ct, leading)
+			blankAfter := false
+			if len(leading) > 0 {
+				blankAfter = ct.hasBlankBetween(leading[len(leading)-1].pos.line, firstKeyPos.line)
+			}
+			ann.docHead, ann.docHeadBlankAfter, firstKeyHead = extractDocPreamble(leading, blankAfter)
+		}
+		var emptyHead, docFoot []yamlComment
+		ann.docInline, emptyHead, docFoot = ann.walkMappingWithFirstHead(doc, ct, 0, yamlPos{}, firstKeyHead)
+		if len(doc.Values) == 0 && len(emptyHead) > 0 {
+			ann.docHead = propagateBlankGaps(ct, emptyHead)
+			if doc.Start != nil {
+				ann.docHeadBlankAfter = ct.hasBlankBetween(emptyHead[len(emptyHead)-1].pos.line, tokenPos(doc.Start).line)
+			}
+		}
 		ann.eof = append(ann.eof, docFoot...)
 		ann.eof = append(ann.eof, ct.remaining()...)
 	} else {
-		ann.docHead = ct.remaining()
+		ann.docHead = propagateBlankGaps(ct, ct.remaining())
 	}
 	return ann
 }
 
 func (a *yamlAnn) walkMapping(m *ast.MappingNode, ct *yamlCommentTable, headerLine int, outerLimit yamlPos) (headerInline string, emptyHead []yamlComment, foot []yamlComment) {
+	return a.walkMappingWithFirstHead(m, ct, headerLine, outerLimit, nil)
+}
+
+func (a *yamlAnn) walkMappingWithFirstHead(m *ast.MappingNode, ct *yamlCommentTable, headerLine int, outerLimit yamlPos, preclaimedFirst []yamlComment) (headerInline string, emptyHead []yamlComment, foot []yamlComment) {
 	if m == nil {
 		return "", nil, nil
 	}
@@ -326,12 +420,18 @@ func (a *yamlAnn) walkMapping(m *ast.MappingNode, ct *yamlCommentTable, headerLi
 	for idx, kv := range m.Values {
 		kStart, _ := ct.nodeBounds(kv.Key)
 		var head []yamlComment
+		if idx == 0 && len(preclaimedFirst) > 0 {
+			head = append(head, preclaimedFirst...)
+		}
 		if idx == 0 && headerLine > 0 {
 			var hi string
-			head, hi = ct.claimBefore(kStart, headerLine)
+			claimed, hiVal := ct.claimBefore(kStart, headerLine)
+			head = append(head, claimed...)
+			hi = hiVal
 			headerInline = hi
 		} else {
-			head, _ = ct.claimBefore(kStart, 0)
+			claimed, _ := ct.claimBefore(kStart, 0)
+			head = append(head, claimed...)
 		}
 		nc := nodeComments{head: head}
 
@@ -514,16 +614,39 @@ func (a *yamlAnn) walkSequence(s *ast.SequenceNode, ct *yamlCommentTable, header
 
 // yamlEmitter writes canonical two-space LF block YAML with optional comment preservation.
 type yamlEmitter struct {
-	b           strings.Builder
-	depth       int
-	item        bool
-	atStart     bool
-	afterHeader bool
-	carried     []yamlComment
+	b                 strings.Builder
+	depth             int
+	item              bool
+	atStart           bool
+	afterHeader       bool
+	blankAfterDocHead bool
+	docHeadEmitted    bool
+	carried           []yamlComment
 }
 
 func newYAMLEmitter() *yamlEmitter {
 	return &yamlEmitter{atStart: true}
+}
+
+func (e *yamlEmitter) emitDocHead(ann *yamlAnn) {
+	if ann == nil || len(ann.docHead) == 0 || e.docHeadEmitted {
+		return
+	}
+	e.docHeadEmitted = true
+	for i, c := range ann.docHead {
+		if i > 0 && c.blankBefore {
+			e.b.WriteByte('\n')
+		}
+		e.b.WriteString(c.text + "\n")
+	}
+	e.blankAfterDocHead = ann.docHeadBlankAfter
+}
+
+func (e *yamlEmitter) flushDocHeadBlank() {
+	if e.blankAfterDocHead {
+		e.b.WriteByte('\n')
+		e.blankAfterDocHead = false
+	}
 }
 
 func (e *yamlEmitter) carry(nc nodeComments) {
@@ -581,6 +704,7 @@ func (e *yamlEmitter) linePrefix() string {
 }
 
 func (e *yamlEmitter) emitHead(nc nodeComments) {
+	e.flushDocHeadBlank()
 	if len(e.carried) == 0 && len(nc.head) == 0 {
 		return
 	}
@@ -619,43 +743,75 @@ func (e *yamlEmitter) scalar(key, val string, nc nodeComments) {
 	e.emitFoot(nc)
 }
 
-func canEmitBlockLiteral(val string) bool {
+func blockLiteralSpec(val string) (indicator, body string, ok bool) {
 	if val == "" || !strings.ContainsRune(val, '\n') || strings.Trim(val, "\n") == "" {
-		return false
+		return "", "", false
 	}
-	if val[0] <= ' ' || strings.HasSuffix(val, "\n\n") || strings.Contains(val, "\n\n\n") {
-		return false
+	if strings.HasSuffix(val, "\n\n") {
+		return "", "", false
 	}
 	for _, r := range val {
 		if r == '\n' {
 			continue
 		}
-		if r < 0x20 || r == 0x7f || r == '\ufeff' {
-			return false
+		if isYAMLNonPrintable(r) {
+			return "", "", false
 		}
 	}
+	needsExplicitIndent := false
+	sawNonEmpty := false
 	for line := range strings.SplitSeq(val, "\n") {
 		if strings.HasSuffix(line, " ") {
-			return false
+			return "", "", false
+		}
+		if !sawNonEmpty && line != "" {
+			sawNonEmpty = true
+			if line[0] == ' ' {
+				needsExplicitIndent = true
+			}
 		}
 	}
-	return true
+	indentInd := ""
+	if needsExplicitIndent {
+		indentInd = "2"
+	}
+	if strings.HasSuffix(val, "\n") {
+		return "|" + indentInd, strings.TrimSuffix(val, "\n"), true
+	}
+	return "|" + indentInd + "-", val, true
 }
 
 func (e *yamlEmitter) multilineOrScalar(key, val string, nc nodeComments) {
-	if !canEmitBlockLiteral(val) {
+	indicator, body, ok := blockLiteralSpec(val)
+	if !ok {
 		e.scalar(key, val, nc)
 		return
-	}
-	indicator := "|-"
-	body := val
-	if strings.HasSuffix(val, "\n") {
-		indicator = "|"
-		body = strings.TrimSuffix(val, "\n")
 	}
 	e.emitHead(nc)
 	e.b.WriteString(e.linePrefix() + Spell(key) + ": " + indicator + suffixComment(nc.inline) + "\n")
 	indent := strings.Repeat("  ", e.depth+1)
+	for line := range strings.SplitSeq(body, "\n") {
+		if line == "" {
+			e.b.WriteByte('\n')
+		} else {
+			e.b.WriteString(indent + line + "\n")
+		}
+	}
+	e.atStart = false
+	e.afterHeader = false
+	e.emitFoot(nc)
+}
+
+func (e *yamlEmitter) multilineOrScalarItem(val string, nc nodeComments) {
+	indicator, body, ok := blockLiteralSpec(val)
+	if !ok {
+		e.scalarItem(Spell(val), nc)
+		return
+	}
+	e.item = true
+	e.emitHead(nc)
+	e.b.WriteString(e.linePrefix() + indicator + suffixComment(nc.inline) + "\n")
+	indent := strings.Repeat("  ", e.depth)
 	for line := range strings.SplitSeq(body, "\n") {
 		if line == "" {
 			e.b.WriteByte('\n')
@@ -712,7 +868,8 @@ func (e *yamlEmitter) sequenceHeader(key string, nc nodeComments, body func()) {
 func (e *yamlEmitter) finish(ann *yamlAnn) []byte {
 	if e.atStart {
 		if ann != nil {
-			e.emitHead(nodeComments{head: ann.docHead})
+			e.emitDocHead(ann)
+			e.flushDocHeadBlank()
 			e.b.WriteString("{}" + suffixComment(ann.docInline) + "\n")
 		} else {
 			e.b.WriteString("{}\n")
@@ -841,6 +998,80 @@ func emitMatchedOrderedStrings(e *yamlEmitter, key string, vals, prevVals []stri
 	})
 }
 
+func emitMatchedOrderedMultilineStrings(e *yamlEmitter, key string, vals, prevVals []string, kv *ast.MappingValueNode, ann *yamlAnn) {
+	if len(vals) == 0 {
+		e.carry(ann.kvOf(kv))
+		return
+	}
+	seq := kvSequence(kv)
+	used := make([]bool, len(prevVals))
+	e.sequenceHeader(key, ann.kvOf(kv), func() {
+		for _, v := range vals {
+			var nc nodeComments
+			if seq != nil {
+				for j, pv := range prevVals {
+					if j < len(seq.Values) && !used[j] && pv == v {
+						used[j] = true
+						nc = ann.seqElemAt(seq, j)
+						break
+					}
+				}
+			}
+			e.multilineOrScalarItem(v, nc)
+		}
+	})
+}
+
+func scalarKindAt(kinds []ScalarKind, i int) ScalarKind {
+	if i >= 0 && i < len(kinds) {
+		return kinds[i]
+	}
+	return ScalarString
+}
+
+func emitMatchedScalarOrTypedStrings(e *yamlEmitter, key string, vals []string, kinds []ScalarKind, prevVals []string, prevKinds []ScalarKind, kv *ast.MappingValueNode, ann *yamlAnn) {
+	switch len(vals) {
+	case 0:
+		e.carry(ann.kvOf(kv))
+	case 1:
+		nc := ann.kvOf(kv)
+		if seq := kvSequence(kv); seq != nil {
+			wantKind := scalarKindAt(kinds, 0)
+			for j, pv := range prevVals {
+				if j < len(seq.Values) && pv == vals[0] && scalarKindAt(prevKinds, j) == wantKind {
+					elemNC := ann.seqElemAt(seq, j)
+					if nc.inline == "" && len(elemNC.head) == 0 && len(elemNC.foot) == 0 {
+						nc.inline = elemNC.inline
+					} else {
+						mergeCollapsedChild(&nc, elemNC)
+					}
+					break
+				}
+			}
+		}
+		e.literal(key, spellTypedScalar(vals[0], scalarKindAt(kinds, 0)), nc)
+	default:
+		seq := kvSequence(kv)
+		used := make([]bool, len(prevVals))
+		e.sequenceHeader(key, ann.kvOf(kv), func() {
+			for i, v := range vals {
+				var nc nodeComments
+				wantKind := scalarKindAt(kinds, i)
+				if seq != nil {
+					for j, pv := range prevVals {
+						if j < len(seq.Values) && !used[j] && pv == v && scalarKindAt(prevKinds, j) == wantKind {
+							used[j] = true
+							nc = ann.seqElemAt(seq, j)
+							break
+						}
+					}
+				}
+				e.scalarItem(spellTypedScalar(v, wantKind), nc)
+			}
+		})
+	}
+}
+
 func emitMatchedScalarOrStrings(e *yamlEmitter, key string, vals, prevVals []string, kv *ast.MappingValueNode, ann *yamlAnn) {
 	switch len(vals) {
 	case 0:
@@ -886,7 +1117,7 @@ func emitParamNodeWithPrev(e *yamlEmitter, key string, kv *ast.MappingValueNode,
 	case ParamDouble:
 		e.literal(key, FormatFloat(pv.Double), nc)
 	case ParamString:
-		e.scalar(key, pv.Str, nc)
+		e.multilineOrScalar(key, pv.Str, nc)
 	case ParamList:
 		if len(pv.List) == 0 {
 			e.literal(key, "[]", nc)
@@ -964,7 +1195,7 @@ func emitParamSeqItemWithPrev(e *yamlEmitter, itemNode ast.Node, pv ParamValue, 
 	case ParamDouble:
 		e.scalarItem(FormatFloat(pv.Double), nc)
 	case ParamString:
-		e.scalarItem(Spell(pv.Str), nc)
+		e.multilineOrScalarItem(pv.Str, nc)
 	case ParamMap:
 		if len(pv.Map) == 0 {
 			e.scalarItem("{}", nc)
@@ -1046,8 +1277,12 @@ func FormatWorkSource(src []byte) ([]byte, error) {
 	if bytes.Equal(out, src) {
 		return out, nil
 	}
-	if _, _, err := ParseWorkWithDoc(out); err != nil {
+	wf2, doc2, err := ParseWorkWithDoc(out)
+	if err != nil {
 		return nil, fmt.Errorf("formatted output invalid: %w", err)
+	}
+	if out2 := emitWork(wf2, doc2, buildYAMLAnnotations(out, doc2)); !bytes.Equal(out, out2) {
+		return nil, fmt.Errorf("%w: workspace emission is not idempotent", ErrInvalidSchema)
 	}
 	return out, nil
 }
@@ -1055,6 +1290,7 @@ func FormatWorkSource(src []byte) ([]byte, error) {
 func emitWork(wf *WorkFile, doc *ast.MappingNode, ann *yamlAnn) []byte {
 	idx := indexMapping(doc)
 	e := newYAMLEmitter()
+	e.emitDocHead(ann)
 	emitSortedStrings(e, "use", wf.Use, idx["use"], ann, true)
 	emitReplaceMap(e, idx["replace"], wf.Replace, ann)
 	emitTrust(e, idx["trust"], wf.Trust, ann)
@@ -1073,8 +1309,12 @@ func FormatManifestSource(src []byte) ([]byte, error) {
 	if bytes.Equal(out, src) {
 		return out, nil
 	}
-	if _, _, err := ParseManifestWithDoc(out); err != nil {
+	m2, doc2, err := ParseManifestWithDoc(out)
+	if err != nil {
 		return nil, fmt.Errorf("formatted output invalid: %w", err)
+	}
+	if out2 := emitManifest(m2, doc2, buildYAMLAnnotations(out, doc2)); !bytes.Equal(out, out2) {
+		return nil, fmt.Errorf("%w: manifest emission is not idempotent", ErrInvalidSchema)
 	}
 	return out, nil
 }
@@ -1132,12 +1372,12 @@ func emitManifest(m *Manifest, doc *ast.MappingNode, ann *yamlAnn) []byte {
 func emitManifestWithPrev(m, prev *Manifest, doc *ast.MappingNode, ann *yamlAnn) []byte {
 	idx := indexMapping(doc)
 	e := newYAMLEmitter()
+	e.emitDocHead(ann)
 
-	// When an empty `{}` or comments-only `prevSrc` gains top-level keys, carry
-	// document-level header/inline comments onto the first emitted key (`e.finish`
-	// only emits `ann.docHead`/`ann.docInline` when the output itself remains empty).
-	if ann != nil && (doc == nil || len(doc.Values) == 0) && manifestHasEmittedKeys(m) {
-		e.carry(nodeComments{head: ann.docHead, inline: ann.docInline})
+	// When an empty `{}` `prevSrc` had an inline comment and gains top-level
+	// keys, carry the inline comment onto the first emitted key.
+	if ann != nil && (doc == nil || len(doc.Values) == 0) && ann.docInline != "" && manifestHasEmittedKeys(m) {
+		e.carry(nodeComments{inline: ann.docInline})
 	}
 
 	if m.Module != "" {
@@ -1568,6 +1808,11 @@ func emitBreaking(e *yamlEmitter, kv *ast.MappingValueNode, bc, prevBC *Breaking
 			e.carry(ann.kvOf(sub["against"]))
 		}
 		emitCheckBody(e, sub, bc.Inputs, bc.Enable, bc.HasEnable, bc.Exclude, bc.Severity, bc.Params, bc.Ignore, prevBody, ann)
+		if bc.DisallowCommentIgnores {
+			e.literal("disallow_comment_ignores", "true", ann.kvOf(sub["disallow_comment_ignores"]))
+		} else {
+			e.carry(ann.kvOf(sub["disallow_comment_ignores"]))
+		}
 	})
 }
 
@@ -1585,6 +1830,7 @@ func overrideSpecEqualExceptIgnored(a, b OverrideSpec) bool {
 		a.Preserve == b.Preserve &&
 		a.HasValue == b.HasValue &&
 		a.Value == b.Value &&
+		a.ValueKind == b.ValueKind &&
 		a.CEL == b.CEL &&
 		slices.Equal(a.Files, b.Files)
 }
@@ -1637,14 +1883,22 @@ func matchOverrideIndices(cur, prev []OverrideSpec, seqLen int) []int {
 }
 
 func pluginSpecEqual(a, b PluginSpec) bool {
-	return a.Ref == b.Ref &&
-		slices.Equal(a.Local, b.Local) &&
-		a.Out == b.Out &&
-		slices.Equal(a.Opt, b.Opt) &&
-		slices.Equal(a.Files, b.Files) &&
-		a.IncludeImports == b.IncludeImports &&
-		a.IncludeWKT == b.IncludeWKT &&
-		a.Clean == b.Clean
+	if a.Ref != b.Ref ||
+		!slices.Equal(a.Local, b.Local) ||
+		a.Out != b.Out ||
+		!slices.Equal(a.Opt, b.Opt) ||
+		!slices.Equal(a.Files, b.Files) ||
+		a.IncludeImports != b.IncludeImports ||
+		a.IncludeWKT != b.IncludeWKT ||
+		a.Clean != b.Clean {
+		return false
+	}
+	for i := range a.Opt {
+		if scalarKindAt(a.OptKinds, i) != scalarKindAt(b.OptKinds, i) {
+			return false
+		}
+	}
+	return true
 }
 
 func matchPluginIndices(cur, prev []PluginSpec, seqLen int) []int {
@@ -1720,12 +1974,14 @@ func emitGenerateJobBody(e *yamlEmitter, sub map[string]*ast.MappingValueNode, j
 				var psub map[string]*ast.MappingValueNode
 				var elemNC nodeComments
 				var prevLocal, prevOpt, prevFiles []string
+				var prevOptKinds []ScalarKind
 				if srcIdx >= 0 {
 					psub = indexMapping(seqMappingAt(seq, srcIdx))
 					elemNC = ann.seqElemAt(seq, srcIdx)
 					if srcIdx < len(prevPlugins) {
 						prevLocal = prevPlugins[srcIdx].Local
 						prevOpt = prevPlugins[srcIdx].Opt
+						prevOptKinds = prevPlugins[srcIdx].OptKinds
 						prevFiles = prevPlugins[srcIdx].Files
 					}
 				}
@@ -1735,7 +1991,7 @@ func emitGenerateJobBody(e *yamlEmitter, sub map[string]*ast.MappingValueNode, j
 					}
 					emitMatchedScalarOrStrings(e, "local", p.Local, prevLocal, psub["local"], ann)
 					e.scalar("out", p.Out, ann.kvOf(psub["out"]))
-					emitMatchedScalarOrStrings(e, "opt", p.Opt, prevOpt, psub["opt"], ann)
+					emitMatchedScalarOrTypedStrings(e, "opt", p.Opt, p.OptKinds, prevOpt, prevOptKinds, psub["opt"], ann)
 					emitMatchedOrderedStrings(e, "files", p.Files, prevFiles, psub["files"], ann)
 					if p.IncludeImports {
 						e.literal("include_imports", "true", ann.kvOf(psub["include_imports"]))
@@ -1791,10 +2047,10 @@ func emitGenerateJobBody(e *yamlEmitter, sub map[string]*ast.MappingValueNode, j
 						e.literal("preserve", "true", ann.kvOf(osub["preserve"]))
 					}
 					if ov.HasValue {
-						e.scalar("value", ov.Value, ann.kvOf(osub["value"]))
+						e.literal("value", spellTypedScalar(ov.Value, ov.ValueKind), ann.kvOf(osub["value"]))
 					}
 					if ov.CEL != "" {
-						e.scalar("cel", ov.CEL, ann.kvOf(osub["cel"]))
+						e.multilineOrScalar("cel", ov.CEL, ann.kvOf(osub["cel"]))
 					}
 				})
 			}
@@ -1961,7 +2217,7 @@ func emitTrustRules(e *yamlEmitter, key string, kv *ast.MappingValueNode, rules,
 				} else {
 					e.carry(ann.kvOf(rsub["san"]))
 				}
-				emitMatchedOrderedStrings(e, "keys", r.Keys, prevKeys, rsub["keys"], ann)
+				emitMatchedOrderedMultilineStrings(e, "keys", r.Keys, prevKeys, rsub["keys"], ann)
 			})
 		}
 	})
@@ -1979,8 +2235,12 @@ func FormatRuleFileSource(src []byte) ([]byte, error) {
 	if bytes.Equal(out, src) {
 		return out, nil
 	}
-	if _, _, err := ParseRuleFileWithDoc(out); err != nil {
+	rf2, doc2, err := ParseRuleFileWithDoc(out)
+	if err != nil {
 		return nil, fmt.Errorf("formatted output invalid: %w", err)
+	}
+	if out2 := emitRuleFile(rf2, doc2, buildYAMLAnnotations(out, doc2)); !bytes.Equal(out, out2) {
+		return nil, fmt.Errorf("%w: rule file emission is not idempotent", ErrInvalidSchema)
 	}
 	return out, nil
 }
@@ -1988,6 +2248,7 @@ func FormatRuleFileSource(src []byte) ([]byte, error) {
 func emitRuleFile(rf *RuleFile, doc *ast.MappingNode, ann *yamlAnn) []byte {
 	idx := indexMapping(doc)
 	e := newYAMLEmitter()
+	e.emitDocHead(ann)
 
 	e.literal("celEnv", "1", ann.kvOf(idx["celEnv"]))
 	emitRulesetImports(e, "imports", idx["imports"], rf.Imports, ann)
@@ -2018,7 +2279,7 @@ func emitRuleFile(rf *RuleFile, doc *ast.MappingNode, ann *yamlAnn) []byte {
 						})
 					}
 					e.scalar("returns", fn.Returns, ann.kvOf(fsub["returns"]))
-					e.scalar("cel", fn.CEL, ann.kvOf(fsub["cel"]))
+					e.multilineOrScalar("cel", fn.CEL, ann.kvOf(fsub["cel"]))
 				})
 			}
 		})
@@ -2059,12 +2320,12 @@ func emitRuleFile(rf *RuleFile, doc *ast.MappingNode, ann *yamlAnn) []byte {
 							}
 						})
 					}
-					e.scalar("cel", r.CEL, ann.kvOf(rsub["cel"]))
+					e.multilineOrScalar("cel", r.CEL, ann.kvOf(rsub["cel"]))
 					mkv := rsub["message"]
 					if r.Message.CEL != "" {
 						msub := indexMapping(kvMapping(mkv))
 						e.mapping("message", ann.kvOf(mkv), func() {
-							e.scalar("cel", r.Message.CEL, ann.kvOf(msub["cel"]))
+							e.multilineOrScalar("cel", r.Message.CEL, ann.kvOf(msub["cel"]))
 						})
 					} else {
 						e.scalar("message", r.Message.Text, ann.kvOf(mkv))
@@ -2073,7 +2334,12 @@ func emitRuleFile(rf *RuleFile, doc *ast.MappingNode, ann *yamlAnn) []byte {
 						fkv := rsub["fix"]
 						fsub := indexMapping(kvMapping(fkv))
 						e.mapping("fix", ann.kvOf(fkv), func() {
-							e.scalar("replacement_cel", r.Fix.ReplacementCEL, ann.kvOf(fsub["replacement_cel"]))
+							if r.Fix.Span != "" {
+								e.scalar("span", r.Fix.Span, ann.kvOf(fsub["span"]))
+							} else {
+								e.carry(ann.kvOf(fsub["span"]))
+							}
+							e.multilineOrScalar("replacement_cel", r.Fix.ReplacementCEL, ann.kvOf(fsub["replacement_cel"]))
 						})
 					} else {
 						e.carry(ann.kvOf(rsub["fix"]))
@@ -2098,8 +2364,12 @@ func FormatMachineConfigSource(src []byte) ([]byte, error) {
 	if bytes.Equal(out, src) {
 		return out, nil
 	}
-	if _, _, err := ParseMachineConfigWithDoc(out, "machine config"); err != nil {
+	vals2, doc2, err := ParseMachineConfigWithDoc(out, "machine config")
+	if err != nil {
 		return nil, fmt.Errorf("formatted output invalid: %w", err)
+	}
+	if out2 := emitMachineConfig(vals2, doc2, buildYAMLAnnotations(out, doc2)); !bytes.Equal(out, out2) {
+		return nil, fmt.Errorf("%w: machine config emission is not idempotent", ErrInvalidSchema)
 	}
 	return out, nil
 }
@@ -2107,6 +2377,7 @@ func FormatMachineConfigSource(src []byte) ([]byte, error) {
 func emitMachineConfig(vals map[MachineSettingKey]string, doc *ast.MappingNode, ann *yamlAnn) []byte {
 	idx := indexMapping(doc)
 	e := newYAMLEmitter()
+	e.emitDocHead(ann)
 	for _, key := range canonicalMachineSettingOrder {
 		if val, ok := vals[key]; ok {
 			e.scalar(string(key), val, ann.kvOf(idx[string(key)]))
@@ -2129,8 +2400,12 @@ func FormatTestSuiteSource(src []byte) ([]byte, error) {
 	if bytes.Equal(out, src) {
 		return out, nil
 	}
-	if _, _, err := ParseTestSuiteWithDoc(out, "test suite"); err != nil {
+	ts2, doc2, err := ParseTestSuiteWithDoc(out, "test suite")
+	if err != nil {
 		return nil, fmt.Errorf("formatted output invalid: %w", err)
+	}
+	if out2 := emitTestSuite(ts2, doc2, buildYAMLAnnotations(out, doc2)); !bytes.Equal(out, out2) {
+		return nil, fmt.Errorf("%w: test suite emission is not idempotent", ErrInvalidSchema)
 	}
 	return out, nil
 }
@@ -2167,6 +2442,7 @@ func emitTestProtoFileMap(e *yamlEmitter, key string, fm map[string]string, kv *
 func emitTestSuite(ts *TestSuite, doc *ast.MappingNode, ann *yamlAnn) []byte {
 	idx := indexMapping(doc)
 	e := newYAMLEmitter()
+	e.emitDocHead(ann)
 
 	emitOrderedStrings(e, "rules", ts.Rules, idx["rules"], ann)
 

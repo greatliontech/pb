@@ -23,6 +23,7 @@ import (
 	"cel.dev/cel-go/common/types/traits"
 	"cel.dev/cel-go/ext"
 	"cel.dev/cel-go/interpreter"
+	"github.com/greatliontech/pb/internal/config"
 	"github.com/greatliontech/protoc-go/descriptor"
 	"github.com/greatliontech/protoc-go/edition"
 	"google.golang.org/protobuf/proto"
@@ -230,8 +231,8 @@ func (e *Env) CompileRule(r *ResolvedRule) (*CompiledRule, error) {
 		if r.Kind != KindLint {
 			return nil, fmt.Errorf("%w: %s: fix is supported only on lint rules", ErrCompile, r.QualifiedID())
 		}
-		if r.Target == TargetSet {
-			return nil, fmt.Errorf("%w: %s: fix is not supported on unlocated target %q", ErrCompile, r.QualifiedID(), r.Target)
+		if err := config.ValidateFixSpan(string(r.Target), r.Fix.Span); err != nil {
+			return nil, fmt.Errorf("%w: %s: %v", ErrCompile, r.QualifiedID(), err)
 		}
 	}
 

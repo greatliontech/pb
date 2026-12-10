@@ -2687,7 +2687,8 @@ func runBreakingUnit(
 	}
 
 	return EvaluateBreaking(env, oldPop.CheckedPaths, newPop.CheckedPaths, newPop.SrcLookup, oldPop.SrcLookup, rulesets, selected, SuppressionConfig{
-		Ignore: brkCfg.Ignore,
+		Ignore:                 brkCfg.Ignore,
+		DisallowCommentIgnores: brkCfg.DisallowCommentIgnores,
 	})
 }
 

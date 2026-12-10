@@ -118,6 +118,9 @@ func Run(opts Options, out io.Writer) error {
 	}
 
 	for _, rawArg := range paths {
+		if strings.TrimSpace(rawArg) == "" {
+			return fmt.Errorf("fmt: %w: path argument must not be empty", ErrParse)
+		}
 		argPath := rawArg
 		if !filepath.IsAbs(argPath) {
 			argPath = filepath.Join(absWorkDir, argPath)

@@ -225,6 +225,14 @@ func parseTestCaseNode(n ast.Node, where string) (TestCase, error) {
 		return TestCase{}, fmt.Errorf("%w: %s (%s): must specify either `files` (for lint) or `old_files`/`new_files` (for breaking), not both or neither",
 			ErrInvalidSchema, where, tc.Name)
 	}
+	if hasLintFiles && (tc.OldDepsFiles != nil || tc.NewDepsFiles != nil) {
+		return TestCase{}, fmt.Errorf("%w: %s (%s): lint test cases cannot specify `old_deps_files` or `new_deps_files`",
+			ErrInvalidSchema, where, tc.Name)
+	}
+	if hasBrkFiles && (tc.DepsFiles != nil || len(tc.WantFixed) > 0) {
+		return TestCase{}, fmt.Errorf("%w: %s (%s): breaking test cases cannot specify `deps_files` or `want_fixed`",
+			ErrInvalidSchema, where, tc.Name)
+	}
 	return tc, nil
 }
 

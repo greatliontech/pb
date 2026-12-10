@@ -65,37 +65,52 @@
       "additionalProperties": false,
       "required": ["rule", "message"],
       "properties": {
-        "rule": { "$ref": "#/$defs/singleLineNonEmpty" },
+        "rule": {
+          "$ref": "#/$defs/singleLineNonEmpty",
+          "description": "Expected diagnostic rule ID."
+        },
         "severity": {
           "type": "string",
-          "enum": ["error", "warning"]
+          "enum": ["error", "warning"],
+          "description": "Optional expected severity."
         },
         "path": {
           "type": "string",
-          "pattern": "^[^\\x00-\\x1f\\x7f]*$"
+          "pattern": "^[^\\x00-\\x1f\\x7f]*$",
+          "description": "Expected .proto file path (empty string for unlocated set findings)."
         },
         "line": {
           "type": "integer",
           "minimum": 0,
-          "maximum": 2147483647
+          "maximum": 2147483647,
+          "description": "Optional expected 1-based start line (0 for unlocated findings)."
         },
         "column": {
           "type": "integer",
           "minimum": 0,
-          "maximum": 2147483647
+          "maximum": 2147483647,
+          "description": "Optional expected 1-based start column."
         },
         "end_line": {
           "type": "integer",
           "minimum": 0,
-          "maximum": 2147483647
+          "maximum": 2147483647,
+          "description": "Optional expected 1-based end line."
         },
         "end_column": {
           "type": "integer",
           "minimum": 0,
-          "maximum": 2147483647
+          "maximum": 2147483647,
+          "description": "Optional expected 1-based end column."
         },
-        "message": { "$ref": "#/$defs/singleLineNonEmpty" },
-        "base": { "type": "boolean" }
+        "message": {
+          "$ref": "#/$defs/singleLineNonEmpty",
+          "description": "Expected diagnostic message text."
+        },
+        "base": {
+          "type": "boolean",
+          "description": "When true, asserts the breaking finding is anchored on the baseline ([base])."
+        }
       }
     },
     "testCase": {
@@ -108,12 +123,20 @@
           "not": {
             "anyOf": [
               { "required": ["old_files"] },
-              { "required": ["new_files"] }
+              { "required": ["new_files"] },
+              { "required": ["old_deps_files"] },
+              { "required": ["new_deps_files"] }
             ]
           }
         },
         {
-          "not": { "required": ["files"] },
+          "not": {
+            "anyOf": [
+              { "required": ["files"] },
+              { "required": ["deps_files"] },
+              { "required": ["want_fixed"] }
+            ]
+          },
           "anyOf": [
             { "required": ["old_files"] },
             { "required": ["new_files"] }
@@ -121,18 +144,23 @@
         }
       ],
       "properties": {
-        "name": { "$ref": "#/$defs/singleLineNonEmpty" },
+        "name": {
+          "$ref": "#/$defs/singleLineNonEmpty",
+          "description": "Unique test case name within this suite."
+        },
         "rules": {
           "type": "array",
           "minItems": 1,
-          "items": { "$ref": "#/$defs/singleLineNonEmpty" }
+          "items": { "$ref": "#/$defs/singleLineNonEmpty" },
+          "description": "Rule IDs or tags enabled for this test case (overrides top-level rules)."
         },
         "severity": {
           "type": "object",
+          "description": "Per-rule or per-tag severity overrides for this test case.",
           "propertyNames": {
             "type": "string",
             "minLength": 1,
-            "pattern": "^[^ \\t\\r\\n]+$"
+            "pattern": "^[^ \\t\\x00-\\x1f\\x7f]+$"
           },
           "additionalProperties": {
             "type": "string",
@@ -141,19 +169,42 @@
         },
         "params": {
           "type": "object",
+          "description": "Typed parameter overrides applied to the enabled rules in this test case.",
           "additionalProperties": { "$ref": "#/$defs/paramValue" }
         },
-        "files": { "$ref": "#/$defs/nonEmptyProtoMap" },
-        "deps_files": { "$ref": "#/$defs/protoMap" },
-        "old_files": { "$ref": "#/$defs/protoMap" },
-        "old_deps_files": { "$ref": "#/$defs/protoMap" },
-        "new_files": { "$ref": "#/$defs/protoMap" },
-        "new_deps_files": { "$ref": "#/$defs/protoMap" },
+        "files": {
+          "$ref": "#/$defs/nonEmptyProtoMap",
+          "description": "Checked .proto files for a lint test case."
+        },
+        "deps_files": {
+          "$ref": "#/$defs/protoMap",
+          "description": "Unchecked imported dependency .proto files for a lint test case."
+        },
+        "old_files": {
+          "$ref": "#/$defs/protoMap",
+          "description": "Baseline checked .proto files for a breaking test case."
+        },
+        "old_deps_files": {
+          "$ref": "#/$defs/protoMap",
+          "description": "Unchecked imported dependency .proto files on the baseline side of a breaking test case."
+        },
+        "new_files": {
+          "$ref": "#/$defs/protoMap",
+          "description": "Candidate checked .proto files for a breaking test case."
+        },
+        "new_deps_files": {
+          "$ref": "#/$defs/protoMap",
+          "description": "Unchecked imported dependency .proto files on the candidate side of a breaking test case."
+        },
         "want": {
           "type": "array",
-          "items": { "$ref": "#/$defs/expectedDiag" }
+          "items": { "$ref": "#/$defs/expectedDiag" },
+          "description": "Expected findings (omit or leave empty to assert zero findings)."
         },
-        "want_fixed": { "$ref": "#/$defs/nonEmptyProtoMap" }
+        "want_fixed": {
+          "$ref": "#/$defs/nonEmptyProtoMap",
+          "description": "Expected .proto file contents after applying lint quick-fixes."
+        }
       }
     }
   }

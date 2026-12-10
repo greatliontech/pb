@@ -56,9 +56,46 @@ type RuleMessage struct {
 	CEL  string
 }
 
+// Supported RuleFixSpec.Span values.
+const (
+	FixSpanName        = "name"
+	FixSpanDeclaration = "declaration"
+	FixSpanPackage     = "package"
+	FixSpanFile        = "file"
+)
+
 // RuleFixSpec declares an optional deterministic quick-fix expression on a rule.
 type RuleFixSpec struct {
+	Span           string // optional; defaults by target (name | declaration | package | file)
 	ReplacementCEL string
+}
+
+// ValidateFixSpan checks whether `span` (or empty for target default) is valid
+// for a `kind: lint` rule targeting `target`.
+func ValidateFixSpan(target, span string) error {
+	if target == "set" {
+		return fmt.Errorf("fix is not supported on target %q", target)
+	}
+	if span == "" {
+		return nil
+	}
+	switch target {
+	case "file":
+		if span == FixSpanFile || span == FixSpanPackage {
+			return nil
+		}
+		return fmt.Errorf("fix.span %q is invalid for target %q (want %q or %q)", span, target, FixSpanFile, FixSpanPackage)
+	case "package":
+		if span == FixSpanPackage || span == FixSpanDeclaration {
+			return nil
+		}
+		return fmt.Errorf("fix.span %q is invalid for target %q (want %q or %q)", span, target, FixSpanPackage, FixSpanDeclaration)
+	default:
+		if span == FixSpanName || span == FixSpanDeclaration {
+			return nil
+		}
+		return fmt.Errorf("fix.span %q is invalid for target %q (want %q or %q)", span, target, FixSpanName, FixSpanDeclaration)
+	}
 }
 
 // RuleSpec declares one `lint` or `breaking` rule in `*.rules.yaml`.
@@ -387,6 +424,19 @@ func parseRuleSpecs(n ast.Node) ([]RuleSpec, error) {
 			Field{Name: "fix", Read: func(v ast.Node) error {
 				var fix RuleFixSpec
 				err := WalkMapping(v, iw+".fix", nil,
+					Field{Name: "span", Read: func(x ast.Node) error {
+						s, err := SingleLine(x, iw+".fix.span")
+						if err != nil {
+							return err
+						}
+						switch s {
+						case FixSpanName, FixSpanDeclaration, FixSpanPackage, FixSpanFile:
+							fix.Span = s
+							return nil
+						default:
+							return fmt.Errorf("%w: %s.fix.span: invalid span %q (want name, declaration, package, or file)", ErrInvalidSchema, iw, s)
+						}
+					}},
 					Field{Name: "replacement_cel", Required: true, Read: func(x ast.Node) error {
 						s, ok := TextScalar(x, false)
 						if !ok || strings.TrimSpace(s) == "" {
@@ -405,6 +455,14 @@ func parseRuleSpecs(n ast.Node) ([]RuleSpec, error) {
 		)
 		if err != nil {
 			return nil, err
+		}
+		if r.Fix != nil {
+			if r.Kind != "lint" {
+				return nil, fmt.Errorf("%w: %s: fix is only supported on lint rules", ErrInvalidSchema, iw)
+			}
+			if err := ValidateFixSpan(r.Target, r.Fix.Span); err != nil {
+				return nil, fmt.Errorf("%w: %s: %v", ErrInvalidSchema, iw, err)
+			}
 		}
 		if _, dup := seenIDs[r.ID]; dup {
 			return nil, fmt.Errorf("%w: %s: duplicate rule id %q", ErrInvalidSchema, iw, r.ID)
@@ -709,9 +767,6 @@ func FallbackMachineSettingsPreservingTrustedRoot(goos string, getenv func(strin
 		if kv.Key.(*ast.StringNode).Value != string(KeyTrustedRoot) {
 			continue
 		}
-		if _, isStr := kv.Value.(*ast.StringNode); !isStr {
-			return nil, origErr
-		}
 		val, sErr := SingleLine(kv.Value, "config file "+defPath+": key \"trusted_root\"")
 		if sErr != nil || strings.TrimSpace(val) == "" {
 			return nil, origErr
@@ -764,9 +819,6 @@ func ParseMachineConfigWithDoc(data []byte, layer string) (map[MachineSettingKey
 		def, ok := machineSettingDefs[key]
 		if !ok {
 			return nil, nil, fmt.Errorf("%w: %s: unknown key %q", ErrInvalidSchema, layer, key)
-		}
-		if _, isStr := kv.Value.(*ast.StringNode); !isStr {
-			return nil, nil, fmt.Errorf("%w: %s: key %q must be a non-empty single-line string", ErrInvalidSchema, layer, key)
 		}
 		val, err := SingleLine(kv.Value, fmt.Sprintf("%s: key %q", layer, key))
 		if err != nil || strings.TrimSpace(val) == "" {

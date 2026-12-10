@@ -17,6 +17,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -597,7 +598,10 @@ func drawParamValue(rt *rapid.T, label string, depth int) config.ParamValue {
 		}).Draw(rt, label+".d")
 		return config.ParamValue{Kind: config.ParamDouble, Double: fv}
 	case 5:
-		s := rapid.SampledFrom([]string{"", "null", "true", "01", "1e+20", "1.0", "_UNSPECIFIED", "a: b"}).Draw(rt, label+".s")
+		s := rapid.SampledFrom([]string{
+			"", "null", "true", "01", "1e+20", "1.0", "_UNSPECIFIED", "a: b",
+			`!msg.name.startsWith("Foo")`, "line1\nline2", "line1\n\n\nline4\n", "  indented\nline2",
+		}).Draw(rt, label+".s")
 		return config.ParamValue{Kind: config.ParamString, Str: s}
 	case 6:
 		n := rapid.IntRange(0, 3).Draw(rt, label+".listLen")
@@ -630,14 +634,39 @@ func TestCanonicalEmissionProperty(t *testing.T) {
 		).Draw(rt, "optVal")
 		optCount := rapid.IntRange(0, 3).Draw(rt, "optCount")
 		var optItems []string
+		var optKinds []config.ScalarKind
 		for i := range optCount {
+			if rapid.Bool().Draw(rt, fmt.Sprintf("optTyped_%d", i)) {
+				switch rapid.IntRange(0, 2).Draw(rt, fmt.Sprintf("optKind_%d", i)) {
+				case 0:
+					optItems = append(optItems, rapid.SampledFrom([]string{"true", "false"}).Draw(rt, fmt.Sprintf("optBool_%d", i)))
+					optKinds = append(optKinds, config.ScalarBool)
+				case 1:
+					optItems = append(optItems, strconv.FormatInt(rapid.Int64().Draw(rt, fmt.Sprintf("optInt_%d", i)), 10))
+					optKinds = append(optKinds, config.ScalarInt)
+				default:
+					optItems = append(optItems, config.FormatFloat(rapid.SampledFrom([]float64{0.0, 1.5, -42.25, 1e20}).Draw(rt, fmt.Sprintf("optFloat_%d", i))))
+					optKinds = append(optKinds, config.ScalarFloat)
+				}
+				continue
+			}
 			it := rapid.OneOf(
 				rapid.SampledFrom(hazards[1:]), // non-empty hazards
 				rapid.StringMatching(`[A-Za-z0-9_./:@*?=-]{1,24}`),
 			).Draw(rt, fmt.Sprintf("optItem_%d", i))
 			optItems = append(optItems, it)
+			optKinds = append(optKinds, config.ScalarString)
 		}
 		dynParam := drawParamValue(rt, "dynParam", 0)
+		ovVal, ovKind := "true", config.ScalarBool
+		switch rapid.IntRange(0, 3).Draw(rt, "ovChoice") {
+		case 1:
+			ovVal, ovKind = "-9223372036854775808", config.ScalarInt
+		case 2:
+			ovVal, ovKind = "18446744073709551615", config.ScalarUint
+		case 3:
+			ovVal, ovKind = `a ? "x" : "y"`, config.ScalarString
+		}
 
 		modSeg := rapid.StringMatching(`[a-z][a-z0-9_-]{0,8}`).Draw(rt, "modSeg")
 		m := &config.Manifest{
@@ -668,9 +697,17 @@ func TestCanonicalEmissionProperty(t *testing.T) {
 				GenerateJob: config.GenerateJob{
 					Clean: true,
 					Plugins: []config.PluginSpec{{
-						Ref: "ghcr.io/greatliontech/pb-plugins/protocolbuffers/go:v1.36.12",
-						Out: "gen/go",
-						Opt: optItems,
+						Ref:      "ghcr.io/greatliontech/pb-plugins/protocolbuffers/go:v1.36.12",
+						Out:      "gen/go",
+						Opt:      optItems,
+						OptKinds: optKinds,
+					}},
+					Overrides: []config.OverrideSpec{{
+						Files:     []string{"**/*.proto"},
+						Option:    "go_package",
+						HasValue:  true,
+						Value:     ovVal,
+						ValueKind: ovKind,
 					}},
 				},
 			},
@@ -700,8 +737,15 @@ func TestCanonicalEmissionProperty(t *testing.T) {
 			rt.Fatalf("empty breaking config flipped HasEnable: %+v", parsed.Breaking)
 		}
 		if !slices.Equal(parsed.Generate.Plugins[0].Opt, optItems) ||
+			!slices.Equal(parsed.Generate.Plugins[0].OptKinds, optKinds) ||
 			parsed.Generate.Plugins[0].Parameter() != strings.Join(optItems, ",") {
-			rt.Fatalf("opt round-trip mismatch: got %q (%q), want %q", parsed.Generate.Plugins[0].Opt, parsed.Generate.Plugins[0].Parameter(), optItems)
+			rt.Fatalf("opt round-trip mismatch: got %q (%v, %q), want %q (%v)", parsed.Generate.Plugins[0].Opt, parsed.Generate.Plugins[0].OptKinds, parsed.Generate.Plugins[0].Parameter(), optItems, optKinds)
+		}
+		if len(parsed.Generate.Overrides) != 1 ||
+			!parsed.Generate.Overrides[0].HasValue ||
+			parsed.Generate.Overrides[0].Value != ovVal ||
+			parsed.Generate.Overrides[0].ValueKind != ovKind {
+			rt.Fatalf("override value round-trip mismatch: got %+v, want value=%q kind=%v\n%s", parsed.Generate.Overrides, ovVal, ovKind, string(b1))
 		}
 		if parsed.Lint.Params["buf:SERVICE_SUFFIX"]["suffix"].Str != optVal {
 			rt.Fatalf("param round-trip mismatch: got %q, want %q", parsed.Lint.Params["buf:SERVICE_SUFFIX"]["suffix"].Str, optVal)
@@ -861,7 +905,7 @@ func TestManifestSchemaAndTrustKeyValidation(t *testing.T) {
 		t.Fatalf("unexpected parsed manifest: %+v", got)
 	}
 
-	// Verify scalar/list `opt` forms (including 1-item list collapse with comment preservation, bool/number scalars, and empty scalar normalization).
+	// Verify scalar/list `opt` forms (including 1-item list collapse with comment preservation and native bool/number scalar preservation).
 	optFormsSrc := []byte(`module: github.com/acme/optforms
 generate:
   plugins:
@@ -875,24 +919,31 @@ generate:
         - target=ts
         - true
         - 42
+        - "true"
     - ref: ghcr.io/greatliontech/pb-plugins/connectrpc/go:v1.18.1
-      out: gen/empty
-      opt: ""
+      out: gen/scalar_bool
+      opt: true
 `)
 	optFmt, err := config.FormatManifestSource(optFormsSrc)
 	if err != nil {
 		t.Fatalf("FormatManifestSource(optFormsSrc): %v", err)
 	}
-	if !strings.Contains(string(optFmt), "opt: paths=source_relative # keep inline comment\n") {
-		t.Fatalf("expected 1-item opt list to collapse to scalar preserving inline comment:\n%s", optFmt)
+	for _, wantSub := range []string{
+		"opt: paths=source_relative # keep inline comment\n",
+		"        - true\n        - 42\n        - \"true\"\n",
+		"      opt: true\n",
+	} {
+		if !strings.Contains(string(optFmt), wantSub) {
+			t.Fatalf("formatted opt forms missing %q:\n%s", wantSub, optFmt)
+		}
 	}
 	optParsed, err := config.ParseManifest(optFmt)
 	if err != nil {
 		t.Fatalf("ParseManifest(optFmt): %v", err)
 	}
 	if optParsed.Generate.Plugins[0].Parameter() != "paths=source_relative" ||
-		optParsed.Generate.Plugins[1].Parameter() != "target=ts,true,42" ||
-		len(optParsed.Generate.Plugins[2].Opt) != 0 || optParsed.Generate.Plugins[2].Parameter() != "" {
+		optParsed.Generate.Plugins[1].Parameter() != "target=ts,true,42,true" ||
+		optParsed.Generate.Plugins[2].Parameter() != "true" {
 		t.Fatalf("unexpected parsed opt forms: %+v", optParsed.Generate.Plugins)
 	}
 
@@ -905,9 +956,17 @@ generate:
 		{"parent traversal in root", "module: github.com/acme/a\nroot: ../proto\n"},
 		{"backslash in root", "module: github.com/acme/a\nroot: api\\proto\n"},
 		{"self replacement", "module: github.com/acme/a\nreplace:\n  github.com/acme/a: ../other\n"},
+		{"self dependency", "module: github.com/acme/a\ndeps:\n  github.com/acme/a: v1.0.0\n"},
 		{"moduleless generate without inputs", "generate:\n  plugins:\n    - ref: ghcr.io/greatliontech/pb-plugins/protocolbuffers/go:v1.36.12\n      out: gen\n"},
 		{"include_wkt without include_imports", "module: github.com/acme/a\ngenerate:\n  plugins:\n    - ref: ghcr.io/greatliontech/pb-plugins/protocolbuffers/go:v1.36.12\n      out: gen\n      include_wkt: true\n"},
+		{"plugin opt empty scalar rejected", "module: github.com/acme/a\ngenerate:\n  plugins:\n    - ref: ghcr.io/greatliontech/pb-plugins/protocolbuffers/go:v1.36.12\n      out: gen\n      opt: \"\"\n"},
 		{"plugin opt empty list rejected", "module: github.com/acme/a\ngenerate:\n  plugins:\n    - ref: ghcr.io/greatliontech/pb-plugins/protocolbuffers/go:v1.36.12\n      out: gen\n      opt: []\n"},
+		{"plugin ref port 0 rejected", "module: github.com/acme/a\ngenerate:\n  plugins:\n    - ref: localhost:0/acme/p:v1.0.0\n      out: gen\n"},
+		{"plugin ref port 65536 rejected", "module: github.com/acme/a\ngenerate:\n  plugins:\n    - ref: localhost:65536/acme/p:v1.0.0\n      out: gen\n"},
+		{"duplicate trust prefix with trailing slash", "module: github.com/acme/a\ntrust:\n  modules:\n    - prefix: github.com/acme\n      posture: allow-unsigned\n    - prefix: github.com/acme/\n      posture: allow-unsigned\n"},
+		{"double slash trust prefix", "module: github.com/acme/a\ntrust:\n  modules:\n    - prefix: github.com/acme//\n      posture: allow-unsigned\n"},
+		{"leading slash trust prefix", "module: github.com/acme/a\ntrust:\n  modules:\n    - prefix: /github.com/acme\n      posture: allow-unsigned\n"},
+		{"dotdot trust prefix", "module: github.com/acme/a\ntrust:\n  modules:\n    - prefix: github.com/../acme\n      posture: allow-unsigned\n"},
 		{"plugin opt empty string item rejected", "module: github.com/acme/a\ngenerate:\n  plugins:\n    - ref: ghcr.io/greatliontech/pb-plugins/protocolbuffers/go:v1.36.12\n      out: gen\n      opt:\n        - paths=source_relative\n        - \"\"\n"},
 		{"plugin opt null item rejected", "module: github.com/acme/a\ngenerate:\n  plugins:\n    - ref: ghcr.io/greatliontech/pb-plugins/protocolbuffers/go:v1.36.12\n      out: gen\n      opt:\n        - null\n"},
 		{"plugin opt mapping rejected", "module: github.com/acme/a\ngenerate:\n  plugins:\n    - ref: ghcr.io/greatliontech/pb-plugins/protocolbuffers/go:v1.36.12\n      out: gen\n      opt:\n        paths: source_relative\n"},
@@ -1994,5 +2053,370 @@ lint:
 	}
 	if _, err := config.FormatManifestWithSource(m, []byte("# comment\nunknown_key: 1\n")); err == nil {
 		t.Fatal("FormatManifestWithSource with invalid prevSrc succeeded")
+	}
+}
+
+func TestCanonicalYAMLPreambleBlockLiteralsSingleQuoteBOMAndSchemas(t *testing.T) {
+	t.Parallel()
+
+	// 1. Pinned `# yaml-language-server: $schema=...` and detached preamble comments
+	//    stay at top of file across key reordering, preserve separating blank lines,
+	//    and tolerate/strip leading UTF-8 BOM.
+	bomSchemaManifest := append([]byte{0xEF, 0xBB, 0xBF}, []byte(
+		"# yaml-language-server: $schema=https://greatliontech.github.io/pb/schemas/pb.schema.json\n\n"+
+			"# comment on deps\n"+
+			"deps:\n  github.com/acme/lib: v1.0.0\n"+
+			"module: github.com/acme/app\n"+
+			"breaking:\n  disallow_comment_ignores: true\n"+
+			"generate:\n"+
+			"  plugins:\n"+
+			"    - ref: ghcr.io/greatliontech/pb-plugins/protocolbuffers/go:v1.36.12\n"+
+			"      out: gen/go\n"+
+			"  overrides:\n"+
+			"    - files:\n        - \"**/*.proto\"\n      option: java_multiple_files\n      value: true\n"+
+			"    - files:\n        - \"**/*.proto\"\n      option: go_package\n      cel: '\"github.com/acme/app/gen/go/\" + dir(file)'\n"+
+			"    - files:\n        - \"**/*.proto\"\n      option: java_package\n      cel: |-\n        file.package != ''\n          ? 'com.' + file.package\n          : 'com.acme'\n",
+	)...)
+	gotM, err := config.FormatManifestSource(bomSchemaManifest)
+	if err != nil {
+		t.Fatalf("FormatManifestSource(bomSchemaManifest): %v", err)
+	}
+	if bytes.HasPrefix(gotM, []byte{0xEF, 0xBB, 0xBF}) {
+		t.Fatalf("formatted manifest retained UTF-8 BOM")
+	}
+	wantPrefix := "# yaml-language-server: $schema=https://greatliontech.github.io/pb/schemas/pb.schema.json\n\nmodule: github.com/acme/app\n# comment on deps\ndeps:\n"
+	if !strings.HasPrefix(string(gotM), wantPrefix) {
+		t.Fatalf("preamble/reorder mismatch:\ngot:\n%s\nwant prefix:\n%s", gotM, wantPrefix)
+	}
+	for _, wantSub := range []string{
+		"breaking:\n  disallow_comment_ignores: true\n",
+		"      value: true\n",
+		"      cel: '\"github.com/acme/app/gen/go/\" + dir(file)'\n",
+		"      cel: |-\n        file.package != ''\n          ? 'com.' + file.package\n          : 'com.acme'\n",
+	} {
+		if !strings.Contains(string(gotM), wantSub) {
+			t.Fatalf("formatted manifest missing %q:\n%s", wantSub, gotM)
+		}
+	}
+	// Tight (no blank line) `$schema` directly above out-of-order keys stays pinned without adding a blank line.
+	tightSchema := []byte("# yaml-language-server: $schema=https://greatliontech.github.io/pb/schemas/pb.work.schema.json\nreplace:\n  github.com/acme/x: ./x\nuse:\n  - .\n")
+	gotW, err := config.FormatWorkSource(tightSchema)
+	if err != nil {
+		t.Fatalf("FormatWorkSource(tightSchema): %v", err)
+	}
+	wantW := "# yaml-language-server: $schema=https://greatliontech.github.io/pb/schemas/pb.work.schema.json\nuse:\n  - .\nreplace:\n  github.com/acme/x: ./x\n"
+	if string(gotW) != wantW {
+		t.Fatalf("FormatWorkSource(tightSchema) =\n%s\nwant:\n%s", gotW, wantW)
+	}
+
+	// 2. Multiline PEM PKIX key in trust.plugins[].keys[] emits `- |-` block literal cleanly.
+	pemPub, _ := samplePEMPubKey(t)
+	trustPEMSrc := []byte("module: github.com/acme/app\ntrust:\n  plugins:\n    - prefix: ghcr.io/acme/\n      keys:\n        - " + config.Spell(pemPub) + "\n")
+	gotPEM, err := config.FormatManifestSource(trustPEMSrc)
+	if err != nil {
+		t.Fatalf("FormatManifestSource(trustPEMSrc): %v", err)
+	}
+	if !strings.Contains(string(gotPEM), "      keys:\n        - |-\n          -----BEGIN PUBLIC KEY-----\n") {
+		t.Fatalf("expected PEM key formatted as `- |-` block literal:\n%s", gotPEM)
+	}
+
+	// 3. RuleFile multiline CEL, fix.span, and multiline ParamString.
+	ruleSrc := []byte(`# yaml-language-server: $schema=https://greatliontech.github.io/pb/schemas/pb.rules.schema.json
+rules:
+  - id: PKG_SNAKE
+    kind: lint
+    target: file
+    severity: error
+    params:
+      - name: template
+        type: string
+        default: |-
+          line1
+
+          line3
+    cel: |-
+      file.package == '' ||
+      file.package == case(file.package, 'snake')
+    message:
+      cel: |-
+        'bad ' +
+        file.package
+    fix:
+      span: package
+      replacement_cel: |-
+        case(file.package, 'snake') +
+        ''
+celEnv: 1
+`)
+	gotR, err := config.FormatRuleFileSource(ruleSrc)
+	if err != nil {
+		t.Fatalf("FormatRuleFileSource(ruleSrc): %v", err)
+	}
+	for _, wantSub := range []string{
+		"# yaml-language-server: $schema=https://greatliontech.github.io/pb/schemas/pb.rules.schema.json\ncelEnv: 1\nrules:\n",
+		"        default: |-\n          line1\n\n          line3\n",
+		"    cel: |-\n      file.package == '' ||\n      file.package == case(file.package, 'snake')\n",
+		"      cel: |-\n        'bad ' +\n        file.package\n",
+		"    fix:\n      span: package\n      replacement_cel: |-\n",
+	} {
+		if !strings.Contains(string(gotR), wantSub) {
+			t.Fatalf("FormatRuleFileSource missing %q:\n%s", wantSub, gotR)
+		}
+	}
+
+	// 4. TestSuite multiline fixture with >=2 consecutive blank lines (`\n\n\n`) and leading-space line 1 (`|2-`).
+	suiteSrc := []byte("cases:\n  - name: multi_blank_and_lead_space\n    files:\n      a.proto: \"  syntax = \\\"proto3\\\";\\n\\n\\nmessage A {}\"\n")
+	gotTS, err := config.FormatTestSuiteSource(suiteSrc)
+	if err != nil {
+		t.Fatalf("FormatTestSuiteSource(suiteSrc): %v", err)
+	}
+	if !strings.Contains(string(gotTS), "      a.proto: |2-\n          syntax = \"proto3\";\n\n\n        message A {}\n") {
+		t.Fatalf("expected |2- block literal with multi-blank lines:\n%s", gotTS)
+	}
+	// Unicode line separator (\u2028) must fall back to double-quoted escape.
+	uniSrc := []byte("cases:\n  - name: unicode_ls\n    files:\n      a.proto: \"a\\n\\u2028b\"\n")
+	gotUni, err := config.FormatTestSuiteSource(uniSrc)
+	if err != nil {
+		t.Fatalf("FormatTestSuiteSource(uniSrc): %v", err)
+	}
+	if strings.Contains(string(gotUni), "|") {
+		t.Fatalf("Unicode line break must not emit block literal:\n%s", gotUni)
+	}
+
+	// 5. Machine config accepts single-line YAML block literals.
+	mcSrc := []byte("cache: |-\n  /tmp/pb-cache\n")
+	mcVals, err := config.ParseMachineConfig(mcSrc)
+	if err != nil || mcVals[config.KeyCache] != "/tmp/pb-cache" {
+		t.Fatalf("ParseMachineConfig(block literal) = %v, %v", mcVals, err)
+	}
+
+	// 6. External manifest rejects self-dependency.
+	if _, err := config.ParseExternalManifest([]byte("module: github.com/acme/a\ndeps:\n  github.com/acme/a: v1.0.0\n")); !errors.Is(err, config.ErrInvalidSchema) {
+		t.Fatalf("ParseExternalManifest(self-dep) = %v, want ErrInvalidSchema", err)
+	}
+
+	// 7. Single-quoted Spell() cases.
+	for _, tc := range []struct {
+		in   string
+		want string
+	}{
+		{`"github.com/acme/gen/go/" + dir(file)`, `'"github.com/acme/gen/go/" + dir(file)'`},
+		{`!msg.name.startsWith("Foo")`, `'!msg.name.startsWith("Foo")'`},
+		{`a ? "x" : "y"`, `'a ? "x" : "y"'`},
+		{`'bad ' + message.name`, `"'bad ' + message.name"`},
+		{`'both' and "quotes"`, `"'both' and \"quotes\""`},
+		{"has\t\"tab\"", `"has\t\"tab\""`},
+		{"c1\"\u009b", `"c1\"\u009b"`},
+		{"c1\u0080", `"c1\u0080"`},
+	} {
+		if got := config.Spell(tc.in); got != tc.want {
+			t.Errorf("Spell(%q) = %s, want %s", tc.in, got, tc.want)
+		}
+	}
+
+	// 8. C1 control character inside multiline string must NOT emit block literal.
+	c1Suite := []byte("cases:\n  - name: c1_multiline\n    files:\n      a.proto: \"a\\n\\u009bb\"\n")
+	gotC1, err := config.FormatTestSuiteSource(c1Suite)
+	if err != nil {
+		t.Fatalf("FormatTestSuiteSource(c1_multiline): %v", err)
+	}
+	if strings.Contains(string(gotC1), "|") {
+		t.Fatalf("C1 control rune must not emit block literal:\n%s", gotC1)
+	}
+
+	// 9. Strict TypedTextScalar validation on overrides[].value and plugins[].opt.
+	for _, badTyped := range []struct {
+		name string
+		yml  string
+	}{
+		{"bool True", "module: github.com/acme/a\ngenerate:\n  plugins:\n    - local: p\n      out: gen\n      opt: True\n"},
+		{"bool FALSE", "module: github.com/acme/a\ngenerate:\n  plugins:\n    - local: p\n      out: gen\n  overrides:\n    - files: ['**']\n      option: java_multiple_files\n      value: FALSE\n"},
+		{"octal 010", "module: github.com/acme/a\ngenerate:\n  plugins:\n    - local: p\n      out: gen\n      opt: 010\n"},
+		{"leading zero 08", "module: github.com/acme/a\ngenerate:\n  plugins:\n    - local: p\n      out: gen\n      opt: 08\n"},
+		{"hex 0x10", "module: github.com/acme/a\ngenerate:\n  plugins:\n    - local: p\n      out: gen\n      opt: 0x10\n"},
+		{"hex overflow", "module: github.com/acme/a\ngenerate:\n  plugins:\n    - local: p\n      out: gen\n      opt: 0x10000000000000000\n"},
+		{"underscore 1_000", "module: github.com/acme/a\ngenerate:\n  plugins:\n    - local: p\n      out: gen\n  overrides:\n    - files: ['**']\n      option: x\n      value: 1_000\n"},
+		{"leading plus +42", "module: github.com/acme/a\ngenerate:\n  plugins:\n    - local: p\n      out: gen\n      opt: +42\n"},
+		{"uint64 overflow", "module: github.com/acme/a\ngenerate:\n  plugins:\n    - local: p\n      out: gen\n  overrides:\n    - files: ['**']\n      option: x\n      value: 18446744073709551616\n"},
+		{"signed uint64 overflow", "module: github.com/acme/a\ngenerate:\n  plugins:\n    - local: p\n      out: gen\n      opt: +18446744073709551616\n"},
+		{"float overflow 1.0e999", "module: github.com/acme/a\ngenerate:\n  plugins:\n    - local: p\n      out: gen\n      opt: 1.0e999\n"},
+		{"float overflow 1e999", "module: github.com/acme/a\ngenerate:\n  plugins:\n    - local: p\n      out: gen\n      opt: 1e999\n"},
+		{"plus inf +.inf", "module: github.com/acme/a\ngenerate:\n  plugins:\n    - local: p\n      out: gen\n      opt: +.inf\n"},
+		{"non-canonical float +1.5", "module: github.com/acme/a\ngenerate:\n  plugins:\n    - local: p\n      out: gen\n      opt: +1.5\n"},
+		{"non-canonical float 1_000.5", "module: github.com/acme/a\ngenerate:\n  plugins:\n    - local: p\n      out: gen\n      opt: 1_000.5\n"},
+		{"non-canonical float 01.5", "module: github.com/acme/a\ngenerate:\n  plugins:\n    - local: p\n      out: gen\n      opt: 01.5\n"},
+		{"param float overflow 1e999", "module: github.com/acme/a\nlint:\n  params:\n    R:\n      x: 1e999\n"},
+		{"param non-canonical float +1.5", "module: github.com/acme/a\nlint:\n  params:\n    R:\n      x: +1.5\n"},
+		{"param leading zero 08", "module: github.com/acme/a\nlint:\n  params:\n    R:\n      x: 08\n"},
+	} {
+		if _, err := config.ParseManifest([]byte(badTyped.yml)); !errors.Is(err, config.ErrInvalidSchema) {
+			t.Errorf("%s: ParseManifest = %v, want ErrInvalidSchema", badTyped.name, err)
+		}
+	}
+	// Boundary typed numeric scalars round-trip cleanly and idempotently (including scientific floats without `.`).
+	numBoundary := []byte(`module: github.com/acme/nums
+lint:
+  params:
+    R:
+      big: 1e20
+generate:
+  plugins:
+    - local: p
+      out: gen
+      opt:
+        - -9223372036854775808
+        - 18446744073709551615
+        - -0.0
+        - 1e20
+        - -1E-5
+        - 1.2.3
+  overrides:
+    - files:
+        - "**"
+      option: x
+      value: 18446744073709551615
+`)
+	gotNum, err := config.FormatManifestSource(numBoundary)
+	if err != nil {
+		t.Fatalf("FormatManifestSource(numBoundary): %v", err)
+	}
+	for _, wantSub := range []string{
+		"big: 1.0e+20\n",
+		"- -9223372036854775808\n",
+		"- 18446744073709551615\n",
+		"- -0.0\n",
+		"- 1.0e+20\n",
+		"- -1.0e-05\n",
+		"- \"1.2.3\"\n",
+		"value: 18446744073709551615\n",
+	} {
+		if !strings.Contains(string(gotNum), wantSub) {
+			t.Fatalf("numBoundary missing %q:\n%s", wantSub, gotNum)
+		}
+	}
+
+	// 10. Preamble pinning after preceding copyright/comment blocks and detached header before `---`.
+	for _, pc := range []struct {
+		name       string
+		in         string
+		wantPrefix string
+	}{
+		{
+			name:       "directive_after_blank_header",
+			in:         "# Copyright 2026\n\n# yaml-language-server: $schema=https://greatliontech.github.io/pb/schemas/pb.schema.json\ndeps:\n  github.com/acme/lib: v1.0.0\nmodule: github.com/acme/app\n",
+			wantPrefix: "# Copyright 2026\n\n# yaml-language-server: $schema=https://greatliontech.github.io/pb/schemas/pb.schema.json\nmodule: github.com/acme/app\ndeps:\n",
+		},
+		{
+			name:       "directive_after_adjacent_header",
+			in:         "# Copyright 2026\n# yaml-language-server: $schema=https://greatliontech.github.io/pb/schemas/pb.schema.json\ndeps:\n  github.com/acme/lib: v1.0.0\nmodule: github.com/acme/app\n",
+			wantPrefix: "# Copyright 2026\n# yaml-language-server: $schema=https://greatliontech.github.io/pb/schemas/pb.schema.json\nmodule: github.com/acme/app\ndeps:\n",
+		},
+		{
+			name:       "detached_header_before_doc_marker",
+			in:         "# detached header\n\n---\ndeps:\n  github.com/acme/lib: v1.0.0\nmodule: github.com/acme/app\n",
+			wantPrefix: "# detached header\n\nmodule: github.com/acme/app\ndeps:\n",
+		},
+		{
+			name:       "detached_header_before_doc_marker_and_key_comment",
+			in:         "# Copyright 2026\n\n---\n# comment on deps\ndeps:\n  github.com/acme/lib: v1.0.0\nmodule: github.com/acme/app\n",
+			wantPrefix: "# Copyright 2026\n\nmodule: github.com/acme/app\n# comment on deps\ndeps:\n",
+		},
+		{
+			name:       "schema_directive_before_doc_marker_and_key_comment",
+			in:         "# yaml-language-server: $schema=https://greatliontech.github.io/pb/schemas/pb.schema.json\n\n---\n# comment on deps\ndeps:\n  github.com/acme/lib: v1.0.0\nmodule: github.com/acme/app\n",
+			wantPrefix: "# yaml-language-server: $schema=https://greatliontech.github.io/pb/schemas/pb.schema.json\n\nmodule: github.com/acme/app\n# comment on deps\ndeps:\n",
+		},
+		{
+			name:       "two_preamble_blocks_across_doc_marker",
+			in:         "# Copyright 2026\n\n---\n# Second header\n\ndeps:\n  github.com/acme/lib: v1.0.0\nmodule: github.com/acme/app\n",
+			wantPrefix: "# Copyright 2026\n\n# Second header\n\nmodule: github.com/acme/app\ndeps:\n",
+		},
+		{
+			name:       "detached_header_before_inline_doc_marker_comment",
+			in:         "# Copyright 2026\n\n--- # doc marker\ndeps:\n  github.com/acme/lib: v1.0.0\nmodule: github.com/acme/app\n",
+			wantPrefix: "# Copyright 2026\n\nmodule: github.com/acme/app\n# doc marker\ndeps:\n",
+		},
+	} {
+		out, err := config.FormatManifestSource([]byte(pc.in))
+		if err != nil {
+			t.Fatalf("%s: FormatManifestSource: %v", pc.name, err)
+		}
+		if !strings.HasPrefix(string(out), pc.wantPrefix) {
+			t.Fatalf("%s:\ngot:\n%s\nwant prefix:\n%s", pc.name, out, pc.wantPrefix)
+		}
+	}
+
+	// 11. FallbackMachineSettingsPreservingTrustedRoot accepts single-line block-literal trusted_root.
+	cfgDir := t.TempDir()
+	pbCfgDir := filepath.Join(cfgDir, "pb")
+	if err := os.MkdirAll(pbCfgDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	badCfgWithBlockRoot := []byte("runner: invalid_runner\ntrusted_root: |-\n  ./corp-root.json\n")
+	if err := os.WriteFile(filepath.Join(pbCfgDir, "config.yaml"), badCfgWithBlockRoot, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	getenv := func(k string) string {
+		if k == "XDG_CONFIG_HOME" {
+			return cfgDir
+		}
+		return ""
+	}
+	fbMS, fbErr := config.FallbackMachineSettingsPreservingTrustedRoot("linux", getenv, fmt.Errorf("%w: bad runner", config.ErrInvalidSchema))
+	if fbErr != nil {
+		t.Fatalf("FallbackMachineSettingsPreservingTrustedRoot(block literal): %v", fbErr)
+	}
+	if tr, rErr := fbMS.Resolve(config.KeyTrustedRoot, "", false); rErr != nil || tr.Value != filepath.Join(pbCfgDir, "corp-root.json") {
+		t.Fatalf("fallback trusted_root = %+v (err=%v), want %q", tr, rErr, filepath.Join(pbCfgDir, "corp-root.json"))
+	}
+
+	// 12. FormatManifestWithSource distinguishes opt comments by ScalarKind (`true` vs `"true"`).
+	kindPrev := []byte("module: github.com/acme/kind\ngenerate:\n  plugins:\n    - local: p\n      out: gen\n      opt:\n        - true # bool-true\n        - \"true\" # str-true\n")
+	km, err := config.ParseManifest(kindPrev)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Remove ScalarBool `true`, keep ScalarString `"true"` -> `# str-true` survives, `# bool-true` dropped!
+	km.Generate.Plugins[0].Opt = []string{"true"}
+	km.Generate.Plugins[0].OptKinds = []config.ScalarKind{config.ScalarString}
+	kindOut, err := config.FormatManifestWithSource(km, kindPrev)
+	if err != nil {
+		t.Fatalf("FormatManifestWithSource(kind opt): %v", err)
+	}
+	if !strings.Contains(string(kindOut), `opt: "true" # str-true`) || strings.Contains(string(kindOut), "# bool-true") {
+		t.Fatalf("opt kind comment mismatch:\n%s", kindOut)
+	}
+
+	// 13. Sequence-item `- |2-` block literals (`ParamList` with leading spaces & leading blank line).
+	seqBlockSrc := []byte("celEnv: 1\nrules:\n  - id: R\n    kind: lint\n    target: file\n    severity: error\n    params:\n      - name: items\n        type: list(string)\n        default:\n          - \"  indented\\nnext\"\n          - \"\\n  afterblank\\nnext\"\n    cel: 'true'\n    message: m\n")
+	seqBlockOut, err := config.FormatRuleFileSource(seqBlockSrc)
+	if err != nil {
+		t.Fatalf("FormatRuleFileSource(seqBlockSrc): %v", err)
+	}
+	if !strings.Contains(string(seqBlockOut), "          - |2-\n") {
+		t.Fatalf("expected `- |2-` sequence block literal:\n%s", seqBlockOut)
+	}
+	seqParsed, err := config.ParseRuleFile(seqBlockOut)
+	if err != nil {
+		t.Fatalf("ParseRuleFile(seqBlockOut): %v", err)
+	}
+	gotList := seqParsed.Rules[0].Params[0].Default.List
+	if len(gotList) != 2 || gotList[0].Str != "  indented\nnext" || gotList[1].Str != "\n  afterblank\nnext" {
+		t.Fatalf("seq `- |2-` round-trip mismatch: %+v", gotList)
+	}
+
+	// 14. Leading UTF-8 BOM tolerated and stripped across all remaining YAML contract file types.
+	bom := []byte{0xEF, 0xBB, 0xBF}
+	if out, err := config.FormatWorkSource(append(slices.Clone(bom), []byte("use:\n  - .\n")...)); err != nil || bytes.HasPrefix(out, bom) {
+		t.Fatalf("FormatWorkSource(BOM): err=%v out=%q", err, out)
+	}
+	if out, err := config.FormatRuleFileSource(append(slices.Clone(bom), []byte("celEnv: 1\nrules: []\n")...)); err != nil || bytes.HasPrefix(out, bom) {
+		t.Fatalf("FormatRuleFileSource(BOM): err=%v out=%q", err, out)
+	}
+	if out, err := config.FormatTestSuiteSource(append(slices.Clone(bom), []byte("cases:\n  - name: c\n    files:\n      a.proto: \"syntax = \\\"proto3\\\";\"\n")...)); err != nil || bytes.HasPrefix(out, bom) {
+		t.Fatalf("FormatTestSuiteSource(BOM): err=%v out=%q", err, out)
+	}
+	if out, err := config.FormatMachineConfigSource(append(slices.Clone(bom), []byte("runner: auto\n")...)); err != nil || bytes.HasPrefix(out, bom) {
+		t.Fatalf("FormatMachineConfigSource(BOM): err=%v out=%q", err, out)
 	}
 }

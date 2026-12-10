@@ -829,6 +829,9 @@ rules: [NO_BAD]
 	}, &out); err != nil {
 		t.Fatalf("Run(--stdin-name pb/config.yaml): %v", err)
 	}
+	if err := Run(Options{WorkingDir: dir, Paths: []string{""}}, &out); !errors.Is(err, ErrParse) {
+		t.Fatalf("Run(empty path arg) = %v, want ErrParse", err)
+	}
 	if out.String() != wantCfg {
 		t.Fatalf("stdin pb/config.yaml =\n%s\nwant:\n%s", out.String(), wantCfg)
 	}
