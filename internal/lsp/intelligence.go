@@ -193,13 +193,13 @@ func (s *Server) Completion(ctx context.Context, params *protocol.CompletionPara
 	case base == config.ManifestFileName:
 		return protocol.CompletionItemSlice(s.completeManifestYAML(ctx, snap, absPath, raw, mapper, offset, linePrefix)), nil
 	case base == config.WorkFileName:
-		return protocol.CompletionItemSlice(completeWorkYAML(linePrefix)), nil
+		return protocol.CompletionItemSlice(completeWorkYAML(raw, mapper, offset, linePrefix)), nil
 	case config.IsRuleFileName(base):
-		return protocol.CompletionItemSlice(completeRulesYAML(raw, offset, linePrefix)), nil
+		return protocol.CompletionItemSlice(completeRulesYAML(raw, mapper, offset, linePrefix)), nil
 	case config.IsTestFileName(base):
 		return protocol.CompletionItemSlice(s.completeTestYAML(snap, absPath, raw, mapper, offset, linePrefix)), nil
 	case s.isMachineConfigFile(absPath):
-		return protocol.CompletionItemSlice(completeMachineConfigYAML(linePrefix)), nil
+		return protocol.CompletionItemSlice(completeMachineConfigYAML(raw, mapper, offset, linePrefix)), nil
 	case strings.HasSuffix(base, ".proto") || strings.HasSuffix(string(cu), ".proto"):
 		return protocol.CompletionItemSlice(s.completeProto(snap, cu, raw, mapper, offset, linePrefix)), nil
 	default:
@@ -231,46 +231,250 @@ func linePrefixBeforeOffset(text []byte, offset int) string {
 	return string(text[start:offset])
 }
 
-func completeWorkYAML(linePrefix string) []protocol.CompletionItem {
-	trimmed := strings.TrimSpace(linePrefix)
-	if strings.HasPrefix(linePrefix, " ") || strings.HasPrefix(linePrefix, "\t") {
+func parseYAMLLineKey(curRest string) (key string, hasColon bool) {
+	sepIdx := yamlMappingSeparatorIndex(curRest)
+	if sepIdx < 0 {
+		return strings.TrimSpace(curRest), false
+	}
+	if sepIdx+1 < len(curRest) && curRest[sepIdx+1] != ' ' && curRest[sepIdx+1] != '\t' {
+		return strings.TrimSpace(curRest), false
+	}
+	k := strings.TrimSpace(curRest[:sepIdx])
+	if len(k) >= 2 && ((k[0] == '"' && k[len(k)-1] == '"') || (k[0] == '\'' && k[len(k)-1] == '\'')) {
+		k = k[1 : len(k)-1]
+	}
+	return k, true
+}
+
+func isRawDashItem(linePrefix string) bool {
+	trimmedLeft := strings.TrimLeft(linePrefix, " \t")
+	return strings.HasPrefix(trimmedLeft, "-") && (len(trimmedLeft) == 1 || trimmedLeft[1] == ' ' || trimmedLeft[1] == '\t')
+}
+
+func canStartYAMLToken(s string, i int, flowDepth int) bool {
+	if i == 0 {
+		return true
+	}
+	prev := s[i-1]
+	return prev == ' ' || prev == '\t' || (flowDepth > 0 && (prev == '[' || prev == '{' || prev == ',' || prev == ':'))
+}
+
+// scanYAMLHeader scans a single YAML line prefix in one quote- and flow-aware pass,
+// returning the mapping separator index (first unquoted `:` followed by whitespace/EOL
+// before any comment, falling back to the first unquoted `:` before any comment, or -1)
+// and whether an unquoted `#` comment appears.
+func scanYAMLHeader(s string) (sepIdx int, hasComment bool) {
+	var quote byte
+	flowDepth := 0
+	firstColon := -1
+	sepIdx = -1
+	for i := 0; i < len(s); i++ {
+		b := s[i]
+		if quote != 0 {
+			if quote == '"' && b == '\\' && i+1 < len(s) {
+				i++
+				continue
+			}
+			if quote == '\'' && b == '\'' && i+1 < len(s) && s[i+1] == '\'' {
+				i++
+				continue
+			}
+			if b == quote {
+				quote = 0
+			}
+			continue
+		}
+		switch b {
+		case '"', '\'':
+			if canStartYAMLToken(s, i, flowDepth) {
+				quote = b
+			}
+		case '[', '{':
+			if canStartYAMLToken(s, i, flowDepth) {
+				flowDepth++
+			}
+		case ']', '}':
+			if flowDepth > 0 {
+				flowDepth--
+			}
+		case '#':
+			if i == 0 || s[i-1] == ' ' || s[i-1] == '\t' {
+				if sepIdx < 0 {
+					sepIdx = firstColon
+				}
+				return sepIdx, true
+			}
+		case ':':
+			if firstColon < 0 {
+				firstColon = i
+			}
+			if sepIdx < 0 && (i+1 == len(s) || s[i+1] == ' ' || s[i+1] == '\t') {
+				sepIdx = i
+			}
+		}
+	}
+	if sepIdx < 0 {
+		sepIdx = firstColon
+	}
+	return sepIdx, false
+}
+
+func hasUnquotedYAMLComment(s string) bool {
+	_, hasComment := scanYAMLHeader(s)
+	return hasComment
+}
+
+func isValidYAMLDynamicMappingKey(rawKey string) bool {
+	s := strings.TrimSpace(rawKey)
+	if strings.HasPrefix(s, "{") {
+		s = strings.TrimSpace(s[1:])
+	}
+	if s == "" {
+		return false
+	}
+	if s[0] == '"' || s[0] == '\'' {
+		q := s[0]
+		for i := 1; i < len(s); i++ {
+			b := s[i]
+			if q == '"' && b == '\\' && i+1 < len(s) {
+				i++
+				continue
+			}
+			if q == '\'' && b == '\'' && i+1 < len(s) && s[i+1] == '\'' {
+				i++
+				continue
+			}
+			if b == q {
+				return i == len(s)-1 && strings.TrimSpace(s[1:i]) != ""
+			}
+		}
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case ' ', '\t', '[', ']', '{', '}', ',':
+			return false
+		}
+	}
+	return true
+}
+
+func isBlockedYAMLPrefix(linePrefix string) bool {
+	return strings.TrimLeft(linePrefix, " \t") == "-" || hasUnquotedYAMLComment(linePrefix)
+}
+
+func completeTrustYAMLSection(
+	raw []byte,
+	mapper *protocol.Mapper,
+	offset int,
+	linePrefix string,
+	ancPath []string,
+	curKey string,
+	hasColon bool,
+	rawDashItem bool,
+) []protocol.CompletionItem {
+	inTop := len(ancPath) == 1
+	inRuleItem := len(ancPath) == 2 && (ancPath[1] == "modules" || ancPath[1] == "plugins")
+	if (!inTop && !inRuleItem) || (inTop && rawDashItem) {
 		return nil
 	}
-	if strings.Contains(trimmed, ":") {
+	if hasColon {
+		rep := yamlValuePrefixAndRange(raw, mapper, offset, linePrefix, true)
+		switch curKey {
+		case "posture":
+			return filterStaticYAMLValueItems([]yamlKeyDoc{
+				{"allow-unsigned", "Permit unsigned modules or plugins"},
+				{"require-provenance", "Require verified cryptographic provenance"},
+			}, rep)
+		case "min_tier":
+			if !inTop {
+				return nil
+			}
+			return filterStaticYAMLValueItems([]yamlKeyDoc{
+				{"Strong", "Require strong namespace/container isolation"},
+				{"OS", "Permit host OS sandbox (`default`)"},
+			}, rep)
+		case "allow_local":
+			if !inTop {
+				return nil
+			}
+			return filterStaticYAMLValueItems([]yamlKeyDoc{
+				{"true", "Permit sandboxed local host plugin commands"},
+				{"false", "Forbid local host plugin commands (`default`)"},
+			}, rep)
+		}
 		return nil
+	}
+	if inRuleItem {
+		return makeYAMLKeyItems([]yamlKeyDoc{
+			{"prefix", "Segment-aligned module or plugin path prefix"},
+			{"posture", "Rule trust posture (`allow-unsigned` | `require-provenance`)"},
+			{"issuer", "Expected OIDC token issuer URL for Sigstore verification"},
+			{"san", "Expected certificate Subject Alternative Name"},
+			{"keys", "List of inline PEM public keys or armored OpenPGP key blocks"},
+		})
 	}
 	return makeYAMLKeyItems([]yamlKeyDoc{
-		{"use", "Workspace member module directories (`use: [a, b]`)"},
-		{"replace", "Workspace-wide dependency replacements"},
-		{"trust", "Workspace-wide provenance trust floor"},
+		{"posture", "Default trust posture (`allow-unsigned` | `require-provenance`)"},
+		{"allow_local", "Allow sandboxed `local` host plugin commands in `generate.plugins`"},
+		{"min_tier", "Minimum sandbox isolation tier (`Strong` | `OS`)"},
+		{"modules", "Longest-prefix module/ruleset trust rules (`prefix`, `posture`, `issuer`, `san`, `keys`)"},
+		{"plugins", "Longest-prefix OCI plugin trust rules (`prefix`, `posture`, `issuer`, `san`, `keys`)"},
 	})
 }
 
-func completeMachineConfigYAML(linePrefix string) []protocol.CompletionItem {
-	trimmed := strings.TrimSpace(linePrefix)
-	if strings.HasPrefix(linePrefix, " ") || strings.HasPrefix(linePrefix, "\t") {
+func completeWorkYAML(raw []byte, mapper *protocol.Mapper, offset int, linePrefix string) []protocol.CompletionItem {
+	if isBlockedYAMLPrefix(linePrefix) {
 		return nil
 	}
-	if key, _, hasColon := strings.Cut(trimmed, ":"); hasColon {
-		switch strings.TrimSpace(key) {
+	indent := len(linePrefix) - len(strings.TrimLeft(linePrefix, " \t"))
+	_, _, curRest := yamlLineKeyColumnAndText(linePrefix)
+	curKey, hasColon := parseYAMLLineKey(curRest)
+	rawDashItem := isRawDashItem(linePrefix)
+	if indent == 0 && !rawDashItem {
+		if hasColon {
+			return nil
+		}
+		return makeYAMLKeyItems([]yamlKeyDoc{
+			{"use", "Workspace member module directories (`use: [a, b]`)"},
+			{"replace", "Workspace-wide dependency replacements"},
+			{"trust", "Workspace-wide provenance trust floor"},
+		})
+	}
+	ancPath := enclosingYAMLSectionPath(raw, offset, indent, rawDashItem)
+	if len(ancPath) > 0 && ancPath[0] == "trust" {
+		return completeTrustYAMLSection(raw, mapper, offset, linePrefix, ancPath, curKey, hasColon, rawDashItem)
+	}
+	return nil
+}
+
+func completeMachineConfigYAML(raw []byte, mapper *protocol.Mapper, offset int, linePrefix string) []protocol.CompletionItem {
+	if strings.HasPrefix(linePrefix, " ") || strings.HasPrefix(linePrefix, "\t") || isRawDashItem(linePrefix) || isBlockedYAMLPrefix(linePrefix) {
+		return nil
+	}
+	_, _, curRest := yamlLineKeyColumnAndText(linePrefix)
+	curKey, hasColon := parseYAMLLineKey(curRest)
+	if hasColon {
+		rep := yamlValuePrefixAndRangeOpts(raw, mapper, offset, linePrefix, yamlValueOpts{hasColon: true, allowComma: curKey == "proxy"})
+		switch curKey {
 		case "runner":
-			return []protocol.CompletionItem{
-				{Label: "auto", Kind: protocol.CompletionItemKindEnumMember, Detail: protocol.NewOptional("Prefer native OS sandbox, falling back to Docker/Podman (`default`)")},
-				{Label: "native", Kind: protocol.CompletionItemKindEnumMember, Detail: protocol.NewOptional("Require native OS sandbox without container fallback")},
-				{Label: "docker", Kind: protocol.CompletionItemKindEnumMember, Detail: protocol.NewOptional("Run OCI plugins in Docker")},
-				{Label: "podman", Kind: protocol.CompletionItemKindEnumMember, Detail: protocol.NewOptional("Run OCI plugins in Podman")},
-			}
+			return filterStaticYAMLValueItems([]yamlKeyDoc{
+				{"auto", "Prefer native OS sandbox, falling back to Docker/Podman (`default`)"},
+				{"native", "Require native OS sandbox without container fallback"},
+				{"docker", "Run OCI plugins in Docker"},
+				{"podman", "Run OCI plugins in Podman"},
+			}, rep)
 		case "plugin_pull":
-			return []protocol.CompletionItem{
-				{Label: "if-not-present", Kind: protocol.CompletionItemKindEnumMember, Detail: protocol.NewOptional("Pull plugin image only when absent from local store (`default`)")},
-				{Label: "always", Kind: protocol.CompletionItemKindEnumMember, Detail: protocol.NewOptional("Resolve and verify plugin manifest on every run")},
-				{Label: "never", Kind: protocol.CompletionItemKindEnumMember, Detail: protocol.NewOptional("Never contact registries; require cached plugin image")},
-			}
+			return filterStaticYAMLValueItems([]yamlKeyDoc{
+				{"if-not-present", "Pull plugin image only when absent from local store (`default`)"},
+				{"always", "Resolve and verify plugin manifest on every run"},
+				{"never", "Never contact registries; require cached plugin image"},
+			}, rep)
 		case "proxy":
-			return []protocol.CompletionItem{
-				{Label: "direct", Kind: protocol.CompletionItemKindEnumMember, Detail: protocol.NewOptional("Fetch modules directly from VCS origins (`default`)")},
-				{Label: "off", Kind: protocol.CompletionItemKindEnumMember, Detail: protocol.NewOptional("Forbid network module fetches")},
-			}
+			return filterStaticYAMLValueItems([]yamlKeyDoc{
+				{"direct", "Fetch modules directly from VCS origins (`default`)"},
+				{"off", "Forbid network module fetches"},
+			}, rep)
 		}
 		return nil
 	}
@@ -287,40 +491,40 @@ func completeMachineConfigYAML(linePrefix string) []protocol.CompletionItem {
 }
 
 func (s *Server) completeTestYAML(snap *Snapshot, absPath string, raw []byte, mapper *protocol.Mapper, offset int, linePrefix string) []protocol.CompletionItem {
+	if isBlockedYAMLPrefix(linePrefix) {
+		return nil
+	}
 	indent := len(linePrefix) - len(strings.TrimLeft(linePrefix, " \t"))
 	_, _, curRest := yamlLineKeyColumnAndText(linePrefix)
-	curKey, _, hasColon := strings.Cut(curRest, ":")
-	curKey = strings.TrimSpace(curKey)
-	trimmedLeft := strings.TrimLeft(linePrefix, " \t")
-	rawDashItem := strings.HasPrefix(trimmedLeft, "-") && (len(trimmedLeft) == 1 || trimmedLeft[1] == ' ' || trimmedLeft[1] == '\t')
+	curKey, hasColon := parseYAMLLineKey(curRest)
+	rawDashItem := isRawDashItem(linePrefix)
 	isSeqItem := rawDashItem && !hasColon
-	ancPath := enclosingYAMLSectionPath(raw, offset, indent)
-	lastAnc := ""
-	if len(ancPath) > 0 {
-		lastAnc = ancPath[len(ancPath)-1]
-	}
+	ancPath := enclosingYAMLSectionPath(raw, offset, indent, rawDashItem)
+	inWant := len(ancPath) == 2 && ancPath[0] == "cases" && ancPath[1] == "want"
+	inRulesList := (len(ancPath) == 1 && ancPath[0] == "rules") || (len(ancPath) == 2 && ancPath[0] == "cases" && ancPath[1] == "rules")
 
-	if (hasColon && curKey == "rules") || (isSeqItem && lastAnc == "rules") {
-		prefix, repRng := yamlValuePrefixAndRange(raw, mapper, offset, linePrefix, hasColon)
-		return s.siblingRuleCompletionItems(snap, absPath, prefix, repRng, true, false)
+	if (hasColon && curKey == "rules" && ((indent == 0 && !rawDashItem) || (len(ancPath) == 1 && ancPath[0] == "cases"))) || (isSeqItem && inRulesList) {
+		rep := yamlValuePrefixAndRangeOpts(raw, mapper, offset, linePrefix, yamlValueOpts{hasColon: hasColon, requireSeq: hasColon})
+		return s.siblingRuleCompletionItems(snap, absPath, rep, true, false)
 	}
-	if hasColon && curKey == "rule" && isInsideTestWantSection(raw, offset, indent) {
-		prefix, repRng := yamlValuePrefixAndRange(raw, mapper, offset, linePrefix, true)
-		return s.siblingRuleCompletionItems(snap, absPath, prefix, repRng, false, false)
+	if hasColon && curKey == "rule" && inWant {
+		rep := yamlValuePrefixAndRange(raw, mapper, offset, linePrefix, true)
+		return s.siblingRuleCompletionItems(snap, absPath, rep, false, false)
 	}
-	if hasColon && (curKey == "severity" || lastAnc == "severity") {
-		prefix, repRng := yamlValuePrefixAndRange(raw, mapper, offset, linePrefix, true)
+	sepIdx := yamlMappingSeparatorIndex(curRest)
+	if hasColon && ((curKey == "severity" && inWant) || (!rawDashItem && len(ancPath) == 2 && ancPath[0] == "cases" && ancPath[1] == "severity" && sepIdx > 0 && isValidYAMLDynamicMappingKey(curRest[:sepIdx]))) {
+		rep := yamlValuePrefixAndRange(raw, mapper, offset, linePrefix, true)
 		return filterStaticYAMLValueItems([]yamlKeyDoc{
 			{"error", "Fail with a non-zero exit code"},
 			{"warning", "Report finding without failing by default"},
-		}, prefix, repRng)
+		}, rep)
 	}
-	if !hasColon && !isSeqItem && lastAnc == "severity" {
-		prefix, repRng := yamlValuePrefixAndRange(raw, mapper, offset, linePrefix, false)
-		return s.siblingRuleCompletionItems(snap, absPath, prefix, repRng, true, true)
+	if !hasColon && !isSeqItem && len(ancPath) == 2 && ancPath[0] == "cases" && ancPath[1] == "severity" {
+		rep := yamlValuePrefixAndRange(raw, mapper, offset, linePrefix, false)
+		return s.siblingRuleCompletionItems(snap, absPath, rep, true, true)
 	}
 
-	if indent == 0 {
+	if indent == 0 && !rawDashItem {
 		if hasColon {
 			return nil
 		}
@@ -329,14 +533,14 @@ func (s *Server) completeTestYAML(snap *Snapshot, absPath string, raw []byte, ma
 			{"cases", "Declarative lint and breaking test cases"},
 		})
 	}
-	if isInsideTestWantSection(raw, offset, indent) {
+	if inWant {
 		if hasColon {
 			if curKey == "base" {
-				prefix, repRng := yamlValuePrefixAndRange(raw, mapper, offset, linePrefix, true)
+				rep := yamlValuePrefixAndRange(raw, mapper, offset, linePrefix, true)
 				return filterStaticYAMLValueItems([]yamlKeyDoc{
 					{"true", "Anchor expected finding on baseline schema"},
 					{"false", "Anchor expected finding on candidate schema"},
-				}, prefix, repRng)
+				}, rep)
 			}
 			return nil
 		}
@@ -352,7 +556,7 @@ func (s *Server) completeTestYAML(snap *Snapshot, absPath string, raw []byte, ma
 			{"base", "Expect diagnostic anchored on baseline schema (`true` for deleted entities)"},
 		})
 	}
-	if hasColon {
+	if hasColon || len(ancPath) != 1 || ancPath[0] != "cases" {
 		return nil
 	}
 	return makeYAMLKeyItems([]yamlKeyDoc{
@@ -369,25 +573,6 @@ func (s *Server) completeTestYAML(snap *Snapshot, absPath string, raw []byte, ma
 		{"want", "Expected diagnostics (`rule`, `severity`, `path`, `line`, `column`, `message`, `base`)"},
 		{"want_fixed", "Expected `--fix` output `.proto` file map for a lint case"},
 	})
-}
-
-func isInsideTestWantSection(raw []byte, offset int, curIndent int) bool {
-	prefix := string(raw[:min(len(raw), max(0, offset))])
-	lines := strings.Split(strings.ReplaceAll(prefix, "\r\n", "\n"), "\n")
-	for i := len(lines) - 2; i >= 0; i-- {
-		l := lines[i]
-		if strings.TrimSpace(l) == "" || strings.HasPrefix(strings.TrimSpace(l), "#") {
-			continue
-		}
-		_, keyCol, rest := yamlLineKeyColumnAndText(l)
-		if keyCol >= curIndent {
-			continue
-		}
-		if key, _, ok := strings.Cut(rest, ":"); ok {
-			return strings.TrimSpace(key) == "want"
-		}
-	}
-	return false
 }
 
 type yamlKeyDoc struct {
@@ -408,25 +593,11 @@ func makeYAMLKeyItems(keys []yamlKeyDoc) []protocol.CompletionItem {
 	return out
 }
 
-func enclosingYAMLTopKey(text []byte, offset int) string {
-	prefix := string(text[:min(len(text), max(0, offset))])
-	lines := strings.Split(strings.ReplaceAll(prefix, "\r\n", "\n"), "\n")
-	for i := len(lines) - 2; i >= 0; i-- {
-		line := lines[i]
-		if len(line) == 0 || line[0] == ' ' || line[0] == '\t' || line[0] == '#' {
-			continue
-		}
-		if key, _, ok := strings.Cut(line, ":"); ok {
-			return strings.TrimSpace(key)
-		}
-	}
-	return ""
-}
-
-func enclosingYAMLSectionPath(text []byte, offset int, curIndent int) []string {
+func enclosingYAMLSectionPath(text []byte, offset int, curIndent int, curIsDash bool) []string {
 	prefix := string(text[:min(len(text), max(0, offset))])
 	lines := strings.Split(strings.ReplaceAll(prefix, "\r\n", "\n"), "\n")
 	bound := curIndent
+	allowIndentless := curIsDash
 	var rev []string
 	for i := len(lines) - 2; i >= 0; i-- {
 		l := lines[i]
@@ -436,16 +607,24 @@ func enclosingYAMLSectionPath(text []byte, offset int, curIndent int) []string {
 		}
 		_, keyCol, rest := yamlLineKeyColumnAndText(l)
 		if keyCol >= bound {
-			continue
-		}
-		if key, _, ok := strings.Cut(rest, ":"); ok {
-			k := strings.TrimSpace(key)
-			if k != "" {
-				rev = append(rev, k)
-				bound = keyCol
-				if bound == 0 {
-					break
+			// Support YAML 1.2 indentless block sequences (`key:\n- item` and
+			// `- key:\n  - item`) where the sequence indicator `-` shares its
+			// column with its parent mapping key.
+			if len(rev) == 0 && allowIndentless && keyCol == bound {
+				allowIndentless = false
+				if !yamlMappingValueIsEmpty(rest) {
+					continue
 				}
+			} else {
+				continue
+			}
+		}
+		if k, ok := parseYAMLLineKey(rest); ok && k != "" {
+			rev = append(rev, k)
+			bound = keyCol
+			allowIndentless = false
+			if bound == 0 {
+				break
 			}
 		}
 	}
@@ -453,61 +632,301 @@ func enclosingYAMLSectionPath(text []byte, offset int, curIndent int) []string {
 	return rev
 }
 
-func yamlMappingSeparatorIndex(rest string) int {
-	for i := 0; i < len(rest); i++ {
-		if rest[i] == ':' && (i+1 == len(rest) || rest[i+1] == ' ' || rest[i+1] == '\t') {
-			return i
-		}
+func yamlMappingValueIsEmpty(rest string) bool {
+	sepIdx := yamlMappingSeparatorIndex(rest)
+	if sepIdx < 0 {
+		return false
 	}
-	return strings.IndexByte(rest, ':')
+	if sepIdx+1 < len(rest) && rest[sepIdx+1] != ' ' && rest[sepIdx+1] != '\t' {
+		return false
+	}
+	after := strings.TrimSpace(rest[sepIdx+1:])
+	return after == "" || strings.HasPrefix(after, "#")
 }
 
-func yamlValuePrefixAndRange(raw []byte, mapper *protocol.Mapper, offset int, linePrefix string, hasColon bool) (string, *protocol.Range) {
+func yamlMappingSeparatorIndex(rest string) int {
+	sepIdx, _ := scanYAMLHeader(rest)
+	return sepIdx
+}
+
+type yamlValueReplace struct {
+	prefix        string
+	rng           *protocol.Range
+	leadSpace     bool
+	trailSpace    bool
+	suppressColon bool
+	blocked       bool
+}
+
+func (r yamlValueReplace) apply(it *protocol.CompletionItem, newText string) {
+	if r.leadSpace {
+		newText = " " + newText
+	}
+	if r.trailSpace && !strings.HasSuffix(newText, " ") && !strings.HasSuffix(newText, "\t") {
+		newText += " "
+	}
+	if r.leadSpace || r.trailSpace {
+		it.FilterText = protocol.NewOptional(it.Label)
+	}
+	if newText != it.Label {
+		it.InsertText = protocol.NewOptional(newText)
+	}
+	if r.rng != nil {
+		it.TextEdit = &protocol.TextEdit{Range: *r.rng, NewText: newText}
+	}
+}
+
+func hasClosingParenBeforeDelim(rest []byte) bool {
+	depth := 0
+	for i := 0; i < len(rest); i++ {
+		switch rest[i] {
+		case '(':
+			depth++
+		case ')':
+			if depth == 0 {
+				return true
+			}
+			depth--
+		case '\n', '\r', '[', ']', '{', '}', '"', '\'':
+			return false
+		case ':':
+			if i+1 >= len(rest) || rest[i+1] == ' ' || rest[i+1] == '\t' || rest[i+1] == '\r' || rest[i+1] == '\n' ||
+				rest[i+1] == ',' || rest[i+1] == ']' || rest[i+1] == '}' {
+				return false
+			}
+		case '#':
+			if i == 0 || rest[i-1] == ' ' || rest[i-1] == '\t' {
+				return false
+			}
+		}
+	}
+	return false
+}
+
+type yamlValueOpts struct {
+	hasColon   bool
+	requireSeq bool
+	allowComma bool
+}
+
+func yamlValuePrefixAndRange(raw []byte, mapper *protocol.Mapper, offset int, linePrefix string, hasColon bool) yamlValueReplace {
+	return yamlValuePrefixAndRangeOpts(raw, mapper, offset, linePrefix, yamlValueOpts{hasColon: hasColon})
+}
+
+func yamlValuePrefixAndRangeOpts(raw []byte, mapper *protocol.Mapper, offset int, linePrefix string, opts yamlValueOpts) yamlValueReplace {
 	lineStartB := offset - len(linePrefix)
-	minRel := 0
-	if hasColon {
-		_, keyCol, rest := yamlLineKeyColumnAndText(linePrefix)
+	_, keyCol, rest := yamlLineKeyColumnAndText(linePrefix)
+	minRel := keyCol
+	if opts.hasColon {
 		if colonIdx := yamlMappingSeparatorIndex(rest); colonIdx >= 0 {
 			minRel = keyCol + colonIdx + 1
 		}
-	} else {
-		trimmed := strings.TrimLeft(linePrefix, " \t")
-		lead := len(linePrefix) - len(trimmed)
-		if strings.HasPrefix(trimmed, "-") {
-			minRel = lead + 1
-		} else {
-			minRel = lead
-		}
 	}
+	isMappingKey := !opts.hasColon && !isRawDashItem(linePrefix)
 	rel := len(linePrefix)
-	startRel := rel
-	for startRel > minRel {
-		b := linePrefix[startRel-1]
-		if b == ' ' || b == '\t' || b == '[' || b == ']' || b == ',' || b == '"' || b == '\'' {
+	startRel := minRel
+	parenDepth := 0
+	seqDepth := 0
+	mapDepth := 0
+	var quote byte
+	hasToken := false
+	closedToken := false
+	inCommaList := false
+	blocked := false
+	for i := minRel; i < rel; i++ {
+		b := linePrefix[i]
+		if quote != 0 {
+			if quote == '"' && b == '\\' && i+1 < rel {
+				i++
+				continue
+			}
+			if quote == '\'' && b == '\'' && i+1 < rel && linePrefix[i+1] == '\'' {
+				i++
+				continue
+			}
+			if b == quote {
+				quote = 0
+				parenDepth = 0
+				hasToken = false
+				closedToken = true
+			}
+			continue
+		}
+		if b == '#' && (i == 0 || linePrefix[i-1] == ' ' || linePrefix[i-1] == '\t') {
+			blocked = true
 			break
 		}
-		startRel--
+		switch {
+		case b == '"' || b == '\'':
+			if hasToken || closedToken || inCommaList {
+				blocked = true
+				break
+			}
+			quote = b
+			parenDepth = 0
+			startRel = i + 1
+		case b == '[':
+			if !opts.requireSeq || !opts.hasColon || hasToken || closedToken || seqDepth > 0 || inCommaList {
+				blocked = true
+				break
+			}
+			seqDepth++
+			parenDepth = 0
+			startRel = i + 1
+		case b == '{':
+			if !isMappingKey || hasToken || closedToken || mapDepth > 0 {
+				blocked = true
+				break
+			}
+			mapDepth++
+			parenDepth = 0
+			startRel = i + 1
+		case b == ']':
+			if seqDepth == 0 {
+				blocked = true
+				break
+			}
+			seqDepth--
+			parenDepth = 0
+			hasToken = false
+			closedToken = true
+		case b == '}':
+			if mapDepth == 0 {
+				blocked = true
+				break
+			}
+			mapDepth--
+			parenDepth = 0
+			hasToken = false
+			closedToken = true
+		case parenDepth == 0 && b == ',':
+			if seqDepth > 0 && (hasToken || closedToken) {
+				hasToken = false
+				closedToken = false
+				startRel = i + 1
+			} else if seqDepth == 0 && opts.allowComma && hasToken && !closedToken {
+				inCommaList = true
+				hasToken = false
+				closedToken = false
+				startRel = i + 1
+			} else {
+				blocked = true
+				break
+			}
+		case parenDepth == 0 && (b == ' ' || b == '\t'):
+			if !hasToken && !closedToken {
+				startRel = i + 1
+			} else {
+				closedToken = true
+			}
+		case b == '(':
+			if closedToken {
+				blocked = true
+				break
+			}
+			parenDepth++
+			hasToken = true
+		case b == ')':
+			if closedToken {
+				blocked = true
+				break
+			}
+			if parenDepth > 0 {
+				parenDepth--
+			}
+			hasToken = true
+		default:
+			if closedToken {
+				blocked = true
+				break
+			}
+			hasToken = true
+		}
+		if blocked {
+			break
+		}
 	}
+	if closedToken || (opts.requireSeq && seqDepth == 0) {
+		blocked = true
+	}
+	if blocked {
+		return yamlValueReplace{blocked: true}
+	}
+
 	prefix := linePrefix[startRel:rel]
-	if mapper == nil {
-		return prefix, nil
-	}
+	leadSpace := opts.hasColon && startRel == minRel
 	endB := offset
-	for endB < len(raw) {
-		b := raw[endB]
-		if b == '\n' || b == '\r' || b == ' ' || b == '\t' || b == '[' || b == ']' || b == ',' || b == '"' || b == '\'' || (!hasColon && b == ':') {
-			break
+	if quote != 0 {
+		for endB < len(raw) {
+			b := raw[endB]
+			if b == '\n' || b == '\r' {
+				break
+			}
+			if quote == '"' && b == '\\' && endB+1 < len(raw) && raw[endB+1] != '\n' && raw[endB+1] != '\r' {
+				endB += 2
+				continue
+			}
+			if quote == '\'' && b == '\'' && endB+1 < len(raw) && raw[endB+1] == '\'' {
+				endB += 2
+				continue
+			}
+			if b == quote {
+				break
+			}
+			endB++
 		}
-		endB++
+	} else {
+		endParen := parenDepth
+		for endB < len(raw) {
+			b := raw[endB]
+			if b == '\n' || b == '\r' || b == '[' || b == ']' || b == '{' || b == '}' || b == '"' || b == '\'' {
+				break
+			}
+			if b == '#' && (endB == lineStartB || raw[endB-1] == ' ' || raw[endB-1] == '\t' || (endB == offset && prefix == "")) {
+				break
+			}
+			if b == ' ' || b == '\t' {
+				if endParen == 0 {
+					break
+				}
+				j := endB
+				for j < len(raw) && (raw[j] == ' ' || raw[j] == '\t') {
+					j++
+				}
+				if j >= len(raw) || !hasClosingParenBeforeDelim(raw[j:]) {
+					break
+				}
+			}
+			if b == ',' && (endParen == 0 || !hasClosingParenBeforeDelim(raw[endB+1:])) {
+				break
+			}
+			if isMappingKey && endParen == 0 && b == ':' && (endB+1 >= len(raw) || raw[endB+1] == ' ' || raw[endB+1] == '\t' || raw[endB+1] == '\r' || raw[endB+1] == '\n') {
+				break
+			}
+			if b == '(' {
+				endParen++
+			} else if b == ')' && endParen > 0 {
+				endParen--
+			}
+			endB++
+		}
+	}
+	trailSpace := quote == 0 && endB < len(raw) && raw[endB] == '#'
+	suppressColon := quote != 0 || (isMappingKey && endB < len(raw) && raw[endB] == ':')
+	if mapper == nil {
+		return yamlValueReplace{prefix: prefix, leadSpace: leadSpace, trailSpace: trailSpace, suppressColon: suppressColon}
 	}
 	rng := mapper.OffsetRange(lineStartB+startRel, endB)
-	return prefix, &rng
+	return yamlValueReplace{prefix: prefix, rng: &rng, leadSpace: leadSpace, trailSpace: trailSpace, suppressColon: suppressColon}
 }
 
-func filterStaticYAMLValueItems(vals []yamlKeyDoc, prefix string, repRng *protocol.Range) []protocol.CompletionItem {
+func filterStaticYAMLValueItems(vals []yamlKeyDoc, rep yamlValueReplace) []protocol.CompletionItem {
+	if rep.blocked {
+		return nil
+	}
 	var out []protocol.CompletionItem
 	for _, v := range vals {
-		if !strings.HasPrefix(v.key, prefix) {
+		if !strings.HasPrefix(v.key, rep.prefix) {
 			continue
 		}
 		it := protocol.CompletionItem{
@@ -515,9 +934,7 @@ func filterStaticYAMLValueItems(vals []yamlKeyDoc, prefix string, repRng *protoc
 			Kind:   protocol.CompletionItemKindEnumMember,
 			Detail: protocol.NewOptional(v.doc),
 		}
-		if repRng != nil {
-			it.TextEdit = &protocol.TextEdit{Range: *repRng, NewText: v.key}
-		}
+		rep.apply(&it, v.key)
 		out = append(out, it)
 	}
 	return out
@@ -813,19 +1230,13 @@ func (s *Server) contextForManifestPath(absPath string) *contextState {
 	return nil
 }
 
-func (s *Server) manifestRuleCompletionItems(
+func (s *Server) loadManifestRulesetsForCompletion(
 	ctx context.Context,
 	snap *Snapshot,
 	absPath string,
 	raw []byte,
 	offset int,
-	wantKind check.Kind,
-	prefix string,
-	repRng *protocol.Range,
-	includeTags bool,
-	onlyParameterized bool,
-	appendColon bool,
-) []protocol.CompletionItem {
+) []*check.ImportedRuleset {
 	m := parseManifestRulesetsResilient(raw, offset)
 	if m == nil {
 		return nil
@@ -846,32 +1257,7 @@ func (s *Server) manifestRuleCompletionItems(
 	if cs := s.contextForManifestPath(absPath); cs != nil {
 		matchWorld = cs.effectiveWorld()
 	}
-
-	var out []protocol.CompletionItem
-	seen := make(map[string]bool)
-	addCandidate := func(label, detail string, kind protocol.CompletionItemKind) {
-		if seen[label] || !strings.HasPrefix(label, prefix) {
-			return
-		}
-		seen[label] = true
-		newText := label
-		if appendColon {
-			newText = label + ": "
-		}
-		it := protocol.CompletionItem{
-			Label:  label,
-			Kind:   kind,
-			Detail: protocol.NewOptional(detail),
-		}
-		if newText != label {
-			it.InsertText = protocol.NewOptional(newText)
-		}
-		if repRng != nil {
-			it.TextEdit = &protocol.TextEdit{Range: *repRng, NewText: newText}
-		}
-		out = append(out, it)
-	}
-
+	var all []*check.ImportedRuleset
 	for _, imp := range imports {
 		loaded, _, lErr := check.LoadRulesets(ctx, check.RulesetLoadOptions{
 			World:         matchWorld,
@@ -887,23 +1273,144 @@ func (s *Server) manifestRuleCompletionItems(
 			continue
 		}
 		for _, ir := range loaded {
-			if ir == nil || ir.Ruleset == nil {
+			if ir != nil && ir.Ruleset != nil {
+				all = append(all, ir)
+			}
+		}
+	}
+	return all
+}
+
+func (s *Server) manifestRuleCompletionItems(
+	ctx context.Context,
+	snap *Snapshot,
+	absPath string,
+	raw []byte,
+	offset int,
+	wantKind check.Kind,
+	rep yamlValueReplace,
+	includeTags bool,
+	onlyParameterized bool,
+	appendColon bool,
+) []protocol.CompletionItem {
+	if rep.blocked {
+		return nil
+	}
+	rulesets := s.loadManifestRulesetsForCompletion(ctx, snap, absPath, raw, offset)
+	if len(rulesets) == 0 {
+		return nil
+	}
+
+	var out []protocol.CompletionItem
+	seen := make(map[string]bool)
+	addCandidate := func(label, detail string, kind protocol.CompletionItemKind) {
+		if seen[label] || !strings.HasPrefix(label, rep.prefix) {
+			return
+		}
+		seen[label] = true
+		newText := label
+		if appendColon && !rep.suppressColon {
+			newText = label + ": "
+		}
+		it := protocol.CompletionItem{
+			Label:  label,
+			Kind:   kind,
+			Detail: protocol.NewOptional(detail),
+		}
+		rep.apply(&it, newText)
+		out = append(out, it)
+	}
+
+	for _, ir := range rulesets {
+		for _, r := range ir.Ruleset.Rules {
+			if r.Kind != wantKind {
 				continue
 			}
-			for _, r := range ir.Ruleset.Rules {
-				if r.Kind != wantKind {
+			if onlyParameterized && len(r.ParamDefs) == 0 {
+				continue
+			}
+			qID := ir.Alias + ":" + r.ID
+			addCandidate(qID, fmt.Sprintf("%s rule (%s, target: %s)", r.Kind, r.Severity, r.Target), protocol.CompletionItemKindConstant)
+			if includeTags {
+				for _, tg := range r.Tags {
+					qTag := ir.Alias + ":" + tg
+					addCandidate(qTag, fmt.Sprintf("%s tag in %s", r.Kind, ir.Alias), protocol.CompletionItemKindModule)
+				}
+			}
+		}
+	}
+	slices.SortFunc(out, func(a, b protocol.CompletionItem) int { return strings.Compare(a.Label, b.Label) })
+	return out
+}
+
+func (s *Server) manifestRuleParamCompletionItems(
+	ctx context.Context,
+	snap *Snapshot,
+	absPath string,
+	raw []byte,
+	mapper *protocol.Mapper,
+	offset int,
+	linePrefix string,
+	wantKind check.Kind,
+	ruleSel string,
+	curKey string,
+	hasColon bool,
+) []protocol.CompletionItem {
+	rulesets := s.loadManifestRulesetsForCompletion(ctx, snap, absPath, raw, offset)
+	if len(rulesets) == 0 {
+		return nil
+	}
+
+	selAlias, selName, hasAlias := strings.Cut(ruleSel, ":")
+	matchesRule := func(alias string, r check.RuleDefinition) bool {
+		if r.Kind != wantKind {
+			return false
+		}
+		if hasAlias {
+			if alias != selAlias {
+				return false
+			}
+			return r.ID == selName || slices.Contains(r.Tags, selName)
+		}
+		return r.ID == ruleSel || slices.Contains(r.Tags, ruleSel)
+	}
+
+	rep := yamlValuePrefixAndRange(raw, mapper, offset, linePrefix, hasColon)
+	if rep.blocked {
+		return nil
+	}
+	var out []protocol.CompletionItem
+	seen := make(map[string]bool)
+	for _, ir := range rulesets {
+		for _, r := range ir.Ruleset.Rules {
+			if !matchesRule(ir.Alias, r) {
+				continue
+			}
+			for _, pd := range r.ParamDefs {
+				if hasColon {
+					if pd.Name == curKey && pd.ParsedType.Name == "bool" {
+						return filterStaticYAMLValueItems([]yamlKeyDoc{
+							{"true", "Boolean true"},
+							{"false", "Boolean false"},
+						}, rep)
+					}
 					continue
 				}
-				if !onlyParameterized || len(r.ParamDefs) > 0 {
-					qID := ir.Alias + ":" + r.ID
-					addCandidate(qID, fmt.Sprintf("%s rule (%s, target: %s)", r.Kind, r.Severity, r.Target), protocol.CompletionItemKindConstant)
+				if seen[pd.Name] || !strings.HasPrefix(pd.Name, rep.prefix) {
+					continue
 				}
-				if includeTags {
-					for _, tg := range r.Tags {
-						qTag := ir.Alias + ":" + tg
-						addCandidate(qTag, fmt.Sprintf("%s tag in %s", r.Kind, ir.Alias), protocol.CompletionItemKindModule)
-					}
+				seen[pd.Name] = true
+				newText := pd.Name
+				if !rep.suppressColon {
+					newText = pd.Name + ": "
 				}
+				it := protocol.CompletionItem{
+					Label:  pd.Name,
+					Kind:   protocol.CompletionItemKindProperty,
+					Detail: protocol.NewOptional(fmt.Sprintf("%s parameter (`%s`)", r.ID, pd.ParsedType.String())),
+				}
+				rep.apply(&it, newText)
+				out = append(out, it)
 			}
 		}
 	}
@@ -914,12 +1421,11 @@ func (s *Server) manifestRuleCompletionItems(
 func (s *Server) siblingRuleCompletionItems(
 	snap *Snapshot,
 	absPath string,
-	prefix string,
-	repRng *protocol.Range,
+	rep yamlValueReplace,
 	includeTags bool,
 	appendColon bool,
 ) []protocol.CompletionItem {
-	if absPath == "" {
+	if rep.blocked || absPath == "" {
 		return nil
 	}
 	dir := canonicalDirPath(filepath.Dir(absPath))
@@ -946,12 +1452,12 @@ func (s *Server) siblingRuleCompletionItems(
 	var out []protocol.CompletionItem
 	seen := make(map[string]bool)
 	addCand := func(label, detail string, kind protocol.CompletionItemKind) {
-		if seen[label] || !strings.HasPrefix(label, prefix) {
+		if seen[label] || !strings.HasPrefix(label, rep.prefix) {
 			return
 		}
 		seen[label] = true
 		newText := label
-		if appendColon {
+		if appendColon && !rep.suppressColon {
 			newText = label + ": "
 		}
 		it := protocol.CompletionItem{
@@ -959,12 +1465,7 @@ func (s *Server) siblingRuleCompletionItems(
 			Kind:   kind,
 			Detail: protocol.NewOptional(detail),
 		}
-		if newText != label {
-			it.InsertText = protocol.NewOptional(newText)
-		}
-		if repRng != nil {
-			it.TextEdit = &protocol.TextEdit{Range: *repRng, NewText: newText}
-		}
+		rep.apply(&it, newText)
 		out = append(out, it)
 	}
 
@@ -990,11 +1491,14 @@ func (s *Server) siblingRuleCompletionItems(
 	return out
 }
 
-func (s *Server) fileOptionsOverrideCompletionItems(absPath string, prefix string, repRng *protocol.Range) []protocol.CompletionItem {
+func (s *Server) fileOptionsOverrideCompletionItems(absPath string, rep yamlValueReplace) []protocol.CompletionItem {
+	if rep.blocked {
+		return nil
+	}
 	var out []protocol.CompletionItem
 	seen := make(map[string]bool)
 	addOpt := func(name, detail string) {
-		if seen[name] || !strings.HasPrefix(name, prefix) {
+		if seen[name] || !strings.HasPrefix(name, rep.prefix) {
 			return
 		}
 		seen[name] = true
@@ -1003,9 +1507,7 @@ func (s *Server) fileOptionsOverrideCompletionItems(absPath string, prefix strin
 			Kind:   protocol.CompletionItemKindProperty,
 			Detail: protocol.NewOptional(detail),
 		}
-		if repRng != nil {
-			it.TextEdit = &protocol.TextEdit{Range: *repRng, NewText: name}
-		}
+		rep.apply(&it, name)
 		out = append(out, it)
 	}
 
@@ -1108,14 +1610,15 @@ func (s *Server) completeManifestYAML(
 	offset int,
 	linePrefix string,
 ) []protocol.CompletionItem {
+	if isBlockedYAMLPrefix(linePrefix) && !isInsideCELBlock(raw, offset, linePrefix) {
+		return nil
+	}
 	indent := len(linePrefix) - len(strings.TrimLeft(linePrefix, " \t"))
 	_, _, curRest := yamlLineKeyColumnAndText(linePrefix)
-	curKey, _, hasColon := strings.Cut(curRest, ":")
-	curKey = strings.TrimSpace(curKey)
-	trimmedLeft := strings.TrimLeft(linePrefix, " \t")
-	rawDashItem := strings.HasPrefix(trimmedLeft, "-") && (len(trimmedLeft) == 1 || trimmedLeft[1] == ' ' || trimmedLeft[1] == '\t')
+	curKey, hasColon := parseYAMLLineKey(curRest)
+	rawDashItem := isRawDashItem(linePrefix)
 
-	if indent == 0 {
+	if indent == 0 && !rawDashItem {
 		if hasColon {
 			return nil
 		}
@@ -1132,15 +1635,11 @@ func (s *Server) completeManifestYAML(
 		})
 	}
 
-	ancPath := enclosingYAMLSectionPath(raw, offset, indent)
-	topKey := enclosingYAMLTopKey(raw, offset)
-	if len(ancPath) > 0 {
-		topKey = ancPath[0]
+	ancPath := enclosingYAMLSectionPath(raw, offset, indent, rawDashItem)
+	if len(ancPath) == 0 {
+		return nil
 	}
-	lastAnc := ""
-	if len(ancPath) > 0 {
-		lastAnc = ancPath[len(ancPath)-1]
-	}
+	topKey := ancPath[0]
 
 	switch topKey {
 	case "lint", "breaking":
@@ -1148,38 +1647,63 @@ func (s *Server) completeManifestYAML(
 		if topKey == "breaking" {
 			wantKind = check.KindBreaking
 		}
-		if rawDashItem && (lastAnc == "enable" || lastAnc == "exclude" || (lastAnc == "rules" && slices.Contains(ancPath, "ignore"))) {
-			prefix, repRng := yamlValuePrefixAndRange(raw, mapper, offset, linePrefix, false)
-			return s.manifestRuleCompletionItems(ctx, snap, absPath, raw, offset, wantKind, prefix, repRng, true, false, false)
+		inIgnoreRulesList := len(ancPath) == 3 && ancPath[1] == "ignore" && ancPath[2] == "rules"
+		if rawDashItem && ((len(ancPath) == 2 && (ancPath[1] == "enable" || ancPath[1] == "exclude")) || inIgnoreRulesList) {
+			rep := yamlValuePrefixAndRange(raw, mapper, offset, linePrefix, false)
+			return s.manifestRuleCompletionItems(ctx, snap, absPath, raw, offset, wantKind, rep, true, false, false)
 		}
-		isRuleKeyMapSep := strings.Contains(curRest, ": ") || strings.Contains(curRest, ":\t") || (strings.Count(curRest, ":") >= 2 && strings.HasSuffix(curRest, ":"))
+		sepIdx := yamlMappingSeparatorIndex(curRest)
+		isRuleKeyMapSep := hasColon && (sepIdx+1 < len(curRest) || (sepIdx > 0 && strings.IndexByte(curRest[:sepIdx], ':') >= 0))
 		if !rawDashItem && len(ancPath) == 2 && (ancPath[1] == "severity" || ancPath[1] == "params") && !isRuleKeyMapSep {
-			prefix, repRng := yamlValuePrefixAndRange(raw, mapper, offset, linePrefix, false)
+			rep := yamlValuePrefixAndRange(raw, mapper, offset, linePrefix, false)
 			if ancPath[1] == "severity" {
-				return s.manifestRuleCompletionItems(ctx, snap, absPath, raw, offset, wantKind, prefix, repRng, true, false, true)
+				if items := s.manifestRuleCompletionItems(ctx, snap, absPath, raw, offset, wantKind, rep, true, false, true); len(items) > 0 || !hasColon {
+					return items
+				}
+			} else {
+				return s.manifestRuleCompletionItems(ctx, snap, absPath, raw, offset, wantKind, rep, true, true, true)
 			}
-			return s.manifestRuleCompletionItems(ctx, snap, absPath, raw, offset, wantKind, prefix, repRng, false, true, true)
+		}
+		if !rawDashItem && len(ancPath) == 3 && ancPath[1] == "params" {
+			return s.manifestRuleParamCompletionItems(ctx, snap, absPath, raw, mapper, offset, linePrefix, wantKind, ancPath[2], curKey, hasColon)
 		}
 		if hasColon {
 			switch {
-			case curKey == "disallow_comment_ignores":
-				prefix, repRng := yamlValuePrefixAndRange(raw, mapper, offset, linePrefix, true)
+			case len(ancPath) == 1 && !rawDashItem && curKey == "disallow_comment_ignores":
+				rep := yamlValuePrefixAndRange(raw, mapper, offset, linePrefix, true)
 				return filterStaticYAMLValueItems([]yamlKeyDoc{
 					{"true", "Reject inline `// pb:ignore` comments"},
 					{"false", "Allow inline `// pb:ignore` comments (`default`)"},
-				}, prefix, repRng)
-			case len(ancPath) >= 2 && ancPath[1] == "severity":
-				prefix, repRng := yamlValuePrefixAndRange(raw, mapper, offset, linePrefix, true)
+				}, rep)
+			case len(ancPath) == 2 && !rawDashItem && ancPath[1] == "severity" && sepIdx > 0 && isValidYAMLDynamicMappingKey(curRest[:sepIdx]):
+				rep := yamlValuePrefixAndRange(raw, mapper, offset, linePrefix, true)
 				return filterStaticYAMLValueItems([]yamlKeyDoc{
 					{"error", "Fail with a non-zero exit code"},
 					{"warning", "Report finding without failing by default"},
-				}, prefix, repRng)
-			case curKey == "enable" || curKey == "exclude" || (curKey == "rules" && slices.Contains(ancPath, "ignore")):
-				prefix, repRng := yamlValuePrefixAndRange(raw, mapper, offset, linePrefix, true)
-				return s.manifestRuleCompletionItems(ctx, snap, absPath, raw, offset, wantKind, prefix, repRng, true, false, false)
+				}, rep)
+			case (len(ancPath) == 1 && !rawDashItem && (curKey == "enable" || curKey == "exclude")) || (len(ancPath) == 2 && ancPath[1] == "ignore" && curKey == "rules"):
+				rep := yamlValuePrefixAndRangeOpts(raw, mapper, offset, linePrefix, yamlValueOpts{hasColon: true, requireSeq: true})
+				return s.manifestRuleCompletionItems(ctx, snap, absPath, raw, offset, wantKind, rep, true, false, false)
 			default:
 				return nil
 			}
+		}
+		if len(ancPath) == 2 && ancPath[1] == "ignore" {
+			return makeYAMLKeyItems([]yamlKeyDoc{
+				{"paths", "Import-path glob(s) matching ignored `.proto` files"},
+				{"rules", "Optional rule IDs or tags to suppress on `paths`"},
+			})
+		}
+		if len(ancPath) == 2 && ancPath[1] == "inputs" {
+			return makeYAMLKeyItems([]yamlKeyDoc{
+				{"module", "Module path from workspace or `deps`"},
+				{"path", "Local directory or `.proto` file path"},
+				{"descriptor_set", "Compiled `.binpb` FileDescriptorSet path"},
+				{"files", "Optional path glob filter over the selected input"},
+			})
+		}
+		if len(ancPath) != 1 || rawDashItem {
+			return nil
 		}
 		if topKey == "lint" {
 			return makeYAMLKeyItems([]yamlKeyDoc{
@@ -1231,66 +1755,86 @@ func (s *Server) completeManifestYAML(
 			}
 			return items
 		}
+		inTop := len(ancPath) == 1
+		inJobBody := len(ancPath) == 3 && ancPath[1] == "jobs"
+		subSection := ""
+		if len(ancPath) == 2 {
+			subSection = ancPath[1]
+		} else if len(ancPath) == 4 && ancPath[1] == "jobs" {
+			subSection = ancPath[3]
+		}
 		if hasColon {
-			if curKey == "option" && slices.Contains(ancPath, "overrides") {
-				prefix, repRng := yamlValuePrefixAndRange(raw, mapper, offset, linePrefix, true)
-				return s.fileOptionsOverrideCompletionItems(absPath, prefix, repRng)
-			}
-			if curKey == "clean" || curKey == "preserve" || curKey == "include_imports" || curKey == "include_wkt" {
-				prefix, repRng := yamlValuePrefixAndRange(raw, mapper, offset, linePrefix, true)
+			rep := yamlValuePrefixAndRange(raw, mapper, offset, linePrefix, true)
+			switch {
+			case curKey == "option" && subSection == "overrides":
+				return s.fileOptionsOverrideCompletionItems(absPath, rep)
+			case curKey == "preserve" && subSection == "overrides":
+				return filterStaticYAMLValueItems([]yamlKeyDoc{
+					{"true", "Restore `.proto`-authored option value"},
+				}, rep)
+			case curKey == "clean" && (((inTop || inJobBody) && !rawDashItem) || subSection == "plugins"):
 				return filterStaticYAMLValueItems([]yamlKeyDoc{
 					{"true", "Boolean true"},
 					{"false", "Boolean false"},
-				}, prefix, repRng)
+				}, rep)
+			case (curKey == "include_imports" || curKey == "include_wkt") && subSection == "plugins":
+				return filterStaticYAMLValueItems([]yamlKeyDoc{
+					{"true", "Boolean true"},
+					{"false", "Boolean false"},
+				}, rep)
 			}
 			return nil
 		}
-		return makeYAMLKeyItems([]yamlKeyDoc{
-			{"inputs", "Explicit generation inputs (`module`, `path`, `descriptor_set`, `files`)"},
-			{"clean", "Remove managed output directories before writing generated files"},
-			{"overrides", "Declarative or CEL file-option overrides (`files`, `module`, `except`, `option`, `preserve`, `value`, `cel`)"},
-			{"plugins", "Ordered OCI or local plugin invocations (`ref`, `local`, `out`, `opt`, `files`, `include_imports`, `include_wkt`, `clean`)"},
-			{"jobs", "Named generation jobs (`generate.jobs.<name>`)"},
-			{"files", "Target `.proto` path glob(s)"},
-			{"module", "Module path scope"},
-			{"except", "Excluded module path(s)"},
-			{"option", "Target `FileOptions` field or custom extension"},
-			{"preserve", "Restore `.proto`-authored option (`preserve: true`)"},
-			{"value", "Exact literal option value"},
-			{"cel", "Bounded-cost `celEnv: 1` expression over `file` and `files` (`optional.none()` skips)"},
-		})
+		switch {
+		case subSection == "inputs":
+			return makeYAMLKeyItems([]yamlKeyDoc{
+				{"module", "Module path from workspace or `deps`"},
+				{"path", "Local directory or `.proto` file path"},
+				{"descriptor_set", "Compiled `.binpb` FileDescriptorSet path"},
+				{"files", "Optional path glob filter over the selected input"},
+			})
+		case subSection == "plugins":
+			return makeYAMLKeyItems([]yamlKeyDoc{
+				{"ref", "OCI plugin image reference (`<registry>/<repo>:<tag>`, without `@digest`)"},
+				{"local", "Local host plugin executable or argv list (requires `trust.allow_local: true`)"},
+				{"out", "Output directory relative to project root"},
+				{"opt", "Plugin parameter string or list of key/value options"},
+				{"files", "Optional import-path glob filter for this plugin"},
+				{"include_imports", "Generate code for non-WKT imported files as well"},
+				{"include_wkt", "Generate code for embedded well-known types as well"},
+				{"clean", "Remove this plugin's output directory before writing"},
+			})
+		case subSection == "overrides":
+			return makeYAMLKeyItems([]yamlKeyDoc{
+				{"files", "Target `.proto` path glob(s)"},
+				{"module", "Restrict override to one module path"},
+				{"except", "Exclude specific module path(s)"},
+				{"option", "Target `FileOptions` field or custom extension"},
+				{"preserve", "Restore `.proto`-authored option (`preserve: true`)"},
+				{"value", "Exact literal option value"},
+				{"cel", "Bounded-cost `celEnv: 1` expression over `file` and `files` (`optional.none()` skips)"},
+			})
+		case inJobBody && !rawDashItem:
+			return makeYAMLKeyItems([]yamlKeyDoc{
+				{"inputs", "Explicit generation inputs (`module`, `path`, `descriptor_set`, `files`)"},
+				{"clean", "Remove managed output directories before writing generated files"},
+				{"overrides", "Declarative or CEL file-option overrides"},
+				{"plugins", "Ordered OCI or local plugin invocations"},
+			})
+		case inTop && !rawDashItem:
+			return makeYAMLKeyItems([]yamlKeyDoc{
+				{"inputs", "Explicit generation inputs (`module`, `path`, `descriptor_set`, `files`)"},
+				{"clean", "Remove managed output directories before writing generated files"},
+				{"overrides", "Declarative or CEL file-option overrides (`files`, `module`, `except`, `option`, `preserve`, `value`, `cel`)"},
+				{"plugins", "Ordered OCI or local plugin invocations (`ref`, `local`, `out`, `opt`, `files`, `include_imports`, `include_wkt`, `clean`)"},
+				{"jobs", "Named generation jobs (`generate.jobs.<name>`)"},
+			})
+		default:
+			return nil
+		}
 
 	case "trust":
-		if hasColon {
-			switch curKey {
-			case "posture":
-				prefix, repRng := yamlValuePrefixAndRange(raw, mapper, offset, linePrefix, true)
-				return filterStaticYAMLValueItems([]yamlKeyDoc{
-					{"allow-unsigned", "Permit unsigned modules or plugins"},
-					{"require-provenance", "Require verified cryptographic provenance"},
-				}, prefix, repRng)
-			case "min_tier":
-				prefix, repRng := yamlValuePrefixAndRange(raw, mapper, offset, linePrefix, true)
-				return filterStaticYAMLValueItems([]yamlKeyDoc{
-					{"Strong", "Require strong namespace/container isolation"},
-					{"OS", "Permit host OS sandbox (`default`)"},
-				}, prefix, repRng)
-			case "allow_local":
-				prefix, repRng := yamlValuePrefixAndRange(raw, mapper, offset, linePrefix, true)
-				return filterStaticYAMLValueItems([]yamlKeyDoc{
-					{"true", "Permit sandboxed local host plugin commands"},
-					{"false", "Forbid local host plugin commands (`default`)"},
-				}, prefix, repRng)
-			}
-			return nil
-		}
-		return makeYAMLKeyItems([]yamlKeyDoc{
-			{"posture", "Default trust posture (`allow-unsigned` | `require-provenance`)"},
-			{"allow_local", "Allow sandboxed `local` host plugin commands in `generate.plugins`"},
-			{"min_tier", "Minimum sandbox isolation tier (`Strong` | `OS`)"},
-			{"modules", "Longest-prefix module/ruleset trust rules (`prefix`, `posture`, `issuer`, `san`, `keys`)"},
-			{"plugins", "Longest-prefix OCI plugin trust rules (`prefix`, `posture`, `issuer`, `san`, `keys`)"},
-		})
+		return completeTrustYAMLSection(raw, mapper, offset, linePrefix, ancPath, curKey, hasColon, rawDashItem)
 	}
 	return nil
 }
@@ -1299,28 +1843,28 @@ var celEnv1BuiltinFunctions = []struct {
 	name string
 	sig  string
 }{
-	{"comments", "comments(desc) -> map<string, dyn> — leading/trailing/detached source comments (excluding // pb:ignore)"},
+	{"comments", "comments(desc) -> map(string, dyn) — leading/trailing/detached source comments (excluding // pb:ignore)"},
 	{"parent", "parent(desc) -> dyn? — enclosing parent descriptor"},
 	{"file", "file(desc) -> FileDescriptorProto — declaring file descriptor"},
 	{"fullName", "fullName(desc) -> string — fully qualified Protobuf name"},
-	{"messages", "messages(fileOrMsg) -> list<DescriptorProto> — nested message descriptors"},
-	{"enums", "enums(fileOrMsg) -> list<EnumDescriptorProto> — nested enum descriptors"},
-	{"extensions", "extensions(fileOrMsg) -> list<FieldDescriptorProto> — extension descriptors"},
-	{"services", "services(file) -> list<ServiceDescriptorProto> — service descriptors"},
+	{"messages", "messages(fileOrMsg) -> list(DescriptorProto) — nested message descriptors"},
+	{"enums", "enums(fileOrMsg) -> list(EnumDescriptorProto) — nested enum descriptors"},
+	{"extensions", "extensions(fileOrMsg) -> list(FieldDescriptorProto) — extension descriptors"},
+	{"services", "services(file) -> list(ServiceDescriptorProto) — service descriptors"},
 	{"resolve", "resolve(fqn: string) -> dyn? — look up descriptor by fully qualified name"},
 	{"fileByName", "fileByName(path: string) -> FileDescriptorProto? — look up file by import path"},
-	{"imports", "imports(file) -> list<FileDescriptorProto> — direct imported file descriptors"},
-	{"optionImports", "optionImports(file) -> list<FileDescriptorProto> — direct Edition 2024+ import option file descriptors"},
-	{"visible", "visible(file) -> list<FileDescriptorProto> — file + direct + public transitive imports"},
-	{"references", "references(file) -> list<string> — referenced fully qualified names"},
+	{"imports", "imports(file) -> list(FileDescriptorProto) — direct imported file descriptors"},
+	{"optionImports", "optionImports(file) -> list(FileDescriptorProto) — direct Edition 2024+ import option file descriptors"},
+	{"visible", "visible(file) -> list(FileDescriptorProto) — file + direct + public transitive imports"},
+	{"references", "references(file) -> list(string) — referenced fully qualified names"},
 	{"features", "features(desc) -> google.protobuf.FeatureSet — resolved Editions FeatureSet"},
 	{"syntax", "syntax(file) -> string — declared syntax or edition"},
 	{"dir", "dir(file) -> string — slash-separated directory of import path"},
-	{"unique", "unique(list<T>) -> list<T> — order-preserving structural deduplication"},
-	{"options", "options(desc) -> map<string, dyn> — decoded standard and custom extension options"},
-	{"words", "words(string) -> list<string> — identifier word tokenization"},
+	{"unique", "unique(list(T)) -> list(T) — order-preserving structural deduplication"},
+	{"options", "options(desc) -> map(string, dyn) — decoded standard and custom extension options"},
+	{"words", "words(string) -> list(string) — identifier word tokenization"},
 	{"case", "case(name: string, style: string) -> string — convert identifier to pascal|camel|snake|upper-snake"},
-	{"packageCycles", "packageCycles(files) -> list<list<string>> — Tarjan strongly connected package cycles"},
+	{"packageCycles", "packageCycles(files) -> list(list(string)) — Tarjan strongly connected package cycles"},
 	{"matches", "string.matches(regex: string) -> bool"},
 }
 
@@ -1353,9 +1897,25 @@ var celEnv1Variables = []struct {
 	{"newPackageFiles", "Candidate package-grouped FileDescriptorProtos (`breaking`, `target: package`)"},
 }
 
-func completeRulesYAML(raw []byte, offset int, linePrefix string) []protocol.CompletionItem {
+func completeRulesYAML(raw []byte, mapper *protocol.Mapper, offset int, linePrefix string) []protocol.CompletionItem {
+	if isBlockedYAMLPrefix(linePrefix) && !isInsideCELBlock(raw, offset, linePrefix) {
+		return nil
+	}
 	indent := len(linePrefix) - len(strings.TrimLeft(linePrefix, " \t"))
-	if indent == 0 {
+	_, _, curRest := yamlLineKeyColumnAndText(linePrefix)
+	curKey, hasColon := parseYAMLLineKey(curRest)
+	rawDashItem := isRawDashItem(linePrefix)
+
+	if indent == 0 && !rawDashItem {
+		if hasColon {
+			if curKey == "celEnv" {
+				rep := yamlValuePrefixAndRange(raw, mapper, offset, linePrefix, true)
+				return filterStaticYAMLValueItems([]yamlKeyDoc{
+					{"1", "CEL environment version 1"},
+				}, rep)
+			}
+			return nil
+		}
 		return makeYAMLKeyItems([]yamlKeyDoc{
 			{"celEnv", "CEL environment version (`celEnv: 1`)"},
 			{"imports", "External or local helper ruleset imports (`alias`, `path`, `version`)"},
@@ -1393,23 +1953,149 @@ func completeRulesYAML(raw []byte, offset int, linePrefix string) []protocol.Com
 		return items
 	}
 
-	return makeYAMLKeyItems([]yamlKeyDoc{
-		{"id", "UPPER_SNAKE_CASE rule identifier"},
-		{"kind", "Rule kind (`lint` | `breaking`)"},
-		{"target", "Bound schema target (`file`, `package`, `message`, `field`, `oneof`, `enum`, `enum-value`, `service`, `method`, `extension`, `set`)"},
-		{"severity", "Default diagnostic severity (`error` | `warning`)"},
-		{"tags", "UPPER_SNAKE_CASE category tags"},
-		{"params", "Typed rule parameters (`name`, `type`, `default`)"},
-		{"cel", "Boolean `celEnv: 1` invariant (`true` = pass, `false` = finding)"},
-		{"message", "Static string or `{ cel: <string-expr> }` finding message"},
-		{"fix", "Deterministic quick-fix `{ replacement_cel: <string-expr>, span?: <mode> }`"},
-		{"replacement_cel", "CEL expression yielding replacement source text"},
-		{"span", "Quick-fix replacement span (`name`, `declaration`, `file`, `package`)"},
-		{"name", "Function or parameter name"},
-		{"type", "Closed `celEnv: 1` parameter type (`bool`, `int`, `uint`, `double`, `string`, `list<T>`, `map<K,V>`)"},
-		{"default", "Default parameter literal"},
-		{"returns", "Declared helper function return type"},
-	})
+	ancPath := enclosingYAMLSectionPath(raw, offset, indent, rawDashItem)
+	if len(ancPath) == 0 {
+		return nil
+	}
+	topKey := ancPath[0]
+
+	if hasColon {
+		rep := yamlValuePrefixAndRange(raw, mapper, offset, linePrefix, true)
+		switch {
+		case topKey == "rules" && len(ancPath) == 1 && curKey == "kind":
+			return filterStaticYAMLValueItems([]yamlKeyDoc{
+				{"lint", "Single-schema lint rule"},
+				{"breaking", "Baseline-vs-candidate breaking-change rule"},
+			}, rep)
+		case topKey == "rules" && len(ancPath) == 1 && curKey == "target":
+			return filterStaticYAMLValueItems([]yamlKeyDoc{
+				{"file", "Each checked `.proto` file"},
+				{"package", "Each Protobuf package grouped across files"},
+				{"message", "Each non-map-entry message declaration"},
+				{"field", "Each message field (excluding extensions)"},
+				{"oneof", "Each non-synthetic oneof declaration"},
+				{"enum", "Each enum declaration"},
+				{"enum-value", "Each enum value declaration"},
+				{"service", "Each service declaration"},
+				{"method", "Each RPC method declaration"},
+				{"extension", "Each extension field declaration"},
+				{"set", "Whole checked schema set once"},
+			}, rep)
+		case topKey == "rules" && len(ancPath) == 1 && curKey == "severity":
+			return filterStaticYAMLValueItems([]yamlKeyDoc{
+				{"error", "Fail with a non-zero exit code"},
+				{"warning", "Report finding without failing by default"},
+			}, rep)
+		case topKey == "rules" && len(ancPath) == 2 && ancPath[1] == "fix" && !rawDashItem && curKey == "span":
+			return filterStaticYAMLValueItems([]yamlKeyDoc{
+				{"name", "Replace the declaration identifier token"},
+				{"declaration", "Replace the full entity declaration span"},
+				{"package", "Replace the `package` name span"},
+				{"file", "Replace the entire file contents"},
+			}, rep)
+		case (topKey == "functions" && ((len(ancPath) == 1 && curKey == "returns") || (len(ancPath) == 2 && ancPath[1] == "params" && curKey == "type"))) ||
+			(topKey == "rules" && len(ancPath) == 2 && ancPath[1] == "params" && curKey == "type"):
+			types := []yamlKeyDoc{
+				{"bool", "CEL boolean"},
+				{"int", "CEL 64-bit signed integer"},
+				{"uint", "CEL 64-bit unsigned integer"},
+				{"double", "CEL 64-bit float"},
+				{"string", "CEL UTF-8 string"},
+				{"list(string)", "List of strings"},
+				{"list(int)", "List of integers"},
+				{"map(string, string)", "Map from string to string"},
+				{"map(string, int)", "Map from string to int"},
+			}
+			if topKey == "functions" {
+				types = append(types,
+					yamlKeyDoc{"bytes", "CEL byte string"},
+					yamlKeyDoc{"dyn", "CEL dynamic value"},
+					yamlKeyDoc{"map(string, dyn)", "Dynamic map"},
+					yamlKeyDoc{"google.protobuf.FileDescriptorProto", "Protobuf file descriptor"},
+					yamlKeyDoc{"list(google.protobuf.FileDescriptorProto)", "List of file descriptors"},
+					yamlKeyDoc{"google.protobuf.DescriptorProto", "Protobuf message descriptor"},
+					yamlKeyDoc{"google.protobuf.FieldDescriptorProto", "Protobuf field or extension descriptor"},
+					yamlKeyDoc{"google.protobuf.OneofDescriptorProto", "Protobuf oneof descriptor"},
+					yamlKeyDoc{"google.protobuf.EnumDescriptorProto", "Protobuf enum descriptor"},
+					yamlKeyDoc{"google.protobuf.EnumValueDescriptorProto", "Protobuf enum value descriptor"},
+					yamlKeyDoc{"google.protobuf.ServiceDescriptorProto", "Protobuf service descriptor"},
+					yamlKeyDoc{"google.protobuf.MethodDescriptorProto", "Protobuf RPC method descriptor"},
+				)
+			}
+			return filterStaticYAMLValueItems(types, rep)
+		}
+		return nil
+	}
+
+	switch topKey {
+	case "imports":
+		if len(ancPath) != 1 {
+			return nil
+		}
+		return makeYAMLKeyItems([]yamlKeyDoc{
+			{"alias", "Local identifier prefix used to call imported functions (`<alias>.<fn>`)"},
+			{"path", "External module path or relative local ruleset directory"},
+			{"version", "Pinned semantic version for external ruleset module imports"},
+		})
+	case "functions":
+		if len(ancPath) == 2 && ancPath[1] == "params" {
+			return makeYAMLKeyItems([]yamlKeyDoc{
+				{"name", "Function parameter identifier"},
+				{"type", "Closed `celEnv: 1` parameter type (`bool`, `int`, `string`, `list(T)`, `map(K, V)`, `google.protobuf.*DescriptorProto`)"},
+			})
+		}
+		if len(ancPath) != 1 {
+			return nil
+		}
+		return makeYAMLKeyItems([]yamlKeyDoc{
+			{"name", "Helper function identifier"},
+			{"params", "Ordered typed function parameters (`name`, `type`)"},
+			{"returns", "Declared helper function return type (`bool`, `string`, `list(T)`, `map(K, V)`, ...)"},
+			{"cel", "Helper function body CEL expression"},
+		})
+	case "rules":
+		if len(ancPath) == 2 {
+			switch ancPath[1] {
+			case "params":
+				return makeYAMLKeyItems([]yamlKeyDoc{
+					{"name", "Parameter identifier (`params.<name>`)"},
+					{"type", "Closed `celEnv: 1` parameter type (`bool`, `int`, `uint`, `double`, `string`, `list(T)`, `map(K, V)`)"},
+					{"default", "Default parameter literal"},
+				})
+			case "message":
+				if rawDashItem {
+					return nil
+				}
+				return makeYAMLKeyItems([]yamlKeyDoc{
+					{"cel", "String CEL expression producing the diagnostic message"},
+				})
+			case "fix":
+				if rawDashItem {
+					return nil
+				}
+				return makeYAMLKeyItems([]yamlKeyDoc{
+					{"span", "Quick-fix replacement span (`name`, `declaration`, `package`, `file`)"},
+					{"replacement_cel", "CEL expression yielding replacement source text"},
+				})
+			}
+			return nil
+		}
+		if len(ancPath) != 1 {
+			return nil
+		}
+		return makeYAMLKeyItems([]yamlKeyDoc{
+			{"id", "UPPER_SNAKE_CASE rule identifier"},
+			{"kind", "Rule kind (`lint` | `breaking`)"},
+			{"target", "Bound schema target (`file`, `package`, `message`, `field`, `oneof`, `enum`, `enum-value`, `service`, `method`, `extension`, `set`)"},
+			{"severity", "Default diagnostic severity (`error` | `warning`)"},
+			{"tags", "UPPER_SNAKE_CASE category tags"},
+			{"params", "Typed rule parameters (`name`, `type`, `default`)"},
+			{"cel", "Boolean `celEnv: 1` invariant (`true` = pass, `false` = finding)"},
+			{"message", "Static string or `{ cel: <string-expr> }` finding message"},
+			{"fix", "Deterministic quick-fix `{ replacement_cel: <string-expr>, span?: <mode> }`"},
+		})
+	}
+	return nil
 }
 
 func yamlLineKeyColumnAndText(line string) (lineIndent int, keyCol int, rest string) {
@@ -1930,7 +2616,7 @@ type rawSemToken struct {
 	tokMods   uint32
 }
 
-// SemanticTokensFull serves LSP 3.18 full-document semantic tokens (`REQ-editor-intelligence`).
+// SemanticTokensFull serves full-document semantic tokens (`REQ-editor-intelligence`).
 func (s *Server) SemanticTokensFull(ctx context.Context, params *protocol.SemanticTokensParams) (*protocol.SemanticTokens, error) {
 	if params == nil {
 		return &protocol.SemanticTokens{Data: []uint32{}}, nil

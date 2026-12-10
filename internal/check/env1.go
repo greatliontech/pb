@@ -762,7 +762,12 @@ func (e *Env) topologicalFunctionOrder(sc *RulesetScope) ([]ScopeFunction, map[s
 	for _, fn := range sc.Functions {
 		parsed, iss := e.base.Parse(fn.CEL)
 		if iss != nil && iss.Err() != nil {
-			return nil, nil, fmt.Errorf("%w: %s (%s): function %s: %v", ErrCompile, sc.Label, fn.File, fn.Name, iss.Err())
+			return nil, nil, &FunctionCompileError{
+				ScopeIdentity: sc.Identity,
+				File:          fn.File,
+				Name:          fn.Name,
+				Err:           fmt.Errorf("%w: %s (%s): function %s: %v", ErrCompile, sc.Label, fn.File, fn.Name, iss.Err()),
+			}
 		}
 		parsedByName[fn.Name] = parsed
 		seen := make(map[string]bool)
@@ -796,8 +801,13 @@ func (e *Env) topologicalFunctionOrder(sc *RulesetScope) ([]ScopeFunction, map[s
 		case stateOnPath:
 			start := slices.Index(pathStack, name)
 			cycle := append(slices.Clone(pathStack[start:]), name)
-			return fmt.Errorf("%w: %s: recursive function cycle is forbidden: %s",
-				ErrCompile, sc.Label, strings.Join(cycle, " -> "))
+			return &FunctionCompileError{
+				ScopeIdentity: sc.Identity,
+				File:          own[name].File,
+				Name:          name,
+				Err: fmt.Errorf("%w: %s: recursive function cycle is forbidden: %s",
+					ErrCompile, sc.Label, strings.Join(cycle, " -> ")),
+			}
 		}
 		state[name] = stateOnPath
 		pathStack = append(pathStack, name)
@@ -828,8 +838,11 @@ func (e *Env) compileUserFunction(sc *RulesetScope, fn ScopeFunction, parsed *ce
 	if fn.File != "" {
 		where += " (" + fn.File + ")"
 	}
+	fnErr := func(err error) error {
+		return &FunctionCompileError{ScopeIdentity: sc.Identity, File: fn.File, Name: fn.Name, Err: err}
+	}
 	if e.base.HasFunction(fn.Name) || e.macros[fn.Name] {
-		return nil, fmt.Errorf("%w: %s: function %s shadows a built-in celEnv: 1 function or macro", ErrCompile, where, fn.Name)
+		return nil, fnErr(fmt.Errorf("%w: %s: function %s shadows a built-in celEnv: 1 function or macro", ErrCompile, where, fn.Name))
 	}
 	uf := &userFunction{
 		name:     fn.Name,
@@ -839,7 +852,7 @@ func (e *Env) compileUserFunction(sc *RulesetScope, fn ScopeFunction, parsed *ce
 	for _, p := range fn.Params {
 		pt, err := celTypeOf(p.ParsedType)
 		if err != nil {
-			return nil, fmt.Errorf("%w: %s: function %s param %s: %v", ErrCompile, where, fn.Name, p.Name, err)
+			return nil, fnErr(fmt.Errorf("%w: %s: function %s param %s: %v", ErrCompile, where, fn.Name, p.Name, err))
 		}
 		uf.params = append(uf.params, p.Name)
 		uf.ptypes = append(uf.ptypes, pt)
@@ -847,7 +860,7 @@ func (e *Env) compileUserFunction(sc *RulesetScope, fn ScopeFunction, parsed *ce
 	}
 	ret, err := celTypeOf(fn.ParsedReturns)
 	if err != nil {
-		return nil, fmt.Errorf("%w: %s: function %s return type: %v", ErrCompile, where, fn.Name, err)
+		return nil, fnErr(fmt.Errorf("%w: %s: function %s return type: %v", ErrCompile, where, fn.Name, err))
 	}
 	uf.ret = ret
 	if len(available) > 0 {
@@ -855,18 +868,18 @@ func (e *Env) compileUserFunction(sc *RulesetScope, fn ScopeFunction, parsed *ce
 	}
 	fnEnv, err := e.base.Extend(opts...)
 	if err != nil {
-		return nil, fmt.Errorf("%w: %s: function %s: %v", ErrCompile, where, fn.Name, err)
+		return nil, fnErr(fmt.Errorf("%w: %s: function %s: %v", ErrCompile, where, fn.Name, err))
 	}
 	ast, iss := fnEnv.Check(parsed)
 	if iss != nil && iss.Err() != nil {
-		return nil, fmt.Errorf("%w: %s: function %s: %v", ErrCompile, where, fn.Name, iss.Err())
+		return nil, fnErr(fmt.Errorf("%w: %s: function %s: %v", ErrCompile, where, fn.Name, iss.Err()))
 	}
 	if !admitsCELType(ret, ast.OutputType()) {
-		return nil, fmt.Errorf("%w: %s: function %s body returns %s, declared %s", ErrCompile, where, fn.Name, ast.OutputType(), fn.ParsedReturns)
+		return nil, fnErr(fmt.Errorf("%w: %s: function %s body returns %s, declared %s", ErrCompile, where, fn.Name, ast.OutputType(), fn.ParsedReturns))
 	}
 	prg, err := fnEnv.Program(ast, cel.CostLimit(e.limit), cel.CostTracking(costTracker{e}), cel.EvalOptions(cel.OptOptimize))
 	if err != nil {
-		return nil, fmt.Errorf("%w: %s: function %s: %v", ErrCompile, where, fn.Name, err)
+		return nil, fnErr(fmt.Errorf("%w: %s: function %s: %v", ErrCompile, where, fn.Name, err))
 	}
 	uf.prg = prg
 	e.functions[key] = uf

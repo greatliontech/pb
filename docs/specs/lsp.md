@@ -1,4 +1,4 @@
-# pb — Language Server Protocol 3.18 (`pb lsp`)
+# pb — Language Server (`pb lsp`)
 
 `pb lsp` serves editors over stdio JSON-RPC 2.0 (`Content-Length` framing via `github.com/greatliontech/lsp`) with exact CLI semantic parity: diagnostics, navigation, completions, hover, refactoring, formatting, and rule authoring run directly over `pb`'s unified schema, config, check, and format engines without ever mutating project files or `pb.lock` behind the user's back.
 

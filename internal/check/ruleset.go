@@ -185,15 +185,25 @@ func BuildRulesetFromFiles(
 			for i, p := range fn.Params {
 				pt, tErr := ParseCELType(p.Type)
 				if tErr != nil {
-					return nil, fmt.Errorf("%w: %s (%s): function %s param %s: %v",
-						ErrRuleset, label, relPath, fn.Name, p.Name, tErr)
+					return nil, &FunctionCompileError{
+						ScopeIdentity: identity,
+						File:          relPath,
+						Name:          fn.Name,
+						Err: fmt.Errorf("%w: %s (%s): function %s param %s: %v",
+							ErrRuleset, label, relPath, fn.Name, p.Name, tErr),
+					}
 				}
 				params[i] = FuncParamDef{Name: p.Name, ParsedType: pt}
 			}
 			ret, rErr := ParseCELType(fn.Returns)
 			if rErr != nil {
-				return nil, fmt.Errorf("%w: %s (%s): function %s return type: %v",
-					ErrRuleset, label, relPath, fn.Name, rErr)
+				return nil, &FunctionCompileError{
+					ScopeIdentity: identity,
+					File:          relPath,
+					Name:          fn.Name,
+					Err: fmt.Errorf("%w: %s (%s): function %s return type: %v",
+						ErrRuleset, label, relPath, fn.Name, rErr),
+				}
 			}
 			scope.Functions = append(scope.Functions, ScopeFunction{
 				Name:          fn.Name,
@@ -661,7 +671,7 @@ func LoadRulesets(ctx context.Context, opts RulesetLoadOptions, imports []config
 		}
 		if opts.OfflineOnly {
 			if existingPin == nil {
-				return nil, fmt.Errorf("%w: ruleset %s is unpinned in offline mode", ErrRuleset, idKey)
+				return nil, fmt.Errorf("%w: %w: ruleset %s is unpinned", ErrRuleset, ErrOfflineUnpinned, idKey)
 			}
 			c, root, cErr := ensureCache()
 			if cErr != nil {
@@ -670,7 +680,7 @@ func LoadRulesets(ctx context.Context, opts RulesetLoadOptions, imports []config
 			lArt, dir, lErr := c.LoadVerified(ctx, origArg, *existingPin, effectiveTrust, root, fetch.ReplacedOriginalPaths(replacements, *existingPin)...)
 			if lErr != nil {
 				if errors.Is(lErr, os.ErrNotExist) {
-					return nil, fmt.Errorf("%w: ruleset %s is not cached in offline mode: %w", ErrRuleset, idKey, lErr)
+					return nil, fmt.Errorf("%w: %w: ruleset %s is not cached: %w", ErrRuleset, ErrOfflineUnpinned, idKey, lErr)
 				}
 				return nil, lErr
 			}

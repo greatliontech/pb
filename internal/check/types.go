@@ -25,15 +25,43 @@ import (
 
 // Sentinel errors classifying check-engine failures (`docs/specs/checking.md`).
 var (
-	ErrRuleset     = errors.New("ruleset loading failed")
-	ErrConfig      = errors.New("invalid check configuration")
-	ErrCompile     = errors.New("rule compilation failed")
-	ErrEval        = errors.New("rule evaluation failed")
-	ErrSuppression = errors.New("invalid suppression directive")
-	ErrBaseline    = errors.New("breaking baseline materialization failed")
-	ErrFixConflict = errors.New("overlapping quick-fix edits")
-	ErrTestFailure = errors.New("rule test suite failed")
+	ErrRuleset         = errors.New("ruleset loading failed")
+	ErrOfflineUnpinned = errors.New("unpinned or uncached dependency in offline mode")
+	ErrConfig          = errors.New("invalid check configuration")
+	ErrCompile         = errors.New("rule compilation failed")
+	ErrEval            = errors.New("rule evaluation failed")
+	ErrSuppression     = errors.New("invalid suppression directive")
+	ErrBaseline        = errors.New("breaking baseline materialization failed")
+	ErrFixConflict     = errors.New("overlapping quick-fix edits")
+	ErrTestFailure     = errors.New("rule test suite failed")
 )
+
+// FunctionCompileError wraps a helper-function compilation failure with the
+// owning ruleset scope identity, source file, and function name so callers can
+// anchor diagnostics accurately without scraping error strings.
+type FunctionCompileError struct {
+	ScopeIdentity string
+	File          string
+	Name          string
+	Err           error
+}
+
+// Error returns the wrapped compilation error message.
+func (e *FunctionCompileError) Error() string {
+	if e == nil || e.Err == nil {
+		return ""
+	}
+	return e.Err.Error()
+}
+
+// Unwrap returns the underlying error so `errors.Is` / `errors.As` match
+// `ErrCompile`, `ErrRuleset`, and inner causes.
+func (e *FunctionCompileError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.Err
+}
 
 // Version is the CEL environment version provided by `celEnv: 1` (`REQ-rule-env1-vocabulary`).
 const Version = 1

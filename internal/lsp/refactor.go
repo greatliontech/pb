@@ -10,7 +10,9 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"unicode/utf8"
 
+	"github.com/goccy/go-yaml/ast"
 	"github.com/greatliontech/lsp/jsonrpc2"
 	"github.com/greatliontech/lsp/protocol"
 	"github.com/greatliontech/lsp/uri"
@@ -557,8 +559,8 @@ func (s *Server) CodeAction(ctx context.Context, params *protocol.CodeActionPara
 			}
 		}
 
-		// (2) `// pb:ignore <RULE>` insertion (unless `disallow_comment_ignores: true`).
-		if pd.rule != "" && !pd.disallowCommentIgnores && strings.HasSuffix(string(cu), ".proto") && allowsKind(qfKind) {
+		// (2) `// pb:ignore <RULE>` insertion (only for located owned findings when comment ignores are allowed).
+		if pd.rule != "" && pd.canCommentIgnore && strings.HasSuffix(string(cu), ".proto") && allowsKind(qfKind) {
 			igEdit := buildIgnoreCommentEdit(raw, mapper, pd.diag.Range.Start.Line, pd.rule)
 			actions = append(actions, &protocol.CodeAction{
 				Title:       fmt.Sprintf("Suppress %s with // pb:ignore", pd.rule),
@@ -926,9 +928,13 @@ func (s *Server) CodeLens(ctx context.Context, params *protocol.CodeLensParams) 
 		},
 	})
 
-	if rf, err := config.ParseRuleFile(raw); err == nil {
+	if rf, doc, err := config.ParseRuleFileWithDoc(raw); err == nil {
+		idRanges := findRuleIDLineRanges(raw, doc, snap.enc)
 		for _, r := range rf.Rules {
-			rng := findRuleIDLineRange(raw, r.ID, snap.enc)
+			rng, ok := idRanges[r.ID]
+			if !ok {
+				rng = protocol.Range{}
+			}
 			lenses = append(lenses, protocol.CodeLens{
 				Range: rng,
 				Command: protocol.Command{
@@ -942,13 +948,68 @@ func (s *Server) CodeLens(ctx context.Context, params *protocol.CodeLensParams) 
 	return lenses, nil
 }
 
-func findRuleIDLineRange(raw []byte, ruleID string, enc protocol.PositionEncodingKind) protocol.Range {
-	for _, pat := range []string{"id: " + ruleID, "id: \"" + ruleID + "\"", "id: '" + ruleID + "'"} {
-		if idx := bytes.Index(raw, []byte(pat)); idx >= 0 {
-			return protocol.ByteRange(raw, idx, idx+len(pat), enc)
+// findRuleIDLineRanges locates each rule's `id:` entry via the strict YAML AST
+// so rule IDs that are prefixes of other rule IDs (e.g. `FOO` vs `FOO_BAR`) or
+// appear inside comments/CEL expressions never collide.
+func findRuleIDLineRanges(raw []byte, doc *ast.MappingNode, enc protocol.PositionEncodingKind) map[string]protocol.Range {
+	out := make(map[string]protocol.Range)
+	if doc == nil {
+		return out
+	}
+	hasBOM := bytes.HasPrefix(raw, []byte{0xEF, 0xBB, 0xBF})
+	for _, top := range doc.Values {
+		k, ok := config.TextScalar(top.Key, false)
+		if !ok || k != "rules" {
+			continue
+		}
+		seq, ok := top.Value.(*ast.SequenceNode)
+		if !ok {
+			continue
+		}
+		for _, item := range seq.Values {
+			mp, ok := item.(*ast.MappingNode)
+			if !ok {
+				continue
+			}
+			for _, ev := range mp.Values {
+				ek, ok := config.TextScalar(ev.Key, false)
+				if !ok || ek != "id" {
+					continue
+				}
+				idVal, ok := config.TextScalar(ev.Value, false)
+				if !ok || idVal == "" {
+					continue
+				}
+				if _, seen := out[idVal]; seen {
+					continue
+				}
+				kTok := ev.Key.GetToken()
+				if kTok == nil || kTok.Position == nil || kTok.Position.Line <= 0 {
+					continue
+				}
+				kp := kTok.Position
+				startCol := max(1, kp.Column)
+				if hasBOM && kp.Line == 1 {
+					startCol++
+				}
+				endCol := startCol + utf8.RuneCountInString("id")
+				if vTok := ev.Value.GetToken(); vTok != nil && vTok.Position != nil && vTok.Position.Line == kp.Line && vTok.Position.Column > 0 {
+					vCol := vTok.Position.Column
+					if hasBOM && vTok.Position.Line == 1 {
+						vCol++
+					}
+					firstLine, _, _ := strings.Cut(strings.TrimLeft(vTok.Origin, " \t"), "\n")
+					if trimmed := strings.TrimRight(firstLine, " \t\r"); trimmed != "" {
+						if vEnd := vCol + utf8.RuneCountInString(trimmed); vEnd > endCol {
+							endCol = vEnd
+						}
+					}
+				}
+				out[idVal] = rangeFrom1BasedUTF32(raw, kp.Line, startCol, kp.Line, endCol, enc)
+			}
 		}
 	}
-	return substringRangeInBytes(raw, ruleID, enc)
+	return out
 }
 
 // TestCommandResult is the structured payload returned by `workspace/executeCommand`

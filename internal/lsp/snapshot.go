@@ -1,4 +1,4 @@
-// Package lsp implements pb's Language Server Protocol 3.18 server (`pb lsp`,
+// Package lsp implements pb's Language Server Protocol server (`pb lsp`,
 // docs/specs/lsp.md) over `github.com/greatliontech/lsp`.
 //
 // A single server process dynamically serves multi-folder workspaces, monorepos

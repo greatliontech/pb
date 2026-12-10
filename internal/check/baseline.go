@@ -789,7 +789,7 @@ func materializeRemoteModuleBaseline(ctx context.Context, raw string, opts Basel
 		return nil, fmt.Errorf("%w: resolving %s@%s: %v", ErrBaseline, modPath, verStr, err)
 	}
 	if opts.OfflineOnly && len(baseWorld.Unpinned) > 0 {
-		return nil, fmt.Errorf("%w: baseline %s@%s has uncached dependencies in offline mode", ErrBaseline, modPath, verStr)
+		return nil, fmt.Errorf("%w: %w: baseline %s@%s has uncached dependencies", ErrBaseline, ErrOfflineUnpinned, modPath, verStr)
 	}
 
 	var targetSrc *schema.ModuleSource
@@ -859,7 +859,7 @@ func materializeLocalDirBaseline(ctx context.Context, raw, baseDir string, opts 
 		return nil, fmt.Errorf("%w: loading baseline directory %q: %v", ErrBaseline, raw, err)
 	}
 	if opts.OfflineOnly && len(oldWorld.Unpinned) > 0 {
-		return nil, fmt.Errorf("%w: baseline directory %q has unpinned dependencies in offline mode", ErrBaseline, raw)
+		return nil, fmt.Errorf("%w: %w: baseline directory %q has unpinned dependencies", ErrBaseline, ErrOfflineUnpinned, raw)
 	}
 
 	pop, err := resolveHistoricalWorldPopulation(ctx, oldWorld, absDir, opts)
@@ -1184,7 +1184,7 @@ func materializeLocalGitBaseline(ctx context.Context, rev, baseDir string, opts 
 
 func materializeRemoteGitBaseline(ctx context.Context, raw string, opts BaselineOptions) (*Population, error) {
 	if opts.OfflineOnly {
-		return nil, fmt.Errorf("%w: remote Git baseline %q cannot be fetched in offline mode", ErrBaseline, raw)
+		return nil, fmt.Errorf("%w: %w: remote Git baseline %q cannot be fetched", ErrBaseline, ErrOfflineUnpinned, raw)
 	}
 	idx := strings.Index(raw, ".git#")
 	repoURL := raw[:idx+4]
@@ -1996,7 +1996,7 @@ func materializeTreeFSBaseline(ctx context.Context, treeFS *object.TreeFS, relSu
 		return nil, fmt.Errorf("%w: loading historical project at %q: %v", ErrBaseline, label, err)
 	}
 	if opts.OfflineOnly && len(oldWorld.Unpinned) > 0 {
-		return nil, fmt.Errorf("%w: historical project at %q has uncached dependencies in offline mode", ErrBaseline, label)
+		return nil, fmt.Errorf("%w: %w: historical project at %q has uncached dependencies", ErrBaseline, ErrOfflineUnpinned, label)
 	}
 
 	pop, err := resolveHistoricalWorldPopulation(ctx, oldWorld, histWorkDir, opts)

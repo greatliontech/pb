@@ -1659,9 +1659,10 @@ generate:
 	}
 
 	// Verify CEL completions (`file`, `optional`, `dir`) inside deeper-indented continuation line of `- cel: |`,
-	// AND YAML key completions (`option`, NOT CEL `file`) on a nested line under a sibling key (`except:`) after `- cel: |`!
+	// that CEL does NOT leak onto a nested line under a sibling key (`except:`) after `- cel: |`,
+	// AND that YAML override key completions (`option`, NOT CEL `file`) return on a sibling override key line!
 	manifestLines := strings.Split(badOverrideManifest, "\n")
-	contLineIdx, nestedAfterBlockIdx := -1, -1
+	contLineIdx, nestedAfterBlockIdx, siblingKeyIdx := -1, -1, -1
 	for idx, l := range manifestLines {
 		if strings.Contains(l, "&& true") {
 			contLineIdx = idx
@@ -1669,9 +1670,12 @@ generate:
 		if strings.Contains(l, "- github.com/acme/edge") {
 			nestedAfterBlockIdx = idx
 		}
+		if strings.TrimSpace(l) == "files:" && idx > nestedAfterBlockIdx && nestedAfterBlockIdx >= 0 {
+			siblingKeyIdx = idx
+		}
 	}
-	if contLineIdx < 0 || nestedAfterBlockIdx < 0 {
-		t.Fatal("missing continuation or nested sibling line in badOverrideManifest")
+	if contLineIdx < 0 || nestedAfterBlockIdx < 0 || siblingKeyIdx < 0 {
+		t.Fatal("missing continuation, nested sibling, or override key line in badOverrideManifest")
 	}
 	celComp, err := sess.peer.Completion(sess.ctx, &protocol.CompletionParams{
 		TextDocumentPositionParams: protocol.TextDocumentPositionParams{
@@ -1697,14 +1701,27 @@ generate:
 		t.Fatalf("expected file, dir, and optional completions on - cel: | continuation line, got file=%v dir=%v optional=%v", sawFile, sawDir, sawOptional)
 	}
 
-	sibComp, err := sess.peer.Completion(sess.ctx, &protocol.CompletionParams{
+	nestedComp, err := sess.peer.Completion(sess.ctx, &protocol.CompletionParams{
 		TextDocumentPositionParams: protocol.TextDocumentPositionParams{
 			TextDocument: protocol.TextDocumentIdentifier{URI: coreManifestURI},
 			Position:     protocol.Position{Line: uint32(nestedAfterBlockIdx), Character: 10},
 		},
 	})
 	if err != nil {
-		t.Fatalf("Completion(pb.yaml nested sibling line after - cel: |): %v", err)
+		t.Fatalf("Completion(pb.yaml nested except item after - cel: |): %v", err)
+	}
+	if len(nestedComp.(protocol.CompletionItemSlice)) != 0 {
+		t.Fatalf("expected no CEL or mapping-key completions inside except: string list, got %+v", nestedComp)
+	}
+
+	sibComp, err := sess.peer.Completion(sess.ctx, &protocol.CompletionParams{
+		TextDocumentPositionParams: protocol.TextDocumentPositionParams{
+			TextDocument: protocol.TextDocumentIdentifier{URI: coreManifestURI},
+			Position:     protocol.Position{Line: uint32(siblingKeyIdx), Character: 6},
+		},
+	})
+	if err != nil {
+		t.Fatalf("Completion(pb.yaml sibling override line after - cel: |): %v", err)
 	}
 	sawOptionKey, leakedFileVar := false, false
 	for _, item := range sibComp.(protocol.CompletionItemSlice) {
@@ -1716,7 +1733,7 @@ generate:
 		}
 	}
 	if !sawOptionKey || leakedFileVar {
-		t.Fatalf("expected YAML key completions (option=true, file=false) after - cel: | exited on except:, got option=%v file=%v", sawOptionKey, leakedFileVar)
+		t.Fatalf("expected YAML override key completions (option=true, file=false) after - cel: | exited on except:, got option=%v file=%v", sawOptionKey, leakedFileVar)
 	}
 
 	// Now restore `acctURI` to valid `.proto` declaring `core.v1.custom_tag` and verify:
@@ -6173,4 +6190,1001 @@ rules:
 	if _, ok := findCompletionItemByLabel(ruleKeyComp.(protocol.CompletionItemSlice), "span"); !ok {
 		t.Fatalf("missing `span` key in rules YAML completions: %+v", ruleKeyComp)
 	}
+}
+
+// Witnesses: REQ-editor-intelligence, REQ-editor-refactoring-and-actions, REQ-editor-diagnostics
+func TestLSPSuppressGateNestedYAMLCompletionsCodeLensAndTypedErrors(t *testing.T) {
+	hasActionTitle := func(acts []protocol.CommandOrCodeAction, want string) (*protocol.CodeAction, bool) {
+		for _, a := range acts {
+			if ca, ok := a.(*protocol.CodeAction); ok && ca.Title == want {
+				return ca, true
+			}
+		}
+		return nil, false
+	}
+
+	// 1. Gate "Suppress <RULE> with // pb:ignore":
+	//    - Allowed on located `target: package` finding (inserts above `package`, NOT line 0).
+	//    - Blocked on `target: set` finding on `pb.yaml`.
+	//    - Blocked on out-of-module fallback finding (line 0 on owned `.proto`), allowed on owned line-2 finding.
+	//    - Blocked on located finding (`Line > 0`) belonging to a non-owned local `replace` dependency.
+	//    - Blocked when `disallow_comment_ignores: true`.
+	t.Run("suppress_comment_quickfix_gating", func(t *testing.T) {
+		pkgDir := t.TempDir()
+		pbtest.WriteFilesIn(t, pkgDir, map[string]string{
+			"pb.yaml": "module: github.com/acme/pkgcheck\nrulesets:\n  p: ./rules\nlint:\n  enable: [p:PKG_CHECK]\n",
+			"rules/p.rules.yaml": `celEnv: 1
+rules:
+  - id: PKG_CHECK
+    kind: lint
+    target: package
+    severity: error
+    cel: "false"
+    message: bad package
+`,
+			"acme/v1/a.proto": "syntax = \"proto3\";\n\npackage acme.v1;\n\nmessage A {}\n",
+		})
+		sess := startSession(t, lsp.Options{Getenv: func(string) string { return "" }})
+		if _, err := sess.peer.Initialize(sess.ctx, &protocol.InitializeParams{
+			WorkspaceFoldersInitializeParams: protocol.WorkspaceFoldersInitializeParams{
+				WorkspaceFolders: protocol.NewNullable([]protocol.WorkspaceFolder{{URI: fileURI(pkgDir), Name: "pkgcheck"}}),
+			},
+			Capabilities: protocol.ClientCapabilities{
+				General: &protocol.GeneralClientCapabilities{
+					PositionEncodings: []protocol.PositionEncodingKind{protocol.PositionEncodingKindUTF8},
+				},
+			},
+		}); err != nil {
+			t.Fatalf("Initialize(pkgcheck): %v", err)
+		}
+		_ = sess.peer.Initialized(sess.ctx, &protocol.InitializedParams{})
+		sess.waitEval(t)
+
+		aURI := fileURI(filepath.Join(pkgDir, "acme", "v1", "a.proto"))
+		pkgDiags := sess.client.diagsFor(aURI)
+		if len(pkgDiags) != 1 || pkgDiags[0].Range.Start.Line != 2 {
+			t.Fatalf("expected 1 package diagnostic on line 2 (0-based), got %+v", pkgDiags)
+		}
+		acts, err := sess.peer.CodeAction(sess.ctx, &protocol.CodeActionParams{
+			TextDocument: protocol.TextDocumentIdentifier{URI: aURI},
+			Range:        pkgDiags[0].Range,
+			Context:      protocol.CodeActionContext{Diagnostics: pkgDiags},
+		})
+		if err != nil {
+			t.Fatalf("CodeAction(pkgcheck): %v", err)
+		}
+		ca, ok := hasActionTitle(acts, "Suppress p:PKG_CHECK with // pb:ignore")
+		if !ok || ca.Edit == nil {
+			t.Fatalf("expected Suppress QuickFix for located target: package finding, got %+v", acts)
+		}
+		edits := ca.Edit.Changes[aURI]
+		if len(edits) != 1 || edits[0].Range.Start.Line != 2 || !strings.Contains(edits[0].NewText, "// pb:ignore p:PKG_CHECK") {
+			t.Fatalf("expected // pb:ignore inserted at package line 2, got %+v", edits)
+		}
+
+		// `target: set` finding + fallback line-0 finding + located non-owned `replace` dep finding
+		// MUST NOT offer Suppress QuickFix, while owned line-2 finding MUST offer it.
+		setDir := t.TempDir()
+		pbtest.WriteFilesIn(t, setDir, map[string]string{
+			"pb.yaml": `module: github.com/acme/setgate
+root: proto
+deps:
+  github.com/acme/extdep: v0.1.0
+replace:
+  github.com/acme/extdep: ./vendor/extdep
+rulesets:
+  s: ./rules
+lint:
+  inputs:
+    - path: proto
+    - path: external
+    - module: github.com/acme/extdep
+  enable:
+    - s:SET_FAIL
+    - s:MSG_FAIL
+`,
+			"rules/s.rules.yaml": `celEnv: 1
+rules:
+  - id: SET_FAIL
+    kind: lint
+    target: set
+    severity: error
+    cel: "false"
+    message: set invariant failed
+  - id: MSG_FAIL
+    kind: lint
+    target: message
+    severity: error
+    cel: "false"
+    message: bad message
+`,
+			"proto/acme/v1/a.proto":          "syntax = \"proto3\";\npackage acme.v1;\nmessage A {}\n",
+			"external/ext/v1/e.proto":        "syntax = \"proto3\";\npackage ext.v1;\nmessage E {}\n",
+			"vendor/extdep/pb.yaml":          "module: github.com/acme/extdep\n",
+			"vendor/extdep/dep/v1/dep.proto": "syntax = \"proto3\";\npackage dep.v1;\nmessage Dep {}\n",
+		})
+		sessSet := startSession(t, lsp.Options{
+			Getenv: func(string) string { return "" },
+		})
+		if _, err := sessSet.peer.Initialize(sessSet.ctx, &protocol.InitializeParams{
+			WorkspaceFoldersInitializeParams: protocol.WorkspaceFoldersInitializeParams{
+				WorkspaceFolders: protocol.NewNullable([]protocol.WorkspaceFolder{{URI: fileURI(setDir), Name: "setgate"}}),
+			},
+		}); err != nil {
+			t.Fatalf("Initialize(setgate): %v", err)
+		}
+		_ = sessSet.peer.Initialized(sessSet.ctx, &protocol.InitializedParams{})
+		sessSet.waitEval(t)
+
+		pbSetURI := fileURI(filepath.Join(setDir, "pb.yaml"))
+		setDiags := sessSet.client.diagsFor(pbSetURI)
+		if len(setDiags) != 1 || fmt.Sprint(setDiags[0].Code) != "s:SET_FAIL" {
+			t.Fatalf("expected 1 target: set diag on pb.yaml, got %+v", setDiags)
+		}
+		setActs, err := sessSet.peer.CodeAction(sessSet.ctx, &protocol.CodeActionParams{
+			TextDocument: protocol.TextDocumentIdentifier{URI: pbSetURI},
+			Range:        setDiags[0].Range,
+			Context:      protocol.CodeActionContext{Diagnostics: setDiags},
+		})
+		if err != nil {
+			t.Fatalf("CodeAction(setgate): %v", err)
+		}
+		if _, leaked := hasActionTitle(setActs, "Suppress s:SET_FAIL with // pb:ignore"); leaked {
+			t.Fatalf("must not offer // pb:ignore QuickFix on target: set finding: %+v", setActs)
+		}
+
+		// Non-owned local `replace` dep receives located line-2 `s:MSG_FAIL`,
+		// yet `src.IsOwned()` is false so Suppress QuickFix MUST NOT be offered.
+		depProtoURI := fileURI(filepath.Join(setDir, "vendor", "extdep", "dep", "v1", "dep.proto"))
+		depDiags := sessSet.client.diagsFor(depProtoURI)
+		if len(depDiags) != 1 || depDiags[0].Range.Start.Line != 2 || fmt.Sprint(depDiags[0].Code) != "s:MSG_FAIL" {
+			t.Fatalf("expected located line-2 s:MSG_FAIL on non-owned replace dep proto, got %+v", depDiags)
+		}
+		depActs, err := sessSet.peer.CodeAction(sessSet.ctx, &protocol.CodeActionParams{
+			TextDocument: protocol.TextDocumentIdentifier{URI: depProtoURI},
+			Range:        depDiags[0].Range,
+			Context:      protocol.CodeActionContext{Diagnostics: depDiags},
+		})
+		if err != nil {
+			t.Fatalf("CodeAction(replace dep): %v", err)
+		}
+		if _, leaked := hasActionTitle(depActs, "Suppress s:MSG_FAIL with // pb:ignore"); leaked {
+			t.Fatalf("must not offer // pb:ignore QuickFix on non-owned replace dependency proto: %+v", depActs)
+		}
+
+		// Owned `proto/acme/v1/a.proto` receives BOTH fallback line-0 and owned line-2 `s:MSG_FAIL`.
+		ownProtoURI := fileURI(filepath.Join(setDir, "proto", "acme", "v1", "a.proto"))
+		ownDiags := sessSet.client.diagsFor(ownProtoURI)
+		var fallbackDiag, ownedDiag *protocol.Diagnostic
+		for i := range ownDiags {
+			if fmt.Sprint(ownDiags[i].Code) != "s:MSG_FAIL" {
+				continue
+			}
+			if ownDiags[i].Range.Start.Line == 0 {
+				fallbackDiag = &ownDiags[i]
+			} else if ownDiags[i].Range.Start.Line == 2 {
+				ownedDiag = &ownDiags[i]
+			}
+		}
+		if fallbackDiag == nil || ownedDiag == nil {
+			t.Fatalf("expected both fallback (line 0) and owned (line 2) s:MSG_FAIL diags on a.proto, got %+v", ownDiags)
+		}
+		fbActs, err := sessSet.peer.CodeAction(sessSet.ctx, &protocol.CodeActionParams{
+			TextDocument: protocol.TextDocumentIdentifier{URI: ownProtoURI},
+			Range:        fallbackDiag.Range,
+			Context:      protocol.CodeActionContext{Diagnostics: []protocol.Diagnostic{*fallbackDiag}},
+		})
+		if err != nil {
+			t.Fatalf("CodeAction(fallback): %v", err)
+		}
+		if _, leaked := hasActionTitle(fbActs, "Suppress s:MSG_FAIL with // pb:ignore"); leaked {
+			t.Fatalf("must not offer // pb:ignore QuickFix on fallback line-0 .proto diagnostic: %+v", fbActs)
+		}
+		ownActs, err := sessSet.peer.CodeAction(sessSet.ctx, &protocol.CodeActionParams{
+			TextDocument: protocol.TextDocumentIdentifier{URI: ownProtoURI},
+			Range:        ownedDiag.Range,
+			Context:      protocol.CodeActionContext{Diagnostics: []protocol.Diagnostic{*ownedDiag}},
+		})
+		if err != nil {
+			t.Fatalf("CodeAction(owned): %v", err)
+		}
+		if _, ok := hasActionTitle(ownActs, "Suppress s:MSG_FAIL with // pb:ignore"); !ok {
+			t.Fatalf("expected // pb:ignore QuickFix on owned .proto finding, got %+v", ownActs)
+		}
+
+		// `disallow_comment_ignores: true` blocks Suppress QuickFix even on a located message rule.
+		disDir := t.TempDir()
+		pbtest.WriteFilesIn(t, disDir, map[string]string{
+			"pb.yaml": "module: github.com/acme/disgate\nrulesets:\n  p: ./rules\nlint:\n  enable: [p:MSG_FAIL]\n  disallow_comment_ignores: true\n",
+			"rules/p.rules.yaml": `celEnv: 1
+rules:
+  - id: MSG_FAIL
+    kind: lint
+    target: message
+    severity: error
+    cel: "false"
+    message: bad msg
+`,
+			"acme/v1/a.proto": "syntax = \"proto3\";\npackage acme.v1;\nmessage A {}\n",
+		})
+		sessDis := startSession(t, lsp.Options{Getenv: func(string) string { return "" }})
+		if _, err := sessDis.peer.Initialize(sessDis.ctx, &protocol.InitializeParams{
+			WorkspaceFoldersInitializeParams: protocol.WorkspaceFoldersInitializeParams{
+				WorkspaceFolders: protocol.NewNullable([]protocol.WorkspaceFolder{{URI: fileURI(disDir), Name: "disgate"}}),
+			},
+		}); err != nil {
+			t.Fatalf("Initialize(disgate): %v", err)
+		}
+		_ = sessDis.peer.Initialized(sessDis.ctx, &protocol.InitializedParams{})
+		sessDis.waitEval(t)
+
+		disURI := fileURI(filepath.Join(disDir, "acme", "v1", "a.proto"))
+		disDiags := sessDis.client.diagsFor(disURI)
+		if len(disDiags) != 1 {
+			t.Fatalf("expected 1 message diag under disallow_comment_ignores, got %+v", disDiags)
+		}
+		disActs, err := sessDis.peer.CodeAction(sessDis.ctx, &protocol.CodeActionParams{
+			TextDocument: protocol.TextDocumentIdentifier{URI: disURI},
+			Range:        disDiags[0].Range,
+			Context:      protocol.CodeActionContext{Diagnostics: disDiags},
+		})
+		if err != nil {
+			t.Fatalf("CodeAction(disgate): %v", err)
+		}
+		if _, leaked := hasActionTitle(disActs, "Suppress p:MSG_FAIL with // pb:ignore"); leaked {
+			t.Fatalf("must not offer // pb:ignore QuickFix when disallow_comment_ignores: true: %+v", disActs)
+		}
+	})
+
+	// 2. Zero angle-bracket CEL types, parseable type completions, exact depth-gated nested
+	//    YAML completions, indentless block sequences, hyphenated TextEdits, and `:` trigger spacing.
+	t.Run("yaml_completions_cel_types_and_textedits", func(t *testing.T) {
+		dir := t.TempDir()
+		workYAML := "use:\n  - svc\ntrust:\n  \n  posture: allow-\n  - posture: allow-\n  modules:\n    - \n    - posture: require-\n      keys:\n        - \n"
+		cfgYAML := "plugin_pull: if-\nrunner: na\nproxy: o\n"
+		cfgColonYAML := "plugin_pull: # pick policy\nplugin_pull:# pick tight\nrunner: \nrunner: [\nrunner # comment\ndon't # apostrophe comment\nfoo,'bar # comma quote\nfoo[\"bar # bracket quote\nfoo{\"bar # brace quote\nproxy: \"off\" \nproxy: https://pb-proxy.corp.internal,d\nproxy: https://pb-proxy.corp.internal, \"d\n"
+		cfgDashYAML := "- \n-\n# comment\n"
+		pbYAML := `module: github.com/acme/compcheck
+rulesets:
+  p: ./rules
+lint:
+  enable:
+    - p:OLD_RULE
+    - p:
+    - {p:C
+  exclude: [p:CUSTOM]
+  enable: ["p:OLD", ]
+  enable: [# note
+  enable: 
+  enable: [,
+  enable: [p:OLD,,
+  enable: [}, 
+  enable: [p:OLD}, 
+  - disallow_comment_ignores: 
+  severity:
+    p:OLD_RULE: error
+    - p:CUSTOM: 
+    p:OLD # note: 
+    "p: 
+    "p:C": error
+    'p:C': error
+    "p:C\
+    p:OTHER: warning
+    {p:C: error}
+    {p:CUSTOM: 
+    "p:CUSTOM": 
+    a'b: 
+    : 
+    "": 
+    {: 
+    [p:C: 
+    {{p:C: 
+    "p:C" extra: 
+    {{p:C
+    -p
+    CUSTOM:
+  ignore:
+    - 
+    - paths:
+        - 
+    - rules:
+      - 
+  inputs:
+    - 
+  params:
+    
+    p:CUSTOM:
+      
+      -fl
+      "fl": true
+      fl: true
+      flag: t
+      flag2:
+generate:
+  - clean: 
+  inputs:
+    - 
+  plugins:
+    - 
+    - ref: ghcr.io/example/gen:v1
+      opt:
+        - 
+  jobs:
+    go:
+      
+      plugins:
+        - 
+        - ref: ghcr.io/example/gen:v1
+          opt:
+            - 
+      overrides:
+        - files: ['**']
+          option: go_package
+          preserve: 
+  overrides:
+    - files: ['**']
+      option: (acme.v1.my_o # custom ext
+      cel: |
+        
+    - {
+      option: (acme.v1.my_o, cel: dir(file)
+    }
+    - {
+      option: (acme.v1.my_opt), 
+    }
+trust:
+  plugins:
+    - 
+    - prefix: ghcr.io/example
+      keys:
+        - 
+`
+		rulesYAML := `celEnv: 
+imports:
+  - 
+functions:
+  - name: helper
+    params:
+      - name: f
+        type: 
+      - name: m1
+        type: map(string, string)
+      - name: m2
+        type: map(string, d # pick value type
+      - name: m3
+        type: map(string,
+      - name: m5
+        type: map(string, # pick value type
+      - {
+        type: map(string, d,
+        name: m4
+      }
+      - {
+        type: map(string, d, cel: dir(file)
+      }
+    returns: 
+    cel: "true"
+rules:
+- 
+-
+- id: CUSTOM
+  # comment
+  kind: 
+  target: enum-
+  severity: w
+  tags:
+  - 
+  params:
+    - name: flag
+      type: bool
+      default: false
+    - name: suffix
+      type: string
+      default: _V1
+  cel: |
+    
+  message:
+    
+  fix:
+    span: p
+    - span: p
+- {
+  id: FLOW_RULE,
+  kind: l}
+- {
+  id: FLOW_COMMA,
+  kind: lint, }
+`
+		testYAML := `rules: 
+rules: [
+- rules: [
+cases:
+  - name: c1
+    severity:
+      - CUSTOM: 
+      {CUSTOM: 
+      "CUSTOM": 
+      : 
+      "": 
+      [CUSTOM: 
+      {{CUSTOM: 
+    params:
+      rules:
+        - 
+`
+		pbtest.WriteFilesIn(t, dir, map[string]string{
+			"pb.work":                "use:\n  - svc\n",
+			"svc/pb.yaml":            "module: github.com/acme/compcheck\nrulesets:\n  p: ./rules\n",
+			"svc/acme/v1/opts.proto": "syntax = \"proto3\";\npackage acme.v1;\nimport \"google/protobuf/descriptor.proto\";\nextend google.protobuf.FileOptions {\n  string my_opt = 50001;\n}\n",
+			"svc/rules/p.rules.yaml": `celEnv: 1
+rules:
+  - id: CUSTOM
+    kind: lint
+    target: message
+    severity: error
+    tags: [STYLE]
+    params:
+      - name: flag
+        type: bool
+        default: false
+      - name: flag2
+        type: bool
+        default: false
+      - name: suffix
+        type: string
+        default: _V1
+    cel: "true"
+    message: ok
+  - id: NOPARAM
+    kind: lint
+    target: message
+    severity: error
+    tags: [PLAIN]
+    cel: "true"
+    message: ok
+`,
+			"svc/rules/p.test.yaml": testYAML,
+			"pb/config.yaml":        cfgYAML,
+			"draft.rules.yaml":      rulesYAML,
+		})
+
+		sess := startSession(t, lsp.Options{Getenv: func(string) string { return "" }})
+		if _, err := sess.peer.Initialize(sess.ctx, &protocol.InitializeParams{
+			WorkspaceFoldersInitializeParams: protocol.WorkspaceFoldersInitializeParams{
+				WorkspaceFolders: protocol.NewNullable([]protocol.WorkspaceFolder{{URI: fileURI(dir), Name: "compcheck"}}),
+			},
+			Capabilities: protocol.ClientCapabilities{
+				General: &protocol.GeneralClientCapabilities{
+					PositionEncodings: []protocol.PositionEncodingKind{protocol.PositionEncodingKindUTF8},
+				},
+			},
+		}); err != nil {
+			t.Fatalf("Initialize(compcheck): %v", err)
+		}
+		_ = sess.peer.Initialized(sess.ctx, &protocol.InitializedParams{})
+		sess.waitEval(t)
+
+		openYAML := func(rel, content string) uri.URI {
+			u := fileURI(filepath.Join(dir, filepath.FromSlash(rel)))
+			_ = sess.peer.DidOpen(sess.ctx, &protocol.DidOpenTextDocumentParams{
+				TextDocument: protocol.TextDocumentItem{URI: u, LanguageID: "yaml", Version: 1, Text: content},
+			})
+			return u
+		}
+		completeAt := func(u uri.URI, text, needle string) protocol.CompletionItemSlice {
+			idx := strings.Index(text, needle)
+			if idx < 0 {
+				t.Fatalf("needle %q not found in text", needle)
+			}
+			pos := protocol.ByteOffsetToPosition([]byte(text), idx+len(needle), protocol.PositionEncodingKindUTF8)
+			res, err := sess.peer.Completion(sess.ctx, &protocol.CompletionParams{
+				TextDocumentPositionParams: protocol.TextDocumentPositionParams{TextDocument: protocol.TextDocumentIdentifier{URI: u}, Position: pos},
+			})
+			if err != nil {
+				t.Fatalf("Completion(%s at %q): %v", u, needle, err)
+			}
+			return res.(protocol.CompletionItemSlice)
+		}
+		assertLabels := func(ctxName string, items protocol.CompletionItemSlice, wants ...string) {
+			t.Helper()
+			for _, w := range wants {
+				if _, ok := findCompletionItemByLabel(items, w); !ok {
+					t.Fatalf("%s: missing completion %q in %+v", ctxName, w, items)
+				}
+			}
+		}
+		assertEmpty := func(ctxName string, items protocol.CompletionItemSlice) {
+			t.Helper()
+			if len(items) != 0 {
+				t.Fatalf("%s: expected 0 completions, got %+v", ctxName, items)
+			}
+		}
+		assertReplacedTextEdit := func(ctxName, text, needle string, items protocol.CompletionItemSlice, label, wantNewText, wantReplaced string) {
+			t.Helper()
+			idx := strings.Index(text, needle)
+			if idx < 0 {
+				t.Fatalf("%s: needle %q not found in text", ctxName, needle)
+			}
+			cursorOff := idx + len(needle)
+			it, ok := findCompletionItemByLabel(items, label)
+			if !ok {
+				t.Fatalf("%s: missing completion %q in %+v", ctxName, label, items)
+			}
+			te, ok := it.TextEdit.(*protocol.TextEdit)
+			if !ok || te == nil || te.NewText != wantNewText {
+				t.Fatalf("%s: expected *protocol.TextEdit with NewText=%q, got %#v", ctxName, wantNewText, it.TextEdit)
+			}
+			m := protocol.NewMapper([]byte(text), protocol.PositionEncodingKindUTF8)
+			startOff := m.PositionOffset(te.Range.Start)
+			endOff := m.PositionOffset(te.Range.End)
+			if startOff > cursorOff || cursorOff > endOff {
+				t.Fatalf("%s: TextEdit range [%d,%d) does not contain cursor offset %d", ctxName, startOff, endOff, cursorOff)
+			}
+			gotReplaced := text[startOff:endOff]
+			if gotReplaced != wantReplaced {
+				t.Fatalf("%s: TextEdit replaced %q (range %+v), want %q", ctxName, gotReplaced, te.Range, wantReplaced)
+			}
+		}
+
+		// pb.work trust completions, hyphenated TextEdit, and nested string-list depth gate
+		workURI := openYAML("pb.work", workYAML)
+		assertLabels("pb.work trust keys", completeAt(workURI, workYAML, "trust:\n  "), "posture", "allow_local", "min_tier", "modules", "plugins")
+		assertReplacedTextEdit("pb.work posture", workYAML, "  posture: allow-", completeAt(workURI, workYAML, "  posture: allow-"), "allow-unsigned", "allow-unsigned", "allow-")
+		assertEmpty("pb.work trust mapping rejects dash item value", completeAt(workURI, workYAML, "  - posture: allow-"))
+		workModKeys := completeAt(workURI, workYAML, "  modules:\n    - ")
+		assertLabels("pb.work trust.modules keys", workModKeys, "prefix", "posture", "issuer", "san", "keys")
+		if _, bad := findCompletionItemByLabel(workModKeys, "min_tier"); bad {
+			t.Fatalf("pb.work trust.modules leaked top-level min_tier: %+v", workModKeys)
+		}
+		assertReplacedTextEdit("pb.work trust.modules posture", workYAML, "    - posture: require-", completeAt(workURI, workYAML, "    - posture: require-"), "require-provenance", "require-provenance", "require-")
+		assertEmpty("pb.work trust.modules.keys list", completeAt(workURI, workYAML, "      keys:\n        - "))
+
+		// pb/config.yaml hyphenated TextEdit, `:` trigger before whitespace/comment & missing space, post-quote guard, and column-0 dash guard
+		cfgURI := openYAML("pb/config.yaml", cfgYAML)
+		assertReplacedTextEdit("pb/config.yaml plugin_pull", cfgYAML, "plugin_pull: if-", completeAt(cfgURI, cfgYAML, "plugin_pull: if-"), "if-not-present", "if-not-present", "if-")
+		assertReplacedTextEdit("pb/config.yaml runner", cfgYAML, "runner: na", completeAt(cfgURI, cfgYAML, "runner: na"), "native", "native", "na")
+		assertReplacedTextEdit("pb/config.yaml proxy", cfgYAML, "proxy: o", completeAt(cfgURI, cfgYAML, "proxy: o"), "off", "off", "o")
+		_ = sess.peer.DidChange(sess.ctx, &protocol.DidChangeTextDocumentParams{
+			TextDocument:   protocol.VersionedTextDocumentIdentifier{TextDocumentIdentifier: protocol.TextDocumentIdentifier{URI: cfgURI}, Version: 2},
+			ContentChanges: []protocol.TextDocumentContentChangeEvent{&protocol.TextDocumentContentChangeWholeDocument{Text: cfgColonYAML}},
+		})
+		colonCfgItems := completeAt(cfgURI, cfgColonYAML, "plugin_pull:")
+		assertReplacedTextEdit("pb/config.yaml colon trigger before space+comment", cfgColonYAML, "plugin_pull:", colonCfgItems, "if-not-present", " if-not-present", "")
+		if it, ok := findCompletionItemByLabel(colonCfgItems, "if-not-present"); ok {
+			if ft, okFT := it.FilterText.Get(); !okFT || ft != "if-not-present" {
+				t.Fatalf("colon trigger item must preserve unprefixed FilterText, got %+v", it)
+			}
+		}
+		assertReplacedTextEdit("pb/config.yaml colon trigger before trailing space", cfgColonYAML, "runner:", completeAt(cfgURI, cfgColonYAML, "runner:"), "native", " native", "")
+		beforeHashItems := completeAt(cfgURI, cfgColonYAML, "plugin_pull: ")
+		assertReplacedTextEdit("pb/config.yaml cursor directly before # preserves comment with trailing space", cfgColonYAML, "plugin_pull: ", beforeHashItems, "if-not-present", "if-not-present ", "")
+		if it, ok := findCompletionItemByLabel(beforeHashItems, "if-not-present"); ok {
+			if ft, okFT := it.FilterText.Get(); !okFT || ft != "if-not-present" {
+				t.Fatalf("before-# item must preserve unprefixed FilterText, got %+v", it)
+			}
+		}
+		assertReplacedTextEdit("pb/config.yaml colon trigger directly before # preserves comment", cfgColonYAML, "plugin_pull: # pick policy\nplugin_pull:", completeAt(cfgURI, cfgColonYAML, "plugin_pull: # pick policy\nplugin_pull:"), "if-not-present", " if-not-present ", "")
+		assertEmpty("pb/config.yaml inside inline # comment", completeAt(cfgURI, cfgColonYAML, "plugin_pull: # "))
+		assertEmpty("pb/config.yaml scalar-only key rejects flow sequence [", completeAt(cfgURI, cfgColonYAML, "runner: ["))
+		assertEmpty("pb/config.yaml inline # comment on key line", completeAt(cfgURI, cfgColonYAML, "runner # "))
+		assertEmpty("pb/config.yaml inline # comment after mid-token apostrophe", completeAt(cfgURI, cfgColonYAML, "don't # "))
+		assertEmpty("pb/config.yaml inline # comment after block-context comma quote", completeAt(cfgURI, cfgColonYAML, "foo,'bar # "))
+		assertEmpty("pb/config.yaml inline # comment after mid-token bracket quote", completeAt(cfgURI, cfgColonYAML, "foo[\"bar # "))
+		assertEmpty("pb/config.yaml inline # comment after mid-token brace quote", completeAt(cfgURI, cfgColonYAML, "foo{\"bar # "))
+		assertEmpty("pb/config.yaml immediately after closed quote", completeAt(cfgURI, cfgColonYAML, "proxy: \"off\""))
+		assertEmpty("pb/config.yaml whitespace after closed quote", completeAt(cfgURI, cfgColonYAML, "proxy: \"off\" "))
+		assertReplacedTextEdit("pb/config.yaml comma-separated proxy list", cfgColonYAML, "proxy: https://pb-proxy.corp.internal,d", completeAt(cfgURI, cfgColonYAML, "proxy: https://pb-proxy.corp.internal,d"), "direct", "direct", "d")
+		assertEmpty("pb/config.yaml rejects quote after comma in plain proxy scalar", completeAt(cfgURI, cfgColonYAML, "proxy: https://pb-proxy.corp.internal, \"d"))
+		_ = sess.peer.DidChange(sess.ctx, &protocol.DidChangeTextDocumentParams{
+			TextDocument:   protocol.VersionedTextDocumentIdentifier{TextDocumentIdentifier: protocol.TextDocumentIdentifier{URI: cfgURI}, Version: 3},
+			ContentChanges: []protocol.TextDocumentContentChangeEvent{&protocol.TextDocumentContentChangeWholeDocument{Text: cfgDashYAML}},
+		})
+		assertEmpty("pb/config.yaml column-0 dash space", completeAt(cfgURI, cfgDashYAML, "- "))
+		assertEmpty("pb/config.yaml column-0 bare dash", completeAt(cfgURI, cfgDashYAML, "\n-"))
+		assertEmpty("pb/config.yaml comment line", completeAt(cfgURI, cfgDashYAML, "# "))
+
+		// pb.yaml nested sections, mid-token `<alias>:<RULE>` replacement, quoted/existing trailing colons,
+		// bare rule key `:` trigger in severity, indentless `- rules:\n      - `, depth gates, preserve-only-true
+		pbURI := openYAML("svc/pb.yaml", pbYAML)
+		assertReplacedTextEdit("pb.yaml enable mid-token qualified rule", pbYAML, "    - p", completeAt(pbURI, pbYAML, "    - p"), "p:CUSTOM", "p:CUSTOM", "p:OLD_RULE")
+		assertReplacedTextEdit("pb.yaml enable block item replaces trailing colon", pbYAML, "    - p:OLD_RULE\n    - p", completeAt(pbURI, pbYAML, "    - p:OLD_RULE\n    - p"), "p:CUSTOM", "p:CUSTOM", "p:")
+		assertEmpty("pb.yaml enable block item rejects flow mapping {", completeAt(pbURI, pbYAML, "    - {p:C"))
+		assertEmpty("pb.yaml exclude after closed flow sequence ]", completeAt(pbURI, pbYAML, "  exclude: [p:CUSTOM]"))
+		assertLabels("pb.yaml enable flow sequence second item after quoted element", completeAt(pbURI, pbYAML, "  enable: [\"p:OLD\", "), "p:CUSTOM")
+		assertReplacedTextEdit("pb.yaml enable flow sequence [ directly before # preserves comment", pbYAML, "  enable: [\"p:OLD\", ]\n  enable: [", completeAt(pbURI, pbYAML, "  enable: [\"p:OLD\", ]\n  enable: ["), "p:CUSTOM", "p:CUSTOM ", "")
+		assertEmpty("pb.yaml enable bare scalar outside []", completeAt(pbURI, pbYAML, "  enable: [# note\n  enable: "))
+		assertEmpty("pb.yaml enable colon trigger outside []", completeAt(pbURI, pbYAML, "lint:\n  enable:"))
+		assertEmpty("pb.yaml enable cursor before [", completeAt(pbURI, pbYAML, "  exclude: "))
+		assertEmpty("pb.yaml enable flow sequence leading comma", completeAt(pbURI, pbYAML, "  enable: [,"))
+		assertEmpty("pb.yaml enable flow sequence consecutive comma", completeAt(pbURI, pbYAML, "  enable: [p:OLD,,"))
+		assertEmpty("pb.yaml enable flow sequence unmatched } before comma", completeAt(pbURI, pbYAML, "  enable: [}, "))
+		assertEmpty("pb.yaml enable flow sequence token+unmatched } before comma", completeAt(pbURI, pbYAML, "  enable: [p:OLD}, "))
+		assertEmpty("pb.yaml lint mapping rejects dash item disallow_comment_ignores", completeAt(pbURI, pbYAML, "  - disallow_comment_ignores: "))
+		assertReplacedTextEdit("pb.yaml severity mid-token key preserves trailing colon", pbYAML, "  severity:\n    p", completeAt(pbURI, pbYAML, "  severity:\n    p"), "p:CUSTOM", "p:CUSTOM", "p:OLD_RULE")
+		assertEmpty("pb.yaml severity mapping rejects dash item value", completeAt(pbURI, pbYAML, "    - p:CUSTOM: "))
+		assertEmpty("pb.yaml severity inline # comment containing colon", completeAt(pbURI, pbYAML, "    p:OLD # note: "))
+		assertEmpty("pb.yaml severity unclosed quote containing colon space", completeAt(pbURI, pbYAML, "    \"p: "))
+		assertReplacedTextEdit("pb.yaml severity double-quoted key omits inner colon", pbYAML, "    \"p:C", completeAt(pbURI, pbYAML, "    \"p:C"), "p:CUSTOM", "p:CUSTOM", "p:C")
+		assertEmpty("pb.yaml severity immediately after closed quote", completeAt(pbURI, pbYAML, "    \"p:C\""))
+		assertReplacedTextEdit("pb.yaml severity single-quoted key omits inner colon", pbYAML, "    'p:C", completeAt(pbURI, pbYAML, "    'p:C"), "p:CUSTOM", "p:CUSTOM", "p:C")
+		assertReplacedTextEdit("pb.yaml severity trailing backslash in double-quoted key stays on line", pbYAML, "    'p:C': error\n    \"p:C", completeAt(pbURI, pbYAML, "    'p:C': error\n    \"p:C"), "p:CUSTOM", "p:CUSTOM", "p:C\\")
+		assertReplacedTextEdit("pb.yaml severity flow brace key preserves braces and colon", pbYAML, "    {p:C", completeAt(pbURI, pbYAML, "    {p:C"), "p:CUSTOM", "p:CUSTOM", "p:C")
+		assertEmpty("pb.yaml severity after closed flow mapping }", completeAt(pbURI, pbYAML, "    {p:C: error}"))
+		assertLabels("pb.yaml severity valid flow-brace key value", completeAt(pbURI, pbYAML, "    {p:CUSTOM: "), "error", "warning")
+		assertLabels("pb.yaml severity valid quoted key value", completeAt(pbURI, pbYAML, "    \"p:CUSTOM\": "), "error", "warning")
+		assertLabels("pb.yaml severity valid plain apostrophe key value", completeAt(pbURI, pbYAML, "    a'b: "), "error", "warning")
+		assertEmpty("pb.yaml severity empty colon key", completeAt(pbURI, pbYAML, "    : "))
+		assertEmpty("pb.yaml severity empty quoted key", completeAt(pbURI, pbYAML, "    \"\": "))
+		assertEmpty("pb.yaml severity empty flow-brace key", completeAt(pbURI, pbYAML, "    {: "))
+		assertEmpty("pb.yaml severity bracket-prefixed key", completeAt(pbURI, pbYAML, "    [p:C: "))
+		assertEmpty("pb.yaml severity double-brace key", completeAt(pbURI, pbYAML, "    {{p:C: "))
+		assertEmpty("pb.yaml severity quoted key with trailing garbage", completeAt(pbURI, pbYAML, "    \"p:C\" extra: "))
+		assertEmpty("pb.yaml severity nested flow brace {{", completeAt(pbURI, pbYAML, "    \"p:C\" extra: \n    {{p:C"))
+		assertEmpty("pb.yaml severity non-dash -p", completeAt(pbURI, pbYAML, "    -p"))
+		assertReplacedTextEdit("pb.yaml severity bare rule colon trigger", pbYAML, "    CUSTOM:", completeAt(pbURI, pbYAML, "    CUSTOM:"), "error", " error", "")
+		assertLabels("pb.yaml lint.ignore", completeAt(pbURI, pbYAML, "  ignore:\n    - "), "paths", "rules")
+		assertEmpty("pb.yaml lint.ignore.paths list", completeAt(pbURI, pbYAML, "    - paths:\n        - "))
+		assertLabels("pb.yaml indentless lint.ignore.rules", completeAt(pbURI, pbYAML, "    - rules:\n      - "), "p:CUSTOM")
+		assertLabels("pb.yaml lint.inputs", completeAt(pbURI, pbYAML, "  inputs:\n    - "), "module", "path", "descriptor_set", "files")
+		paramRuleItems := completeAt(pbURI, pbYAML, "  params:\n    ")
+		assertLabels("pb.yaml lint.params rule and parameterized tag keys", paramRuleItems, "p:CUSTOM", "p:STYLE")
+		if _, bad := findCompletionItemByLabel(paramRuleItems, "p:NOPARAM"); bad {
+			t.Fatalf("lint.params must not offer parameterless rule p:NOPARAM: %+v", paramRuleItems)
+		}
+		if _, bad := findCompletionItemByLabel(paramRuleItems, "p:PLAIN"); bad {
+			t.Fatalf("lint.params must not offer tag p:PLAIN from parameterless rule: %+v", paramRuleItems)
+		}
+		assertLabels("pb.yaml lint.params.<RULE> keys", completeAt(pbURI, pbYAML, "    p:CUSTOM:\n      "), "flag", "flag2", "suffix")
+		assertEmpty("pb.yaml lint.params.<RULE> non-dash -fl", completeAt(pbURI, pbYAML, "      -fl"))
+		assertReplacedTextEdit("pb.yaml lint.params.<RULE> quoted key omits inner colon", pbYAML, "      \"fl", completeAt(pbURI, pbYAML, "      \"fl"), "flag", "flag", "fl")
+		assertReplacedTextEdit("pb.yaml lint.params.<RULE> key preserves trailing colon", pbYAML, "      fl", completeAt(pbURI, pbYAML, "      fl"), "flag", "flag", "fl")
+		assertReplacedTextEdit("pb.yaml lint.params.<RULE> bool val", pbYAML, "      flag: t", completeAt(pbURI, pbYAML, "      flag: t"), "true", "true", "t")
+		assertReplacedTextEdit("pb.yaml lint.params.<RULE> colon trigger", pbYAML, "      flag2:", completeAt(pbURI, pbYAML, "      flag2:"), "true", " true", "")
+		assertEmpty("pb.yaml generate mapping rejects dash item clean", completeAt(pbURI, pbYAML, "generate:\n  - clean: "))
+		assertLabels("pb.yaml generate.inputs", completeAt(pbURI, pbYAML, "generate:\n  - clean: \n  inputs:\n    - "), "module", "path", "descriptor_set", "files")
+		pluginItems := completeAt(pbURI, pbYAML, "  plugins:\n    - ")
+		assertLabels("pb.yaml generate.plugins", pluginItems, "ref", "local", "out", "opt", "files", "include_imports", "include_wkt", "clean")
+		if refIt, ok := findCompletionItemByLabel(pluginItems, "ref"); ok {
+			if det, okDet := refIt.Detail.Get(); okDet && strings.Contains(det, "@sha256") {
+				t.Fatalf("generate.plugins.ref detail must not advertise forbidden @sha256 digest syntax: %q", det)
+			}
+		}
+		assertEmpty("pb.yaml generate.plugins.opt list", completeAt(pbURI, pbYAML, "      opt:\n        - "))
+		jobItems := completeAt(pbURI, pbYAML, "    go:\n      ")
+		assertLabels("pb.yaml generate.jobs.<name>", jobItems, "inputs", "clean", "overrides", "plugins")
+		if _, bad := findCompletionItemByLabel(jobItems, "jobs"); bad {
+			t.Fatalf("generate.jobs.<name> must not offer nested jobs key: %+v", jobItems)
+		}
+		assertLabels("pb.yaml generate.jobs.<name>.plugins", completeAt(pbURI, pbYAML, "      plugins:\n        - "), "ref", "local", "out", "opt", "files")
+		assertEmpty("pb.yaml generate.jobs.<name>.plugins.opt list", completeAt(pbURI, pbYAML, "          opt:\n            - "))
+		preserveItems := completeAt(pbURI, pbYAML, "          preserve: ")
+		assertLabels("pb.yaml generate.overrides.preserve", preserveItems, "true")
+		if _, bad := findCompletionItemByLabel(preserveItems, "false"); bad {
+			t.Fatalf("generate.overrides.preserve must only offer `true`, got %+v", preserveItems)
+		}
+		assertReplacedTextEdit("pb.yaml generate.overrides.option unclosed paren preserves trailing comment", pbYAML, "      option: (acme.v1.my_o", completeAt(pbURI, pbYAML, "      option: (acme.v1.my_o"), "(acme.v1.my_opt)", "(acme.v1.my_opt)", "(acme.v1.my_o")
+		assertReplacedTextEdit("pb.yaml generate.overrides.option unclosed paren preserves sibling flow entry with parens", pbYAML, "    - {\n      option: (acme.v1.my_o", completeAt(pbURI, pbYAML, "    - {\n      option: (acme.v1.my_o"), "(acme.v1.my_opt)", "(acme.v1.my_opt)", "(acme.v1.my_o")
+		assertEmpty("pb.yaml generate.overrides.option after flow-mapping comma", completeAt(pbURI, pbYAML, "      option: (acme.v1.my_opt), "))
+		assertLabels("pb.yaml trust.plugins", completeAt(pbURI, pbYAML, "trust:\n  plugins:\n    - "), "prefix", "posture", "issuer", "san", "keys")
+		assertEmpty("pb.yaml trust.plugins.keys list", completeAt(pbURI, pbYAML, "      keys:\n        - "))
+
+		// Zero angle-bracket CEL types in generate CEL completions.
+		genCEL := completeAt(pbURI, pbYAML, "      cel: |\n        ")
+		for _, it := range genCEL {
+			if det, ok := it.Detail.Get(); ok && (strings.Contains(det, "list<") || strings.Contains(det, "map<")) {
+				t.Fatalf("angle-bracket CEL type leaked in generate completion %s: %q", it.Label, det)
+			}
+		}
+
+		// *.rules.yaml nested sections, indentless block sequences, depth gates, enum values, and parseable CEL types
+		rulesURI := openYAML("draft.rules.yaml", rulesYAML)
+		assertLabels("rules celEnv", completeAt(rulesURI, rulesYAML, "celEnv: "), "1")
+		assertLabels("rules imports", completeAt(rulesURI, rulesYAML, "imports:\n  - "), "alias", "path", "version")
+		fnTypeItems := completeAt(rulesURI, rulesYAML, "        type: ")
+		assertLabels("functions param types", fnTypeItems, "bool", "list(string)", "map(string, dyn)", "google.protobuf.FileDescriptorProto")
+		for _, it := range fnTypeItems {
+			if _, pErr := check.ParseCELType(it.Label); pErr != nil {
+				t.Fatalf("function type completion %q failed check.ParseCELType: %v", it.Label, pErr)
+			}
+		}
+		assertReplacedTextEdit("functions map mid-token replacement keeps full map(...)", rulesYAML, "type: map(", completeAt(rulesURI, rulesYAML, "type: map("), "map(string, dyn)", "map(string, dyn)", "map(string, string)")
+		mapAfterSpace := completeAt(rulesURI, rulesYAML, "      - name: m2\n        type: map(string, d")
+		assertReplacedTextEdit("functions map unclosed paren preserves inline comment", rulesYAML, "      - name: m2\n        type: map(string, d", mapAfterSpace, "map(string, dyn)", "map(string, dyn)", "map(string, d")
+		if _, bad := findCompletionItemByLabel(mapAfterSpace, "dyn"); bad {
+			t.Fatalf("map(string, d must not split on space and offer bare dyn: %+v", mapAfterSpace)
+		}
+		mapFlowComma := completeAt(rulesURI, rulesYAML, "      - {\n        type: map(string, d")
+		assertReplacedTextEdit("functions map unclosed paren in flow mapping preserves trailing comma", rulesYAML, "      - {\n        type: map(string, d", mapFlowComma, "map(string, dyn)", "map(string, dyn)", "map(string, d")
+		mapFlowSiblingParen := completeAt(rulesURI, rulesYAML, "      }\n      - {\n        type: map(string, d")
+		assertReplacedTextEdit("functions map unclosed paren preserves sibling flow entry with parens", rulesYAML, "      }\n      - {\n        type: map(string, d", mapFlowSiblingParen, "map(string, dyn)", "map(string, dyn)", "map(string, d")
+		assertReplacedTextEdit("functions map cursor directly before # preserves comment with trailing space", rulesYAML, "      - name: m5\n        type: map(string, ", completeAt(rulesURI, rulesYAML, "      - name: m5\n        type: map(string, "), "map(string, dyn)", "map(string, dyn) ", "map(string, ")
+		mapAfterComma := completeAt(rulesURI, rulesYAML, "      - name: m3\n        type: map(string,")
+		assertLabels("functions map after comma offers map types", mapAfterComma, "map(string, dyn)", "map(string, int)", "map(string, string)")
+		if _, bad := findCompletionItemByLabel(mapAfterComma, "bool"); bad {
+			t.Fatalf("map(string, must not split on comma and offer bool: %+v", mapAfterComma)
+		}
+		assertLabels("rules indentless item keys", completeAt(rulesURI, rulesYAML, "rules:\n- "), "id", "kind", "target", "severity", "cel", "message", "fix")
+		assertEmpty("rules bare dash without space", completeAt(rulesURI, rulesYAML, "rules:\n- \n-"))
+		assertEmpty("rules comment line", completeAt(rulesURI, rulesYAML, "  # "))
+		assertLabels("rules kind", completeAt(rulesURI, rulesYAML, "  kind: "), "lint", "breaking")
+		assertReplacedTextEdit("rules flow mapping kind preserves closing brace", rulesYAML, "  kind: l", completeAt(rulesURI, rulesYAML, "  kind: l"), "lint", "lint", "l")
+		assertEmpty("rules flow mapping after closing brace }", completeAt(rulesURI, rulesYAML, "  kind: l}"))
+		assertEmpty("rules flow mapping after scalar comma", completeAt(rulesURI, rulesYAML, "  kind: lint, "))
+		assertReplacedTextEdit("rules target", rulesYAML, "  target: enum-", completeAt(rulesURI, rulesYAML, "  target: enum-"), "enum-value", "enum-value", "enum-")
+		assertReplacedTextEdit("rules severity", rulesYAML, "  severity: w", completeAt(rulesURI, rulesYAML, "  severity: w"), "warning", "warning", "w")
+		assertEmpty("rules indentless tags list", completeAt(rulesURI, rulesYAML, "  tags:\n  - "))
+		assertLabels("rules message", completeAt(rulesURI, rulesYAML, "  message:\n    "), "cel")
+		assertReplacedTextEdit("rules fix.span", rulesYAML, "    span: p", completeAt(rulesURI, rulesYAML, "    span: p"), "package", "package", "p")
+		assertEmpty("rules fix mapping rejects dash item span", completeAt(rulesURI, rulesYAML, "    - span: p"))
+		ruleCEL := completeAt(rulesURI, rulesYAML, "  cel: |\n    ")
+		for _, it := range ruleCEL {
+			if det, ok := it.Detail.Get(); ok && (strings.Contains(det, "list<") || strings.Contains(det, "map<")) {
+				t.Fatalf("angle-bracket CEL type leaked in rules CEL completion %s: %q", it.Label, det)
+			}
+		}
+
+		// *.test.yaml exact ancPath depth gate, requireSeq, and mapping dash rejection
+		testURI := openYAML("svc/rules/p.test.yaml", testYAML)
+		assertEmpty("test.yaml root rules outside []", completeAt(testURI, testYAML, "rules: "))
+		assertLabels("test.yaml root rules inside []", completeAt(testURI, testYAML, "rules: \nrules: ["), "CUSTOM")
+		assertEmpty("test.yaml root dash item rules", completeAt(testURI, testYAML, "- rules: ["))
+		assertEmpty("test.yaml cases.severity dash item value", completeAt(testURI, testYAML, "      - CUSTOM: "))
+		assertLabels("test.yaml cases.severity valid flow-brace key", completeAt(testURI, testYAML, "      {CUSTOM: "), "error", "warning")
+		assertLabels("test.yaml cases.severity valid quoted key", completeAt(testURI, testYAML, "      \"CUSTOM\": "), "error", "warning")
+		assertEmpty("test.yaml cases.severity empty colon key", completeAt(testURI, testYAML, "      : "))
+		assertEmpty("test.yaml cases.severity empty quoted key", completeAt(testURI, testYAML, "      \"\": "))
+		assertEmpty("test.yaml cases.severity bracket key", completeAt(testURI, testYAML, "      [CUSTOM: "))
+		assertEmpty("test.yaml cases.severity double-brace key", completeAt(testURI, testYAML, "      {{CUSTOM: "))
+		assertEmpty("test.yaml cases.params.rules list", completeAt(testURI, testYAML, "      rules:\n        - "))
+	})
+
+	// 3. AST-accurate CodeLens rule ID ranges (BOM, comments, prefix collision, extra whitespace, flow mapping).
+	t.Run("codelens_ast_accurate_rule_id_ranges", func(t *testing.T) {
+		dir := t.TempDir()
+		rulesText := "\xef\xbb\xbfcelEnv: 1\n" +
+			"# id: FOO\n" +
+			"rules:\n" +
+			"  - id: FOO_BAR\n" +
+			"    kind: lint\n" +
+			"    target: file\n" +
+			"    severity: error\n" +
+			"    cel: \"true\"\n" +
+			"    message: foobar\n" +
+			"  - id: \"FOO\"\n" +
+			"    kind: lint\n" +
+			"    target: file\n" +
+			"    severity: error\n" +
+			"    cel: \"file.name != 'id: FOO'\"\n" +
+			"    message: foo\n" +
+			"  - id:    SPACED_ID  # note\n" +
+			"    kind: lint\n" +
+			"    target: file\n" +
+			"    severity: error\n" +
+			"    cel: \"true\"\n" +
+			"    message: spaced\n" +
+			"  - { id: FLOW_ID, kind: lint, target: file, severity: error, cel: \"true\", message: flow }\n"
+		bomLine1Text := "\xef\xbb\xbf{ celEnv: 1, rules: [{ id: BOM_L1, kind: lint, target: file, severity: error, cel: \"true\", message: bom }] }\n"
+		pbtest.WriteFilesIn(t, dir, map[string]string{
+			"rules.rules.yaml":     rulesText,
+			"bom_line1.rules.yaml": bomLine1Text,
+		})
+		sess := startSession(t, lsp.Options{Getenv: func(string) string { return "" }})
+		if _, err := sess.peer.Initialize(sess.ctx, &protocol.InitializeParams{
+			WorkspaceFoldersInitializeParams: protocol.WorkspaceFoldersInitializeParams{
+				WorkspaceFolders: protocol.NewNullable([]protocol.WorkspaceFolder{{URI: fileURI(dir), Name: "codelens"}}),
+			},
+			Capabilities: protocol.ClientCapabilities{
+				General: &protocol.GeneralClientCapabilities{
+					PositionEncodings: []protocol.PositionEncodingKind{protocol.PositionEncodingKindUTF8},
+				},
+			},
+		}); err != nil {
+			t.Fatalf("Initialize(codelens): %v", err)
+		}
+		_ = sess.peer.Initialized(sess.ctx, &protocol.InitializedParams{})
+		sess.waitEval(t)
+
+		u := fileURI(filepath.Join(dir, "rules.rules.yaml"))
+		lenses, err := sess.peer.CodeLens(sess.ctx, &protocol.CodeLensParams{
+			TextDocument: protocol.TextDocumentIdentifier{URI: u},
+		})
+		if err != nil {
+			t.Fatalf("CodeLens: %v", err)
+		}
+		lensRange := make(map[string]protocol.Range)
+		for _, l := range lenses {
+			lensRange[l.Command.Title] = l.Range
+		}
+		assertRange := func(title string, wantLine, wantStartCol, wantEndCol uint32) {
+			t.Helper()
+			r, ok := lensRange[title]
+			if !ok {
+				t.Fatalf("missing CodeLens %q in %+v", title, lenses)
+			}
+			if r.Start.Line != wantLine || r.End.Line != wantLine || r.Start.Character != wantStartCol || r.End.Character != wantEndCol {
+				t.Fatalf("CodeLens %q: got %d:%d-%d:%d, want %d:%d-%d:%d",
+					title, r.Start.Line, r.Start.Character, r.End.Line, r.End.Character,
+					wantLine, wantStartCol, wantLine, wantEndCol)
+			}
+		}
+		// Line 3: "  - id: FOO_BAR" -> "id: FOO_BAR" is cols 4..15
+		assertRange("Run test FOO_BAR", 3, 4, 15)
+		// Line 9: "  - id: \"FOO\"" -> "id: \"FOO\"" is cols 4..13 (NOT comment line 1 or FOO_BAR line 3)
+		assertRange("Run test FOO", 9, 4, 13)
+		// Line 15: "  - id:    SPACED_ID  # note" -> "id:    SPACED_ID" is cols 4..20 (leading spaces before SPACED_ID must NOT overrun into comment)
+		assertRange("Run test SPACED_ID", 15, 4, 20)
+		// Line 21: "  - { id: FLOW_ID, ... }" -> "id: FLOW_ID" is cols 6..17
+		assertRange("Run test FLOW_ID", 21, 6, 17)
+
+		// Single-line UTF-8 BOM flow-root rule file exercises the line-1 BOM column shift.
+		bomURI := fileURI(filepath.Join(dir, "bom_line1.rules.yaml"))
+		bomLenses, err := sess.peer.CodeLens(sess.ctx, &protocol.CodeLensParams{
+			TextDocument: protocol.TextDocumentIdentifier{URI: bomURI},
+		})
+		if err != nil {
+			t.Fatalf("CodeLens(bom_line1): %v", err)
+		}
+		var bomFound bool
+		for _, l := range bomLenses {
+			if l.Command.Title == "Run test BOM_L1" {
+				bomFound = true
+				// 3-byte UTF-8 BOM + "{ celEnv: 1, rules: [{ " (23 bytes) = byte 26; "id: BOM_L1" = 10 bytes -> [26, 36).
+				if l.Range.Start.Line != 0 || l.Range.End.Line != 0 || l.Range.Start.Character != 26 || l.Range.End.Character != 36 {
+					t.Fatalf("CodeLens(BOM_L1): got %d:%d-%d:%d, want 0:26-0:36",
+						l.Range.Start.Line, l.Range.Start.Character, l.Range.End.Line, l.Range.End.Character)
+				}
+			}
+		}
+		if !bomFound {
+			t.Fatalf("missing CodeLens for BOM_L1 in %+v", bomLenses)
+		}
+	})
+
+	// 4. Typed `*check.FunctionCompileError` anchors helper errors accurately, deduplicates across
+	//    multiple rules, isolates imported rulesets via `ScopeIdentity`, and `check.ErrOfflineUnpinned`
+	//    drives the `unpinned` diagnostic + `pb dep tidy` QuickFix.
+	t.Run("typed_function_compile_error_and_offline_unpinned", func(t *testing.T) {
+		dir := t.TempDir()
+		pbtest.WriteFilesIn(t, dir, map[string]string{
+			"pb.yaml": "module: github.com/acme/fnerr\nrulesets:\n  r: ./rules\n",
+			"rules/a.rules.yaml": `celEnv: 1
+functions:
+  - name: helper
+    returns: bool
+    cel: "true"
+rules:
+  - id: USE_BAD_1
+    kind: lint
+    target: file
+    severity: error
+    cel: helper_bad()
+    message: bad 1
+  - id: USE_BAD_2
+    kind: lint
+    target: file
+    severity: error
+    cel: helper_bad()
+    message: bad 2
+`,
+			"rules/b.rules.yaml": `celEnv: 1
+functions:
+  - name: helper_bad
+    returns: bool
+    cel: "123"
+rules: []
+`,
+		})
+		sess := startSession(t, lsp.Options{Getenv: func(string) string { return "" }})
+		if _, err := sess.peer.Initialize(sess.ctx, &protocol.InitializeParams{
+			WorkspaceFoldersInitializeParams: protocol.WorkspaceFoldersInitializeParams{
+				WorkspaceFolders: protocol.NewNullable([]protocol.WorkspaceFolder{{URI: fileURI(dir), Name: "fnerr"}}),
+			},
+			Capabilities: protocol.ClientCapabilities{
+				General: &protocol.GeneralClientCapabilities{
+					PositionEncodings: []protocol.PositionEncodingKind{protocol.PositionEncodingKindUTF8},
+				},
+			},
+		}); err != nil {
+			t.Fatalf("Initialize(fnerr): %v", err)
+		}
+		_ = sess.peer.Initialized(sess.ctx, &protocol.InitializedParams{})
+		sess.waitEval(t)
+
+		aURI := fileURI(filepath.Join(dir, "rules", "a.rules.yaml"))
+		bURI := fileURI(filepath.Join(dir, "rules", "b.rules.yaml"))
+		if len(sess.client.diagsFor(aURI)) != 0 {
+			t.Fatalf("helper_bad compile error must not anchor on a.rules.yaml (prefix 'helper'): %+v", sess.client.diagsFor(aURI))
+		}
+		bDiags := sess.client.diagsFor(bURI)
+		if len(bDiags) != 1 || bDiags[0].Range.Start.Line != 2 || bDiags[0].Code != nil {
+			t.Fatalf("expected 1 deduplicated helper_bad diagnostic with nil Code on b.rules.yaml line 2, got %+v", bDiags)
+		}
+
+		// Cross-ruleset `ScopeIdentity` isolation: a broken helper in imported `../ext-rules/b.rules.yaml`
+		// MUST NOT hijack the valid local `rules/b.rules.yaml` that happens to share the relative filename.
+		scopeDir := t.TempDir()
+		pbtest.WriteFilesIn(t, scopeDir, map[string]string{
+			"pb.yaml": "module: github.com/acme/scopeiso\nrulesets:\n  r: ./rules\n",
+			"rules/a.rules.yaml": `celEnv: 1
+imports:
+  - alias: ext
+    path: ../ext-rules
+rules:
+  - id: CALL_EXT
+    kind: lint
+    target: file
+    severity: error
+    cel: ext.ext_bad()
+    message: bad ext
+`,
+			"rules/b.rules.yaml": `celEnv: 1
+rules: []
+`,
+			"ext-rules/b.rules.yaml": `celEnv: 1
+functions:
+  - name: ext_bad
+    returns: bool
+    cel: "123"
+rules: []
+`,
+		})
+		sessScope := startSession(t, lsp.Options{Getenv: func(string) string { return "" }})
+		if _, err := sessScope.peer.Initialize(sessScope.ctx, &protocol.InitializeParams{
+			WorkspaceFoldersInitializeParams: protocol.WorkspaceFoldersInitializeParams{
+				WorkspaceFolders: protocol.NewNullable([]protocol.WorkspaceFolder{{URI: fileURI(scopeDir), Name: "scopeiso"}}),
+			},
+			Capabilities: protocol.ClientCapabilities{
+				General: &protocol.GeneralClientCapabilities{
+					PositionEncodings: []protocol.PositionEncodingKind{protocol.PositionEncodingKindUTF8},
+				},
+			},
+		}); err != nil {
+			t.Fatalf("Initialize(scopeiso): %v", err)
+		}
+		_ = sessScope.peer.Initialized(sessScope.ctx, &protocol.InitializedParams{})
+		sessScope.waitEval(t)
+
+		localAURI := fileURI(filepath.Join(scopeDir, "rules", "a.rules.yaml"))
+		localBURI := fileURI(filepath.Join(scopeDir, "rules", "b.rules.yaml"))
+		if diags := sessScope.client.diagsFor(localBURI); len(diags) != 0 {
+			t.Fatalf("imported ruleset FunctionCompileError hijacked local rules/b.rules.yaml: %+v", diags)
+		}
+		if diags := sessScope.client.diagsFor(localAURI); len(diags) == 0 {
+			t.Fatalf("expected diagnostic anchored on local rules/a.rules.yaml for broken imported helper")
+		}
+
+		// `check.ErrOfflineUnpinned` produces `unpinned` diagnostic + `pb dep tidy` QuickFix.
+		unpinDir := t.TempDir()
+		pbtest.WriteFilesIn(t, unpinDir, map[string]string{
+			"pb.yaml":         "module: github.com/acme/unpinned\nrulesets:\n  ext: github.com/acme/missing-rules@v1.0.0\n",
+			"acme/v1/a.proto": "syntax = \"proto3\";\npackage acme.v1;\nmessage A {}\n",
+		})
+		sessUnpin := startSession(t, lsp.Options{Getenv: func(string) string { return "" }})
+		if _, err := sessUnpin.peer.Initialize(sessUnpin.ctx, &protocol.InitializeParams{
+			WorkspaceFoldersInitializeParams: protocol.WorkspaceFoldersInitializeParams{
+				WorkspaceFolders: protocol.NewNullable([]protocol.WorkspaceFolder{{URI: fileURI(unpinDir), Name: "unpinned"}}),
+			},
+		}); err != nil {
+			t.Fatalf("Initialize(unpinned): %v", err)
+		}
+		_ = sessUnpin.peer.Initialized(sessUnpin.ctx, &protocol.InitializedParams{})
+		sessUnpin.waitEval(t)
+
+		unpinURI := fileURI(filepath.Join(unpinDir, "pb.yaml"))
+		unpinDiags := sessUnpin.client.diagsFor(unpinURI)
+		if len(unpinDiags) != 1 || fmt.Sprint(unpinDiags[0].Code) != "unpinned" {
+			t.Fatalf("expected unpinned diagnostic via check.ErrOfflineUnpinned, got %+v", unpinDiags)
+		}
+		unpinActs, err := sessUnpin.peer.CodeAction(sessUnpin.ctx, &protocol.CodeActionParams{
+			TextDocument: protocol.TextDocumentIdentifier{URI: unpinURI},
+			Range:        unpinDiags[0].Range,
+			Context:      protocol.CodeActionContext{Diagnostics: unpinDiags},
+		})
+		if err != nil {
+			t.Fatalf("CodeAction(unpinned): %v", err)
+		}
+		if _, ok := hasActionTitle(unpinActs, "Run pb dep tidy"); !ok {
+			t.Fatalf("expected Run pb dep tidy QuickFix on unpinned diagnostic, got %+v", unpinActs)
+		}
+	})
 }

@@ -38,11 +38,11 @@ type publishedFixEdit struct {
 // publishedDiagnostic pairs a published `protocol.Diagnostic` with check/project metadata
 // used by `textDocument/codeAction` (`REQ-editor-refactoring-and-actions`).
 type publishedDiagnostic struct {
-	diag                   protocol.Diagnostic
-	rule                   string
-	fixes                  []publishedFixEdit
-	projectRoot            string
-	disallowCommentIgnores bool
+	diag             protocol.Diagnostic
+	rule             string
+	fixes            []publishedFixEdit
+	projectRoot      string
+	canCommentIgnore bool
 }
 
 type diagCollector struct {
@@ -432,8 +432,7 @@ func (s *Server) loadContextWorld(
 	dc *diagCollector,
 ) *contextState {
 	cs := &contextState{
-		spec:        spec,
-		disallowCmt: make(map[string]bool),
+		spec: spec,
 	}
 	if prev != nil {
 		cs.lastCompiling = prev.lastCompiling
@@ -488,26 +487,6 @@ func (s *Server) evaluateLoadedContext(
 		return cs
 	}
 	world := cs.world
-
-	// Record `disallow_comment_ignores` per owned host file path for CodeAction filtering.
-	for _, src := range world.Sources {
-		if !src.IsOwned() {
-			continue
-		}
-		disallow := false
-		if cfgOverride != nil && cfgOverride.Lint != nil {
-			disallow = cfgOverride.Lint.DisallowCommentIgnores
-		} else if src.Manifest != nil && src.Manifest.Lint != nil {
-			disallow = src.Manifest.Lint.DisallowCommentIgnores
-		}
-		if disallow {
-			for _, hp := range src.ProtoHostPath {
-				if clean, cErr := canonicalFilePath(hp); cErr == nil {
-					cs.disallowCmt[clean] = true
-				}
-			}
-		}
-	}
 
 	// Surface `unpinned` diagnostics on `pb.yaml` (or `pb.work` / `--config`) when declared requirements lack `pb.lock` / cache entries (`REQ-editor-snapshot-overlays`).
 	for _, unp := range world.Unpinned {
@@ -1300,7 +1279,8 @@ func (s *Server) validateRuleFileSet(
 		}
 	}
 	var unpinnedFromFile string
-	ruleset, bErr := check.BuildRulesetFromFiles("lsp:"+baseDir, label, validBytes, func(imp config.RulesetImport, fromFile string) (*check.RulesetScope, error) {
+	rulesetIdentity := "lsp:" + baseDir
+	ruleset, bErr := check.BuildRulesetFromFiles(rulesetIdentity, label, validBytes, func(imp config.RulesetImport, fromFile string) (*check.RulesetScope, error) {
 		impBaseDir := baseDir
 		if perFileBaseDir && ruleHosts[fromFile] != "" {
 			impBaseDir = filepath.Dir(ruleHosts[fromFile])
@@ -1325,6 +1305,14 @@ func (s *Server) validateRuleFileSet(
 	})
 	if bErr != nil {
 		targetRel := unpinnedFromFile
+		needle := ""
+		var fnErr *check.FunctionCompileError
+		if errors.As(bErr, &fnErr) && fnErr.ScopeIdentity == rulesetIdentity && fnErr.File != "" {
+			if _, ok := ruleHosts[fnErr.File]; ok {
+				targetRel = fnErr.File
+				needle = fnErr.Name
+			}
+		}
 		if targetRel == "" {
 			for _, rel := range slices.Sorted(maps.Keys(validBytes)) {
 				if strings.Contains(bErr.Error(), "("+rel+")") || strings.Contains(bErr.Error(), rel) {
@@ -1338,7 +1326,7 @@ func (s *Server) validateRuleFileSet(
 		}
 		hp := ruleHosts[targetRel]
 		raw := validBytes[targetRel]
-		isUnpinned := strings.Contains(bErr.Error(), "offline mode")
+		isUnpinned := errors.Is(bErr, check.ErrOfflineUnpinned)
 		code := protocol.ProgressToken(nil)
 		ruleStr := ""
 		rng := protocol.Range{}
@@ -1346,6 +1334,8 @@ func (s *Server) validateRuleFileSet(
 			code = protocol.String("unpinned")
 			ruleStr = "unpinned"
 			rng = substringRangeInBytes(raw, "imports", enc)
+		} else if needle != "" {
+			rng = substringRangeInBytes(raw, needle, enc)
 		}
 		dc.add(filePathToURI(hp), publishedDiagnostic{
 			diag: protocol.Diagnostic{
@@ -1382,17 +1372,21 @@ func (s *Server) validateRuleFileSet(
 		}
 		if _, cErr := env.CompileRule(dummy); cErr != nil {
 			targetRel := ruleset.Scope.Functions[0].File
-			for _, fn := range ruleset.Scope.Functions {
-				if strings.Contains(cErr.Error(), "function "+fn.Name) {
-					targetRel = fn.File
-					break
+			needle := "cel:"
+			var fnErr *check.FunctionCompileError
+			if errors.As(cErr, &fnErr) && fnErr.ScopeIdentity == ruleset.Identity && fnErr.File != "" {
+				if _, ok := ruleHosts[fnErr.File]; ok {
+					targetRel = fnErr.File
+					if fnErr.Name != "" {
+						needle = fnErr.Name
+					}
 				}
 			}
 			hp := ruleHosts[targetRel]
 			raw := validBytes[targetRel]
 			dc.add(filePathToURI(hp), publishedDiagnostic{
 				diag: protocol.Diagnostic{
-					Range:    substringRangeInBytes(raw, "cel:", enc),
+					Range:    substringRangeInBytes(raw, needle, enc),
 					Severity: protocol.DiagnosticSeverityError,
 					Source:   protocol.NewOptional("pb cel"),
 					Message:  protocol.String(cErr.Error()),
@@ -1407,11 +1401,15 @@ func (s *Server) validateRuleFileSet(
 		if _, cErr := env.CompileRule(&check.ResolvedRule{RuleDefinition: rd}); cErr != nil {
 			targetRel := rd.File
 			needle := rd.ID
-			for _, fn := range ruleset.Scope.Functions {
-				if strings.Contains(cErr.Error(), "function "+fn.Name) {
-					targetRel = fn.File
-					needle = fn.Name
-					break
+			var diagCode protocol.ProgressToken = protocol.String(rd.ID)
+			var fnErr *check.FunctionCompileError
+			if errors.As(cErr, &fnErr) && fnErr.ScopeIdentity == ruleset.Identity && fnErr.File != "" {
+				if _, ok := ruleHosts[fnErr.File]; ok {
+					targetRel = fnErr.File
+					if fnErr.Name != "" {
+						needle = fnErr.Name
+					}
+					diagCode = nil
 				}
 			}
 			hp := ruleHosts[targetRel]
@@ -1420,7 +1418,7 @@ func (s *Server) validateRuleFileSet(
 				diag: protocol.Diagnostic{
 					Range:    substringRangeInBytes(raw, needle, enc),
 					Severity: protocol.DiagnosticSeverityError,
-					Code:     protocol.String(rd.ID),
+					Code:     diagCode,
 					Source:   protocol.NewOptional("pb cel"),
 					Message:  protocol.String(cErr.Error()),
 				},
@@ -1702,7 +1700,7 @@ func (s *Server) runLiveLint(
 			if unitManifestPath != "" {
 				raw, exists, _, _ := overlay.ReadRegularFile(unitManifestPath)
 				if exists {
-					isUnpinned := strings.Contains(err.Error(), "offline mode")
+					isUnpinned := errors.Is(err, check.ErrOfflineUnpinned)
 					var code protocol.ProgressToken
 					ruleStr := ""
 					if isUnpinned {
@@ -1731,6 +1729,7 @@ func (s *Server) runLiveLint(
 			}
 			var targetURI uri.URI
 			var rng protocol.Range
+			canIgnore := false
 			if f.Path != "" {
 				if srcIdx, ok := providers[f.Path]; ok {
 					src := world.Sources[srcIdx]
@@ -1738,6 +1737,7 @@ func (s *Server) runLiveLint(
 						targetURI = filePathToURI(hp)
 						raw := src.ProtoFiles[f.Path]
 						rng = rangeFrom1BasedUTF32(raw, f.Line, f.Column, f.EndLine, f.EndColumn, enc)
+						canIgnore = !disallow && f.Line > 0 && src.IsOwned()
 					}
 				}
 			} else if unitManifestPath != "" {
@@ -1798,10 +1798,10 @@ func (s *Server) runLiveLint(
 					Source:   protocol.NewOptional("pb lint"),
 					Message:  protocol.String(f.Message),
 				},
-				rule:                   f.Rule,
-				fixes:                  fixes,
-				projectRoot:            cmp.Or(world.RootDir, cfgDir),
-				disallowCommentIgnores: disallow,
+				rule:             f.Rule,
+				fixes:            fixes,
+				projectRoot:      cmp.Or(world.RootDir, cfgDir),
+				canCommentIgnore: canIgnore,
 			})
 		}
 	}

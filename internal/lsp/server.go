@@ -50,7 +50,7 @@ const (
 	stateShutdown
 )
 
-// semanticTokenTypes and semanticTokenModifiers define the LSP 3.18 SemanticTokensLegend (`REQ-editor-intelligence`).
+// semanticTokenTypes and semanticTokenModifiers define the LSP SemanticTokensLegend (`REQ-editor-intelligence`).
 var (
 	semanticTokenTypes = []string{
 		"namespace",  // 0: package
@@ -150,7 +150,6 @@ type contextState struct {
 	latest        *protoContext // non-nil only if the latest turn compiled cleanly
 	lastCompiling *protoContext // retained across broken compiles (`REQ-editor-navigation`)
 	lastProto     *protoContext // last built protoContext (even if broken), retained across broken manifest edits
-	disallowCmt   map[string]bool
 }
 
 func (cs *contextState) effectiveWorld() *schema.World {
@@ -400,7 +399,7 @@ func boolPtr(v bool) *bool { return &v }
 func syncKindPtr(v protocol.TextDocumentSyncKind) *protocol.TextDocumentSyncKind { return &v }
 
 // Initialize negotiates position encoding (`utf-8` > `utf-32` > `utf-16`), records initial
-// workspace folders, and advertises `pb lsp`'s LSP 3.18 capabilities (`REQ-editor-multi-context`).
+// workspace folders, and advertises `pb lsp`'s capabilities (`REQ-editor-multi-context`).
 func (s *Server) Initialize(_ context.Context, params *protocol.InitializeParams) (*protocol.InitializeResult, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
