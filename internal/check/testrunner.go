@@ -552,8 +552,10 @@ func discoverTestRoots(ctx context.Context, opts TestOptions, rulesOnly bool, ma
 	}
 
 	// If explicit CLI targets point outside already-discovered roots, discover their containing directory too.
-	sep := string(filepath.Separator)
 	for _, rawT := range opts.Targets {
+		if strings.TrimSpace(rawT) == "" {
+			return nil, nil, errors.New("test: target argument must not be empty")
+		}
 		tAbs := rawT
 		if !filepath.IsAbs(tAbs) {
 			tAbs = filepath.Join(world.WorkingDir, rawT)
@@ -564,7 +566,7 @@ func discoverTestRoots(ctx context.Context, opts TestOptions, rulesOnly bool, ma
 		}
 		covered := false
 		for inc := range seenInc {
-			if tClean == inc || strings.HasPrefix(tClean, inc+sep) {
+			if config.IsPathInsideOrEqual(tClean, inc) {
 				covered = true
 				break
 			}
@@ -590,7 +592,6 @@ func matchesTestTargets(hostPath, relSlash, workDir string, targets []string) bo
 		return true
 	}
 	cleanHP := filepath.Clean(hostPath)
-	sep := string(filepath.Separator)
 	for _, rawT := range targets {
 		tAbs := rawT
 		if !filepath.IsAbs(tAbs) {
@@ -601,7 +602,7 @@ func matchesTestTargets(hostPath, relSlash, workDir string, targets []string) bo
 			tClean = eval
 		}
 		slashT := strings.TrimPrefix(filepath.ToSlash(rawT), "./")
-		if cleanHP == tClean || strings.HasPrefix(cleanHP, tClean+sep) ||
+		if config.IsPathInsideOrEqual(cleanHP, tClean) ||
 			relSlash == slashT || strings.HasPrefix(relSlash, strings.TrimSuffix(slashT, "/")+"/") {
 			return true
 		}

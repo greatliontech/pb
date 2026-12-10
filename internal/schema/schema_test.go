@@ -2161,3 +2161,413 @@ func TestUnsatisfiedImportWellKnownHints(t *testing.T) {
 		}
 	}
 }
+
+func TestSchemaHardeningConvertSiblingExportDSEmptyTargetsAndClosureWalker(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+
+	// 1. `pb convert` inside workspace member `a/` finds messages AND `Any` payloads
+	//    declared in non-active owned workspace sibling `b/`.
+	wsDir := filepath.Join(tmp, "ws")
+	for rel, content := range map[string]string{
+		"pb.work": "use:\n  - a\n  - b\n",
+		"a/pb.yaml": "module: github.com/acme/a\n",
+		"a/a/v1/env.proto": `syntax = "proto3";
+package acme.a.v1;
+import "google/protobuf/any.proto";
+message Envelope {
+  google.protobuf.Any detail = 1;
+}
+`,
+		"b/pb.yaml": "module: github.com/acme/b\n",
+		"b/b/v1/sib.proto": `syntax = "proto3";
+package acme.b.v1;
+message SibDetail {
+  string label = 1;
+}
+`,
+	} {
+		p := filepath.Join(wsDir, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	aDir := filepath.Join(wsDir, "a")
+	var sibOut bytes.Buffer
+	if err := Convert(ctx, ConvertOptions{
+		World:  WorldOptions{WorkingDir: aDir},
+		Type:   "acme.b.v1.SibDetail",
+		From:   EncodingJSON,
+		To:     EncodingTextproto,
+		Stdin:  strings.NewReader(`{"label":"hello-sibling"}`),
+		Stdout: &sibOut,
+	}); err != nil {
+		t.Fatalf("Convert(sibling type from member a/): %v", err)
+	}
+	if !strings.Contains(sibOut.String(), `label: "hello-sibling"`) {
+		t.Fatalf("unexpected sibling convert output:\n%s", sibOut.String())
+	}
+	var anyOut bytes.Buffer
+	if err := Convert(ctx, ConvertOptions{
+		World:  WorldOptions{WorkingDir: aDir},
+		Type:   "acme.a.v1.Envelope",
+		From:   EncodingJSON,
+		To:     EncodingTextproto,
+		Stdin:  strings.NewReader(`{"detail":{"@type":"type.googleapis.com/acme.b.v1.SibDetail","label":"via-any"}}`),
+		Stdout: &anyOut,
+	}); err != nil {
+		t.Fatalf("Convert(Envelope carrying sibling Any from member a/): %v", err)
+	}
+	if !strings.Contains(anyOut.String(), `via-any`) {
+		t.Fatalf("unexpected sibling Any convert output:\n%s", anyOut.String())
+	}
+
+	// 2. `Convert` with `--descriptor-set` rejects `--config`, `--locked`, and target arguments.
+	dsFile := filepath.Join(tmp, "b.binpb")
+	if _, err := Build(ctx, BuildOptions{
+		World:  WorldOptions{WorkingDir: filepath.Join(wsDir, "b")},
+		Output: dsFile,
+	}); err != nil {
+		t.Fatalf("Build(b.binpb): %v", err)
+	}
+	for _, tc := range []struct {
+		name string
+		wo   WorldOptions
+	}{
+		{"with_config_override", WorldOptions{WorkingDir: tmp, ConfigOverride: &config.Manifest{Module: "github.com/acme/x"}}},
+		{"with_config_dir", WorldOptions{WorkingDir: tmp, ConfigDir: tmp}},
+		{"with_locked", WorldOptions{WorkingDir: tmp, Locked: true}},
+		{"with_world_targets", WorldOptions{WorkingDir: tmp, Targets: []string{"b/v1/sib.proto"}}},
+	} {
+		if err := Convert(ctx, ConvertOptions{
+			World:         tc.wo,
+			DescriptorSet: dsFile,
+			Type:          "acme.b.v1.SibDetail",
+			From:          EncodingJSON,
+			To:            EncodingBin,
+			Stdin:         strings.NewReader(`{"label":"x"}`),
+			Stdout:        &bytes.Buffer{},
+		}); err == nil || !strings.Contains(err.Error(), "--descriptor-set cannot be combined") {
+			t.Fatalf("Convert(--descriptor-set %s) = %v, want incompatible flag error", tc.name, err)
+		}
+	}
+
+	// 3. `Export` emits actionable `ErrExportPolicy` when closure depends on manifest `descriptor_set`.
+	dsConsumerDir := filepath.Join(tmp, "ds-consumer")
+	if err := os.MkdirAll(dsConsumerDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	dsBytes, err := os.ReadFile(dsFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dsConsumerDir, "b.binpb"), dsBytes, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dsConsumerDir, "pb.yaml"), []byte("module: github.com/acme/dsconsumer\nlint:\n  inputs:\n    - descriptor_set: b.binpb\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dsConsumerDir, "use.proto"), []byte("syntax = \"proto3\";\npackage acme.use.v1;\nimport \"b/v1/sib.proto\";\nmessage Use { acme.b.v1.SibDetail d = 1; }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, allFlag := range []bool{false, true} {
+		_, expErr := Export(ctx, ExportOptions{
+			World:     WorldOptions{WorkingDir: dsConsumerDir},
+			OutputDir: filepath.Join(tmp, "exported-ds"),
+			All:       allFlag,
+		})
+		if !errors.Is(expErr, ErrExportPolicy) || !strings.Contains(expErr.Error(), "descriptor_set") {
+			t.Fatalf("Export(All=%v) depending on descriptor_set = %v, want ErrExportPolicy citing descriptor_set", allFlag, expErr)
+		}
+	}
+
+	// 4. Empty target arg `""` (or whitespace) fails closed across LoadWorld (all modes),
+	//    preloaded World selection (`selectTargets`), NarrowInputTargets, ListFiles, Build, and Export.
+	loadedA, err := LoadWorld(ctx, WorldOptions{WorkingDir: aDir})
+	if err != nil {
+		t.Fatalf("LoadWorld(aDir): %v", err)
+	}
+	for _, emptyT := range []string{"", "   "} {
+		if _, err := LoadWorld(ctx, WorldOptions{WorkingDir: tmp, Targets: []string{emptyT}}); err == nil || !strings.Contains(err.Error(), "must not be empty") {
+			t.Fatalf("LoadWorld(manifest-free target=%q) = %v, want empty target error", emptyT, err)
+		}
+		if _, err := LoadWorld(ctx, WorldOptions{WorkingDir: aDir, Targets: []string{emptyT}}); err == nil || !strings.Contains(err.Error(), "must not be empty") {
+			t.Fatalf("LoadWorld(workspace target=%q) = %v, want empty target error", emptyT, err)
+		}
+		if _, err := LoadWorld(ctx, WorldOptions{WorkingDir: tmp, IncludeDirs: []string{aDir}, Targets: []string{emptyT}}); err == nil || !strings.Contains(err.Error(), "must not be empty") {
+			t.Fatalf("LoadWorld(-I target=%q) = %v, want empty target error", emptyT, err)
+		}
+		if _, err := loadedA.SelectEntries([]string{emptyT}); err == nil || !strings.Contains(err.Error(), "must not be empty") {
+			t.Fatalf("World.SelectEntries(target=%q) = %v, want empty target error", emptyT, err)
+		}
+		if _, err := loadedA.SelectOwnedHostPaths([]string{emptyT}); err == nil || !strings.Contains(err.Error(), "must not be empty") {
+			t.Fatalf("World.SelectOwnedHostPaths(target=%q) = %v, want empty target error", emptyT, err)
+		}
+		if _, err := ListFiles(ctx, ListFilesOptions{World: WorldOptions{WorkingDir: tmp, IncludeDirs: []string{aDir}}, Targets: []string{emptyT}}, &bytes.Buffer{}); err == nil || !strings.Contains(err.Error(), "must not be empty") {
+			t.Fatalf("ListFiles(-I target=%q) = %v, want empty target error", emptyT, err)
+		}
+		if _, _, err := NarrowInputTargets([]string{"a/v1/envelope.proto"}, map[string]string{"a/v1/envelope.proto": filepath.Join(aDir, "a/v1/envelope.proto")}, aDir, aDir, nil, []string{emptyT}, false, false, errors.New("cfg")); err == nil || !strings.Contains(err.Error(), "must not be empty") {
+			t.Fatalf("NarrowInputTargets(target=%q) = %v, want empty target error", emptyT, err)
+		}
+		if _, err := ListFiles(ctx, ListFilesOptions{World: WorldOptions{WorkingDir: aDir}, Targets: []string{emptyT}}, &bytes.Buffer{}); err == nil || !strings.Contains(err.Error(), "must not be empty") {
+			t.Fatalf("ListFiles(target=%q) = %v, want empty target error", emptyT, err)
+		}
+		if _, err := Build(ctx, BuildOptions{World: WorldOptions{WorkingDir: aDir}, Targets: []string{emptyT}, Output: "-", Stdout: &bytes.Buffer{}}); err == nil || !strings.Contains(err.Error(), "must not be empty") {
+			t.Fatalf("Build(target=%q) = %v, want empty target error", emptyT, err)
+		}
+		if _, err := Export(ctx, ExportOptions{World: WorldOptions{WorkingDir: aDir}, Targets: []string{emptyT}, OutputDir: filepath.Join(tmp, "exp-empty")}); err == nil || !strings.Contains(err.Error(), "must not be empty") {
+			t.Fatalf("Export(target=%q) = %v, want empty target error", emptyT, err)
+		}
+	}
+
+	// 5. Root-path containment in Overlay handles `/` cleanly (without `"//"` prefix bug).
+	if filepath.Separator == '/' {
+		ov, err := NewOverlay().WithFile(filepath.Join(tmp, "ov.proto"), []byte("syntax = \"proto3\";\n"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !ov.HasOverlayFilesUnder("/") {
+			t.Fatal("HasOverlayFilesUnder('/') returned false for file beneath /")
+		}
+		if _, diff := ov.DiffersFromDiskUnder("/"); !diff {
+			t.Fatal("DiffersFromDiskUnder('/') returned false for overlay-only file beneath /")
+		}
+	}
+
+	// 6. LinkCombinedInputs mixed topological path preserves `%w` unwrapping on `configErr`,
+	//    includes module label, and joins multiple parse errors instead of dropping later ones.
+	sentinelCfg := errors.New("sentinel config error")
+	fds, err := UnmarshalIsolatedDescriptorSet(dsBytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, linkErr := LinkCombinedInputs(
+		ctx,
+		map[string][]byte{
+			"bad1.proto": []byte("syntax = \"proto3\";\nmessage Broken1 { ??? }\n"),
+			"bad2.proto": []byte("syntax = \"proto3\";\nmessage Broken2 { ??? }\n"),
+		},
+		[]string{"bad1.proto", "bad2.proto"},
+		[]*descriptorpb.FileDescriptorSet{fds},
+		[]string{"bad1.proto", "bad2.proto", "b/v1/sib.proto"},
+		map[string]string{
+			"bad1.proto": "mod/one",
+			"bad2.proto": "mod/two",
+		},
+		sentinelCfg,
+	)
+	if !errors.Is(linkErr, sentinelCfg) {
+		t.Fatalf("LinkCombinedInputs mixed parse error did not wrap configErr: %v", linkErr)
+	}
+	if !strings.Contains(linkErr.Error(), "mod/one") || !strings.Contains(linkErr.Error(), "mod/two") {
+		t.Fatalf("LinkCombinedInputs mixed parse error dropped module label or second parse error: %v", linkErr)
+	}
+
+	// 7. Mixed batch compilation (`a.proto` [src batch 1] <- `mid.proto` [.binpb importing a WKT] <- `b.proto` [src batch 2 importing a WKT])
+	//    must scope `Trees` to the active batch and adopt `prebuiltSet` WKTs so later batches reuse
+	//    canonical descriptor pointers across WKTs, `.binpb`, and `.proto` batches in `linked.Set`.
+	mixDir := filepath.Join(tmp, "mix-graph")
+	aSrc := "syntax = \"proto3\";\npackage mix.v1;\nmessage A { string id = 1; }\n"
+	midSrc := "syntax = \"proto3\";\npackage mix.v1;\nimport \"google/protobuf/timestamp.proto\";\nimport \"mix/v1/a.proto\";\nmessage Mid { A a = 1; google.protobuf.Timestamp at = 2; }\n"
+	bSrc := "syntax = \"proto3\";\npackage mix.v1;\nimport \"google/protobuf/timestamp.proto\";\nimport \"mix/v1/mid.proto\";\nmessage B { Mid m = 1; google.protobuf.Timestamp created_at = 2; }\n"
+	pbtest.WriteFilesIn(t, mixDir, map[string]string{
+		"pb.yaml":          "module: github.com/acme/mix\n",
+		"mix/v1/a.proto":   aSrc,
+		"mix/v1/mid.proto": midSrc,
+	})
+	var midBuf bytes.Buffer
+	if _, err := Build(ctx, BuildOptions{
+		World:  WorldOptions{WorkingDir: mixDir},
+		Output: "-",
+		Stdout: &midBuf,
+	}); err != nil {
+		t.Fatalf("Build(mix mid.binpb): %v", err)
+	}
+	fullMidFDS, err := UnmarshalIsolatedDescriptorSet(midBuf.Bytes())
+	if err != nil {
+		t.Fatal(err)
+	}
+	midOnlyFDS := &descriptorpb.FileDescriptorSet{}
+	for _, f := range fullMidFDS.GetFile() {
+		if f.GetName() == "mix/v1/mid.proto" {
+			midOnlyFDS.File = append(midOnlyFDS.File, f)
+		}
+	}
+	if len(midOnlyFDS.File) != 1 {
+		t.Fatalf("expected 1 mid.proto descriptor in FDS, got %d", len(midOnlyFDS.File))
+	}
+	linked, err := LinkCombinedInputs(
+		ctx,
+		map[string][]byte{
+			"mix/v1/a.proto": []byte(aSrc),
+			"mix/v1/b.proto": []byte(bSrc),
+		},
+		[]string{"mix/v1/b.proto"},
+		[]*descriptorpb.FileDescriptorSet{midOnlyFDS},
+		[]string{"mix/v1/b.proto"},
+		nil,
+		sentinelCfg,
+	)
+	if err != nil {
+		t.Fatalf("LinkCombinedInputs(src->binpb->src): %v", err)
+	}
+	tsFD, err := linked.Set.FindFileByPath("google/protobuf/timestamp.proto")
+	if err != nil {
+		t.Fatal(err)
+	}
+	aFD, err := linked.Set.FindFileByPath("mix/v1/a.proto")
+	if err != nil {
+		t.Fatal(err)
+	}
+	midFD, err := linked.Set.FindFileByPath("mix/v1/mid.proto")
+	if err != nil {
+		t.Fatal(err)
+	}
+	bFD, err := linked.Set.FindFileByPath("mix/v1/b.proto")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotImp := bFD.Imports().Get(0).FileDescriptor; gotImp != tsFD {
+		t.Fatalf("b.proto WKT import descriptor pointer mismatch: got %p, want canonical %p", gotImp, tsFD)
+	}
+	if gotImp := bFD.Imports().Get(1).FileDescriptor; gotImp != midFD {
+		t.Fatalf("b.proto import descriptor pointer mismatch: got %p, want canonical %p", gotImp, midFD)
+	}
+	if gotImp := midFD.Imports().Get(0).FileDescriptor; gotImp != tsFD {
+		t.Fatalf("mid.proto WKT import descriptor pointer mismatch: got %p, want canonical %p", gotImp, tsFD)
+	}
+	if gotImp := midFD.Imports().Get(1).FileDescriptor; gotImp != aFD {
+		t.Fatalf("mid.proto import descriptor pointer mismatch: got %p, want canonical %p", gotImp, aFD)
+	}
+	bMsg := bFD.Messages().ByName("B")
+	midMsg := midFD.Messages().ByName("Mid")
+	aMsg := aFD.Messages().ByName("A")
+	tsMsg := tsFD.Messages().ByName("Timestamp")
+	if gotMid := bMsg.Fields().ByName("m").Message(); gotMid != midMsg {
+		t.Fatalf("B.m field descriptor pointer mismatch: got %p, want canonical %p", gotMid, midMsg)
+	}
+	if gotTS := bMsg.Fields().ByName("created_at").Message(); gotTS != tsMsg {
+		t.Fatalf("B.created_at WKT descriptor pointer mismatch: got %p, want canonical %p", gotTS, tsMsg)
+	}
+	if gotA := bMsg.Fields().ByName("m").Message().Fields().ByName("a").Message(); gotA != aMsg {
+		t.Fatalf("B.m.a field descriptor pointer mismatch: got %p, want canonical %p", gotA, aMsg)
+	}
+	// Verify dynamicpb accepts canonical sibling and WKT message instances without descriptor mismatch panics.
+	dynB := dynamicpb.NewMessage(bMsg)
+	dynMid := dynamicpb.NewMessage(midMsg)
+	dynA := dynamicpb.NewMessage(aMsg)
+	dynTS := dynamicpb.NewMessage(tsMsg)
+	dynA.Set(aMsg.Fields().ByName("id"), protoreflect.ValueOfString("ok"))
+	dynMid.Set(midMsg.Fields().ByName("a"), protoreflect.ValueOfMessage(dynA))
+	dynMid.Set(midMsg.Fields().ByName("at"), protoreflect.ValueOfMessage(dynTS))
+	dynB.Set(bMsg.Fields().ByName("m"), protoreflect.ValueOfMessage(dynMid))
+	dynB.Set(bMsg.Fields().ByName("created_at"), protoreflect.ValueOfMessage(dynTS))
+
+	// 8. Mixed Editions `.proto` + `.binpb` graph with a custom `google.protobuf.FeatureSet` extension
+	//    and `import option "google/protobuf/go_features.proto"` forces `protoc-go/compile` off its
+	//    fast prebuilt-reuse path; `LinkCombinedInputs` must relink the batch descriptor against `protoReg`
+	//    so canonical pointer identity, `dynamicpb` compatibility, and custom features all hold.
+	featSrc := `edition = "2023";
+package mix.feat.v1;
+import "google/protobuf/descriptor.proto";
+
+message CustomFeatures {
+  enum Mode {
+    MODE_UNKNOWN = 0;
+    MODE_STRICT = 1;
+  }
+  Mode mode = 1 [
+    retention = RETENTION_RUNTIME,
+    targets = TARGET_TYPE_FILE,
+    feature_support = { edition_introduced: EDITION_2023 },
+    edition_defaults = { edition: EDITION_LEGACY, value: "MODE_UNKNOWN" },
+    edition_defaults = { edition: EDITION_2023, value: "MODE_STRICT" }
+  ];
+}
+
+extend google.protobuf.FeatureSet {
+  CustomFeatures custom = 9999;
+}
+`
+	edBSrc := `edition = "2024";
+package mix.v1;
+import "google/protobuf/timestamp.proto";
+import "mix/v1/mid.proto";
+import option "google/protobuf/go_features.proto";
+import option "mix/feat/v1/feat.proto";
+
+option features.(pb.go).api_level = API_OPAQUE;
+option features.(mix.feat.v1.custom).mode = MODE_STRICT;
+
+message EdB {
+  Mid m = 1;
+  google.protobuf.Timestamp at = 2;
+}
+`
+	edLinked, err := LinkCombinedInputs(
+		ctx,
+		map[string][]byte{
+			"mix/feat/v1/feat.proto": []byte(featSrc),
+			"mix/v1/a.proto":         []byte(aSrc),
+			"mix/v1/edb.proto":       []byte(edBSrc),
+		},
+		[]string{"mix/v1/edb.proto"},
+		[]*descriptorpb.FileDescriptorSet{midOnlyFDS},
+		[]string{"mix/v1/edb.proto"},
+		nil,
+		sentinelCfg,
+	)
+	if err != nil {
+		t.Fatalf("LinkCombinedInputs(Editions custom FeatureSet + binpb): %v", err)
+	}
+	edTSFD, err := edLinked.Set.FindFileByPath("google/protobuf/timestamp.proto")
+	if err != nil {
+		t.Fatal(err)
+	}
+	edGoFeatFD, err := edLinked.Set.FindFileByPath("google/protobuf/go_features.proto")
+	if err != nil {
+		t.Fatal(err)
+	}
+	edFeatFD, err := edLinked.Set.FindFileByPath("mix/feat/v1/feat.proto")
+	if err != nil {
+		t.Fatal(err)
+	}
+	edMidFD, err := edLinked.Set.FindFileByPath("mix/v1/mid.proto")
+	if err != nil {
+		t.Fatal(err)
+	}
+	edBFD, err := edLinked.Set.FindFileByPath("mix/v1/edb.proto")
+	if err != nil {
+		t.Fatal(err)
+	}
+	edBFile, ok := edLinked.Set.FileByPath("mix/v1/edb.proto")
+	if !ok {
+		t.Fatal("FileByPath(mix/v1/edb.proto) missing")
+	}
+	if got := edBFD.Imports().Get(0).FileDescriptor; got != edTSFD {
+		t.Fatalf("edb.proto WKT import pointer mismatch: got %p, want canonical %p", got, edTSFD)
+	}
+	if got := edBFD.Imports().Get(1).FileDescriptor; got != edMidFD {
+		t.Fatalf("edb.proto mid.proto import pointer mismatch: got %p, want canonical %p", got, edMidFD)
+	}
+	if got := edBFile.OptionImports().Get(0).FileDescriptor; got != edGoFeatFD {
+		t.Fatalf("edb.proto go_features option import pointer mismatch: got %p, want canonical %p", got, edGoFeatFD)
+	}
+	if got := edBFile.OptionImports().Get(1).FileDescriptor; got != edFeatFD {
+		t.Fatalf("edb.proto custom feat option import pointer mismatch: got %p, want canonical %p", got, edFeatFD)
+	}
+	edBMsg := edBFD.Messages().ByName("EdB")
+	edMidMsg := edMidFD.Messages().ByName("Mid")
+	edTSMsg := edTSFD.Messages().ByName("Timestamp")
+	if got := edBMsg.Fields().ByName("m").Message(); got != edMidMsg {
+		t.Fatalf("EdB.m field descriptor pointer mismatch: got %p, want canonical %p", got, edMidMsg)
+	}
+	dynEdB := dynamicpb.NewMessage(edBMsg)
+	dynEdMid := dynamicpb.NewMessage(edMidMsg)
+	dynEdTS := dynamicpb.NewMessage(edTSMsg)
+	dynEdB.Set(edBMsg.Fields().ByName("m"), protoreflect.ValueOfMessage(dynEdMid))
+	dynEdB.Set(edBMsg.Fields().ByName("at"), protoreflect.ValueOfMessage(dynEdTS))
+}

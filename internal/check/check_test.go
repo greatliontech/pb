@@ -5857,3 +5857,39 @@ rules:
 		t.Fatalf("Check across split aliases = (%+v, %v), want 2 findings", rep, err)
 	}
 }
+
+func TestRunTestsRejectsEmptyTarget(t *testing.T) {
+	dir := t.TempDir()
+	pbtest.WriteFilesIn(t, dir, map[string]string{
+		"pb.yaml": "module: github.com/acme/ruletest\n",
+		"r.rules.yaml": `celEnv: 1
+rules:
+  - id: SAMPLE
+    kind: lint
+    target: file
+    severity: error
+    cel: "true"
+    message: "ok"
+`,
+		"r_test.proto": "syntax = \"proto3\";\npackage acme.v1;\n",
+	})
+	preloaded, err := schema.LoadWorld(context.Background(), schema.WorldOptions{WorkingDir: dir})
+	if err != nil {
+		t.Fatalf("LoadWorld: %v", err)
+	}
+	for _, emptyT := range []string{"", "   "} {
+		if _, err := RunTests(context.Background(), TestOptions{
+			WorkingDir: dir,
+			Targets:    []string{emptyT},
+		}); err == nil || !strings.Contains(err.Error(), "must not be empty") {
+			t.Fatalf("RunTests(target=%q) = %v, want empty target error", emptyT, err)
+		}
+		if _, err := RunTests(context.Background(), TestOptions{
+			World:      preloaded,
+			WorkingDir: dir,
+			Targets:    []string{emptyT},
+		}); err == nil || !strings.Contains(err.Error(), "must not be empty") {
+			t.Fatalf("RunTests(preloaded World, target=%q) = %v, want empty target error", emptyT, err)
+		}
+	}
+}

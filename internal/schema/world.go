@@ -142,6 +142,11 @@ func resolveConfigOverrideDir(absWorkDir, rawConfigDir string) (string, error) {
 // LoadWorld builds the unified source graph across manifest-free (`-I`, `--config`, or target dir),
 // standalone `pb.yaml`, or `pb.work` workspace modes (`REQ-schema-worlds`).
 func LoadWorld(ctx context.Context, opts WorldOptions) (*World, error) {
+	for _, rawT := range opts.Targets {
+		if strings.TrimSpace(rawT) == "" {
+			return nil, errors.New("schema: target argument must not be empty")
+		}
+	}
 	workDir := opts.WorkingDir
 	if workDir == "" {
 		wd, err := os.Getwd()
@@ -973,6 +978,9 @@ func (w *World) selectTargets(targets []string, ownedOnly bool) ([]selectedTarge
 	}
 
 	for _, rawT := range targets {
+		if strings.TrimSpace(rawT) == "" {
+			return nil, errors.New("schema: target argument must not be empty")
+		}
 		tAbs := rawT
 		if !filepath.IsAbs(tAbs) {
 			tAbs = filepath.Join(w.WorkingDir, tAbs)
@@ -1024,8 +1032,6 @@ func (w *World) selectTargets(targets []string, ownedOnly bool) ([]selectedTarge
 			}
 		}
 		if isExistingDir {
-			sep := string(filepath.Separator)
-			prefix := tDirClean + sep
 			matchedDir := implicitManifestDot && tDirClean == w.WorkingDir
 			for _, s := range w.Sources {
 				if !s.IsOwned() {
@@ -1033,16 +1039,15 @@ func (w *World) selectTargets(targets []string, ownedOnly bool) ([]selectedTarge
 				}
 				modClean := filepath.Clean(s.ModuleDir)
 				incClean := filepath.Clean(s.IncludeDir)
-				if tDirClean == modClean || tDirClean == incClean ||
-					strings.HasPrefix(tDirClean, incClean+sep) ||
-					strings.HasPrefix(modClean, prefix) ||
-					strings.HasPrefix(incClean, prefix) {
+				if config.IsPathInsideOrEqual(tDirClean, incClean) ||
+					config.IsPathInsideOrEqual(modClean, tDirClean) ||
+					config.IsPathInsideOrEqual(incClean, tDirClean) {
 					matchedDir = true
 				}
 				for _, imp := range s.SortedProtos() {
 					hp := filepath.Clean(s.ProtoHostPath[imp])
-					if hp == tDirClean || strings.HasPrefix(hp, prefix) ||
-						((tDirClean == modClean || strings.HasPrefix(modClean, prefix)) && strings.HasPrefix(hp, incClean+sep)) {
+					if config.IsPathInsideOrEqual(hp, tDirClean) ||
+						(config.IsPathInsideOrEqual(modClean, tDirClean) && config.IsPathInsideOrEqual(hp, incClean)) {
 						addTarget(imp, hp)
 					}
 				}

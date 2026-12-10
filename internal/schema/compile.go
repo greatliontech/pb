@@ -211,13 +211,19 @@ func (w *World) compileEntries(ctx context.Context, entries []string, allowManif
 	}
 
 	if len(closureDescs) > 0 {
+		fileModule := make(map[string]string, len(sourceBytes)+len(closureDescs))
+		for p := range sourceBytes {
+			if idx, ok := providers[p]; ok {
+				fileModule[p] = w.Sources[idx].Label
+			}
+		}
 		linked, lErr := LinkCombinedInputs(
 			ctx,
 			sourceBytes,
 			dedupEntries,
 			[]*descriptorpb.FileDescriptorSet{{File: closureDescs}},
 			dedupEntries,
-			nil,
+			fileModule,
 			nil,
 		)
 		if lErr != nil {
@@ -256,10 +262,228 @@ func (w *World) compileEntries(ctx context.Context, entries []string, allowManif
 	}, nil
 }
 
-type parseFailure struct {
-	label string
-	file  string
-	err   error
+type closureWalkOptions struct {
+	roots          []string
+	lookupSource   func(p string) (raw []byte, label string, ok bool)
+	lookupDesc     func(p string) (fdp *descriptorpb.FileDescriptorProto, label string, conflictErr error, ok bool)
+	topological    bool
+	failOnParseErr bool
+	configErr      error
+	onDescVisited  func(p string, fdp *descriptorpb.FileDescriptorProto)
+}
+
+type closureWalkResult struct {
+	trees   map[string]*syntax.Tree
+	order   []string
+	visited map[string]bool
+}
+
+// walkClosureImports is the single canonical `.proto` and descriptor closure
+// walker used by `World.CompileEntries` and `LinkCombinedInputs`. It parses
+// only reachable `.proto` files, reports every unsatisfied import
+// deterministically, wraps parse errors with `%w` and module labels without
+// losing secondary parse errors, and optionally returns topological
+// dependency-before-importer order with import-cycle detection.
+func walkClosureImports(ctx context.Context, opts closureWalkOptions) (*closureWalkResult, error) {
+	visited := make(map[string]bool, len(opts.roots))
+	trees := make(map[string]*syntax.Tree, len(opts.roots))
+	var missing []UnsatisfiedImport
+	var parseErrs []error
+
+	wrapParseErr := func(label string, pErr error) error {
+		err := pErr
+		if label != "" {
+			err = fmt.Errorf("%s: %w", label, err)
+		}
+		if opts.configErr != nil {
+			err = fmt.Errorf("%w: %w", opts.configErr, err)
+		}
+		return err
+	}
+
+	hasProvider := func(imp string) bool {
+		if IsWellKnownImport(imp) {
+			return true
+		}
+		if opts.lookupSource != nil {
+			if _, _, ok := opts.lookupSource(imp); ok {
+				return true
+			}
+		}
+		if opts.lookupDesc != nil {
+			if _, _, _, ok := opts.lookupDesc(imp); ok {
+				return true
+			}
+		}
+		return false
+	}
+
+	inspectNode := func(p string) (reqDeps []string, optDeps []string, found bool, err error) {
+		if IsWellKnownImport(p) {
+			if !opts.topological {
+				return nil, nil, true, nil
+			}
+			df, ok := wkt.Lookup(p)
+			if !ok || df == nil {
+				return nil, nil, false, wrapCombinedConfigErr(opts.configErr, "missing embedded WKT %q", p)
+			}
+			for i, imps := 0, df.Imports(); i < imps.Len(); i++ {
+				reqDeps = append(reqDeps, imps.Get(i).Path())
+			}
+			for i, oimps := 0, df.OptionImports(); i < oimps.Len(); i++ {
+				reqDeps = append(reqDeps, oimps.Get(i).Path())
+			}
+			return reqDeps, nil, true, nil
+		}
+		if opts.lookupSource != nil {
+			if raw, label, ok := opts.lookupSource(p); ok {
+				tree, imports, pErr := parseTreeAndImports(p, raw)
+				if pErr != nil {
+					parseErrs = append(parseErrs, wrapParseErr(label, pErr))
+				} else {
+					trees[p] = tree
+				}
+				for _, imp := range imports {
+					if !opts.topological && IsWellKnownImport(imp) {
+						continue
+					}
+					if !hasProvider(imp) {
+						missing = append(missing, UnsatisfiedImport{
+							Module: label,
+							File:   p,
+							Import: imp,
+						})
+						continue
+					}
+					reqDeps = append(reqDeps, imp)
+				}
+				return reqDeps, nil, true, nil
+			}
+		}
+		if opts.lookupDesc != nil {
+			if fdp, label, conflictErr, ok := opts.lookupDesc(p); ok {
+				if conflictErr != nil {
+					return nil, nil, true, conflictErr
+				}
+				if opts.onDescVisited != nil {
+					opts.onDescVisited(p, fdp)
+				}
+				for _, dep := range fdp.GetDependency() {
+					if dep == "" || (!opts.topological && IsWellKnownImport(dep)) {
+						continue
+					}
+					if !hasProvider(dep) {
+						missing = append(missing, UnsatisfiedImport{
+							Module: label,
+							File:   p,
+							Import: dep,
+						})
+						continue
+					}
+					reqDeps = append(reqDeps, dep)
+				}
+				for _, optDep := range fdp.GetOptionDependency() {
+					if optDep == "" || (!opts.topological && IsWellKnownImport(optDep)) {
+						continue
+					}
+					if hasProvider(optDep) {
+						optDeps = append(optDeps, optDep)
+					}
+				}
+				return reqDeps, optDeps, true, nil
+			}
+		}
+		return nil, nil, false, nil
+	}
+
+	var order []string
+	if opts.topological {
+		active := make(map[string]bool)
+		var visit func(p string) error
+		visit = func(p string) error {
+			if ctx != nil {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+			}
+			if visited[p] {
+				return nil
+			}
+			if active[p] {
+				return wrapCombinedConfigErr(opts.configErr, "import cycle involving %q", p)
+			}
+			active[p] = true
+			reqDeps, optDeps, found, err := inspectNode(p)
+			if err != nil {
+				return err
+			}
+			if !found {
+				return wrapCombinedConfigErr(opts.configErr, "missing dependency %q in descriptor inputs", p)
+			}
+			for _, dep := range reqDeps {
+				if err := visit(dep); err != nil {
+					return err
+				}
+			}
+			for _, optDep := range optDeps {
+				if err := visit(optDep); err != nil {
+					return err
+				}
+			}
+			delete(active, p)
+			visited[p] = true
+			order = append(order, p)
+			return nil
+		}
+		for _, r := range opts.roots {
+			if err := visit(r); err != nil {
+				return nil, err
+			}
+		}
+	} else {
+		queue := slices.Clone(opts.roots)
+		for head := 0; head < len(queue); head++ {
+			if ctx != nil {
+				if err := ctx.Err(); err != nil {
+					return nil, err
+				}
+			}
+			p := queue[head]
+			if visited[p] || IsWellKnownImport(p) {
+				continue
+			}
+			visited[p] = true
+			reqDeps, optDeps, _, err := inspectNode(p)
+			if err != nil {
+				return nil, err
+			}
+			for _, dep := range reqDeps {
+				if !visited[dep] {
+					queue = append(queue, dep)
+				}
+			}
+			for _, optDep := range optDeps {
+				if !visited[optDep] {
+					queue = append(queue, optDep)
+				}
+			}
+		}
+	}
+
+	if len(missing) > 0 {
+		return nil, newUnsatisfiedImportError(missing)
+	}
+	if opts.failOnParseErr && len(parseErrs) > 0 {
+		if len(parseErrs) == 1 {
+			return nil, parseErrs[0]
+		}
+		return nil, errors.Join(parseErrs...)
+	}
+	return &closureWalkResult{
+		trees:   trees,
+		order:   order,
+		visited: visited,
+	}, nil
 }
 
 // checkReachableClosureImports parses ONLY the reachable `.proto` import closure starting from `entries`
@@ -271,12 +495,6 @@ func (w *World) checkReachableClosureImports(
 	providers map[string]int,
 	allowManifestDescFallback bool,
 ) (map[string]*syntax.Tree, []*descriptorpb.FileDescriptorProto, error) {
-	queue := slices.Clone(entries)
-	visited := make(map[string]bool, len(entries))
-	trees := make(map[string]*syntax.Tree, len(entries))
-	var missing []UnsatisfiedImport
-	var parseErrs []parseFailure
-
 	var mdIndex *manifestDescIndex
 	lookupMD := func(imp string) *manifestDescEntry {
 		if !allowManifestDescFallback {
@@ -291,106 +509,37 @@ func (w *World) checkReachableClosureImports(
 	usedDSFiles := make(map[string]bool)
 	usedDescByPath := make(map[string]*descriptorpb.FileDescriptorProto)
 
-	for head := 0; head < len(queue); head++ {
-		if err := ctx.Err(); err != nil {
-			return nil, nil, err
-		}
-		p := queue[head]
-		if visited[p] || IsWellKnownImport(p) {
-			continue
-		}
-		visited[p] = true
-		if srcIdx, ok := providers[p]; ok {
-			modSrc := w.Sources[srcIdx]
-			tree, imports, pErr := parseTreeAndImports(p, modSrc.ProtoFiles[p])
-			if pErr != nil {
-				parseErrs = append(parseErrs, parseFailure{label: modSrc.Label, file: p, err: pErr})
-			} else {
-				trees[p] = tree
+	res, err := walkClosureImports(ctx, closureWalkOptions{
+		roots: entries,
+		lookupSource: func(p string) ([]byte, string, bool) {
+			if srcIdx, ok := providers[p]; ok {
+				modSrc := w.Sources[srcIdx]
+				return modSrc.ProtoFiles[p], modSrc.Label, true
 			}
-			for _, imp := range imports {
-				if IsWellKnownImport(imp) {
-					continue
-				}
-				if _, exists := providers[imp]; !exists {
-					if md := lookupMD(imp); md != nil {
-						if !visited[imp] {
-							queue = append(queue, imp)
-						}
-						continue
-					}
-					missing = append(missing, UnsatisfiedImport{
-						Module: modSrc.Label,
-						File:   p,
-						Import: imp,
-					})
-					continue
-				}
-				if !visited[imp] {
-					queue = append(queue, imp)
+			return nil, "", false
+		},
+		lookupDesc: func(p string) (*descriptorpb.FileDescriptorProto, string, error, bool) {
+			md := lookupMD(p)
+			if md == nil {
+				return nil, "", nil, false
+			}
+			return md.fdp, md.sourceLabel, md.conflictErr, true
+		},
+		failOnParseErr: true,
+		onDescVisited: func(p string, fdp *descriptorpb.FileDescriptorProto) {
+			if md := lookupMD(p); md != nil {
+				for _, dsAbs := range md.dsAbsPaths {
+					usedDSFiles[dsAbs] = true
 				}
 			}
-			continue
-		}
-
-		md := lookupMD(p)
-		if md == nil {
-			continue
-		}
-		if md.conflictErr != nil {
-			return nil, nil, md.conflictErr
-		}
-		for _, dsAbs := range md.dsAbsPaths {
-			usedDSFiles[dsAbs] = true
-		}
-		usedDescByPath[p] = md.fdp
-		for _, dep := range md.fdp.GetDependency() {
-			if dep == "" || IsWellKnownImport(dep) {
-				continue
-			}
-			if _, inSrc := providers[dep]; inSrc {
-				if !visited[dep] {
-					queue = append(queue, dep)
-				}
-				continue
-			}
-			if subMD := lookupMD(dep); subMD != nil {
-				if !visited[dep] {
-					queue = append(queue, dep)
-				}
-				continue
-			}
-			missing = append(missing, UnsatisfiedImport{
-				Module: md.sourceLabel,
-				File:   p,
-				Import: dep,
-			})
-		}
-		for _, optDep := range md.fdp.GetOptionDependency() {
-			if optDep == "" || IsWellKnownImport(optDep) {
-				continue
-			}
-			if _, inSrc := providers[optDep]; inSrc {
-				if !visited[optDep] {
-					queue = append(queue, optDep)
-				}
-			} else if subMD := lookupMD(optDep); subMD != nil {
-				if !visited[optDep] {
-					queue = append(queue, optDep)
-				}
-			}
-		}
-	}
-
-	if len(missing) > 0 {
-		return nil, nil, newUnsatisfiedImportError(missing)
-	}
-	if len(parseErrs) > 0 {
-		pf := parseErrs[0]
-		return nil, nil, fmt.Errorf("%s: %w", pf.label, pf.err)
+			usedDescByPath[p] = fdp
+		},
+	})
+	if err != nil {
+		return nil, nil, err
 	}
 	if len(usedDescByPath) == 0 {
-		return trees, nil, nil
+		return res.trees, nil, nil
 	}
 
 	var closureDescs []*descriptorpb.FileDescriptorProto
@@ -400,12 +549,12 @@ func (w *World) checkReachableClosureImports(
 	for _, dsAbs := range slices.Sorted(maps.Keys(usedDSFiles)) {
 		for _, fp := range mdIndex.byDSFile[dsAbs] {
 			sp := fp.GetName()
-			if _, inSrc := providers[sp]; inSrc && visited[sp] {
+			if _, inSrc := providers[sp]; inSrc && res.visited[sp] {
 				closureDescs = append(closureDescs, fp)
 			}
 		}
 	}
-	return trees, closureDescs, nil
+	return res.trees, closureDescs, nil
 }
 
 // ExtractDeclaredImports returns all syntactically valid `import` (including

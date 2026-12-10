@@ -1853,3 +1853,92 @@ generate:
 		}
 	}
 }
+
+func TestLsFilesAndConvertDescriptorSetSkipMachineContextAndRejectBadFlags(t *testing.T) {
+	baseTmp := t.TempDir()
+	// Deliberately place a broken machine `pb/config.yaml` at the OS-appropriate default config
+	// location to prove neither `pb ls-files` nor `pb convert --descriptor-set` loads machine context.
+	cfgHome := filepath.Join(baseTmp, "xdg-cfg")
+	appData := filepath.Join(baseTmp, "appdata")
+	homeDir := filepath.Join(baseTmp, "home")
+	badCfgEnv := map[string]string{
+		"XDG_CONFIG_HOME": cfgHome,
+		"XDG_CACHE_HOME":  filepath.Join(baseTmp, "xdg-cache"),
+		"APPDATA":         appData,
+		"AppData":         appData,
+		"HOME":            homeDir,
+	}
+	badCfgPath, ok, err := config.DefaultMachineConfigPath(runtime.GOOS, func(k string) string { return badCfgEnv[k] })
+	if err != nil || !ok {
+		t.Fatalf("DefaultMachineConfigPath(%s) = (%q, %v, %v)", runtime.GOOS, badCfgPath, ok, err)
+	}
+	if err := os.MkdirAll(filepath.Dir(badCfgPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(badCfgPath, []byte("runner: invalid_broken_runner\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	projDir := filepath.Join(baseTmp, "proj")
+	pbtest.WriteFilesIn(t, projDir, map[string]string{
+		"pb.yaml":      "module: github.com/acme/proj\nlint:\n  inputs:\n    - path: acme\n",
+		"acme/a.proto": "syntax = \"proto3\";\npackage acme.v1;\nmessage Msg { string v = 1; }\n",
+	})
+
+	// Paired negative control: a command that DOES load machine context (`pb build`) fails under `badCfgEnv`.
+	if rNeg := execCLI(t, projDir, badCfgEnv, "", nil, nil, "build", "-o", "-"); rNeg.code == 0 {
+		t.Fatalf("negative control `pb build` unexpectedly succeeded with broken machine config: %+v", rNeg)
+	}
+
+	// 1. `pb ls-files` and `pb ls-files --locked` succeed even with invalid machine config.
+	for _, args := range [][]string{
+		{"ls-files"},
+		{"ls-files", "--locked"},
+	} {
+		r := execCLI(t, projDir, badCfgEnv, "", nil, nil, args...)
+		if r.code != 0 || strings.TrimSpace(r.stdout) != "acme/a.proto" {
+			t.Fatalf("pb %v with broken machine config = %+v, want acme/a.proto", args, r)
+		}
+	}
+	// `pb ls-files --help` describes `--locked` consistently with offline behavior.
+	rHelp := execCLI(t, projDir, badCfgEnv, "", nil, nil, "ls-files", "--help")
+	if rHelp.code != 0 || !strings.Contains(rHelp.stdout, "local owned .proto files") {
+		t.Fatalf("pb ls-files --help mismatch: %+v", rHelp)
+	}
+
+	// 2. Build a `.binpb` cleanly, then verify `pb convert --descriptor-set` succeeds even with broken
+	//    machine config AND rejects `--config` and `--locked`.
+	goodEnv := map[string]string{
+		"XDG_CONFIG_HOME": filepath.Join(baseTmp, "good-cfg"),
+		"XDG_CACHE_HOME":  filepath.Join(baseTmp, "xdg-cache"),
+		"APPDATA":         filepath.Join(baseTmp, "good-appdata"),
+		"AppData":         filepath.Join(baseTmp, "good-appdata"),
+		"HOME":            filepath.Join(baseTmp, "good-home"),
+	}
+	dsPath := filepath.Join(baseTmp, "api.binpb")
+	if r := execCLI(t, projDir, goodEnv, "", nil, nil, "build", "-o", dsPath); r.code != 0 {
+		t.Fatalf("pb build: %+v", r)
+	}
+	rConv := execCLI(t, projDir, badCfgEnv, `{"v":"ok"}`, nil, nil,
+		"convert", "--descriptor-set", dsPath, "--type", "acme.v1.Msg", "--from", "json", "--to", "textproto")
+	if rConv.code != 0 || !strings.Contains(rConv.stdout, `v: "ok"`) {
+		t.Fatalf("pb convert --descriptor-set with broken machine config = %+v", rConv)
+	}
+	for _, badArgs := range [][]string{
+		{"convert", "--descriptor-set", dsPath, "--config", filepath.Join(projDir, "pb.yaml"), "--type", "acme.v1.Msg", "--from", "json", "--to", "bin"},
+		{"convert", "--descriptor-set", dsPath, "--locked", "--type", "acme.v1.Msg", "--from", "json", "--to", "bin"},
+	} {
+		r := execCLI(t, projDir, badCfgEnv, `{"v":"ok"}`, nil, nil, badArgs...)
+		if r.code == 0 || !strings.Contains(r.stderr, "--descriptor-set cannot be combined") {
+			t.Fatalf("pb %v = %+v, want incompatible --descriptor-set error", badArgs, r)
+		}
+	}
+
+	// 3. Empty/whitespace target fails closed even when explicit `lint.inputs` is configured.
+	for _, emptyT := range []string{"", "   "} {
+		r := execCLI(t, projDir, goodEnv, "", nil, nil, "lint", emptyT)
+		if r.code == 0 || !strings.Contains(r.stderr, "must not be empty") {
+			t.Fatalf("pb lint %q = %+v, want empty target error", emptyT, r)
+		}
+	}
+}

@@ -336,7 +336,6 @@ func FilterRootRuleFiles(
 	if len(ruleFiles) == 0 || len(excludedDirs) == 0 {
 		return ruleFiles, ruleHosts
 	}
-	sep := string(filepath.Separator)
 	outBytes := make(map[string][]byte, len(ruleFiles))
 	var outHosts map[string]string
 	if ruleHosts != nil {
@@ -355,7 +354,7 @@ func FilterRootRuleFiles(
 		}
 		skip := false
 		for _, excl := range excludedDirs {
-			if absRuleDir == excl || strings.HasPrefix(absRuleDir, excl+sep) {
+			if config.IsPathInsideOrEqual(absRuleDir, excl) {
 				skip = true
 				break
 			}

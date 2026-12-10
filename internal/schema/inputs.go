@@ -535,6 +535,9 @@ func NarrowInputTargets(
 	}
 
 	for k, rawT := range cliTargets {
+		if strings.TrimSpace(rawT) == "" {
+			return nil, nil, wrapCombinedConfigErr(configErr, "target argument must not be empty")
+		}
 		tAbs := rawT
 		if !filepath.IsAbs(tAbs) {
 			tAbs = filepath.Join(workDir, rawT)
@@ -643,8 +646,20 @@ func LinkCombinedInputs(
 		}
 	}
 
+	lookupSrc := func(p string) ([]byte, string, bool) {
+		raw, ok := sourceBytes[p]
+		if !ok {
+			return nil, "", false
+		}
+		return raw, fileModule[p], true
+	}
+
 	if len(protoTargets) > 0 && len(descSets) == 0 {
-		parsedTrees, err := checkSourceBytesClosureImports(ctx, protoTargets, sourceBytes, fileModule)
+		walkRes, err := walkClosureImports(ctx, closureWalkOptions{
+			roots:          protoTargets,
+			lookupSource:   lookupSrc,
+			failOnParseErr: false,
+		})
 		if err != nil {
 			return nil, err
 		}
@@ -658,7 +673,7 @@ func LinkCombinedInputs(
 			IncludeImports:         true,
 			IncludeSourceInfo:      true,
 			RetainSourceOptions:    true,
-			Trees:                  parsedTrees,
+			Trees:                  walkRes.trees,
 		})
 		if err != nil {
 			return nil, err
@@ -683,10 +698,24 @@ func LinkCombinedInputs(
 	// Compute the exact topological dependency-before-importer order across all
 	// reachable `.proto` sources, `.binpb` descriptors, and embedded WKTs first,
 	// so every path materializes into a single unified `*descriptor.Set`.
-	reachableOrder, err := collectMixedTopologicalOrder(allTargets, sourceBytes, descByPath, fileModule, configErr)
+	walkRes, err := walkClosureImports(ctx, closureWalkOptions{
+		roots:        allTargets,
+		lookupSource: lookupSrc,
+		lookupDesc: func(p string) (*descriptorpb.FileDescriptorProto, string, error, bool) {
+			fdp, ok := descByPath[p]
+			if !ok {
+				return nil, "", nil, false
+			}
+			return fdp, fileModule[p], nil, true
+		},
+		topological:    true,
+		failOnParseErr: true,
+		configErr:      configErr,
+	})
 	if err != nil {
 		return nil, err
 	}
+	reachableOrder := walkRes.order
 
 	protoReg := new(protoregistry.Files)
 	builtList := make([]*descriptor.File, 0, len(reachableOrder))
@@ -727,8 +756,11 @@ func LinkCombinedInputs(
 
 		if _, inSrc := sourceBytes[p]; inSrc {
 			// Batch contiguous `.proto` entries in topological order into one `protoc-go/compile` invocation.
+			// Scope `Trees` strictly to the current batch so earlier batches are reused from `prebuiltSet`
+			// instead of being re-compiled into duplicate descriptor instances.
 			var batch []string
 			batchMap := make(map[string][]byte)
+			batchTrees := make(map[string]*syntax.Tree)
 			for i < len(reachableOrder) {
 				cand := reachableOrder[i]
 				if IsWellKnownImport(cand) {
@@ -740,6 +772,9 @@ func LinkCombinedInputs(
 				}
 				batch = append(batch, cand)
 				batchMap[cand] = raw
+				if tr := walkRes.trees[cand]; tr != nil {
+					batchTrees[cand] = tr
+				}
 				i++
 			}
 			batchRes, mErr := source.NewMap(batchMap)
@@ -757,10 +792,11 @@ func LinkCombinedInputs(
 			compRes, cErr := compile.Compile(batch, compile.Options{
 				Resolver:               batchRes,
 				Descriptors:            prebuiltSet,
-				IncludeStandardImports: true,
+				IncludeStandardImports: false, // reachable WKTs are already registered from `wkt.Lookup` in `prebuiltSet`
 				IncludeImports:         true,
 				IncludeSourceInfo:      true,
 				RetainSourceOptions:    true,
+				Trees:                  batchTrees,
 			})
 			if cErr != nil {
 				return nil, cErr
@@ -776,7 +812,23 @@ func LinkCombinedInputs(
 						return nil, wrapCombinedConfigErr(configErr, "conflicting schema definitions for %q between .proto source and descriptor_set input", fp)
 					}
 				}
-				if err := registerBuilt(cf.Descriptor()); err != nil {
+				df := cf.Descriptor()
+				if !importsMatchRegistry(df, protoReg) {
+					rebuilt, bErr := descriptor.BuildFile(
+						proto.Clone(compiledFDP).(*descriptorpb.FileDescriptorProto),
+						protoReg,
+						descriptor.BuildOptions{Fallback: wkt.FallbackResolver()},
+						&descriptor.SourceAnnotations{
+							FileMeta:          df.Meta(),
+							ReferencedSymbols: df.ReferencedSymbols(),
+						},
+					)
+					if bErr != nil {
+						return nil, wrapCombinedConfigErr(configErr, "relinking %q: %v", fp, bErr)
+					}
+					df = rebuilt
+				}
+				if err := registerBuilt(df); err != nil {
 					return nil, err
 				}
 				rawByPath[fp] = compiledFDP
@@ -820,61 +872,24 @@ func LinkCombinedInputs(
 	}, nil
 }
 
-func checkSourceBytesClosureImports(
-	ctx context.Context,
-	entries []string,
-	sourceBytes map[string][]byte,
-	fileModule map[string]string,
-) (map[string]*syntax.Tree, error) {
-	queue := slices.Clone(entries)
-	visited := make(map[string]bool, len(entries))
-	trees := make(map[string]*syntax.Tree, len(entries))
-	var missing []UnsatisfiedImport
-
-	for head := 0; head < len(queue); head++ {
-		if ctx != nil {
-			if err := ctx.Err(); err != nil {
-				return nil, err
-			}
-		}
-		p := queue[head]
-		if visited[p] || IsWellKnownImport(p) {
-			continue
-		}
-		visited[p] = true
-		raw, ok := sourceBytes[p]
-		if !ok {
-			continue
-		}
-		tree, imports, pErr := parseTreeAndImports(p, raw)
-		if pErr == nil {
-			trees[p] = tree
-		}
-		// Always walk declared imports even when `pErr != nil` so missing imports are
-		// reported consistently via `*UnsatisfiedImportError` (matching `World.CompileEntries`),
-		// while pure syntax errors with `len(missing) == 0` fall through to `compile.Compile`.
-		modLabel := fileModule[p]
-		for _, imp := range imports {
-			if IsWellKnownImport(imp) {
+func importsMatchRegistry(df *descriptor.File, reg *protoregistry.Files) bool {
+	checkList := func(imps protoreflect.FileImports) bool {
+		for i := 0; i < imps.Len(); i++ {
+			imp := imps.Get(i)
+			got, err := reg.FindFileByPath(imp.Path())
+			if imp.IsPlaceholder() {
+				if err == nil && got != nil {
+					return false
+				}
 				continue
 			}
-			if _, exists := sourceBytes[imp]; !exists {
-				missing = append(missing, UnsatisfiedImport{
-					Module: modLabel,
-					File:   p,
-					Import: imp,
-				})
-				continue
-			}
-			if !visited[imp] {
-				queue = append(queue, imp)
+			if err != nil || got != imp.FileDescriptor {
+				return false
 			}
 		}
+		return true
 	}
-	if len(missing) > 0 {
-		return nil, newUnsatisfiedImportError(missing)
-	}
-	return trees, nil
+	return checkList(df.Imports()) && checkList(df.OptionImports())
 }
 
 func wrapCombinedConfigErr(configErr error, format string, args ...any) error {
@@ -883,129 +898,6 @@ func wrapCombinedConfigErr(configErr error, format string, args ...any) error {
 		return fmt.Errorf("%w: %s", configErr, msg)
 	}
 	return fmt.Errorf("%s", msg)
-}
-
-func collectMixedTopologicalOrder(
-	roots []string,
-	sourceBytes map[string][]byte,
-	descByPath map[string]*descriptorpb.FileDescriptorProto,
-	fileModule map[string]string,
-	configErr error,
-) ([]string, error) {
-	var order []string
-	seen := make(map[string]bool)
-	active := make(map[string]bool)
-	parsedImports := make(map[string][]string)
-	var missing []UnsatisfiedImport
-	var firstParseErr error
-
-	hasProvider := func(imp string) bool {
-		if IsWellKnownImport(imp) {
-			return true
-		}
-		if _, inSrc := sourceBytes[imp]; inSrc {
-			return true
-		}
-		return descByPath[imp] != nil
-	}
-
-	var visit func(p string) error
-	visit = func(p string) error {
-		if seen[p] {
-			return nil
-		}
-		if active[p] {
-			return wrapCombinedConfigErr(configErr, "import cycle involving %q", p)
-		}
-		active[p] = true
-
-		switch {
-		case IsWellKnownImport(p):
-			df, ok := wkt.Lookup(p)
-			if !ok || df == nil {
-				return wrapCombinedConfigErr(configErr, "missing embedded WKT %q", p)
-			}
-			for i, imps := 0, df.Imports(); i < imps.Len(); i++ {
-				if err := visit(imps.Get(i).Path()); err != nil {
-					return err
-				}
-			}
-			for i, oimps := 0, df.OptionImports(); i < oimps.Len(); i++ {
-				if err := visit(oimps.Get(i).Path()); err != nil {
-					return err
-				}
-			}
-
-		default:
-			if raw, inSrc := sourceBytes[p]; inSrc {
-				imps, ok := parsedImports[p]
-				if !ok {
-					var pErr error
-					_, imps, pErr = parseTreeAndImports(p, raw)
-					if pErr != nil && firstParseErr == nil {
-						firstParseErr = wrapCombinedConfigErr(configErr, "%v", pErr)
-					}
-					parsedImports[p] = imps
-				}
-				for _, dep := range imps {
-					if !hasProvider(dep) {
-						missing = append(missing, UnsatisfiedImport{
-							Module: fileModule[p],
-							File:   p,
-							Import: dep,
-						})
-						continue
-					}
-					if err := visit(dep); err != nil {
-						return err
-					}
-				}
-				break
-			}
-			fdp, ok := descByPath[p]
-			if !ok {
-				return wrapCombinedConfigErr(configErr, "missing dependency %q in descriptor inputs", p)
-			}
-			for _, dep := range fdp.GetDependency() {
-				if !hasProvider(dep) {
-					missing = append(missing, UnsatisfiedImport{
-						Module: fileModule[p],
-						File:   p,
-						Import: dep,
-					})
-					continue
-				}
-				if err := visit(dep); err != nil {
-					return err
-				}
-			}
-			for _, odep := range fdp.GetOptionDependency() {
-				if hasProvider(odep) {
-					if err := visit(odep); err != nil {
-						return err
-					}
-				}
-			}
-		}
-
-		delete(active, p)
-		seen[p] = true
-		order = append(order, p)
-		return nil
-	}
-
-	for _, r := range roots {
-		if err := visit(r); err != nil {
-			return nil, err
-		}
-	}
-	if len(missing) > 0 {
-		return nil, newUnsatisfiedImportError(missing)
-	}
-	if firstParseErr != nil {
-		return nil, firstParseErr
-	}
-	return order, nil
 }
 
 func equalDescriptorSchema(a, b *descriptorpb.FileDescriptorProto) bool {

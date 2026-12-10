@@ -22,7 +22,6 @@ import (
 	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/reflect/protoreflect"
-	"google.golang.org/protobuf/reflect/protoregistry"
 	"google.golang.org/protobuf/types/descriptorpb"
 
 	"github.com/greatliontech/pb/internal/config"
@@ -292,6 +291,20 @@ func Export(ctx context.Context, opts ExportOptions) (*ExportResult, error) {
 		return nil, err
 	}
 
+	var mdIndex *manifestDescIndex
+	closure := compiled.Closure()
+	for _, imp := range closure {
+		if _, ok := providers[imp]; !ok {
+			if mdIndex == nil {
+				mdIndex = indexManifestDescriptors(world)
+			}
+			if md := mdIndex.byPath[imp]; md != nil {
+				return nil, fmt.Errorf("%w: compiled path %q comes from binary descriptor_set input (%s) and has no .proto source file to export", ErrExportPolicy, imp, md.sourceLabel)
+			}
+			return nil, fmt.Errorf("%w: compiled path %q has no .proto source provider", ErrExportPolicy, imp)
+		}
+	}
+
 	selectedFiles := make(map[string][]byte)
 	if opts.All {
 		for _, s := range world.Sources {
@@ -306,12 +319,8 @@ func Export(ctx context.Context, opts ExportOptions) (*ExportResult, error) {
 			}
 		}
 	} else {
-		for _, imp := range compiled.Closure() {
-			srcIdx, ok := providers[imp]
-			if !ok {
-				return nil, fmt.Errorf("export: compiled path %q has no source provider", imp)
-			}
-			s := world.Sources[srcIdx]
+		for _, imp := range closure {
+			s := world.Sources[providers[imp]]
 			if s.Kind == SourceExternal && seenExclude[s.Module] {
 				continue
 			}
@@ -393,7 +402,7 @@ func validateExportDestination(absWorkDir, rawDir string, protectedDirs []string
 	}
 
 	for _, cp := range cleanProtected {
-		if resolvedDest == cp || strings.HasPrefix(resolvedDest, cp+string(filepath.Separator)) {
+		if config.IsPathInsideOrEqual(resolvedDest, cp) {
 			return "", nil, fmt.Errorf("%w: export destination %q lies inside owned workspace/module directory %s", ErrExportPolicy, rawDir, cp)
 		}
 	}
@@ -575,8 +584,8 @@ func Convert(ctx context.Context, opts ConvertOptions) error {
 
 	var isolatedTypes TypeResolver
 	if opts.DescriptorSet != "" {
-		if len(opts.Targets) > 0 || len(opts.World.IncludeDirs) > 0 {
-			return errors.New("convert: --descriptor-set cannot be combined with -I or .proto target arguments")
+		if len(opts.Targets) > 0 || len(opts.World.Targets) > 0 || len(opts.World.IncludeDirs) > 0 || opts.World.ConfigOverride != nil || opts.World.ConfigDir != "" || opts.World.Locked {
+			return errors.New("convert: --descriptor-set cannot be combined with -I, --config, --locked, or .proto target arguments")
 		}
 		dsPath := opts.DescriptorSet
 		if !filepath.IsAbs(dsPath) {
@@ -586,8 +595,8 @@ func Convert(ctx context.Context, opts ConvertOptions) error {
 		if rErr != nil {
 			return fmt.Errorf("convert: reading --descriptor-set %s: %w", opts.DescriptorSet, rErr)
 		}
-		fds := &descriptorpb.FileDescriptorSet{}
-		if uErr := (proto.UnmarshalOptions{Resolver: new(protoregistry.Types)}).Unmarshal(dsRaw, fds); uErr != nil {
+		fds, uErr := UnmarshalIsolatedDescriptorSet(dsRaw)
+		if uErr != nil {
 			return fmt.Errorf("convert: decoding --descriptor-set %s: %w", opts.DescriptorSet, uErr)
 		}
 		_, isolatedTypes, err = IsolatedRegistryFromDescriptorSet(fds)
@@ -732,7 +741,7 @@ func compileConvertClosure(ctx context.Context, w *World, targets []string, fqn 
 	}
 
 	var firstOwnedParseErr error
-	for _, s := range w.activeOwnedSources() {
+	scanOwned := func(s ModuleSource, allowBase bool) {
 		for _, imp := range s.SortedProtos() {
 			raw := s.ProtoFiles[imp]
 			declaresTarget, hasDeclsOrExt, pErr := inspectProtoForConvert(imp, raw, fqn)
@@ -742,13 +751,29 @@ func compileConvertClosure(ctx context.Context, w *World, targets []string, fqn 
 				}
 				continue
 			}
-			if declaresTarget {
+			if declaresTarget && allowBase {
 				addBase(imp)
 				continue
 			}
 			if hasDeclsOrExt && closureParseClean(w, imp, providers) {
 				addAux(imp)
 			}
+		}
+	}
+	isActive := func(s ModuleSource) bool {
+		return w.Mode != ModeWorkspace || w.ActiveMember == "." || s.RelDir == w.ActiveMember
+	}
+	for _, s := range w.Sources {
+		if s.IsOwned() && isActive(s) {
+			scanOwned(s, true)
+		}
+	}
+	// Also search non-active owned workspace sibling modules (for `fqn` when not
+	// found in the active member, plus valid `Any`/extension auxiliary files).
+	needSiblingBase := len(baseEntries) == 0
+	for _, s := range w.Sources {
+		if s.IsOwned() && !isActive(s) {
+			scanOwned(s, needSiblingBase)
 		}
 	}
 

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"strings"
 
 	"github.com/spf13/cobra"
@@ -126,17 +127,17 @@ descriptor registry compiled from the active project or --descriptor-set.`,
 		ValidArgsFunction: completeConvertArgs(env),
 		RunE: func(c *cobra.Command, args []string) error {
 			var wo schema.WorldOptions
-			if descriptorSet != "" && strings.TrimSpace(configPath) == "" {
+			if descriptorSet != "" {
+				if len(args) > 0 || len(includeDirs) > 0 || strings.TrimSpace(configPath) != "" || locked {
+					return errors.New("convert: --descriptor-set cannot be combined with -I, --config, --locked, or .proto target arguments")
+				}
 				wd, err := env.effectiveWorkDir()
 				if err != nil {
 					return err
 				}
 				wo = schema.WorldOptions{
-					WorkingDir:  wd,
-					IncludeDirs: includeDirs,
-					Targets:     args,
-					Locked:      locked,
-					Getenv:      env.rawGetenv(),
+					WorkingDir: wd,
+					Getenv:     env.rawGetenv(),
 				}
 			} else {
 				mc, err := env.loadMachineContext()
@@ -198,13 +199,22 @@ func lsFilesCmd(env *cliEnv) *cobra.Command {
   pb ls-files proto/acme/v1`,
 		ValidArgsFunction: completeWorkspaceTargets(env, []string{"proto"}),
 		RunE: func(c *cobra.Command, args []string) error {
-			mc, err := env.loadMachineContext()
+			wd, err := env.effectiveWorkDir()
 			if err != nil {
 				return err
 			}
-			wo, _, _, err := mc.worldOptions(env, includeDirs, configPath, args, locked)
+			cfgOverride, cfgDir, err := loadConfigOverride(wd, configPath)
 			if err != nil {
 				return err
+			}
+			wo := schema.WorldOptions{
+				WorkingDir:     wd,
+				IncludeDirs:    includeDirs,
+				ConfigOverride: cfgOverride,
+				ConfigDir:      cfgDir,
+				Targets:        args,
+				Locked:         locked,
+				Getenv:         env.rawGetenv(),
 			}
 			_, err = schema.ListFiles(c.Context(), schema.ListFilesOptions{
 				World:   wo,
@@ -215,7 +225,7 @@ func lsFilesCmd(env *cliEnv) *cobra.Command {
 	}
 	cmd.Flags().StringArrayVarP(&includeDirs, "include", "I", nil, "manifest-free include root directory (repeatable)")
 	cmd.Flags().StringVar(&configPath, "config", "", "explicit pb.yaml configuration file")
-	cmd.Flags().BoolVar(&locked, "locked", false, "fail if pb.lock is missing or out of date")
+	cmd.Flags().BoolVar(&locked, "locked", false, "accepted for CLI consistency (ls-files only reads local owned .proto files)")
 	registerWorldFlagCompletions(cmd)
 	return cmd
 }

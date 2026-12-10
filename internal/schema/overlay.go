@@ -213,9 +213,8 @@ func (o *Overlay) HasOverlayFilesUnder(absDir string) bool {
 	if err != nil {
 		cleanDir = filepath.Clean(absDir)
 	}
-	prefix := cleanDir + string(filepath.Separator)
 	for p, ent := range o.entries {
-		if !ent.deleted && strings.HasPrefix(p, prefix) {
+		if !ent.deleted && p != cleanDir && config.IsPathInsideOrEqual(p, cleanDir) {
 			return true
 		}
 	}
@@ -233,9 +232,8 @@ func (o *Overlay) DiffersFromDiskUnder(absDir string) (string, bool) {
 	if err != nil {
 		cleanDir = filepath.Clean(absDir)
 	}
-	prefix := cleanDir + string(filepath.Separator)
 	for _, p := range slices.Sorted(maps.Keys(o.entries)) {
-		if p != cleanDir && !strings.HasPrefix(p, prefix) {
+		if !config.IsPathInsideOrEqual(p, cleanDir) {
 			continue
 		}
 		ent := o.entries[p]
@@ -387,10 +385,9 @@ func (o *Overlay) WalkRegularFilesContext(
 
 	// Merge overlay-created files beneath `cleanRoot` whose parent directories might not exist on disk.
 	if o != nil && len(o.entries) > 0 {
-		prefix := cleanRoot + string(filepath.Separator)
 		keys := make([]string, 0, len(o.entries))
 		for k := range o.entries {
-			if strings.HasPrefix(k, prefix) {
+			if k != cleanRoot && config.IsPathInsideOrEqual(k, cleanRoot) {
 				keys = append(keys, k)
 			}
 		}
