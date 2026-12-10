@@ -109,7 +109,7 @@ generate:
     - files:
         - "**/*.proto"
       option: go_package
-      cel: "dir(file) != \"\" ? optional.of(\"github.com/acme/orders/gen/go/\" + dir(file)) : optional.none()"
+      cel: "dir(file) != '' ? optional.of('github.com/acme/orders/gen/go/' + dir(file)) : optional.none()"
     - files:
         - "**/*.proto"
       option: features.(pb.go).api_level
@@ -195,7 +195,7 @@ generate:
     - files:
         - "**/*.proto"
       option: java_package
-      cel: "file.package != \"\" ? optional.of(\"com.\" + file.package) : optional.none()"
+      cel: "file.package != '' ? optional.of('com.' + file.package) : optional.none()"
 ```
 
 ### Popular `pb-plugins` Quick Reference
@@ -236,7 +236,7 @@ generate:
       except:
         - github.com/googleapis/googleapis
       option: go_package
-      cel: "dir(file) != \"\" ? optional.of(\"github.com/acme/orders/gen/go/\" + dir(file)) : optional.none()"
+      cel: "dir(file) != '' ? optional.of('github.com/acme/orders/gen/go/' + dir(file)) : optional.none()"
     # 2. Opt into Go Opaque API across Editions files (resolves embedded go_features.proto automatically)
     - files:
         - "**/*.proto"

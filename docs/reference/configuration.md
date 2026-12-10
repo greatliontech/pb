@@ -82,7 +82,7 @@ generate:
       except:
         - github.com/googleapis/googleapis
       option: go_package
-      cel: "\"github.com/acme/orders/gen/go/\" + file.package.replace(\".\", \"/\")"
+      cel: "'github.com/acme/orders/gen/go/' + file.package.replace('.', '/')"
   jobs:
     sdk:
       inputs:
@@ -279,7 +279,7 @@ generate:
         - "**/*.proto"
       module: github.com/acme/orders
       option: go_package
-      cel: "dir(file) != \"\" ? optional.of(\"github.com/acme/orders/gen/go/\" + dir(file)) : optional.none()"
+      cel: "dir(file) != '' ? optional.of('github.com/acme/orders/gen/go/' + dir(file)) : optional.none()"
     - files:
         - "**/*.proto"
       option: features.(pb.go).api_level
@@ -476,7 +476,7 @@ rules:
         default: _UNSPECIFIED
     cel: enumValue.number != 0 || hasSuffix(enumValue.name, params.suffix)
     message:
-      cel: "\"zero enum value \" + enumValue.name + \" must end with \" + params.suffix"
+      cel: "'zero enum value ' + enumValue.name + ' must end with ' + params.suffix"
     fix:
       replacement_cel: case(parent(enumValue).name, "upper-snake") + params.suffix
 ```

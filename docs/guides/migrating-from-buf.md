@@ -138,7 +138,7 @@ generate:
       except:
         - github.com/googleapis/googleapis
       option: go_package
-      cel: "\"github.com/acme/orders/gen/go/\" + dir(file)"
+      cel: "'github.com/acme/orders/gen/go/' + dir(file)"
 ```
 
 > [!TIP]
@@ -333,7 +333,7 @@ generate:
       except:
         - github.com/googleapis/googleapis
       option: go_package
-      cel: "\"github.com/acme/orders/gen/go/\" + dir(file)"
+      cel: "'github.com/acme/orders/gen/go/' + dir(file)"
 ```
 
 Reconcile `pb.lock` and verify:

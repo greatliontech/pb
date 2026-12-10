@@ -114,7 +114,7 @@ generate:
     - files:
         - "**/*.proto"
       option: go_package
-      cel: "file.package != \"\" ? optional.of(\"github.com/acme/orders/gen/go/\" + file.package.replace(\".\", \"/\")) : optional.none()"
+      cel: "file.package != '' ? optional.of('github.com/acme/orders/gen/go/' + file.package.replace('.', '/')) : optional.none()"
 ```
 
 ### Reserved Binding Names
@@ -203,7 +203,7 @@ rules:
       - STYLE
     cel: message.name == case(message.name, "pascal")
     message:
-      cel: "\"message \" + message.name + \" must use PascalCase (\" + case(message.name, \"pascal\") + \")\""
+      cel: "'message ' + message.name + ' must use PascalCase (' + case(message.name, 'pascal') + ')'"
     fix:
       replacement_cel: case(message.name, "pascal")
   - id: STABLE_MESSAGE_DOC_REQUIRED
@@ -222,16 +222,16 @@ rules:
       - EDITIONS
     cel: features(field).field_presence != 3
     message:
-      cel: "\"field \" + field.name + \" must not use LEGACY_REQUIRED presence\""
+      cel: "'field ' + field.name + ' must not use LEGACY_REQUIRED presence'"
   - id: NO_DEPRECATED_FIELDS_WITHOUT_DOC
     kind: lint
     target: field
     severity: warning
     tags:
       - DOCS
-    cel: "!(\"deprecated\" in options(field) && bool(options(field)[\"deprecated\"])) || comments(field)[\"leading\"].trim() != \"\""
+    cel: "!('deprecated' in options(field) && bool(options(field)['deprecated'])) || comments(field)['leading'].trim() != ''"
     message:
-      cel: "\"deprecated field \" + field.name + \" must explain its replacement in a leading comment\""
+      cel: "'deprecated field ' + field.name + ' must explain its replacement in a leading comment'"
   - id: NO_PACKAGE_CYCLES
     kind: lint
     target: set
@@ -240,7 +240,7 @@ rules:
       - STRUCTURE
     cel: packageCycles(files).size() == 0
     message:
-      cel: "\"cyclic package imports detected: \" + packageCycles(files).map(c, c.join(\" -> \")).join(\"; \")"
+      cel: "'cyclic package imports detected: ' + packageCycles(files).map(c, c.join(' -> ')).join('; ')"
   - id: FIELD_NO_DELETE
     kind: breaking
     target: field
@@ -250,5 +250,5 @@ rules:
       - FILE
     cel: new != null
     message:
-      cel: "\"field \" + string(old.number) + \" (\" + old.name + \") on \" + fullName(parent(old)) + \" was deleted\""
+      cel: "'field ' + string(old.number) + ' (' + old.name + ') on ' + fullName(parent(old)) + ' was deleted'"
 ```

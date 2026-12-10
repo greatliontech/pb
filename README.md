@@ -56,7 +56,7 @@ generate:
       except:
         - github.com/googleapis/googleapis
       option: go_package
-      cel: "\"github.com/acme/weather/gen/go/\" + dir(file)"
+      cel: "'github.com/acme/weather/gen/go/' + dir(file)"
 ```
 
 ```sh

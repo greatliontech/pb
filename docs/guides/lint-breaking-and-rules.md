@@ -213,7 +213,7 @@ rules:
       - DOCS
     cel: hasDocComment(comments(service))
     message:
-      cel: "\"service \" + service.name + \" must have a leading doc comment\""
+      cel: "'service ' + service.name + ' must have a leading doc comment'"
   - id: RPC_REQUEST_SUFFIX
     kind: lint
     target: method
@@ -226,7 +226,7 @@ rules:
         default: Request
     cel: method.input_type.endsWith(params.suffix)
     message:
-      cel: "\"RPC \" + method.name + \" input \" + method.input_type + \" must end with \" + params.suffix"
+      cel: "'RPC ' + method.name + ' input ' + method.input_type + ' must end with ' + params.suffix"
   - id: MESSAGE_PASCAL
     kind: lint
     target: message
@@ -235,7 +235,7 @@ rules:
       - NAMING
     cel: message.name == case(message.name, "pascal")
     message:
-      cel: "\"message \" + message.name + \" must be PascalCase\""
+      cel: "'message ' + message.name + ' must be PascalCase'"
     fix:
       replacement_cel: case(message.name, "pascal")
   - id: ENUM_VALUE_NO_DELETE
@@ -246,7 +246,7 @@ rules:
       - WIRE
     cel: new != null
     message:
-      cel: "\"enum value \" + old.name + \" (=\" + string(old.number) + \") was deleted\""
+      cel: "'enum value ' + old.name + ' (=' + string(old.number) + ') was deleted'"
 ```
 
 See the [`celEnv: 1` Reference](../reference/cel-env-1.md) for all 11 targets, bound variables, and 21 `pb` built-in helper functions and `matches`.

@@ -168,7 +168,7 @@ rules:
     severity: error
     cel: field.name == case(field.name, "snake")
     message:
-      cel: "\"field \" + field.name + \" must be lower_snake_case\""
+      cel: "'field ' + field.name + ' must be lower_snake_case'"
     fix:
       replacement_cel: case(field.name, "snake")
 ```
@@ -214,7 +214,7 @@ generate:
     - files:
         - "**/*.proto"
       option: go_package
-      cel: "\"github.com/acme/orders/gen/go/\" + dir(file)"
+      cel: "'github.com/acme/orders/gen/go/' + dir(file)"
 ```
 
 Pin the OCI plugin manifest-list digests in `pb.lock` and generate code:
