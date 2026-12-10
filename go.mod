@@ -9,7 +9,7 @@ require (
 	github.com/greatliontech/git-go v0.1.1
 	github.com/greatliontech/glob v0.3.2
 	github.com/greatliontech/lsp v0.2.2
-	github.com/greatliontech/ocifs v0.15.2
+	github.com/greatliontech/ocifs v0.15.3
 	github.com/greatliontech/protoc-go v0.5.1
 	github.com/greatliontech/provenance v0.1.2
 	github.com/greatliontech/sandbox v0.11.0
@@ -35,7 +35,7 @@ require (
 	github.com/greatliontech/go-x-tools v0.50.1-0.20261009182129-f5608c7b7b28 // indirect
 	github.com/greatliontech/hamt v0.1.3 // indirect
 	github.com/greatliontech/oslock v0.1.0 // indirect
-	github.com/greatliontech/pando v0.1.2 // indirect
+	github.com/greatliontech/pando v0.1.3 // indirect
 	github.com/greatliontech/xaes v0.1.0 // indirect
 	github.com/inconshreveable/mousetrap v1.1.0 // indirect
 	github.com/klauspost/compress v1.20.5 // indirect
