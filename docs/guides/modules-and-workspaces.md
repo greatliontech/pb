@@ -127,6 +127,7 @@ Untagged commits and branch refs resolve to deterministic 3-form SemVer pseudo-v
 
 ```sh
 pb dep tidy                         # reconcile minimal deps in pb.yaml + prune/pin pb.lock
+pb dep outdated                     # check for newer module, ruleset, and OCI plugin versions (read-only)
 pb dep update                       # advance direct modules/rulesets (non-downgrade) + refresh plugin tags
 pb dep graph                        # print all MVS edges (<from> <to>@<version>)
 pb dep why github.com/acme/common   # print shortest requirement chain from an owned root

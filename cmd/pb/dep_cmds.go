@@ -1,7 +1,9 @@
 package main
 
 import (
+	"encoding/json"
 	"fmt"
+	"text/tabwriter"
 
 	"github.com/spf13/cobra"
 
@@ -25,6 +27,7 @@ offline cryptographic provenance verification.`,
 	cmd.AddCommand(
 		depGetCmd(env),
 		depUpdateCmd(env),
+		depOutdatedCmd(env),
 		depTidyCmd(env),
 		depDownloadCmd(env),
 		depVerifyCmd(env),
@@ -257,4 +260,84 @@ re-resolve a named OCI plugin tag (<registry>/<repo>:<tag>) in pb.lock.`,
 			return dep.Update(c.Context(), mc.depOptions(env), args)
 		},
 	}
+}
+
+func depOutdatedCmd(env *cliEnv) *cobra.Command {
+	var all bool
+	var outFormat string
+	cmd := &cobra.Command{
+		Use:   "outdated",
+		Short: "Check for newer available versions across modules, rulesets, and OCI plugins",
+		Long: `Query upstream Git origins/proxies and OCI plugin registries read-only to report
+newer available versions for direct .proto modules, external rulesets, and
+version-tagged OCI codegen plugins without modifying pb.yaml, pb.work, or
+pb.lock.
+
+By default only outdated entries are printed. Pass --all to include up-to-date
+entries, or --format json to emit machine-readable NDJSON records on stdout.`,
+		Example: `  # List outdated modules, rulesets, and OCI plugins
+  pb dep outdated
+
+  # Include up-to-date entries
+  pb dep outdated --all
+
+  # Emit machine-readable NDJSON records on stdout
+  pb dep outdated --format json`,
+		Args:              cobra.NoArgs,
+		ValidArgsFunction: cobra.NoFileCompletions,
+		RunE: func(c *cobra.Command, _ []string) error {
+			if err := validateOutputFormat(outFormat); err != nil {
+				return err
+			}
+			mc, err := env.loadMachineContext()
+			if err != nil {
+				return err
+			}
+			items, err := dep.Outdated(c.Context(), mc.depOptions(env))
+			if err != nil {
+				return err
+			}
+			var visible []dep.OutdatedItem
+			for _, it := range items {
+				if all || it.Outdated {
+					visible = append(visible, it)
+				}
+			}
+			out := c.OutOrStdout()
+			if outFormat == "json" {
+				enc := json.NewEncoder(out)
+				for _, it := range visible {
+					if err := enc.Encode(it); err != nil {
+						return err
+					}
+				}
+				return nil
+			}
+			if len(visible) == 0 {
+				return nil
+			}
+			tw := tabwriter.NewWriter(out, 0, 0, 2, ' ', 0)
+			for _, it := range visible {
+				switch {
+				case it.Outdated:
+					if _, err := fmt.Fprintf(tw, "%s\t%s\t%s\t-> %s\n", it.Kind, it.Name, it.Current, it.Latest); err != nil {
+						return err
+					}
+				case it.Latest == "":
+					if _, err := fmt.Fprintf(tw, "%s\t%s\t%s\t(no stable release)\n", it.Kind, it.Name, it.Current); err != nil {
+						return err
+					}
+				default:
+					if _, err := fmt.Fprintf(tw, "%s\t%s\t%s\t(up to date)\n", it.Kind, it.Name, it.Current); err != nil {
+						return err
+					}
+				}
+			}
+			return tw.Flush()
+		},
+	}
+	cmd.Flags().BoolVar(&all, "all", false, "include up-to-date dependencies in output")
+	cmd.Flags().StringVar(&outFormat, "format", "text", "output format: text | json")
+	_ = cmd.RegisterFlagCompletionFunc("format", staticCompletionFunc(outdatedFormatCompletions))
+	return cmd
 }

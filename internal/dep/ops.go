@@ -1,6 +1,7 @@
 package dep
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -20,8 +21,8 @@ import (
 	"github.com/greatliontech/pb/internal/schema"
 )
 
-// Options configures `Get`, `Update`, and `Verify` operations over a standalone
-// `pb.yaml` or `pb.work` workspace.
+// Options configures `Get`, `Update`, `Outdated`, and `Verify` operations over a
+// standalone `pb.yaml` or `pb.work` workspace.
 type Options struct {
 	WorkingDir      string
 	CacheDir        string
@@ -32,6 +33,7 @@ type Options struct {
 	TrustedRoot     *provenance.TrustedRoot
 	OCITransport    http.RoundTripper
 	OCIAuth         map[string]authn.AuthConfig
+	OCITagLister    fetch.OCITagLister
 	Getenv          func(string) string
 }
 
@@ -452,6 +454,298 @@ func shouldAdvanceVersion(cur string, candidate mod.Version) bool {
 	return mod.Compare(candidate, curV) > 0
 }
 
+type manifestUnit struct {
+	manifestPath string
+	manifest     *config.Manifest
+}
+
+type projectScope struct {
+	units        []manifestUnit
+	members      []config.MemberManifest
+	ownedModules map[string]bool
+	replacements map[string]mod.ResolvedReplace
+}
+
+func resolveProjectScope(layout *config.ProjectLayout) (*projectScope, error) {
+	var units []manifestUnit
+	var members []config.MemberManifest
+	if layout.Mode == config.ModeStandalone {
+		members = []config.MemberManifest{{UseDir: ".", Manifest: layout.RootManifest}}
+		units = []manifestUnit{{
+			manifestPath: filepath.Join(layout.RootDir, config.ManifestFileName),
+			manifest:     layout.RootManifest,
+		}}
+	} else {
+		members = layout.Members
+		for _, mm := range layout.Members {
+			if layout.ActiveMember != "." && mm.UseDir != layout.ActiveMember {
+				continue
+			}
+			units = append(units, manifestUnit{
+				manifestPath: filepath.Join(layout.RootDir, filepath.FromSlash(mm.UseDir), config.ManifestFileName),
+				manifest:     mm.Manifest,
+			})
+		}
+	}
+
+	replacements, err := mod.ComposeReplacements(layout.RootDir, layout.Work, members)
+	if err != nil {
+		return nil, err
+	}
+	ownedModules := make(map[string]bool, len(members))
+	for _, mm := range members {
+		if mm.Manifest != nil && mm.Manifest.Module != "" {
+			ownedModules[mm.Manifest.Module] = true
+		}
+	}
+	return &projectScope{
+		units:        units,
+		members:      members,
+		ownedModules: ownedModules,
+		replacements: replacements,
+	}, nil
+}
+
+// OutdatedKind classifies a checked dependency entry reported by `Outdated`.
+type OutdatedKind string
+
+const (
+	OutdatedKindModule  OutdatedKind = "module"
+	OutdatedKindRuleset OutdatedKind = "ruleset"
+	OutdatedKindPlugin  OutdatedKind = "plugin"
+)
+
+// OutdatedItem describes the current and latest available version for a single
+// checked direct `.proto` module, external ruleset, or version-tagged OCI plugin.
+type OutdatedItem struct {
+	Kind     OutdatedKind `json:"kind"`
+	Name     string       `json:"name"`
+	Current  string       `json:"current"`
+	Latest   string       `json:"latest,omitempty"`
+	Outdated bool         `json:"outdated"`
+}
+
+func outdatedKindOrder(k OutdatedKind) int {
+	switch k {
+	case OutdatedKindModule:
+		return 0
+	case OutdatedKindRuleset:
+		return 1
+	case OutdatedKindPlugin:
+		return 2
+	default:
+		return 3
+	}
+}
+
+func compareOutdatedVersions(kind OutdatedKind, a, b string) int {
+	if kind == OutdatedKindPlugin {
+		if c, ok := fetch.ComparePluginVersionTag(a, b); ok {
+			return c
+		}
+	} else {
+		va, ea := mod.ParseVersion(a)
+		vb, eb := mod.ParseVersion(b)
+		if ea == nil && eb == nil {
+			return mod.Compare(va, vb)
+		}
+	}
+	return strings.Compare(a, b)
+}
+
+// Outdated queries upstream sources read-only for newer available versions across
+// direct `.proto` modules, external rulesets, and version-tagged OCI plugins in
+// the active manifest or workspace (`REQ-mod-minimal-deps`). It never mutates
+// `pb.yaml`, `pb.work`, or `pb.lock` and returns all checked entries sorted
+// deterministically by `(kind, name, current)`.
+func Outdated(ctx context.Context, opts Options) ([]OutdatedItem, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	env, layout, getenv, _, err := resolveEnvAndLayout(opts)
+	if err != nil {
+		return nil, err
+	}
+	scope, err := resolveProjectScope(layout)
+	if err != nil {
+		return nil, err
+	}
+	pullRes, err := env.MachineSettings.Resolve(config.KeyPluginPull, "", false)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := fetch.ParsePullPolicy(pullRes.Value); err != nil {
+		return nil, err
+	}
+
+	type candidate struct {
+		kind    OutdatedKind
+		name    string
+		current string
+	}
+	seen := make(map[candidate]bool)
+	var candidates []candidate
+	add := func(kind OutdatedKind, name, current string) {
+		c := candidate{kind: kind, name: name, current: current}
+		if !seen[c] {
+			seen[c] = true
+			candidates = append(candidates, c)
+		}
+	}
+
+	hasModOrRuleset := false
+	hasPlugin := false
+	for _, u := range scope.units {
+		if u.manifest == nil {
+			continue
+		}
+		for depPath, curVer := range u.manifest.Deps {
+			if scope.ownedModules[depPath] {
+				continue
+			}
+			if _, replaced := scope.replacements[depPath]; replaced {
+				continue
+			}
+			add(OutdatedKindModule, depPath, curVer)
+			hasModOrRuleset = true
+		}
+		for _, imp := range u.manifest.RulesetImports() {
+			p := imp.Path
+			if config.IsLocalOrAbsPath(p) || scope.ownedModules[p] {
+				continue
+			}
+			if _, replaced := scope.replacements[p]; replaced {
+				continue
+			}
+			if imp.Version == "" {
+				return nil, fmt.Errorf("external ruleset %q requires an explicit version", p)
+			}
+			add(OutdatedKindRuleset, p, imp.Version)
+			hasModOrRuleset = true
+		}
+		if u.manifest.Generate != nil {
+			collectPlugins := func(jc config.GenerateJob) error {
+				for _, pl := range jc.Plugins {
+					if pl.Ref == "" {
+						continue
+					}
+					repo, tag, sErr := fetch.SplitOCIPluginRef(pl.Ref)
+					if sErr != nil {
+						return sErr
+					}
+					if !fetch.IsPluginVersionTag(tag) {
+						continue
+					}
+					add(OutdatedKindPlugin, repo, tag)
+					hasPlugin = true
+				}
+				return nil
+			}
+			if err := collectPlugins(u.manifest.Generate.GenerateJob); err != nil {
+				return nil, err
+			}
+			jobNames := make([]string, 0, len(u.manifest.Generate.Jobs))
+			for name := range u.manifest.Generate.Jobs {
+				jobNames = append(jobNames, name)
+			}
+			slices.Sort(jobNames)
+			for _, name := range jobNames {
+				if err := collectPlugins(u.manifest.Generate.Jobs[name]); err != nil {
+					return nil, err
+				}
+			}
+		}
+	}
+
+	if len(candidates) == 0 {
+		return nil, nil
+	}
+
+	slices.SortFunc(candidates, func(a, b candidate) int {
+		if c := cmp.Compare(outdatedKindOrder(a.kind), outdatedKindOrder(b.kind)); c != 0 {
+			return c
+		}
+		if c := strings.Compare(a.name, b.name); c != 0 {
+			return c
+		}
+		return compareOutdatedVersions(a.kind, a.current, b.current)
+	})
+
+	var client *fetch.Client
+	if hasModOrRuleset {
+		client = opts.Client
+		if client == nil {
+			client, err = fetch.NewClientFromSettings(
+				env.MachineSettings, env.Cache, env.TrustedRoot, layout.EffectiveTrust, scope.replacements, opts.ClientOptions, getenv,
+			)
+			if err != nil {
+				return nil, err
+			}
+		}
+	}
+
+	var tagLister fetch.OCITagLister
+	if hasPlugin {
+		tagLister = opts.OCITagLister
+		if tagLister == nil {
+			if pullRes.Value == "never" {
+				return nil, errors.New("OCI tag listing disabled by plugin_pull=never")
+			}
+			tagLister = fetch.NewOCITagLister(opts.OCITransport, opts.OCIAuth, getenv)
+		}
+	}
+
+	latestModCache := make(map[string]mod.Version)
+	pluginHighestCache := make(map[string]string)
+	items := make([]OutdatedItem, 0, len(candidates))
+
+	for _, c := range candidates {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		switch c.kind {
+		case OutdatedKindModule, OutdatedKindRuleset:
+			latestVer, ok := latestModCache[c.name]
+			if !ok {
+				vi, lErr := client.Latest(ctx, c.name)
+				if lErr != nil {
+					return nil, fmt.Errorf("%s %s: %w", c.kind, c.name, lErr)
+				}
+				latestVer = vi.Version
+				latestModCache[c.name] = latestVer
+			}
+			items = append(items, OutdatedItem{
+				Kind:     c.kind,
+				Name:     c.name,
+				Current:  c.current,
+				Latest:   latestVer.String(),
+				Outdated: shouldAdvanceVersion(c.current, latestVer),
+			})
+		case OutdatedKindPlugin:
+			highest, ok := pluginHighestCache[c.name]
+			if !ok {
+				tags, lErr := tagLister(ctx, c.name)
+				if lErr != nil {
+					return nil, fmt.Errorf("plugin %s: %w", c.name, lErr)
+				}
+				highest = fetch.HighestPluginVersionTag(tags)
+				pluginHighestCache[c.name] = highest
+			}
+			items = append(items, OutdatedItem{
+				Kind:     c.kind,
+				Name:     c.name,
+				Current:  c.current,
+				Latest:   highest,
+				Outdated: fetch.ShouldAdvancePluginTag(c.current, highest),
+			})
+		}
+	}
+	return items, nil
+}
+
 // Update advances named or all direct modules/rulesets to their highest SemVer
 // release or explicitly re-resolves a named `<path>@<version>` or OCI plugin
 // `<ref>`, updating manifests and `pb.lock` (`REQ-mod-minimal-deps`).
@@ -466,42 +760,14 @@ func Update(ctx context.Context, opts Options, args []string) (retErr error) {
 	if err != nil {
 		return err
 	}
-
-	type unit struct {
-		manifestPath string
-		manifest     *config.Manifest
-	}
-	var units []unit
-	var members []config.MemberManifest
-	if layout.Mode == config.ModeStandalone {
-		members = []config.MemberManifest{{UseDir: ".", Manifest: layout.RootManifest}}
-		units = []unit{{
-			manifestPath: filepath.Join(layout.RootDir, config.ManifestFileName),
-			manifest:     layout.RootManifest,
-		}}
-	} else {
-		members = layout.Members
-		for _, mm := range layout.Members {
-			if layout.ActiveMember != "." && mm.UseDir != layout.ActiveMember {
-				continue
-			}
-			units = append(units, unit{
-				manifestPath: filepath.Join(layout.RootDir, filepath.FromSlash(mm.UseDir), config.ManifestFileName),
-				manifest:     mm.Manifest,
-			})
-		}
-	}
-
-	replacements, err := mod.ComposeReplacements(layout.RootDir, layout.Work, members)
+	scope, err := resolveProjectScope(layout)
 	if err != nil {
 		return err
 	}
-	ownedModules := make(map[string]bool, len(members))
-	for _, mm := range members {
-		if mm.Manifest != nil && mm.Manifest.Module != "" {
-			ownedModules[mm.Manifest.Module] = true
-		}
-	}
+	units := scope.units
+	members := scope.members
+	replacements := scope.replacements
+	ownedModules := scope.ownedModules
 
 	client := opts.Client
 	if client == nil {

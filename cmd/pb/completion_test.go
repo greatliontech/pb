@@ -472,6 +472,27 @@ generate:
 		t.Fatalf("dep update @: got %v", updAt.values)
 	}
 
+	// 6b. dep outdated --format completes text/json and positional args refuse file completions.
+	depSubs := runComplete(t, projDir, poisonEnv, poisonClientOpts, netGuard, "dep", "")
+	if !slices.Contains(depSubs.values, "outdated") {
+		t.Fatalf("dep subcommands missing outdated: %v", depSubs.values)
+	}
+	outFmt := runComplete(t, projDir, poisonEnv, poisonClientOpts, netGuard, "dep", "outdated", "--format", "")
+	if !slices.Equal(outFmt.values, []string{"text", "json"}) || outFmt.directive != cobra.ShellCompDirectiveNoFileComp {
+		t.Fatalf("dep outdated --format: got %v (%v)", outFmt.values, outFmt.directive)
+	}
+	if outFmt.descs["text"] == "" || outFmt.descs["json"] == "" {
+		t.Fatalf("dep outdated --format missing descriptions: %v", outFmt.descs)
+	}
+	outFmtJ := runComplete(t, projDir, poisonEnv, poisonClientOpts, netGuard, "dep", "outdated", "--format", "j")
+	if !slices.Equal(outFmtJ.values, []string{"json"}) || outFmtJ.directive != cobra.ShellCompDirectiveNoFileComp {
+		t.Fatalf("dep outdated --format j: got %v (%v)", outFmtJ.values, outFmtJ.directive)
+	}
+	outPos := runComplete(t, projDir, poisonEnv, poisonClientOpts, netGuard, "dep", "outdated", "")
+	if len(outPos.values) != 0 || outPos.directive != cobra.ShellCompDirectiveNoFileComp {
+		t.Fatalf("dep outdated positional arg: got %v (%v), want empty NoFileComp", outPos.values, outPos.directive)
+	}
+
 	// 7. plugin build/push --platform & --base & plugin push <ref> (including empty key rejection and '.'/'..' traversal).
 	platEmptyKey := runComplete(t, projDir, poisonEnv, poisonClientOpts, netGuard, "plugin", "build", "--out", "dist", "--platform", "=")
 	if len(platEmptyKey.values) != 0 || platEmptyKey.directive != cobra.ShellCompDirectiveNoFileComp {

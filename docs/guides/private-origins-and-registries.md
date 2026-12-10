@@ -161,7 +161,7 @@ PBCACHE=/cache/pb PBPROXY=off PBPLUGINPULL=never pb generate --locked
 
 ## 4. Private OCI Plugin Registries
 
-`pb generate`, `pb dep {tidy, update, download}`, `pb plugin {build, push}`, and `pb migrate` authenticate to private OCI registries (`ghcr.io`, AWS ECR, GCP Artifact Registry, Azure ACR, Harbor, Artifactory, or internal `registry.corp.internal:5000`) via an environment-aware keychain:
+`pb generate`, `pb dep {tidy, update, outdated, download}`, `pb plugin {build, push}`, and `pb migrate` authenticate to private OCI registries (`ghcr.io`, AWS ECR, GCP Artifact Registry, Azure ACR, Harbor, Artifactory, or internal `registry.corp.internal:5000`) via an environment-aware keychain:
 
 1. `DOCKER_AUTH_CONFIG` (inline Docker `config.json` JSON string, ideal for CI secrets)
 2. `$DOCKER_CONFIG/config.json` (default `~/.docker/config.json`), including `credsStore` and registry-scoped `credHelpers` (`docker-credential-ecr-login`, `docker-credential-gcloud`, `docker-credential-acr-env`, `docker-credential-osxkeychain`, etc.)

@@ -86,7 +86,7 @@ generate:
 
 ## 2. Idiomatic Language Recipes (`pb-plugins`)
 
-[`greatliontech/pb-plugins`](https://github.com/greatliontech/pb-plugins) publishes **73 keyless-signed multi-platform OCI plugins** under `ghcr.io/greatliontech/pb-plugins/<owner>/<plugin>:<tag>`. Each plugin bundles its own native binary or self-contained runtime inside the image rootfs, so you never need Go, Node/Bun, Python, Java, Rust, Dart, or Swift installed to run `pb generate`. Although `pb.yaml` writes readable `:tag` references (forbidding `@sha256:`), `pb.lock` pins the immutable manifest-list `sha256:` digest and subsequent runs resolve by digest directly, failing closed on silent tag mutations.
+[`greatliontech/pb-plugins`](https://github.com/greatliontech/pb-plugins) publishes **73 keyless-signed multi-platform OCI plugins** under `ghcr.io/greatliontech/pb-plugins/<owner>/<plugin>:<tag>`. Each plugin bundles its own native binary or self-contained runtime inside the image rootfs, so you never need Go, Node/Bun, Python, Java, Rust, Dart, or Swift installed to run `pb generate`. Although `pb.yaml` writes readable `:tag` references (forbidding `@sha256:`), `pb.lock` pins the immutable manifest-list `sha256:` digest and subsequent runs resolve by digest directly, failing closed on silent tag mutations. Run `pb dep outdated` at any time to check for newer published tags across your OCI plugins, external rulesets, and `.proto` modules without mutating `pb.yaml` or `pb.lock`.
 
 ### Go (Protobuf + Editions Opaque API + Connect RPC or gRPC)
 

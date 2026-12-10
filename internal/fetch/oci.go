@@ -993,6 +993,13 @@ func isAllASCIIDigits(s string) bool {
 	return true
 }
 
+// IsPluginVersionTag reports whether `tag` is a canonical
+// `v<major>.<minor>[.<patch>...][-<prerelease>]` OCI plugin version tag.
+func IsPluginVersionTag(tag string) bool {
+	_, ok := parsePluginVersionTag(tag)
+	return ok
+}
+
 // IsStablePluginVersionTag reports whether `tag` is a canonical stable
 // `v<major>.<minor>[.<patch>...]` OCI plugin version tag without a prerelease suffix.
 func IsStablePluginVersionTag(tag string) bool {

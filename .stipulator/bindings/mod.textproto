@@ -93,8 +93,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-mod-minimal-deps"
-  content_hash: "0d276bb817055a654d99d089f6bf7b86f4291ab14882505f55704ff68a6a8320"
-  source_hash: "965b9dc86cfd3775dfd6e5d1a9e7b4481c0a887eb2ac82be235d6d519fdb7b66"
+  content_hash: "7852ca2b1e776e7a7c7d943b369f61e62c971b4771c84289e75e29bb04cf80cb"
+  source_hash: "eda2fbecb2633fc74cb32841fe53636c14e5e18f43c6967176a255558bff8763"
   backend: "go"
   symbol: "github.com/greatliontech/pb/internal/mod.MinimalDeps"
   role: BINDING_ROLE_IMPLEMENTS
@@ -103,8 +103,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-mod-minimal-deps"
-  content_hash: "0d276bb817055a654d99d089f6bf7b86f4291ab14882505f55704ff68a6a8320"
-  source_hash: "965b9dc86cfd3775dfd6e5d1a9e7b4481c0a887eb2ac82be235d6d519fdb7b66"
+  content_hash: "7852ca2b1e776e7a7c7d943b369f61e62c971b4771c84289e75e29bb04cf80cb"
+  source_hash: "eda2fbecb2633fc74cb32841fe53636c14e5e18f43c6967176a255558bff8763"
   backend: "go"
   symbol: "github.com/greatliontech/pb/internal/dep.TidyProject"
   role: BINDING_ROLE_IMPLEMENTS
@@ -113,8 +113,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-mod-minimal-deps"
-  content_hash: "0d276bb817055a654d99d089f6bf7b86f4291ab14882505f55704ff68a6a8320"
-  source_hash: "965b9dc86cfd3775dfd6e5d1a9e7b4481c0a887eb2ac82be235d6d519fdb7b66"
+  content_hash: "7852ca2b1e776e7a7c7d943b369f61e62c971b4771c84289e75e29bb04cf80cb"
+  source_hash: "eda2fbecb2633fc74cb32841fe53636c14e5e18f43c6967176a255558bff8763"
   backend: "go"
   symbol: "github.com/greatliontech/pb/internal/dep.Get"
   role: BINDING_ROLE_IMPLEMENTS
@@ -123,8 +123,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-mod-minimal-deps"
-  content_hash: "0d276bb817055a654d99d089f6bf7b86f4291ab14882505f55704ff68a6a8320"
-  source_hash: "965b9dc86cfd3775dfd6e5d1a9e7b4481c0a887eb2ac82be235d6d519fdb7b66"
+  content_hash: "7852ca2b1e776e7a7c7d943b369f61e62c971b4771c84289e75e29bb04cf80cb"
+  source_hash: "eda2fbecb2633fc74cb32841fe53636c14e5e18f43c6967176a255558bff8763"
   backend: "go"
   symbol: "github.com/greatliontech/pb/internal/dep.Update"
   role: BINDING_ROLE_IMPLEMENTS
@@ -133,8 +133,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-mod-minimal-deps"
-  content_hash: "0d276bb817055a654d99d089f6bf7b86f4291ab14882505f55704ff68a6a8320"
-  source_hash: "965b9dc86cfd3775dfd6e5d1a9e7b4481c0a887eb2ac82be235d6d519fdb7b66"
+  content_hash: "7852ca2b1e776e7a7c7d943b369f61e62c971b4771c84289e75e29bb04cf80cb"
+  source_hash: "eda2fbecb2633fc74cb32841fe53636c14e5e18f43c6967176a255558bff8763"
   backend: "go"
   symbol: "github.com/greatliontech/pb/internal/dep.Verify"
   role: BINDING_ROLE_IMPLEMENTS
@@ -143,8 +143,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-mod-minimal-deps"
-  content_hash: "0d276bb817055a654d99d089f6bf7b86f4291ab14882505f55704ff68a6a8320"
-  source_hash: "965b9dc86cfd3775dfd6e5d1a9e7b4481c0a887eb2ac82be235d6d519fdb7b66"
+  content_hash: "7852ca2b1e776e7a7c7d943b369f61e62c971b4771c84289e75e29bb04cf80cb"
+  source_hash: "eda2fbecb2633fc74cb32841fe53636c14e5e18f43c6967176a255558bff8763"
   backend: "go"
   symbol: "github.com/greatliontech/pb/internal/mod.TestReplacementsMVSMinimalDepsAndGet"
   role: BINDING_ROLE_TESTS
@@ -153,8 +153,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-mod-minimal-deps"
-  content_hash: "0d276bb817055a654d99d089f6bf7b86f4291ab14882505f55704ff68a6a8320"
-  source_hash: "965b9dc86cfd3775dfd6e5d1a9e7b4481c0a887eb2ac82be235d6d519fdb7b66"
+  content_hash: "7852ca2b1e776e7a7c7d943b369f61e62c971b4771c84289e75e29bb04cf80cb"
+  source_hash: "eda2fbecb2633fc74cb32841fe53636c14e5e18f43c6967176a255558bff8763"
   backend: "go"
   symbol: "github.com/greatliontech/pb/internal/dep.TestTidyProjectReplacementsAndTransitiveRulesets"
   role: BINDING_ROLE_TESTS
@@ -163,8 +163,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-mod-minimal-deps"
-  content_hash: "0d276bb817055a654d99d089f6bf7b86f4291ab14882505f55704ff68a6a8320"
-  source_hash: "965b9dc86cfd3775dfd6e5d1a9e7b4481c0a887eb2ac82be235d6d519fdb7b66"
+  content_hash: "7852ca2b1e776e7a7c7d943b369f61e62c971b4771c84289e75e29bb04cf80cb"
+  source_hash: "eda2fbecb2633fc74cb32841fe53636c14e5e18f43c6967176a255558bff8763"
   backend: "go"
   symbol: "github.com/greatliontech/pb/internal/dep.TestGetAndTidyNestedManifestBoundaries"
   role: BINDING_ROLE_TESTS
@@ -379,4 +379,64 @@ bindings {
   symbol: "github.com/greatliontech/pb/internal/fetch.TestProxyProtocolCacheAndLockedMode"
   role: BINDING_ROLE_TESTS
   shape_hash: "72b24926bbbc469beb942eb17c59de2e49a79437f307495ce55d8af484ead86c"
+}
+
+bindings {
+  requirement_id: "REQ-mod-minimal-deps"
+  content_hash: "7852ca2b1e776e7a7c7d943b369f61e62c971b4771c84289e75e29bb04cf80cb"
+  source_hash: "eda2fbecb2633fc74cb32841fe53636c14e5e18f43c6967176a255558bff8763"
+  backend: "go"
+  symbol: "github.com/greatliontech/pb/internal/dep.Outdated"
+  role: BINDING_ROLE_IMPLEMENTS
+  shape_hash: "71eab3204a6df38406278e5e56a090b82fe33224790fec2c89c584f81d3d12a9"
+}
+
+bindings {
+  requirement_id: "REQ-mod-minimal-deps"
+  content_hash: "7852ca2b1e776e7a7c7d943b369f61e62c971b4771c84289e75e29bb04cf80cb"
+  source_hash: "eda2fbecb2633fc74cb32841fe53636c14e5e18f43c6967176a255558bff8763"
+  backend: "go"
+  symbol: "github.com/greatliontech/pb/internal/dep.TestOutdatedModulesRulesetsAndPlugins"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "095a2e309c6e16bbe5ab49a1998c6be6c510e843520a5ea984c5536743adc9c5"
+}
+
+bindings {
+  requirement_id: "REQ-mod-minimal-deps"
+  content_hash: "7852ca2b1e776e7a7c7d943b369f61e62c971b4771c84289e75e29bb04cf80cb"
+  source_hash: "eda2fbecb2633fc74cb32841fe53636c14e5e18f43c6967176a255558bff8763"
+  backend: "go"
+  symbol: "github.com/greatliontech/pb/internal/dep.TestOutdatedWorkspaceScopingAndReplacements"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "7862847d7b463669f47e537fead0caf13c945c323c756e59093876845f5658c1"
+}
+
+bindings {
+  requirement_id: "REQ-mod-minimal-deps"
+  content_hash: "7852ca2b1e776e7a7c7d943b369f61e62c971b4771c84289e75e29bb04cf80cb"
+  source_hash: "eda2fbecb2633fc74cb32841fe53636c14e5e18f43c6967176a255558bff8763"
+  backend: "go"
+  symbol: "github.com/greatliontech/pb/internal/dep.TestOutdatedEmptyOfflineAndCancellation"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "1a312c8af75a134aca47893f2e98936b469f0559e6fc6184757afb81e2859106"
+}
+
+bindings {
+  requirement_id: "REQ-mod-minimal-deps"
+  content_hash: "7852ca2b1e776e7a7c7d943b369f61e62c971b4771c84289e75e29bb04cf80cb"
+  source_hash: "eda2fbecb2633fc74cb32841fe53636c14e5e18f43c6967176a255558bff8763"
+  backend: "go"
+  symbol: "github.com/greatliontech/pb/internal/dep.TestOutdatedPropertyInvariants"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "61158cd7ef91e7500cc88feb64bf190c81b9782f838313b59e44c6f77caf4114"
+}
+
+bindings {
+  requirement_id: "REQ-mod-minimal-deps"
+  content_hash: "7852ca2b1e776e7a7c7d943b369f61e62c971b4771c84289e75e29bb04cf80cb"
+  source_hash: "eda2fbecb2633fc74cb32841fe53636c14e5e18f43c6967176a255558bff8763"
+  backend: "go"
+  symbol: "github.com/greatliontech/pb/cmd/pb.TestDepOutdatedCLI"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "ad09ccfc029cf70b4fceffbccd6366dd20707ddcebb144b975620c06ead2703d"
 }

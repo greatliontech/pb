@@ -9,7 +9,7 @@
 - **Schema & Payloads**: [`pb build`](#pb-build) · [`pb export`](#pb-export) · [`pb convert`](#pb-convert) · [`pb ls-files`](#pb-ls-files)
 - **Checks & Rule Testing**: [`pb lint`](#pb-lint) · [`pb breaking`](#pb-breaking) · [`pb check`](#pb-check) · [`pb test`](#pb-test)
 - **Generation & Plugins**: [`pb generate`](#pb-generate) · [`pb plugin build`](#pb-plugin-build) · [`pb plugin push`](#pb-plugin-push)
-- **Dependencies**: [`pb dep get`](#pb-dep-get) · [`pb dep update`](#pb-dep-update) · [`pb dep tidy`](#pb-dep-tidy) · [`pb dep download`](#pb-dep-download) · [`pb dep verify`](#pb-dep-verify) · [`pb dep graph`](#pb-dep-graph) · [`pb dep why`](#pb-dep-why)
+- **Dependencies**: [`pb dep get`](#pb-dep-get) · [`pb dep update`](#pb-dep-update) · [`pb dep outdated`](#pb-dep-outdated) · [`pb dep tidy`](#pb-dep-tidy) · [`pb dep download`](#pb-dep-download) · [`pb dep verify`](#pb-dep-verify) · [`pb dep graph`](#pb-dep-graph) · [`pb dep why`](#pb-dep-why)
 - **Editor & Maintenance**: [`pb lsp`](#pb-lsp) · [`pb clean`](#pb-clean) · [`pb version`](#pb-version) · [`pb completion`](#pb-completion)
 
 ## Synopsis
@@ -37,7 +37,7 @@ When explicit `[targets...]` are supplied, each target may be a `.proto` file pa
 
 ### Standard Streams and Exit Codes
 
-- **`stdout`**: Primary command artifacts only (`FileDescriptorSet` bytes from `pb build -o -`, transcoded payloads from `pb convert -o -`, formatted source from `pb fmt`, drift summaries, unified diffs, and NDJSON drift records from `pb generate --check` / `-d`, NDJSON findings from `--format json`, file listings from `pb ls-files`, graph/chain output from `pb dep graph` / `pb dep why`, digests from `pb plugin build` / `pb plugin push`, migration summaries from `pb migrate`, and JSON-RPC frames from `pb lsp`).
+- **`stdout`**: Primary command artifacts only (`FileDescriptorSet` bytes from `pb build -o -`, transcoded payloads from `pb convert -o -`, formatted source from `pb fmt`, drift summaries, unified diffs, and NDJSON drift records from `pb generate --check` / `-d`, NDJSON findings from `--format json`, file listings from `pb ls-files`, graph/chain/outdated output from `pb dep graph` / `pb dep why` / `pb dep outdated`, digests from `pb plugin build` / `pb plugin push`, migration summaries from `pb migrate`, and JSON-RPC frames from `pb lsp`).
 - **`stderr`**: Human-readable lint/breaking findings (`--format text`), rule test failures, and `pb: <error>` failure messages.
 - **Exit `0`**: Command succeeded. `pb lint`, `pb breaking`, and `pb check` exit `0` when zero `error`-severity findings remain after suppressions, even if `warning` findings are emitted. `pb migrate` exits `0` only when zero unmapped `!!` facts remain.
 - **Exit `1`**: Compilation error, configuration/schema error, lockfile drift under `--locked`, provenance or digest verification failure, unsuppressed `error`-severity finding, failed `pb test` assertion, unformatted file under `pb fmt --check` / `--exit-code`, generated output drift under `pb generate --check`, or unmapped `!!` fact during `pb migrate`.
@@ -55,6 +55,7 @@ Commands that load a Protobuf world (`build`, `export`, `convert`, `ls-files`, `
 #### Network & Lockfile Behavior Summary
 
 - **Strictly offline (`0` network I/O always)**: `pb init`, `pb fmt`, `pb ls-files`, `pb dep verify` *(requires a populated `PBCACHE`)*, `pb lsp` *(passive evaluation, while explicit `pb.dep.tidy` / `pb.dep.download` Code Actions fetch on demand)*, `pb clean`, `pb version`, `pb completion`, `pb convert --descriptor-set`, and `pb plugin build` without `--base`.
+- **Read-only upstream query (no manifest, lockfile, or cache writes)**: `pb dep outdated` queries Git origins/proxies for direct modules and external rulesets (failing closed under `PBPROXY=off`) and OCI registry tag listings for version-tagged OCI plugins (failing closed under `PBPLUGINPULL=never`) without modifying `pb.yaml`, `pb.work`, `pb.lock`, or `PBCACHE`.
 - **Without `--locked` on a cold cache**: `pb build`, `pb export`, `pb convert`, `pb test`, `pb dep graph`, and `pb dep why` auto-fetch uncached dependencies into `PBCACHE` without modifying `pb.lock`. `pb lint`, `pb breaking`, and `pb check` auto-fetch and write/update `pb.lock` when loading external rulesets, and `pb generate` auto-fetches and writes/updates `pb.lock` for any external modules or OCI plugins (unless `--config`, `--plugin-override`, `--check`, or `-d` / `--diff` is passed).
 - **With `--locked` on a cold cache**: Commands verify against `pb.lock` and still download pinned digests absent from `PBCACHE`. Add `PBPROXY=off PBPLUGINPULL=never` to block module, ruleset, and OCI plugin network fetches (and use a local Git ref, `pinned`, local directory, or `.binpb` instead of a remote `.git#<ref>` breaking baseline for strictly air-gapped runs).
 
@@ -411,6 +412,27 @@ With no arguments, advance all direct `deps` modules and external `rulesets` str
 ```sh
 pb dep update
 pb dep update ghcr.io/acme/protoc-gen-go:v1.36.0
+```
+
+#### `pb dep outdated`
+
+```text
+pb dep outdated [--all] [--format <text|json>]
+```
+
+Query upstream Git origins/proxies and OCI plugin registries read-only to report newer available versions for direct `.proto` modules, external rulesets, and version-tagged OCI codegen plugins without modifying `pb.yaml`, `pb.work`, `pb.lock`, or `PBCACHE`. At a `pb.work` root, all `use` members are checked. Inside a workspace member directory, only that active member is checked. Owned workspace siblings, replaced modules and rulesets, local rulesets, local plugins, and non-version OCI plugin tags (such as `:latest`) are skipped, and entries already at or ahead of the latest release (such as newer prereleases or pseudo-versions) are never flagged as outdated.
+
+By default only outdated entries are written to `stdout` (empty `stdout` when everything is up to date), exiting `0` on success regardless of whether outdated entries exist and non-zero only on invalid configuration or upstream/offline query errors (`PBPROXY=off` blocks module and ruleset lookups, and `PBPLUGINPULL=never` blocks version-tagged OCI plugin lookups). With `--format json`, each line on `stdout` is an NDJSON object with fields `{"kind":"module"|"ruleset"|"plugin","name":"...","current":"...","latest":"...","outdated":true|false}` (`latest` is omitted when an OCI plugin repository has no published stable `v*` tag).
+
+| Flag | Type | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `--all` | `bool` | `false` | Include up-to-date dependencies alongside outdated entries. |
+| `--format <fmt>` | `string` | `"text"` | Output format: `text` (aligned table on `stdout`) or `json` (NDJSON records on `stdout`). |
+
+```sh
+pb dep outdated
+pb dep outdated --all
+pb dep outdated --format json
 ```
 
 #### `pb dep tidy`

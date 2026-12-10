@@ -1,6 +1,6 @@
 // Package dep implements pb's module, ruleset, and OCI plugin dependency
-// lifecycle (`pb dep {get, update, tidy, download, verify, graph, why}` and
-// post-migration lockfile resolution; docs/specs/modules.md).
+// lifecycle (`pb dep {get, update, outdated, tidy, download, verify, graph, why}`
+// and post-migration lockfile resolution; docs/specs/modules.md).
 package dep
 
 import (

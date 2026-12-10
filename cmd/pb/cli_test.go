@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -22,6 +23,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/greatliontech/pb/internal/config"
+	"github.com/greatliontech/pb/internal/dep"
 	"github.com/greatliontech/pb/internal/fetch"
 	"github.com/greatliontech/pb/internal/gen"
 	"github.com/greatliontech/pb/internal/pbtest"
@@ -96,7 +98,7 @@ func startTestModuleProxy(t *testing.T, catalog map[string][]pbtest.ModuleSpec) 
 //   - Complete subcommand surface
 //   - `pb init [<module-path>]` (explicit, Git `origin` derivation, and existing-`pb.yaml` refusal)
 //   - `pb version` and `pb completion {bash, zsh, fish, powershell}`
-//   - `pb dep {get, update, tidy, download, verify, graph, why}` and `--locked`
+//   - `pb dep {get, update, outdated, tidy, download, verify, graph, why}` and `--locked`
 //   - `pb plugin {build, push}` and `pb clean [--modcache] [--plugincache]` respecting active `ocifs` holds
 //   - `pb lsp` clean stdio lifecycle
 func TestCommandSurfaceAndLifecycle(t *testing.T) {
@@ -116,7 +118,7 @@ func TestCommandSurfaceAndLifecycle(t *testing.T) {
 		{"init"}, {"migrate"}, {"build"}, {"generate"}, {"lint"},
 		{"breaking"}, {"check"}, {"fmt"}, {"test"}, {"export"},
 		{"convert"}, {"ls-files"},
-		{"dep", "get"}, {"dep", "update"}, {"dep", "tidy"},
+		{"dep", "get"}, {"dep", "update"}, {"dep", "outdated"}, {"dep", "tidy"},
 		{"dep", "download"}, {"dep", "verify"}, {"dep", "graph"}, {"dep", "why"},
 		{"plugin", "build"}, {"plugin", "push"},
 		{"lsp"}, {"clean"}, {"version"}, {"completion"},
@@ -1667,5 +1669,187 @@ generate:
 	}
 	if _, err := os.Stat(filepath.Join(sb.WorkDir, "gen/dead")); err == nil {
 		t.Fatalf("gen/dead should have been removed")
+	}
+}
+
+// Witnesses: REQ-cli-command-surface, REQ-mod-minimal-deps
+func TestDepOutdatedCLI(t *testing.T) {
+	baseTmp := t.TempDir()
+	cacheDir := filepath.Join(baseTmp, "cache")
+	baseEnv := map[string]string{"PBCACHE": cacheDir}
+
+	_, proxyOpts := startTestModuleProxy(t, map[string][]pbtest.ModuleSpec{
+		"example.com/acme/common": {
+			buildProxyModuleVer(t, "example.com/acme/common", "v1.0.0", map[string]string{
+				"pb.yaml":              "module: example.com/acme/common\n",
+				"common/v1/item.proto": "syntax = \"proto3\";\npackage common.v1;\nmessage Item {}\n",
+			}),
+			buildProxyModuleVer(t, "example.com/acme/common", "v1.2.0", map[string]string{
+				"pb.yaml":              "module: example.com/acme/common\n",
+				"common/v1/item.proto": "syntax = \"proto3\";\npackage common.v1;\nmessage Item { string extra = 1; }\n",
+			}),
+		},
+		"example.com/acme/rules": {
+			buildProxyModuleVer(t, "example.com/acme/rules", "v0.1.0", map[string]string{
+				"pb.yaml":      "module: example.com/acme/rules\n",
+				"r.rules.yaml": "celEnv: 1\nrules: []\n",
+			}),
+			buildProxyModuleVer(t, "example.com/acme/rules", "v0.2.0", map[string]string{
+				"pb.yaml":      "module: example.com/acme/rules\n",
+				"r.rules.yaml": "celEnv: 1\nrules: []\n",
+			}),
+		},
+	})
+
+	ociReg := pbtest.NewOCIRegistry(t,
+		"ghcr.io/greatliontech/pb-plugins/protocolbuffers/go:v1.36.11",
+		"ghcr.io/greatliontech/pb-plugins/protocolbuffers/go:v1.36.12",
+		"ghcr.io/greatliontech/pb-plugins/connectrpc/go:v1.21.0",
+		"ghcr.io/greatliontech/pb-plugins/bufbuild/es:latest",
+	)
+	ociRT := ociReg.RewriteTransport()
+
+	appDir := filepath.Join(baseTmp, "app")
+	manifestSrc := `module: github.com/acme/outdatedcli
+deps:
+  example.com/acme/common: v1.0.0
+rulesets:
+  acme: example.com/acme/rules@v0.1.0
+generate:
+  plugins:
+    - ref: ghcr.io/greatliontech/pb-plugins/protocolbuffers/go:v1.36.11
+      out: gen/go
+    - ref: ghcr.io/greatliontech/pb-plugins/connectrpc/go:v1.21.0
+      out: gen/go
+    - ref: ghcr.io/greatliontech/pb-plugins/bufbuild/es:v2.16.0
+      out: gen/ts
+`
+	pbtest.WriteFilesIn(t, appDir, map[string]string{
+		"pb.yaml":          manifestSrc,
+		"app/v1/app.proto": "syntax = \"proto3\";\npackage app.v1;\nmessage App {}\n",
+	})
+
+	// 1. Default text output shows only outdated items across module, ruleset, and plugin.
+	resText := execCLI(t, appDir, baseEnv, "", proxyOpts, ociRT, "dep", "outdated")
+	if resText.code != 0 || resText.stderr != "" {
+		t.Fatalf("pb dep outdated failed: %+v", resText)
+	}
+	for _, want := range []string{
+		"module", "example.com/acme/common", "v1.0.0", "-> v1.2.0",
+		"ruleset", "example.com/acme/rules", "v0.1.0", "-> v0.2.0",
+		"plugin", "ghcr.io/greatliontech/pb-plugins/protocolbuffers/go", "v1.36.11", "-> v1.36.12",
+	} {
+		if !strings.Contains(resText.stdout, want) {
+			t.Fatalf("pb dep outdated stdout missing %q:\n%s", want, resText.stdout)
+		}
+	}
+	if strings.Contains(resText.stdout, "connectrpc/go") || strings.Contains(resText.stdout, "bufbuild/es") {
+		t.Fatalf("default pb dep outdated must omit up-to-date items:\n%s", resText.stdout)
+	}
+
+	// 2. `--all` includes up-to-date and no-stable-release entries.
+	resAll := execCLI(t, appDir, baseEnv, "", proxyOpts, ociRT, "dep", "outdated", "--all")
+	if resAll.code != 0 || resAll.stderr != "" {
+		t.Fatalf("pb dep outdated --all failed: %+v", resAll)
+	}
+	if !strings.Contains(resAll.stdout, "connectrpc/go") || !strings.Contains(resAll.stdout, "(up to date)") {
+		t.Fatalf("--all missing up-to-date connectrpc/go:\n%s", resAll.stdout)
+	}
+	if !strings.Contains(resAll.stdout, "bufbuild/es") || !strings.Contains(resAll.stdout, "(no stable release)") {
+		t.Fatalf("--all missing no-stable-release bufbuild/es:\n%s", resAll.stdout)
+	}
+
+	// 3. `--format json` emits valid NDJSON on stdout (outdated only without `--all`, all with `--all`).
+	wantOutdated := []dep.OutdatedItem{
+		{Kind: dep.OutdatedKindModule, Name: "example.com/acme/common", Current: "v1.0.0", Latest: "v1.2.0", Outdated: true},
+		{Kind: dep.OutdatedKindRuleset, Name: "example.com/acme/rules", Current: "v0.1.0", Latest: "v0.2.0", Outdated: true},
+		{Kind: dep.OutdatedKindPlugin, Name: "ghcr.io/greatliontech/pb-plugins/protocolbuffers/go", Current: "v1.36.11", Latest: "v1.36.12", Outdated: true},
+	}
+	wantAll := []dep.OutdatedItem{
+		{Kind: dep.OutdatedKindModule, Name: "example.com/acme/common", Current: "v1.0.0", Latest: "v1.2.0", Outdated: true},
+		{Kind: dep.OutdatedKindRuleset, Name: "example.com/acme/rules", Current: "v0.1.0", Latest: "v0.2.0", Outdated: true},
+		{Kind: dep.OutdatedKindPlugin, Name: "ghcr.io/greatliontech/pb-plugins/bufbuild/es", Current: "v2.16.0", Latest: "", Outdated: false},
+		{Kind: dep.OutdatedKindPlugin, Name: "ghcr.io/greatliontech/pb-plugins/connectrpc/go", Current: "v1.21.0", Latest: "v1.21.0", Outdated: false},
+		{Kind: dep.OutdatedKindPlugin, Name: "ghcr.io/greatliontech/pb-plugins/protocolbuffers/go", Current: "v1.36.11", Latest: "v1.36.12", Outdated: true},
+	}
+	resJSON := execCLI(t, appDir, baseEnv, "", proxyOpts, ociRT, "dep", "outdated", "--format", "json")
+	if resJSON.code != 0 || resJSON.stderr != "" {
+		t.Fatalf("pb dep outdated --format json failed: %+v", resJSON)
+	}
+	var gotJSON []dep.OutdatedItem
+	for _, line := range strings.Split(strings.TrimSpace(resJSON.stdout), "\n") {
+		if line == "" {
+			continue
+		}
+		var it dep.OutdatedItem
+		if err := json.Unmarshal([]byte(line), &it); err != nil {
+			t.Fatalf("invalid NDJSON line %q: %v", line, err)
+		}
+		gotJSON = append(gotJSON, it)
+	}
+	if !slices.Equal(gotJSON, wantOutdated) {
+		t.Fatalf("outdated NDJSON mismatch:\ngot:  %+v\nwant: %+v", gotJSON, wantOutdated)
+	}
+
+	resAllJSON := execCLI(t, appDir, baseEnv, "", proxyOpts, ociRT, "dep", "outdated", "--all", "--format", "json")
+	if resAllJSON.code != 0 || resAllJSON.stderr != "" {
+		t.Fatalf("pb dep outdated --all --format json failed: %+v", resAllJSON)
+	}
+	var gotAllJSON []dep.OutdatedItem
+	sawBufbuildWithoutLatest := false
+	for _, line := range strings.Split(strings.TrimSpace(resAllJSON.stdout), "\n") {
+		if line == "" {
+			continue
+		}
+		var it dep.OutdatedItem
+		if err := json.Unmarshal([]byte(line), &it); err != nil {
+			t.Fatalf("invalid NDJSON line %q: %v", line, err)
+		}
+		if it.Name == "ghcr.io/greatliontech/pb-plugins/bufbuild/es" {
+			if strings.Contains(line, `"latest"`) {
+				t.Fatalf("expected latest omitted in NDJSON when no stable tag exists, got %s", line)
+			}
+			sawBufbuildWithoutLatest = true
+		}
+		gotAllJSON = append(gotAllJSON, it)
+	}
+	if !slices.Equal(gotAllJSON, wantAll) || !sawBufbuildWithoutLatest {
+		t.Fatalf("outdated --all NDJSON mismatch:\ngot:  %+v\nwant: %+v", gotAllJSON, wantAll)
+	}
+
+	// 4. Strictly read-only: pb.yaml untouched and pb.lock not created.
+	if raw, err := os.ReadFile(filepath.Join(appDir, "pb.yaml")); err != nil || string(raw) != manifestSrc {
+		t.Fatalf("pb dep outdated mutated pb.yaml")
+	}
+	if _, err := os.Lstat(filepath.Join(appDir, "pb.lock")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("pb dep outdated created pb.lock: err=%v", err)
+	}
+
+	// 5. All up-to-date project produces empty stdout in both text and json modes.
+	upToDateDir := filepath.Join(baseTmp, "uptodate")
+	pbtest.WriteFilesIn(t, upToDateDir, map[string]string{
+		"pb.yaml": "module: github.com/acme/uptodate\ndeps:\n  example.com/acme/common: v1.2.0\ngenerate:\n  plugins:\n    - ref: ghcr.io/greatliontech/pb-plugins/connectrpc/go:v1.21.0\n      out: gen/go\n",
+	})
+	for _, args := range [][]string{
+		{"dep", "outdated"},
+		{"dep", "outdated", "--format", "json"},
+	} {
+		res := execCLI(t, upToDateDir, baseEnv, "", proxyOpts, ociRT, args...)
+		if res.code != 0 || res.stdout != "" || res.stderr != "" {
+			t.Fatalf("up-to-date pb %v: want code=0 empty streams, got %+v", args, res)
+		}
+	}
+
+	// 6. Invalid `--format` (including empty string) and unexpected positional arguments exit non-zero
+	// with empty stdout and diagnostic on stderr.
+	for _, badArgs := range [][]string{
+		{"dep", "outdated", "--format", "xml"},
+		{"dep", "outdated", "--format", ""},
+		{"dep", "outdated", "extra"},
+	} {
+		res := execCLI(t, appDir, baseEnv, "", proxyOpts, ociRT, badArgs...)
+		if res.code == 0 || res.stdout != "" || res.stderr == "" {
+			t.Fatalf("bad pb %v: want non-zero with empty stdout and stderr diagnostic, got %+v", badArgs, res)
+		}
 	}
 }

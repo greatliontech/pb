@@ -106,6 +106,24 @@ func TestPluginVersionTagParsingAndOrderingTable(t *testing.T) {
 			t.Errorf("IsStablePluginVersionTag(%q) = %v, want %v", tag, got, want)
 		}
 	}
+	versionWant := map[string]bool{
+		"v1.36.12":                      true,
+		"v1.2":                          true,
+		"v1.36.12-rc.1":                 true,
+		"v1.0.0-0a":                     true,
+		"v1.36.12-0.20260101000000-abc": true,
+		"latest":                        false,
+		"v1":                            false,
+		"v01.2.3":                       false,
+		"v1.2.3-01":                     false,
+		"v1.2.3.sig":                    false,
+		"":                              false,
+	}
+	for tag, want := range versionWant {
+		if got := IsPluginVersionTag(tag); got != want {
+			t.Errorf("IsPluginVersionTag(%q) = %v, want %v", tag, got, want)
+		}
+	}
 
 	// Strictly increasing total order across boundary shapes (including uppercase
 	// and leading-zero alphanumeric prerelease identifiers per SemVer 2.0).
