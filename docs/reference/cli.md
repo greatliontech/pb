@@ -37,10 +37,10 @@ When explicit `[targets...]` are supplied, each target may be a `.proto` file pa
 
 ### Standard Streams and Exit Codes
 
-- **`stdout`**: Primary command artifacts only (`FileDescriptorSet` bytes from `pb build -o -`, transcoded payloads from `pb convert -o -`, formatted source from `pb fmt`, NDJSON findings from `--format json`, file listings from `pb ls-files`, graph/chain output from `pb dep graph` / `pb dep why`, digests from `pb plugin build` / `pb plugin push`, migration summaries from `pb migrate`, and JSON-RPC frames from `pb lsp`).
+- **`stdout`**: Primary command artifacts only (`FileDescriptorSet` bytes from `pb build -o -`, transcoded payloads from `pb convert -o -`, formatted source from `pb fmt`, drift summaries and unified diffs from `pb generate --check` / `-d`, NDJSON findings from `--format json`, file listings from `pb ls-files`, graph/chain output from `pb dep graph` / `pb dep why`, digests from `pb plugin build` / `pb plugin push`, migration summaries from `pb migrate`, and JSON-RPC frames from `pb lsp`).
 - **`stderr`**: Human-readable lint/breaking findings (`--format text`), rule test failures, and `pb: <error>` failure messages.
 - **Exit `0`**: Command succeeded (`pb lint`, `pb breaking`, and `pb check` exit `0` when zero `error`-severity findings remain after suppressions, even if `warning` findings are emitted; `pb migrate` exits `0` only when zero unmapped `!!` facts remain).
-- **Exit `1`**: Compilation error, configuration/schema error, lockfile drift under `--locked`, provenance or digest verification failure, unsuppressed `error`-severity finding, failed `pb test` assertion, unformatted file under `pb fmt --check` / `--exit-code`, or unmapped `!!` fact during `pb migrate`.
+- **Exit `1`**: Compilation error, configuration/schema error, lockfile drift under `--locked`, provenance or digest verification failure, unsuppressed `error`-severity finding, failed `pb test` assertion, unformatted file under `pb fmt --check` / `--exit-code`, generated output drift under `pb generate --check`, or unmapped `!!` fact during `pb migrate`.
 
 ### Common Flags Across Schema, Check, and Generation Commands
 
@@ -55,7 +55,7 @@ Commands that load a Protobuf world (`build`, `export`, `convert`, `ls-files`, `
 #### Network & Lockfile Behavior Summary
 
 - **Strictly offline (`0` network I/O always)**: `pb init`, `pb fmt`, `pb ls-files`, `pb dep verify` *(requires a populated `PBCACHE`)*, `pb lsp` *(passive evaluation; explicit `pb.dep.tidy` / `pb.dep.download` Code Actions fetch on demand)*, `pb clean`, `pb version`, `pb completion`, `pb convert --descriptor-set`, and `pb plugin build` without `--base`.
-- **Without `--locked` on a cold cache**: `pb build`, `pb export`, `pb convert`, `pb test`, `pb dep graph`, and `pb dep why` auto-fetch uncached dependencies into `PBCACHE` without modifying `pb.lock`; `pb lint`, `pb breaking`, and `pb check` auto-fetch and write/update `pb.lock` when loading external rulesets, and `pb generate` auto-fetches and writes/updates `pb.lock` for any external modules, rulesets, or OCI plugins (unless `--config` is passed).
+- **Without `--locked` on a cold cache**: `pb build`, `pb export`, `pb convert`, `pb test`, `pb dep graph`, and `pb dep why` auto-fetch uncached dependencies into `PBCACHE` without modifying `pb.lock`; `pb lint`, `pb breaking`, and `pb check` auto-fetch and write/update `pb.lock` when loading external rulesets, and `pb generate` auto-fetches and writes/updates `pb.lock` for any external modules, rulesets, or OCI plugins (unless `--config`, `--check`, or `-d` / `--diff` is passed).
 - **With `--locked` on a cold cache**: Commands verify against `pb.lock` and still download pinned digests absent from `PBCACHE`; add `PBPROXY=off PBPLUGINPULL=never` to block module, ruleset, and OCI plugin network fetches (and use a local Git ref, `pinned`, local directory, or `.binpb` instead of a remote `.git#<ref>` breaking baseline for strictly air-gapped runs).
 
 ---
@@ -142,6 +142,8 @@ Compile `generate.inputs` (or repeatable `--job <name>` under `generate.jobs.<na
 | :--- | :--- | :--- | :--- | :--- |
 | `--job <name>` | — | `string[]` | `[]` | Execute named generation job `generate.jobs.<name>` in flag order instead of top-level `generate` (repeatable; mutually exclusive with `--all-jobs`; rejects empty, duplicate, or undefined names). |
 | `--all-jobs` | — | `bool` | `false` | Run top-level `generate` (when `plugins` is non-empty) followed by all `generate.jobs.*` in lexical order (mutually exclusive with `--job`). |
+| `--check` | — | `bool` | `false` | Verify generated files match disk without writing output files or modifying `pb.lock` (prints `<kind>\t<path>` drift lines to `stdout` unless `-d` is also passed, and exits `1` on drift). |
+| `--diff` | `-d` | `bool` | `false` | Print unified diffs of generated output changes to `stdout` without writing output files or modifying `pb.lock` (exits `0` unless `--check` is also set). |
 | `--plugin-override <ref>=<target>` | — | `string[]` | `[]` | Substitute local executable or OCI Image Layout directory for `<ref>` in this invocation without modifying `pb.lock` (repeatable). |
 | `--runner <mode>` | — | `string` | `""` | Execution backend override: `auto`, `native`, `docker`, or `podman` (overrides `PBRUNNER` and `pb/config.yaml` `runner`). |
 | `--plugin-pull <policy>` | — | `string` | `""` | OCI image pull policy override: `if-not-present`, `always`, or `never` (overrides `PBPLUGINPULL` and `pb/config.yaml` `plugin_pull`). |
@@ -151,6 +153,7 @@ Compile `generate.inputs` (or repeatable `--job <name>` under `generate.jobs.<na
 
 ```sh
 pb generate
+pb generate --check -d --locked
 pb generate --job go --job ts --locked --plugin-pull never
 pb generate --all-jobs --locked
 pb generate --plugin-override ghcr.io/acme/protoc-gen-go:v1.0.0=./bin/protoc-gen-go

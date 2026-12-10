@@ -196,3 +196,21 @@ func hostDiff(t *testing.T, dir, old, new string) []byte {
 	}
 	return out
 }
+
+func TestUnifiedNames(t *testing.T) {
+	if got := UnifiedNames("a.go", "a.go", []byte("x\n"), []byte("x\n")); got != nil {
+		t.Fatalf("same name and bytes: got %q, want nil", got)
+	}
+	if got := string(UnifiedNames("/dev/null", "gen/empty.go", nil, []byte{})); got != "--- /dev/null\n+++ gen/empty.go\n" {
+		t.Fatalf("empty create: got %q", got)
+	}
+	if got := string(UnifiedNames("gen/dead/.gitkeep", "/dev/null", []byte{}, nil)); got != "--- gen/dead/.gitkeep\n+++ /dev/null\n" {
+		t.Fatalf("empty delete: got %q", got)
+	}
+	if got := string(UnifiedNames("/dev/null", "gen/new.go", nil, []byte("package gen\n"))); got != "--- /dev/null\n+++ gen/new.go\n@@ -0,0 +1 @@\n+package gen\n" {
+		t.Fatalf("non-empty create: got %q", got)
+	}
+	if got := string(UnifiedNames("gen/old.go", "/dev/null", []byte("package old\n"), nil)); got != "--- gen/old.go\n+++ /dev/null\n@@ -1 +0,0 @@\n-package old\n" {
+		t.Fatalf("non-empty delete: got %q", got)
+	}
+}

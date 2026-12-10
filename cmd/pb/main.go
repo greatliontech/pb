@@ -23,6 +23,7 @@ import (
 	"github.com/greatliontech/pb/internal/dep"
 	"github.com/greatliontech/pb/internal/fetch"
 	"github.com/greatliontech/pb/internal/format"
+	"github.com/greatliontech/pb/internal/gen"
 	"github.com/greatliontech/pb/internal/lsp"
 	"github.com/greatliontech/pb/internal/migrate"
 	"github.com/greatliontech/pb/internal/schema"
@@ -102,6 +103,7 @@ func runCLI(ctx context.Context, env *cliEnv, args []string) int {
 func failure(err error) string {
 	if errors.Is(err, errSilentExit) ||
 		errors.Is(err, format.ErrUnformatted) ||
+		errors.Is(err, gen.ErrDrift) ||
 		errors.Is(err, migrate.ErrUnmapped) {
 		return ""
 	}

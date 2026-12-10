@@ -1,12 +1,14 @@
 package gen
 
 import (
+	"bytes"
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
 	"io/fs"
+	"maps"
 	"os"
 	"path"
 	"path/filepath"
@@ -20,10 +22,71 @@ import (
 	"google.golang.org/protobuf/types/pluginpb"
 
 	"github.com/greatliontech/pb/internal/config"
+	"github.com/greatliontech/pb/internal/format"
 	"github.com/greatliontech/pb/internal/mod"
 )
 
 const allowedPluginFeatures = protoplugin.FeatureProto3Optional | protoplugin.FeatureSupportsEditions
+
+// DriftKind classifies how an on-disk output differs from staged generation output
+// under read-only `--check` or `-d` / `--diff` (`REQ-codegen-atomic-output`).
+type DriftKind string
+
+const (
+	DriftMissing  DriftKind = "missing"
+	DriftModified DriftKind = "modified"
+	DriftExtra    DriftKind = "extra"
+)
+
+// OutputDrift describes one file difference detected by read-only generation
+// drift checking (`REQ-codegen-atomic-output`).
+type OutputDrift struct {
+	Path     string    // slash-normalized display path
+	Kind     DriftKind // missing, modified, or extra
+	OldBytes []byte    // on-disk bytes (nil when missing or non-regular)
+	NewBytes []byte    // staged bytes (nil when extra)
+	Binary   bool      // true when old/new contains NUL bytes or on-disk entry is non-regular
+}
+
+// FormatDriftSummary writes deterministic `<kind>\t<path>` lines for `drifts`.
+func FormatDriftSummary(w io.Writer, drifts []OutputDrift) error {
+	for _, d := range drifts {
+		if _, err := fmt.Fprintf(w, "%s\t%s\n", d.Kind, d.Path); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// FormatDriftDiff writes deterministic 3-line-context unified diffs (or binary
+// diff notices when either side contains NUL bytes or is non-regular) for `drifts`.
+func FormatDriftDiff(w io.Writer, drifts []OutputDrift) error {
+	for _, d := range drifts {
+		oldName, newName := d.Path, d.Path
+		switch d.Kind {
+		case DriftMissing:
+			oldName = "/dev/null"
+		case DriftExtra:
+			newName = "/dev/null"
+		}
+		if d.Binary || isBinaryBytes(d.OldBytes) || isBinaryBytes(d.NewBytes) {
+			if _, err := fmt.Fprintf(w, "Binary files %s and %s differ\n", oldName, newName); err != nil {
+				return err
+			}
+			continue
+		}
+		if diff := format.UnifiedNames(oldName, newName, d.OldBytes, d.NewBytes); len(diff) > 0 {
+			if _, err := w.Write(diff); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func isBinaryBytes(b []byte) bool {
+	return bytes.IndexByte(b, 0) >= 0
+}
 
 // --- `clean` Safety Validation & `os.Root` Atomic Staging (`REQ-codegen-atomic-output`) ---
 
@@ -180,9 +243,6 @@ func newOutputStaging(guards outputSafetyGuards, jobClean bool, plugins []config
 				return nil, fmt.Errorf("%w: plugins[%d]: clean directory %q overlaps uncleaned sibling plugins[%d] output %q", ErrOutput, i, o.outRel, j, sib.outRel)
 			}
 		}
-		if _, err := inspectExistingCleanTreeInRoot(baseRoot, o.outRel, false); err != nil {
-			return nil, fmt.Errorf("%w: plugins[%d]: clean directory %q: %v", ErrOutput, i, o.outRel, err)
-		}
 	}
 
 	var allNonDotOutRels []string
@@ -196,6 +256,14 @@ func newOutputStaging(guards outputSafetyGuards, jobClean bool, plugins []config
 	}
 
 	cleanRoots := computeMaximalCleanRoots(outs)
+	for _, cr := range cleanRoots {
+		if err := verifyNoOnDiskPathCaseCollisionsInRoot(baseRoot, cr); err != nil {
+			return nil, fmt.Errorf("%w: clean directory %q: %v", ErrOutput, cr, err)
+		}
+		if _, err := inspectExistingCleanTreeInRoot(baseRoot, cr, inspectCleanValidateOnly); err != nil {
+			return nil, fmt.Errorf("%w: clean directory %q: %v", ErrOutput, cr, err)
+		}
+	}
 	return &outputStaging{
 		baseDir:    baseDir,
 		pluginOuts: outs,
@@ -436,6 +504,194 @@ func commitAllStagings(stagings []*outputStaging) ([][]string, error) {
 	return writtenPerUnit, nil
 }
 
+// checkAllStagings compares multiple `outputStaging` instances against disk
+// read-only inside `os.Root` without writing any files (`REQ-codegen-atomic-output`).
+func checkAllStagings(stagings []*outputStaging) ([][]OutputDrift, error) {
+	driftsPerUnit := make([][]OutputDrift, len(stagings))
+	for i, st := range stagings {
+		d, err := st.CheckDisk()
+		if err != nil {
+			return nil, err
+		}
+		driftsPerUnit[i] = d
+	}
+	return driftsPerUnit, nil
+}
+
+// CheckDisk compares staged outputs and `clean` directories against disk
+// inside `os.Root` without creating, modifying, or removing any file or
+// directory (`REQ-codegen-atomic-output`). Returns lexically sorted drifts
+// with `baseDir`-relative slash paths.
+func (s *outputStaging) CheckDisk() ([]OutputDrift, error) {
+	allRelSlash := s.stagedPaths()
+	if len(allRelSlash) > 1 {
+		if err := mod.ValidatePaths(allRelSlash); err != nil {
+			return nil, fmt.Errorf("%w: %v", ErrOutput, err)
+		}
+	}
+
+	baseRoot, err := os.OpenRoot(s.baseDir)
+	if err != nil {
+		return nil, fmt.Errorf("%w: opening os.Root on %s: %v", ErrOutput, s.baseDir, err)
+	}
+	defer func() { _ = baseRoot.Close() }()
+
+	cleanFiles, looseFiles := s.partitionStagedPaths(allRelSlash)
+	var drifts []OutputDrift
+
+	for _, cr := range s.cleanRoots {
+		_, keptPreserved, insp, err := s.inspectAndSelectCleanRoot(baseRoot, cr, cleanFiles[cr], inspectCleanFullFiles)
+		if err != nil {
+			return nil, err
+		}
+		stagedSet := make(map[string]bool, len(cleanFiles[cr]))
+		for _, rel := range cleanFiles[cr] {
+			stagedSet[rel] = true
+			newBytes := slices.Clone(s.stagedBytes(rel))
+			if insp.nonRegular[rel] {
+				drifts = append(drifts, OutputDrift{
+					Path:     rel,
+					Kind:     DriftModified,
+					NewBytes: newBytes,
+					Binary:   true,
+				})
+				continue
+			}
+			oldBytes, exists := insp.regularFiles[rel]
+			if !exists {
+				drifts = append(drifts, OutputDrift{
+					Path:     rel,
+					Kind:     DriftMissing,
+					NewBytes: newBytes,
+					Binary:   isBinaryBytes(newBytes),
+				})
+				continue
+			}
+			if !bytes.Equal(oldBytes, newBytes) {
+				drifts = append(drifts, OutputDrift{
+					Path:     rel,
+					Kind:     DriftModified,
+					OldBytes: oldBytes,
+					NewBytes: newBytes,
+					Binary:   isBinaryBytes(oldBytes) || isBinaryBytes(newBytes),
+				})
+			}
+		}
+
+		keptSet := make(map[string]bool, len(keptPreserved))
+		for _, pf := range keptPreserved {
+			keptSet[pf.relSlash] = true
+		}
+		for _, rel := range slices.Sorted(maps.Keys(insp.regularFiles)) {
+			if stagedSet[rel] || keptSet[rel] {
+				continue
+			}
+			oldBytes := insp.regularFiles[rel]
+			drifts = append(drifts, OutputDrift{
+				Path:     rel,
+				Kind:     DriftExtra,
+				OldBytes: oldBytes,
+				Binary:   isBinaryBytes(oldBytes),
+			})
+		}
+		for _, rel := range slices.Sorted(maps.Keys(insp.nonRegular)) {
+			if stagedSet[rel] {
+				continue
+			}
+			drifts = append(drifts, OutputDrift{
+				Path:   rel,
+				Kind:   DriftExtra,
+				Binary: true,
+			})
+		}
+	}
+
+	for _, rel := range looseFiles {
+		if err := verifyNoSymlinkComponentsInRoot(baseRoot, rel, false); err != nil {
+			return nil, fmt.Errorf("%w: destination %q: %v", ErrOutput, rel, err)
+		}
+		if err := verifyNoOnDiskPathCaseCollisionsInRoot(baseRoot, rel); err != nil {
+			return nil, fmt.Errorf("%w: destination %q: %v", ErrOutput, rel, err)
+		}
+		osDest := filepath.FromSlash(rel)
+		newBytes := slices.Clone(s.stagedBytes(rel))
+		st, lErr := baseRoot.Lstat(osDest)
+		if errors.Is(lErr, fs.ErrNotExist) {
+			drifts = append(drifts, OutputDrift{
+				Path:     rel,
+				Kind:     DriftMissing,
+				NewBytes: newBytes,
+				Binary:   isBinaryBytes(newBytes),
+			})
+			continue
+		}
+		if lErr != nil {
+			return nil, fmt.Errorf("%w: stat %q: %v", ErrOutput, rel, lErr)
+		}
+		if st.Mode()&fs.ModeSymlink != 0 || st.IsDir() || !st.Mode().IsRegular() {
+			return nil, fmt.Errorf("%w: refusing to overwrite non-regular entry %q", ErrOutput, rel)
+		}
+		oldBytes, _, rErr := readRegularFileInRoot(baseRoot, osDest, rel, st)
+		if rErr != nil {
+			return nil, fmt.Errorf("%w: reading %q: %v", ErrOutput, rel, rErr)
+		}
+		if !bytes.Equal(oldBytes, newBytes) {
+			drifts = append(drifts, OutputDrift{
+				Path:     rel,
+				Kind:     DriftModified,
+				OldBytes: oldBytes,
+				NewBytes: newBytes,
+				Binary:   isBinaryBytes(oldBytes) || isBinaryBytes(newBytes),
+			})
+		}
+	}
+
+	slices.SortFunc(drifts, func(a, b OutputDrift) int {
+		return strings.Compare(a.Path, b.Path)
+	})
+	return drifts, nil
+}
+
+func (s *outputStaging) partitionStagedPaths(allRelSlash []string) (map[string][]string, []string) {
+	cleanFiles := make(map[string][]string, len(s.cleanRoots))
+	var looseFiles []string
+	for _, rel := range allRelSlash {
+		if cr, ok := s.enclosingCleanRoot(rel); ok {
+			cleanFiles[cr] = append(cleanFiles[cr], rel)
+		} else {
+			looseFiles = append(looseFiles, rel)
+		}
+	}
+	return cleanFiles, looseFiles
+}
+
+func (s *outputStaging) inspectAndSelectCleanRoot(
+	baseRoot *os.Root,
+	cr string,
+	stagedUnderCR []string,
+	mode cleanTreeInspectMode,
+) ([]string, []preservedCleanFile, cleanTreeInspection, error) {
+	if hasDotGitSegment(cr) || hasDotGitSegment(filepath.ToSlash(filepath.Join(s.baseDir, filepath.FromSlash(cr)))) {
+		return nil, nil, cleanTreeInspection{}, fmt.Errorf("%w: clean target %q: refusing to clean protected VCS path", ErrOutput, cr)
+	}
+	if err := verifyNoSymlinkComponentsInRoot(baseRoot, cr, true); err != nil {
+		return nil, nil, cleanTreeInspection{}, fmt.Errorf("%w: clean target %q: %v", ErrOutput, cr, err)
+	}
+	if err := verifyNoOnDiskPathCaseCollisionsInRoot(baseRoot, cr); err != nil {
+		return nil, nil, cleanTreeInspection{}, fmt.Errorf("%w: clean target %q: %v", ErrOutput, cr, err)
+	}
+	insp, err := inspectExistingCleanTreeInRoot(baseRoot, cr, mode)
+	if err != nil {
+		return nil, nil, cleanTreeInspection{}, fmt.Errorf("%w: clean target %q: %v", ErrOutput, cr, err)
+	}
+	nestedCleanOuts := s.declaredCleanOutDirsUnder(cr)
+	keptPreserved, err := selectPreservedCleanFiles(cr, nestedCleanOuts, stagedUnderCR, insp.preserved)
+	if err != nil {
+		return nil, nil, cleanTreeInspection{}, fmt.Errorf("%w: clean target %q: %v", ErrOutput, cr, err)
+	}
+	return nestedCleanOuts, keptPreserved, insp, nil
+}
+
 // Commit atomically writes all cleaned output trees and staged files inside
 // `os.Root` via destination-parent temporary staging (`REQ-codegen-atomic-output`).
 // Returns the sorted `baseDir`-relative slash paths written.
@@ -503,36 +759,14 @@ func (s *outputStaging) prepareAndSwap() ([]string, func(), func(), error) {
 	}
 
 	// Group staged files by enclosing cleanRoot (if any).
-	cleanFiles := make(map[string][]string, len(s.cleanRoots))
-	var looseFiles []string
-	for _, rel := range allRelSlash {
-		if cr, ok := s.enclosingCleanRoot(rel); ok {
-			cleanFiles[cr] = append(cleanFiles[cr], rel)
-		} else {
-			looseFiles = append(looseFiles, rel)
-		}
-	}
+	cleanFiles, looseFiles := s.partitionStagedPaths(allRelSlash)
 
 	// Phase 1A: Stage every `clean` root completely inside a sibling temp directory in its destination parent.
 	for _, cr := range s.cleanRoots {
-		if hasDotGitSegment(cr) || hasDotGitSegment(filepath.ToSlash(filepath.Join(s.baseDir, filepath.FromSlash(cr)))) {
-			abortPhase1()
-			return nil, nil, nil, fmt.Errorf("%w: clean target %q: refusing to clean protected VCS path", ErrOutput, cr)
-		}
-		if err := verifyNoSymlinkComponentsInRoot(baseRoot, cr, true); err != nil {
-			abortPhase1()
-			return nil, nil, nil, fmt.Errorf("%w: clean target %q: %v", ErrOutput, cr, err)
-		}
-		existingPreserved, err := inspectExistingCleanTreeInRoot(baseRoot, cr, true)
+		nestedCleanOuts, keptPreserved, _, err := s.inspectAndSelectCleanRoot(baseRoot, cr, cleanFiles[cr], inspectCleanPreserved)
 		if err != nil {
 			abortPhase1()
-			return nil, nil, nil, fmt.Errorf("%w: clean target %q: %v", ErrOutput, cr, err)
-		}
-		nestedCleanOuts := s.declaredCleanOutDirsUnder(cr)
-		keptPreserved, err := selectPreservedCleanFiles(cr, nestedCleanOuts, cleanFiles[cr], existingPreserved)
-		if err != nil {
-			abortPhase1()
-			return nil, nil, nil, fmt.Errorf("%w: clean target %q: %v", ErrOutput, cr, err)
+			return nil, nil, nil, err
 		}
 		osClean := filepath.FromSlash(cr)
 		parentSlash := path.Dir(cr)
@@ -654,14 +888,14 @@ func (s *outputStaging) prepareAndSwap() ([]string, func(), func(), error) {
 				abortPhase1()
 				return nil, nil, nil, fmt.Errorf("%w: refusing to overwrite non-regular entry %q", ErrOutput, fw.relSlash)
 			}
-			prev, rErr := baseRoot.ReadFile(fw.osDest)
+			prev, prevPerm, rErr := readRegularFileInRoot(baseRoot, fw.osDest, fw.relSlash, st)
 			if rErr != nil {
 				abortPhase1()
 				return nil, nil, nil, fmt.Errorf("%w: reading %q before commit: %v", ErrOutput, fw.relSlash, rErr)
 			}
 			fw.existed = true
 			fw.prevBytes = prev
-			fw.prevPerm = st.Mode().Perm()
+			fw.prevPerm = prevPerm
 		} else if !errors.Is(lErr, fs.ErrNotExist) {
 			abortPhase1()
 			return nil, nil, nil, fmt.Errorf("%w: stat %q: %v", ErrOutput, fw.relSlash, lErr)
@@ -1014,23 +1248,64 @@ func validateDeclaredDirsCaseFold(stopRoot string, dirs []string) (map[string]st
 	return byFold, nil
 }
 
-func inspectExistingCleanTreeInRoot(root *os.Root, dirSlash string, readPreserved bool) ([]preservedCleanFile, error) {
+type cleanTreeInspectMode uint8
+
+const (
+	inspectCleanValidateOnly cleanTreeInspectMode = iota
+	inspectCleanPreserved
+	inspectCleanFullFiles
+)
+
+type cleanTreeInspection struct {
+	preserved    []preservedCleanFile
+	regularFiles map[string][]byte
+	nonRegular   map[string]bool
+}
+
+func readRegularFileInRoot(root *os.Root, osRel, relSlash string, expectedInfo fs.FileInfo) ([]byte, fs.FileMode, error) {
+	f, err := root.Open(osRel)
+	if err != nil {
+		return nil, 0, err
+	}
+	openInfo, sErr := f.Stat()
+	if sErr != nil {
+		_ = f.Close()
+		return nil, 0, sErr
+	}
+	if !openInfo.Mode().IsRegular() || !os.SameFile(expectedInfo, openInfo) {
+		_ = f.Close()
+		return nil, 0, fmt.Errorf("entry %q changed concurrently during inspection", relSlash)
+	}
+	data, rdErr := io.ReadAll(f)
+	cErr := f.Close()
+	if err := errors.Join(rdErr, cErr); err != nil {
+		return nil, 0, err
+	}
+	return data, openInfo.Mode().Perm(), nil
+}
+
+func inspectExistingCleanTreeInRoot(root *os.Root, dirSlash string, mode cleanTreeInspectMode) (cleanTreeInspection, error) {
+	var res cleanTreeInspection
 	osDir := filepath.FromSlash(dirSlash)
 	st, err := root.Lstat(osDir)
 	if errors.Is(err, fs.ErrNotExist) {
-		return nil, nil
+		return res, nil
 	}
 	if err != nil {
-		return nil, err
+		return res, err
 	}
 	if st.Mode()&fs.ModeSymlink != 0 {
-		return nil, errors.New("is a symbolic link")
+		return res, errors.New("is a symbolic link")
 	}
 	if !st.IsDir() {
-		return nil, errors.New("exists and is not a directory")
+		return res, errors.New("exists and is not a directory")
 	}
 
-	var preserved []preservedCleanFile
+	if mode == inspectCleanFullFiles {
+		res.regularFiles = make(map[string][]byte)
+		res.nonRegular = make(map[string]bool)
+	}
+
 	var walk func(curSlash string, expectedInfo fs.FileInfo) error
 	walk = func(curSlash string, expectedInfo fs.FileInfo) error {
 		f, err := root.Open(filepath.FromSlash(curSlash))
@@ -1081,40 +1356,74 @@ func inspectExistingCleanTreeInRoot(root *os.Root, dirSlash string, readPreserve
 				if !childInfo.Mode().IsRegular() {
 					return fmt.Errorf("contains non-regular Git metadata entry %q", childSlash)
 				}
-				if !readPreserved {
+				if mode == inspectCleanValidateOnly {
 					continue
 				}
-				pf, oErr := root.Open(childOS)
-				if oErr != nil {
-					return oErr
+				data, perm, rdErr := readRegularFileInRoot(root, childOS, childSlash, childInfo)
+				if rdErr != nil {
+					return rdErr
 				}
-				openInfo, sErr := pf.Stat()
-				if sErr != nil {
-					_ = pf.Close()
-					return sErr
-				}
-				if !openInfo.Mode().IsRegular() || !os.SameFile(childInfo, openInfo) {
-					_ = pf.Close()
-					return fmt.Errorf("Git metadata entry %q changed concurrently during clean inspection", childSlash)
-				}
-				data, rdErr := io.ReadAll(pf)
-				cErr := pf.Close()
-				if err := errors.Join(rdErr, cErr); err != nil {
-					return err
-				}
-				preserved = append(preserved, preservedCleanFile{
+				res.preserved = append(res.preserved, preservedCleanFile{
 					relSlash: childSlash,
 					data:     data,
-					perm:     openInfo.Mode().Perm(),
+					perm:     perm,
 				})
+				if mode == inspectCleanFullFiles {
+					res.regularFiles[childSlash] = data
+				}
+				continue
+			}
+			if mode == inspectCleanFullFiles {
+				if !childInfo.Mode().IsRegular() {
+					res.nonRegular[childSlash] = true
+					continue
+				}
+				data, _, rdErr := readRegularFileInRoot(root, childOS, childSlash, childInfo)
+				if rdErr != nil {
+					return rdErr
+				}
+				res.regularFiles[childSlash] = data
 			}
 		}
 		return nil
 	}
 	if err := walk(dirSlash, st); err != nil {
-		return nil, err
+		return cleanTreeInspection{}, err
 	}
-	return preserved, nil
+	return res, nil
+}
+
+func verifyNoOnDiskPathCaseCollisionsInRoot(root *os.Root, relSlash string) error {
+	if relSlash == "" || relSlash == "." {
+		return nil
+	}
+	segs := strings.Split(relSlash, "/")
+	var cur string
+	for i, seg := range segs {
+		parentSlash := "."
+		if i > 0 {
+			parentSlash = cur
+		}
+		if i == 0 {
+			cur = seg
+		} else {
+			cur = cur + "/" + seg
+		}
+		if err := verifyNoOnDiskCaseCollisionInRoot(root, parentSlash, seg); err != nil {
+			return err
+		}
+		st, err := root.Lstat(filepath.FromSlash(cur))
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if !st.IsDir() {
+			return nil
+		}
+	}
+	return nil
 }
 
 func isProtectedFilename(leaf string) bool {

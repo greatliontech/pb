@@ -25,7 +25,7 @@ import (
 	"github.com/greatliontech/pb/internal/schema"
 )
 
-// GenerateOptions configures `Generate` (`pb generate [--job <name>...] [--all-jobs]`).
+// GenerateOptions configures `Generate` (`pb generate [--job <name>...] [--all-jobs] [--check] [-d|--diff]`).
 type GenerateOptions struct {
 	World           *schema.World
 	WorkingDir      string
@@ -57,12 +57,15 @@ type GenerateOptions struct {
 	dockerRunner    *containerRunner
 	podmanRunner    *containerRunner
 	Locked          bool
-	UpdateLock      bool // write/update `pb.lock` when new module/plugin pins are acquired
+	UpdateLock      bool // write/update `pb.lock` when new module/plugin pins are acquired (ignored when Check or Diff is set)
+	Check           bool // read-only drift check: compare staged outputs against disk with zero writes and return ErrDrift on drift
+	Diff            bool // read-only dry-run diff: compare staged outputs against disk with zero writes (no ErrDrift unless Check is also set)
 }
 
 // GenerateReport summarizes a completed `Generate` invocation.
 type GenerateReport struct {
 	WrittenFiles []string
+	Drifts       []OutputDrift // populated when Check or Diff is set, sorted lexically by Path
 	Pinned       []config.PluginPin
 	PluginRuns   int
 }
@@ -101,7 +104,7 @@ type preparedUnitPlan struct {
 	tasks   []preparedPluginTask
 }
 
-// Generate executes `pb generate [--job <name>...] [--all-jobs]` end-to-end (`REQ-codegen-inputs`,
+// Generate executes `pb generate [--job <name>...] [--all-jobs] [--check] [-d|--diff]` end-to-end (`REQ-codegen-inputs`,
 // `REQ-codegen-overrides`, `REQ-codegen-request`, `REQ-codegen-oci-verify`,
 // `REQ-codegen-sandbox-runner`, `REQ-codegen-container-and-local`,
 // `REQ-codegen-atomic-output`, `REQ-trust-oci-evidence`).
@@ -448,7 +451,8 @@ func Generate(ctx context.Context, opts GenerateOptions) (*GenerateReport, error
 		}
 	}
 
-	if err := syncGenerateLockfile(world, opts.ConfigOverride, loadedOverrides, existingLock, onDiskLockBytes, hasDiskLock, pinnedList, opts.Locked, opts.UpdateLock); err != nil {
+	readOnly := opts.Check || opts.Diff
+	if err := syncGenerateLockfile(world, opts.ConfigOverride, loadedOverrides, existingLock, onDiskLockBytes, hasDiskLock, pinnedList, opts.Locked, opts.UpdateLock && !readOnly); err != nil {
 		return nil, err
 	}
 
@@ -493,9 +497,40 @@ func Generate(ctx context.Context, opts GenerateOptions) (*GenerateReport, error
 		}
 	}
 
-	// Validate cross-unit output uniqueness & case-folding BEFORE committing any unit (`REQ-codegen-atomic-output`).
+	// Validate cross-unit output uniqueness & case-folding BEFORE checking or committing any unit (`REQ-codegen-atomic-output`).
 	if err := validateCrossUnitOutputs(unitStagings); err != nil {
 		return nil, err
+	}
+
+	if readOnly {
+		driftsPerUnit, cErr := checkAllStagings(unitStagings)
+		if cErr != nil {
+			return nil, cErr
+		}
+		workDir := world.WorkingDir
+		if workDir == "" {
+			workDir = opts.WorkingDir
+		}
+		displayBase := selectDriftDisplayBase(plans, canonicalEvalDir(workDir), canonicalEvalDir(world.RootDir))
+		var allDrifts []OutputDrift
+		for pi, drifts := range driftsPerUnit {
+			for _, d := range drifts {
+				d.Path = displayDriftPath(displayBase, plans[pi].staging.baseDir, d.Path)
+				allDrifts = append(allDrifts, d)
+			}
+		}
+		slices.SortFunc(allDrifts, func(a, b OutputDrift) int {
+			return strings.Compare(a.Path, b.Path)
+		})
+		rep := &GenerateReport{
+			Drifts:     allDrifts,
+			Pinned:     pinnedList,
+			PluginRuns: totalRuns,
+		}
+		if opts.Check && len(allDrifts) > 0 {
+			return rep, ErrDrift
+		}
+		return rep, nil
 	}
 
 	// Commit all staged output trees atomically ONLY AFTER every plugin across every unit succeeded (`REQ-codegen-atomic-output`).
@@ -522,6 +557,60 @@ func Generate(ctx context.Context, opts GenerateOptions) (*GenerateReport, error
 		Pinned:       pinnedList,
 		PluginRuns:   totalRuns,
 	}, nil
+}
+
+func canonicalEvalDir(dir string) string {
+	if strings.TrimSpace(dir) == "" {
+		return ""
+	}
+	c := filepath.Clean(dir)
+	if abs, err := filepath.Abs(c); err == nil {
+		c = abs
+	}
+	if eval, err := config.EvalExistingPath(c); err == nil {
+		c = eval
+	}
+	return c
+}
+
+func selectDriftDisplayBase(plans []preparedUnitPlan, evalWorkDir, evalRootDir string) string {
+	if len(plans) == 0 {
+		return ""
+	}
+	allInside := func(dir string) bool {
+		if dir == "" {
+			return false
+		}
+		for i := range plans {
+			if !config.IsPathInsideOrEqual(plans[i].staging.baseDir, dir) {
+				return false
+			}
+		}
+		return true
+	}
+	if allInside(evalWorkDir) {
+		return evalWorkDir
+	}
+	if allInside(evalRootDir) {
+		return evalRootDir
+	}
+	single := plans[0].staging.baseDir
+	for i := 1; i < len(plans); i++ {
+		if plans[i].staging.baseDir != single {
+			return ""
+		}
+	}
+	return single
+}
+
+func displayDriftPath(displayBase, unitBaseDir, relSlash string) string {
+	abs := filepath.Join(unitBaseDir, filepath.FromSlash(relSlash))
+	if displayBase != "" {
+		if rel, err := filepath.Rel(displayBase, abs); err == nil && rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			return filepath.ToSlash(rel)
+		}
+	}
+	return filepath.ToSlash(abs)
 }
 
 func executePluginTask(

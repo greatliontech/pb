@@ -305,7 +305,7 @@ local *.rules.yaml files.`,
 func generateCmd(env *cliEnv) *cobra.Command {
 	var runnerFlag, pullFlag, configPath string
 	var jobs, overrides, includeDirs []string
-	var allJobs, locked bool
+	var allJobs, checkFlag, diffFlag, locked bool
 
 	cmd := &cobra.Command{
 		Use:   "generate [targets...]",
@@ -317,9 +317,13 @@ fallback), splice insertion points, and commit generated files atomically.
 Pass --job <name> (repeatable) to run specific generate.jobs.<name> recipes in
 flag order, or --all-jobs (mutually exclusive with --job) to run the default
 generate recipe (when plugins is non-empty) followed by all generate.jobs.* in
-lexical order.`,
+lexical order. Pass --check or -d/--diff to compare staged outputs against disk
+without writing output files or modifying pb.lock.`,
 		Example: `  # Run the default generate recipe in pb.yaml
   pb generate
+
+  # Verify committed generated files match disk and print unified diffs in CI
+  pb generate --check -d --locked
 
   # Run one or more named jobs under strict CI lockfile and offline cache enforcement
   pb generate --job go --job ts --locked --plugin-pull never
@@ -353,7 +357,7 @@ lexical order.`,
 				overrideMap[strings.TrimSpace(ref)] = absTarget
 			}
 
-			_, err = gen.Generate(c.Context(), gen.GenerateOptions{
+			rep, err := gen.Generate(c.Context(), gen.GenerateOptions{
 				WorkingDir:      mc.workDir,
 				IncludeDirs:     includeDirs,
 				Targets:         args,
@@ -374,13 +378,31 @@ lexical order.`,
 				OCITransport:    env.ociTransport,
 				Getenv:          env.rawGetenv(),
 				Locked:          locked,
-				UpdateLock:      !locked && cfgOverride == nil,
+				UpdateLock:      !locked && cfgOverride == nil && !checkFlag && !diffFlag,
+				Check:           checkFlag,
+				Diff:            diffFlag,
 			})
+			if err != nil && !errors.Is(err, gen.ErrDrift) {
+				return err
+			}
+			if rep != nil && len(rep.Drifts) > 0 {
+				if diffFlag {
+					if wErr := gen.FormatDriftDiff(c.OutOrStdout(), rep.Drifts); wErr != nil {
+						return wErr
+					}
+				} else if checkFlag {
+					if wErr := gen.FormatDriftSummary(c.OutOrStdout(), rep.Drifts); wErr != nil {
+						return wErr
+					}
+				}
+			}
 			return err
 		},
 	}
 	cmd.Flags().StringArrayVar(&jobs, "job", nil, "named job from generate.jobs.<name> (repeatable; mutually exclusive with --all-jobs)")
 	cmd.Flags().BoolVar(&allJobs, "all-jobs", false, "run default generate (when plugins non-empty) and all generate.jobs.* in lexical order (mutually exclusive with --job)")
+	cmd.Flags().BoolVar(&checkFlag, "check", false, "verify generated files match disk without writing (exit 1 on drift)")
+	cmd.Flags().BoolVarP(&diffFlag, "diff", "d", false, "print unified diffs of generated output changes without writing")
 	cmd.Flags().StringArrayVar(&overrides, "plugin-override", nil, "<ref>=<executable-or-oci-layout> development override (repeatable)")
 	cmd.Flags().StringVar(&runnerFlag, "runner", "", "execution runner: auto | native | docker | podman")
 	cmd.Flags().StringVar(&pullFlag, "plugin-pull", "", "OCI plugin pull policy: if-not-present | always | never")

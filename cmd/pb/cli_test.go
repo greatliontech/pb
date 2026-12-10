@@ -1430,3 +1430,144 @@ func TestRootVersionFlagsAndStrictParentCommands(t *testing.T) {
 		}
 	}
 }
+
+func TestGenerateCLICheckAndDiffFlags(t *testing.T) {
+	sb := pbtest.NewSandbox(t)
+
+	// Compile a tiny deterministic local plugin emitting text, binary, and empty files.
+	pluginSrcDir := filepath.Join(sb.BaseDir, "check_plugin_src")
+	pluginBin := filepath.Join(sb.BaseDir, "protoc-gen-checkdemo")
+	if runtime.GOOS == "windows" {
+		pluginBin += ".exe"
+	}
+	pbtest.WriteFilesIn(t, pluginSrcDir, map[string]string{
+		"main.go": `package main
+
+import (
+	"io"
+	"os"
+)
+
+func encodeFile(name string, content []byte) []byte {
+	out := make([]byte, 0, 2+len(name)+2+len(content))
+	out = append(out, 0x0a, byte(len(name)))
+	out = append(out, name...)
+	out = append(out, 0x7a, byte(len(content)))
+	out = append(out, content...)
+	return out
+}
+
+func main() {
+	_, _ = io.ReadAll(os.Stdin)
+	var resp []byte
+	resp = append(resp, 0x10, 0x03) // FEATURE_PROTO3_OPTIONAL | FEATURE_SUPPORTS_EDITIONS
+	resp = append(resp, 0x18, 0xe8, 0x07) // minimum_edition = 1000 (EDITION_2023)
+	resp = append(resp, 0x20, 0xe8, 0x07) // maximum_edition = 1000 (EDITION_2023)
+	for _, f := range []struct {
+		name string
+		data []byte
+	}{
+		{"a.txt", []byte("hello\nworld\n")},
+		{"empty.txt", nil},
+		{"bin.dat", []byte{0x00, 0x01, 0x02}},
+	} {
+		fm := encodeFile(f.name, f.data)
+		resp = append(resp, 0x7a, byte(len(fm)))
+		resp = append(resp, fm...)
+	}
+	_, _ = os.Stdout.Write(resp)
+}
+`,
+	})
+	buildCmd := exec.Command("go", "build", "-o", pluginBin, filepath.Join(pluginSrcDir, "main.go"))
+	if out, err := buildCmd.CombinedOutput(); err != nil {
+		t.Fatalf("building check test plugin: %v\n%s", err, out)
+	}
+
+	sb.WriteFiles(t, map[string]string{
+		"pb.yaml": fmt.Sprintf(`module: example.com/acme/clicheck
+trust:
+  allow_local: true
+generate:
+  clean: true
+  plugins:
+    - local: %q
+      out: gen
+`, pluginBin),
+		"acme/v1/a.proto":     "edition = \"2023\";\npackage acme.v1;\nmessage A {}\n",
+		"gen/.gitignore":      "*.tmp\n",
+		"gen/a.txt":           "hello\nstale\n",
+		"gen/extra.txt":       "remove me\n",
+		"gen/dead/.gitkeep":   "",
+	})
+	envMap := sb.EnvMap()
+
+	// 1. `pb generate --check` on drifted tree: exit 1, sorted `<kind>\t<path>` on stdout, silent stderr, zero writes.
+	resChk := execCLI(t, sb.WorkDir, envMap, "", nil, nil, "generate", "--check")
+	wantSum := strings.Join([]string{
+		"modified\tgen/a.txt",
+		"missing\tgen/bin.dat",
+		"extra\tgen/dead/.gitkeep",
+		"missing\tgen/empty.txt",
+		"extra\tgen/extra.txt",
+	}, "\n") + "\n"
+	if resChk.code != 1 || resChk.stdout != wantSum || resChk.stderr != "" {
+		t.Fatalf("pb generate --check drifted:\ncode=%d\nstdout=%q\nwant=%q\nstderr=%q", resChk.code, resChk.stdout, wantSum, resChk.stderr)
+	}
+	// Disk must remain untouched.
+	if raw, err := os.ReadFile(filepath.Join(sb.WorkDir, "gen/a.txt")); err != nil || string(raw) != "hello\nstale\n" {
+		t.Fatalf("pb generate --check mutated gen/a.txt: %q err=%v", raw, err)
+	}
+	if _, err := os.Stat(filepath.Join(sb.WorkDir, "gen/bin.dat")); err == nil {
+		t.Fatalf("pb generate --check created gen/bin.dat")
+	}
+
+	// 2. `pb generate -d` (without --check): exit 0, unified diffs + binary notice on stdout, silent stderr, zero writes.
+	resDiff := execCLI(t, sb.WorkDir, envMap, "", nil, nil, "generate", "-d")
+	if resDiff.code != 0 || resDiff.stderr != "" {
+		t.Fatalf("pb generate -d: code=%d stderr=%q stdout=%q", resDiff.code, resDiff.stderr, resDiff.stdout)
+	}
+	for _, wantPiece := range []string{
+		"--- gen/a.txt\n+++ gen/a.txt\n@@ -1,2 +1,2 @@\n hello\n-stale\n+world\n",
+		"Binary files /dev/null and gen/bin.dat differ\n",
+		"--- gen/dead/.gitkeep\n+++ /dev/null\n",
+		"--- /dev/null\n+++ gen/empty.txt\n",
+		"--- gen/extra.txt\n+++ /dev/null\n@@ -1 +0,0 @@\n-remove me\n",
+	} {
+		if !strings.Contains(resDiff.stdout, wantPiece) {
+			t.Fatalf("pb generate -d missing %q in:\n%s", wantPiece, resDiff.stdout)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(sb.WorkDir, "gen/empty.txt")); err == nil {
+		t.Fatalf("pb generate -d created gen/empty.txt")
+	}
+
+	// 3. `pb generate --check --diff` (and `-d`): exit 1, identical unified diffs on stdout, silent stderr, zero writes.
+	resChkDiff := execCLI(t, sb.WorkDir, envMap, "", nil, nil, "generate", "--check", "--diff")
+	if resChkDiff.code != 1 || resChkDiff.stdout != resDiff.stdout || resChkDiff.stderr != "" {
+		t.Fatalf("pb generate --check --diff: code=%d stderr=%q stdout=%q", resChkDiff.code, resChkDiff.stderr, resChkDiff.stdout)
+	}
+
+	// 4. `pb generate` writes files cleanly; subsequent `--check`, `-d`, and `--check -d` all exit 0 with empty stdout/stderr!
+	resGen := execCLI(t, sb.WorkDir, envMap, "", nil, nil, "generate")
+	if resGen.code != 0 || resGen.stderr != "" {
+		t.Fatalf("pb generate write mode failed: %+v", resGen)
+	}
+	for _, args := range [][]string{
+		{"generate", "--check"},
+		{"generate", "-d"},
+		{"generate", "--check", "-d"},
+	} {
+		res := execCLI(t, sb.WorkDir, envMap, "", nil, nil, args...)
+		if res.code != 0 || res.stdout != "" || res.stderr != "" {
+			t.Fatalf("post-generate pb %v: want code=0 empty streams, got %+v", args, res)
+		}
+	}
+	// Root `.gitignore` preserved and dead subdir removed.
+	if raw, err := os.ReadFile(filepath.Join(sb.WorkDir, "gen/.gitignore")); err != nil || string(raw) != "*.tmp\n" {
+		t.Fatalf("gen/.gitignore = %q err=%v", raw, err)
+	}
+	if _, err := os.Stat(filepath.Join(sb.WorkDir, "gen/dead")); err == nil {
+		t.Fatalf("gen/dead should have been removed")
+	}
+}

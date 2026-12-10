@@ -43,6 +43,7 @@ import (
 	"pgregory.net/rapid"
 
 	"github.com/greatliontech/pb/internal/config"
+	"github.com/greatliontech/pb/internal/fetch"
 	"github.com/greatliontech/pb/internal/pbtest"
 	"github.com/greatliontech/pb/internal/pbtest/ocitest"
 	"github.com/greatliontech/pb/internal/schema"
@@ -1150,6 +1151,31 @@ func TestOutputStagingCleanAndSymlinkGuards(t *testing.T) {
 			cleanMode,
 			[]config.PluginSpec{{Ref: "ghcr.io/a/b:v1", Out: "gen", Clean: cleanMode}},
 		)
+		if cleanMode {
+			if !errors.Is(err, ErrOutput) {
+				t.Fatalf("clean=true: expected directory case-folding collision Gen vs gen to fail up front in newOutputStaging with ErrOutput, got %v", err)
+			}
+			// Also verify late TOCTOU creation of `Gen` after `newOutputStaging` fails in both Commit and CheckDisk.
+			lateDir := t.TempDir()
+			stLate, lErr := newOutputStaging(
+				outputSafetyGuards{BaseDir: lateDir, ResolutionRoots: []string{lateDir}},
+				true,
+				[]config.PluginSpec{{Ref: "ghcr.io/a/b:v1", Out: "gen", Clean: true}},
+			)
+			if lErr != nil {
+				t.Fatal(lErr)
+			}
+			if err := os.MkdirAll(filepath.Join(lateDir, "Gen"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := stLate.CheckDisk(); !errors.Is(err, ErrOutput) {
+				t.Fatalf("clean=true late Gen: CheckDisk got %v, want ErrOutput", err)
+			}
+			if _, err := stLate.Commit(); !errors.Is(err, ErrOutput) {
+				t.Fatalf("clean=true late Gen: Commit got %v, want ErrOutput", err)
+			}
+			continue
+		}
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -3124,24 +3150,24 @@ generate:
 	}
 }
 
+func marshalFiles(t testing.TB, files map[string]string) []byte {
+	t.Helper()
+	resp := &pluginpb.CodeGeneratorResponse{}
+	for _, name := range slices.Sorted(maps.Keys(files)) {
+		resp.File = append(resp.File, &pluginpb.CodeGeneratorResponse_File{
+			Name:    proto.String(name),
+			Content: proto.String(files[name]),
+		})
+	}
+	raw, err := proto.Marshal(resp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return raw
+}
+
 func TestCleanGitMetadataPreservationAndDotGitGuards(t *testing.T) {
 	t.Parallel()
-
-	marshalFiles := func(t *testing.T, files map[string]string) []byte {
-		t.Helper()
-		resp := &pluginpb.CodeGeneratorResponse{}
-		for _, name := range slices.Sorted(maps.Keys(files)) {
-			resp.File = append(resp.File, &pluginpb.CodeGeneratorResponse_File{
-				Name:    proto.String(name),
-				Content: proto.String(files[name]),
-			})
-		}
-		raw, err := proto.Marshal(resp)
-		if err != nil {
-			t.Fatal(err)
-		}
-		return raw
-	}
 
 	// 1. `.git` VCS root/file guards (exact + case-folded, root + nested, directory + worktree file,
 	//    and `out:` path segments containing `.git`), plus symlinked Git metadata files MUST fail closed
@@ -4202,4 +4228,867 @@ func TestPropertyCleanPreservesGitMetadataAndRejectsDotGit(t *testing.T) {
 			}
 		}
 	})
+}
+
+func TestPropertyCheckDiskMatchesCommitBijection(t *testing.T) {
+	t.Parallel()
+
+	// Independent differential property oracle proving that `outputStaging.CheckDisk()`
+	// (a) performs zero filesystem mutations (preserving all file bytes and mtimes),
+	// (b) computes the exact symmetric difference `M_before Δ M_after` of `outputStaging.Commit()`
+	//     across `clean: true` (including nested declared clean roots and preserved Git metadata)
+	//     and `clean: false` sibling outputs (including binary and 0-byte files), and
+	// (c) reports zero drifts immediately after `Commit()` (`REQ-codegen-atomic-output`).
+	metaNames := []string{".gitattributes", ".gitignore", ".gitkeep"}
+	dirPool := []string{"", "a", "a/b", "c", "c/d"}
+
+	type fileSnap struct {
+		data    []byte
+		modTime time.Time
+	}
+	snapshotTree := func(rt *rapid.T, root string) (map[string]fileSnap, map[string]bool) {
+		files := make(map[string]fileSnap)
+		dirs := make(map[string]bool)
+		err := filepath.WalkDir(root, func(p string, d fs.DirEntry, wErr error) error {
+			if wErr != nil {
+				return wErr
+			}
+			rel, rErr := filepath.Rel(root, p)
+			if rErr != nil {
+				return rErr
+			}
+			relSlash := filepath.ToSlash(rel)
+			if d.IsDir() {
+				if relSlash != "." {
+					dirs[relSlash] = true
+				}
+				return nil
+			}
+			info, iErr := d.Info()
+			if iErr != nil {
+				return iErr
+			}
+			b, rdErr := os.ReadFile(p)
+			if rdErr != nil {
+				return rdErr
+			}
+			files[relSlash] = fileSnap{data: b, modTime: info.ModTime()}
+			return nil
+		})
+		if err != nil {
+			rt.Fatalf("snapshotTree(%s): %v", root, err)
+		}
+		return files, dirs
+	}
+
+	drawPayload := func(rt *rapid.T, label string) []byte {
+		kind := rapid.IntRange(0, 3).Draw(rt, label+"_kind")
+		switch kind {
+		case 0:
+			return []byte{} // 0-byte empty file
+		case 1:
+			return []byte(rapid.SampledFrom([]string{"line1\n", "line1\nline2\n", "no-final-lf", "a\nb\nc\n"}).Draw(rt, label+"_txt"))
+		case 2:
+			return []byte(rapid.SampledFrom([]string{"v2\n", "line1\nchanged\n", "other"}).Draw(rt, label+"_alt"))
+		default:
+			// Binary payload containing NUL byte
+			return append([]byte{0x00, 0x01}, rapid.SliceOfN(rapid.Byte(), 0, 8).Draw(rt, label+"_bin")...)
+		}
+	}
+
+	rapid.Check(t, func(rt *rapid.T) {
+		base := t.TempDir()
+		cleanRoot := rapid.SampledFrom([]string{"gen", "out/gen"}).Draw(rt, "cleanRoot")
+		looseRoot := "loose"
+		hasNestedClean := rapid.Bool().Draw(rt, "hasNestedClean")
+
+		writeDisk := func(relSlash string, data []byte) {
+			full := filepath.Join(base, filepath.FromSlash(relSlash))
+			if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+				rt.Fatal(err)
+			}
+			if err := os.WriteFile(full, data, 0o644); err != nil {
+				rt.Fatal(err)
+			}
+		}
+
+		if rapid.Bool().Draw(rt, "cleanRootExists") {
+			if err := os.MkdirAll(filepath.Join(base, filepath.FromSlash(cleanRoot)), 0o755); err != nil {
+				rt.Fatal(err)
+			}
+			for _, sub := range dirPool {
+				dirRel := cleanRoot
+				if sub != "" {
+					dirRel = cleanRoot + "/" + sub
+				}
+				if rapid.Bool().Draw(rt, "stale_"+sub) {
+					writeDisk(dirRel+"/stale.txt", drawPayload(rt, "stale_data_"+sub))
+				}
+				if rapid.Bool().Draw(rt, "existing_gen_"+sub) {
+					writeDisk(dirRel+"/gen.go", drawPayload(rt, "existing_gen_data_"+sub))
+				}
+				for _, mName := range metaNames {
+					if rapid.Bool().Draw(rt, "meta_"+sub+"_"+mName) {
+						writeDisk(dirRel+"/"+mName, drawPayload(rt, "meta_data_"+sub+"_"+mName))
+					}
+				}
+			}
+		}
+
+		// Optional pre-existing files inside the uncleaned sibling directory (both target and bystander files).
+		for _, f := range []string{"l0.go", "sub/l1.go", "bystander.txt"} {
+			if rapid.Bool().Draw(rt, "loose_disk_"+f) {
+				writeDisk(looseRoot+"/"+f, drawPayload(rt, "loose_disk_data_"+f))
+			}
+		}
+
+		plugins := []config.PluginSpec{
+			{Ref: "ghcr.io/a/clean0:v1", Out: cleanRoot, Clean: true},
+			{Ref: "ghcr.io/a/loose0:v1", Out: looseRoot, Clean: false},
+		}
+		if hasNestedClean {
+			plugins = append(plugins, config.PluginSpec{Ref: "ghcr.io/a/cleanNested:v1", Out: cleanRoot + "/a/b", Clean: true})
+		}
+
+		st, err := newOutputStaging(
+			outputSafetyGuards{BaseDir: base, ResolutionRoots: []string{base}},
+			false,
+			plugins,
+		)
+		if err != nil {
+			rt.Fatalf("newOutputStaging: %v", err)
+		}
+
+		cleanOut := make(map[string]string)
+		for _, sub := range dirPool {
+			if rapid.Bool().Draw(rt, "emit_clean_"+sub) {
+				rel := "gen.go"
+				if sub != "" {
+					rel = sub + "/gen.go"
+				}
+				cleanOut[rel] = string(drawPayload(rt, "emit_clean_data_"+sub))
+			}
+		}
+		if rapid.Bool().Draw(rt, "override_root_gitignore") {
+			cleanOut[".gitignore"] = string(drawPayload(rt, "override_gitignore_data"))
+		}
+		if err := st.RecordPluginResponse(0, "clean0", nil, marshalFiles(t, cleanOut)); err != nil {
+			rt.Fatalf("RecordPluginResponse(clean0): %v", err)
+		}
+
+		looseOut := make(map[string]string)
+		for _, f := range []string{"l0.go", "sub/l1.go"} {
+			if rapid.Bool().Draw(rt, "emit_loose_"+f) {
+				looseOut[f] = string(drawPayload(rt, "emit_loose_data_"+f))
+			}
+		}
+		if err := st.RecordPluginResponse(1, "loose0", nil, marshalFiles(t, looseOut)); err != nil {
+			rt.Fatalf("RecordPluginResponse(loose0): %v", err)
+		}
+
+		if hasNestedClean {
+			nestedOut := make(map[string]string)
+			if rapid.Bool().Draw(rt, "emit_nested") {
+				nestedOut["nested.go"] = string(drawPayload(rt, "emit_nested_data"))
+			}
+			if err := st.RecordPluginResponse(2, "cleanNested", nil, marshalFiles(t, nestedOut)); err != nil {
+				rt.Fatalf("RecordPluginResponse(cleanNested): %v", err)
+			}
+		}
+
+		before, beforeDirs := snapshotTree(rt, base)
+
+		drifts, err := st.CheckDisk()
+		if err != nil {
+			rt.Fatalf("CheckDisk failed: %v", err)
+		}
+
+		// Invariant (a): ZERO disk mutations (exact dirs, file paths, bytes, and mtimes preserved).
+		afterCheck, afterCheckDirs := snapshotTree(rt, base)
+		if !maps.Equal(afterCheckDirs, beforeDirs) {
+			rt.Fatalf("CheckDisk mutated directories: before=%v after=%v", beforeDirs, afterCheckDirs)
+		}
+		if len(afterCheck) != len(before) {
+			rt.Fatalf("CheckDisk mutated file count: before=%d after=%d", len(before), len(afterCheck))
+		}
+		for k, bSnap := range before {
+			aSnap, ok := afterCheck[k]
+			if !ok || !bytes.Equal(aSnap.data, bSnap.data) || !aSnap.modTime.Equal(bSnap.modTime) {
+				rt.Fatalf("CheckDisk mutated %s: before=(%q,%v) after=(%q,%v,ok=%v)", k, bSnap.data, bSnap.modTime, aSnap.data, aSnap.modTime, ok)
+			}
+		}
+
+		// Formatting helpers MUST produce non-empty output iff len(drifts) > 0.
+		var sumBuf, diffBuf bytes.Buffer
+		if err := FormatDriftSummary(&sumBuf, drifts); err != nil {
+			rt.Fatalf("FormatDriftSummary: %v", err)
+		}
+		if err := FormatDriftDiff(&diffBuf, drifts); err != nil {
+			rt.Fatalf("FormatDriftDiff: %v", err)
+		}
+		if (len(drifts) > 0) != (sumBuf.Len() > 0) || (len(drifts) > 0) != (diffBuf.Len() > 0) {
+			rt.Fatalf("formatter emptiness mismatch: drifts=%d sum=%q diff=%q", len(drifts), sumBuf.String(), diffBuf.String())
+		}
+
+		// Invariant (b): Commit and verify CheckDisk == exact symmetric difference `before Δ after`.
+		if _, err := st.Commit(); err != nil {
+			rt.Fatalf("Commit failed: %v", err)
+		}
+		afterCommit, _ := snapshotTree(rt, base)
+
+		var want []OutputDrift
+		seen := make(map[string]bool)
+		for k, aSnap := range afterCommit {
+			seen[k] = true
+			bSnap, existed := before[k]
+			if !existed {
+				want = append(want, OutputDrift{
+					Path:     k,
+					Kind:     DriftMissing,
+					NewBytes: aSnap.data,
+					Binary:   isBinaryBytes(aSnap.data),
+				})
+			} else if !bytes.Equal(bSnap.data, aSnap.data) {
+				want = append(want, OutputDrift{
+					Path:     k,
+					Kind:     DriftModified,
+					OldBytes: bSnap.data,
+					NewBytes: aSnap.data,
+					Binary:   isBinaryBytes(bSnap.data) || isBinaryBytes(aSnap.data),
+				})
+			}
+		}
+		for k, bSnap := range before {
+			if seen[k] {
+				continue
+			}
+			want = append(want, OutputDrift{
+				Path:     k,
+				Kind:     DriftExtra,
+				OldBytes: bSnap.data,
+				Binary:   isBinaryBytes(bSnap.data),
+			})
+		}
+		slices.SortFunc(want, func(a, b OutputDrift) int {
+			return strings.Compare(a.Path, b.Path)
+		})
+
+		if len(drifts) != len(want) {
+			rt.Fatalf("drift count mismatch:\ngot:  %#v\nwant: %#v", drifts, want)
+		}
+		for i := range want {
+			g, w := drifts[i], want[i]
+			if g.Path != w.Path || g.Kind != w.Kind || g.Binary != w.Binary || !bytes.Equal(g.OldBytes, w.OldBytes) || !bytes.Equal(g.NewBytes, w.NewBytes) {
+				rt.Fatalf("drift[%d] mismatch:\ngot:  %#v\nwant: %#v", i, g, w)
+			}
+		}
+
+		// Invariant (c): Re-running CheckDisk immediately after Commit MUST report 0 drifts!
+		postDrifts, err := st.CheckDisk()
+		if err != nil {
+			rt.Fatalf("post-Commit CheckDisk failed: %v", err)
+		}
+		if len(postDrifts) != 0 {
+			rt.Fatalf("post-Commit CheckDisk reported unexpected drifts: %#v", postDrifts)
+		}
+	})
+}
+
+func TestGenerateCheckAndDiffReadOnlyInvariants(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	pluginBin := buildStaticTestPluginBinary(t)
+
+	// 1. End-to-end Generate(Check / Diff) with clean + unclean plugins, Git metadata preservation,
+	//    dead-subdir `.gitkeep`, binary/empty diffs, and FormatDriftSummary / FormatDriftDiff.
+	{
+		sb := pbtest.NewSandbox(t)
+		sb.WriteFiles(t, map[string]string{
+			"pb.yaml": fmt.Sprintf(`module: example.com/acme/checkdemo
+trust:
+  allow_local: true
+generate:
+  plugins:
+    - local: %q
+      out: gen/clean
+      opt: out_file=out.json
+      clean: true
+    - local: %q
+      out: gen/loose
+      opt: out_file=loose.json
+      clean: false
+`, pluginBin, pluginBin),
+			"acme/v1/demo.proto":           "edition = \"2023\";\npackage acme.v1;\nmessage Demo { string id = 1; }\n",
+			"gen/clean/.gitignore":         "*.pb.go\n",
+			"gen/clean/stale.go":           "package stale\n",
+			"gen/clean/dead/.gitkeep":      "",
+			"gen/loose/bystander.txt":      "keep-me\n",
+			"gen/loose/loose.json":         "{\"stale\": true}\n",
+		})
+
+		// Check=true on drifted tree MUST return ErrDrift + exact Drifts with zero disk changes.
+		repChk, err := Generate(ctx, GenerateOptions{
+			WorkingDir: sb.WorkDir,
+			CacheDir:   sb.CacheDir,
+			Cache:      sb.Cache,
+			Getenv:     sb.Getenv,
+			Check:      true,
+			UpdateLock: true,
+		})
+		if !errors.Is(err, ErrDrift) {
+			t.Fatalf("Generate(Check=true) err = %v, want ErrDrift", err)
+		}
+		if repChk == nil || repChk.PluginRuns != 2 || len(repChk.WrittenFiles) != 0 {
+			t.Fatalf("unexpected Check report: %#v", repChk)
+		}
+		var sumBuf, diffBuf bytes.Buffer
+		if err := FormatDriftSummary(&sumBuf, repChk.Drifts); err != nil {
+			t.Fatal(err)
+		}
+		wantSummary := strings.Join([]string{
+			"extra\tgen/clean/dead/.gitkeep",
+			"missing\tgen/clean/out.json",
+			"extra\tgen/clean/stale.go",
+			"modified\tgen/loose/loose.json",
+		}, "\n") + "\n"
+		if sumBuf.String() != wantSummary {
+			t.Fatalf("FormatDriftSummary:\ngot:\n%s\nwant:\n%s", sumBuf.String(), wantSummary)
+		}
+		if err := FormatDriftDiff(&diffBuf, repChk.Drifts); err != nil {
+			t.Fatal(err)
+		}
+		diffStr := diffBuf.String()
+		for _, wantPiece := range []string{
+			"--- gen/clean/dead/.gitkeep\n+++ /dev/null\n",
+			"--- /dev/null\n+++ gen/clean/out.json\n",
+			"--- gen/clean/stale.go\n+++ /dev/null\n@@ -1 +0,0 @@\n-package stale\n",
+			"--- gen/loose/loose.json\n+++ gen/loose/loose.json\n",
+		} {
+			if !strings.Contains(diffStr, wantPiece) {
+				t.Fatalf("FormatDriftDiff missing %q in:\n%s", wantPiece, diffStr)
+			}
+		}
+
+		// Disk MUST remain untouched after Check=true.
+		if _, err := os.Stat(filepath.Join(sb.WorkDir, "gen/clean/out.json")); !errors.Is(err, fs.ErrNotExist) {
+			t.Fatalf("Check=true created gen/clean/out.json: %v", err)
+		}
+		if raw, err := os.ReadFile(filepath.Join(sb.WorkDir, "gen/clean/stale.go")); err != nil || string(raw) != "package stale\n" {
+			t.Fatalf("Check=true modified gen/clean/stale.go: %q err=%v", raw, err)
+		}
+
+		// Diff=true (without Check) MUST return nil error + identical drifts + zero writes.
+		repDiff, err := Generate(ctx, GenerateOptions{
+			WorkingDir: sb.WorkDir,
+			CacheDir:   sb.CacheDir,
+			Cache:      sb.Cache,
+			Getenv:     sb.Getenv,
+			Diff:       true,
+			UpdateLock: true,
+		})
+		if err != nil {
+			t.Fatalf("Generate(Diff=true) err = %v, want nil", err)
+		}
+		if len(repDiff.Drifts) != len(repChk.Drifts) {
+			t.Fatalf("Diff drifts count = %d, want %d", len(repDiff.Drifts), len(repChk.Drifts))
+		}
+		if _, err := os.Stat(filepath.Join(sb.WorkDir, "gen/clean/out.json")); !errors.Is(err, fs.ErrNotExist) {
+			t.Fatalf("Diff=true created gen/clean/out.json: %v", err)
+		}
+
+		// Commit via normal Generate, then verify Check=true AND Check=true,Diff=true both pass with 0 drifts.
+		if _, err := Generate(ctx, GenerateOptions{
+			WorkingDir: sb.WorkDir,
+			CacheDir:   sb.CacheDir,
+			Cache:      sb.Cache,
+			Getenv:     sb.Getenv,
+		}); err != nil {
+			t.Fatalf("normal Generate failed: %v", err)
+		}
+		for _, tc := range []struct {
+			name        string
+			check, diff bool
+		}{
+			{"check-only", true, false},
+			{"diff-only", false, true},
+			{"check-and-diff", true, true},
+		} {
+			rep, err := Generate(ctx, GenerateOptions{
+				WorkingDir: sb.WorkDir,
+				CacheDir:   sb.CacheDir,
+				Cache:      sb.Cache,
+				Getenv:     sb.Getenv,
+				Check:      tc.check,
+				Diff:       tc.diff,
+			})
+			if err != nil || len(rep.Drifts) != 0 {
+				t.Fatalf("post-commit %s: err=%v drifts=%#v", tc.name, err, rep.Drifts)
+			}
+		}
+		// Preserved root `.gitignore` and loose bystander file MUST still exist on disk.
+		if raw, err := os.ReadFile(filepath.Join(sb.WorkDir, "gen/clean/.gitignore")); err != nil || string(raw) != "*.pb.go\n" {
+			t.Fatalf("root .gitignore mismatch: %q err=%v", raw, err)
+		}
+		if raw, err := os.ReadFile(filepath.Join(sb.WorkDir, "gen/loose/bystander.txt")); err != nil || string(raw) != "keep-me\n" {
+			t.Fatalf("loose bystander mismatch: %q err=%v", raw, err)
+		}
+	}
+
+	// 2. Read-only output directory (`0o555` on Unix) MUST succeed under CheckDisk (proving zero temp writes).
+	if runtime.GOOS != "windows" && os.Geteuid() != 0 {
+		base := t.TempDir()
+		pbtest.WriteFilesIn(t, base, map[string]string{
+			"gen/.gitignore": "*.tmp\n",
+			"gen/out.go":     "package gen\n",
+			"loose/a.go":     "package loose\n",
+		})
+		genDir := filepath.Join(base, "gen")
+		looseDir := filepath.Join(base, "loose")
+		t.Cleanup(func() {
+			_ = os.Chmod(base, 0o755)
+			_ = os.Chmod(genDir, 0o755)
+			_ = os.Chmod(looseDir, 0o755)
+		})
+		if err := os.Chmod(genDir, 0o555); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(looseDir, 0o555); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(base, 0o555); err != nil {
+			t.Fatal(err)
+		}
+
+		st, err := newOutputStaging(
+			outputSafetyGuards{BaseDir: base, ResolutionRoots: []string{base}},
+			false,
+			[]config.PluginSpec{
+				{Ref: "ghcr.io/a/p0:v1", Out: "gen", Clean: true},
+				{Ref: "ghcr.io/a/p1:v1", Out: "loose", Clean: false},
+			},
+		)
+		if err != nil {
+			t.Fatalf("newOutputStaging on read-only dirs: %v", err)
+		}
+		if err := st.RecordPluginResponse(0, "p0", nil, marshalFiles(t, map[string]string{"out.go": "package gen\n"})); err != nil {
+			t.Fatal(err)
+		}
+		if err := st.RecordPluginResponse(1, "p1", nil, marshalFiles(t, map[string]string{"a.go": "package loose\n// changed\n"})); err != nil {
+			t.Fatal(err)
+		}
+		drifts, err := st.CheckDisk()
+		if err != nil {
+			t.Fatalf("CheckDisk on 0o555 read-only dirs failed: %v", err)
+		}
+		if len(drifts) != 1 || drifts[0].Path != "loose/a.go" || drifts[0].Kind != DriftModified {
+			t.Fatalf("read-only CheckDisk drifts = %#v, want [modified loose/a.go]", drifts)
+		}
+	}
+
+	// 3. OCI plugin: Check/Diff MUST NEVER create or modify `pb.lock` (even when UpdateLock=true),
+	//    while `Locked: true` MUST still fail closed with `fetch.ErrLockedDrift` when `pb.lock` is missing/stale.
+	{
+		regHost := "checkoci.test"
+		rt := newHostBoundTransport(regHost, registry.New(registry.Logger(log.New(io.Discard, "", 0))))
+		ref := regHost + "/acme/protoc-gen-pbtest:v1.0.0"
+		pushTestPluginImage(t, rt, ref, pluginBin, runtime.GOOS+"/"+runtime.GOARCH)
+
+		sb := pbtest.NewSandbox(t)
+		sb.WriteFiles(t, map[string]string{
+			"pb.yaml": fmt.Sprintf(`module: example.com/acme/ocicheck
+generate:
+  clean: true
+  plugins:
+    - ref: %s
+      out: gen
+      opt: out_file=oci.json
+`, ref),
+			"acme/v1/o.proto": "edition = \"2023\";\npackage acme.v1;\nmessage O {}\n",
+		})
+
+		lockPath := filepath.Join(sb.WorkDir, "pb.lock")
+
+		// Check=true, UpdateLock=true without pb.lock -> ErrDrift, pb.lock STILL absent!
+		repChk, err := Generate(ctx, GenerateOptions{
+			WorkingDir:   sb.WorkDir,
+			CacheDir:     sb.CacheDir,
+			Cache:        sb.Cache,
+			Getenv:       sb.Getenv,
+			OCITransport: rt,
+			Check:        true,
+			UpdateLock:   true,
+		})
+		if !errors.Is(err, ErrDrift) || len(repChk.Drifts) != 1 || repChk.Drifts[0].Path != "gen/oci.json" {
+			t.Fatalf("OCI Check without pb.lock: err=%v rep=%#v", err, repChk)
+		}
+		if _, sErr := os.Stat(lockPath); !errors.Is(sErr, fs.ErrNotExist) {
+			t.Fatalf("Check=true mutated/created pb.lock: %v", sErr)
+		}
+
+		// Diff=true, UpdateLock=true without pb.lock -> nil err, drifts reported, pb.lock STILL absent!
+		repDiff, err := Generate(ctx, GenerateOptions{
+			WorkingDir:   sb.WorkDir,
+			CacheDir:     sb.CacheDir,
+			Cache:        sb.Cache,
+			Getenv:       sb.Getenv,
+			OCITransport: rt,
+			Diff:         true,
+			UpdateLock:   true,
+		})
+		if err != nil || len(repDiff.Drifts) != 1 {
+			t.Fatalf("OCI Diff without pb.lock: err=%v rep=%#v", err, repDiff)
+		}
+		if _, sErr := os.Stat(lockPath); !errors.Is(sErr, fs.ErrNotExist) {
+			t.Fatalf("Diff=true mutated/created pb.lock: %v", sErr)
+		}
+
+		// Check=true, Locked=true without pb.lock -> MUST fail closed with fetch.ErrLockedDrift!
+		if _, err := Generate(ctx, GenerateOptions{
+			WorkingDir:   sb.WorkDir,
+			CacheDir:     sb.CacheDir,
+			Cache:        sb.Cache,
+			Getenv:       sb.Getenv,
+			OCITransport: rt,
+			Check:        true,
+			Locked:       true,
+		}); !errors.Is(err, fetch.ErrLockedDrift) {
+			t.Fatalf("OCI Check+Locked without pb.lock: got %v, want fetch.ErrLockedDrift", err)
+		}
+
+		// Normal Generate writes pb.lock and gen/oci.json; subsequent Check+Locked passes cleanly!
+		if _, err := Generate(ctx, GenerateOptions{
+			WorkingDir:   sb.WorkDir,
+			CacheDir:     sb.CacheDir,
+			Cache:        sb.Cache,
+			Getenv:       sb.Getenv,
+			OCITransport: rt,
+			UpdateLock:   true,
+		}); err != nil {
+			t.Fatalf("normal OCI Generate failed: %v", err)
+		}
+		origLockBytes, err := os.ReadFile(lockPath)
+		if err != nil {
+			t.Fatalf("expected pb.lock written: %v", err)
+		}
+		if repOK, err := Generate(ctx, GenerateOptions{
+			WorkingDir:   sb.WorkDir,
+			CacheDir:     sb.CacheDir,
+			Cache:        sb.Cache,
+			Getenv:       sb.Getenv,
+			OCITransport: rt,
+			Check:        true,
+			Locked:       true,
+		}); err != nil || len(repOK.Drifts) != 0 {
+			t.Fatalf("OCI Check+Locked after Generate: err=%v rep=%#v", err, repOK)
+		}
+		afterLockBytes, _ := os.ReadFile(lockPath)
+		if !bytes.Equal(origLockBytes, afterLockBytes) {
+			t.Fatalf("Check+Locked modified pb.lock")
+		}
+	}
+
+	// 4. Multi-unit `pb.work` workspace + cross-member targeting + subdir + `--config` display path rebasing.
+	{
+		wsSB := pbtest.NewSandbox(t)
+		wsSB.WriteFiles(t, map[string]string{
+			"pb.work": "use:\n  - svc\n  - web\n",
+			"svc/pb.yaml": fmt.Sprintf(`module: example.com/ws/svc
+trust:
+  allow_local: true
+generate:
+  plugins:
+    - local: %q
+      out: web/outw
+      opt: out_file=w.json
+  jobs:
+    first:
+      plugins:
+        - local: %q
+          out: out1
+          opt: out_file=1.json
+`, pluginBin, pluginBin),
+			"svc/svc/v1/s.proto": "edition = \"2023\";\npackage svc.v1;\nmessage S {}\n",
+			"web/pb.yaml": fmt.Sprintf(`module: example.com/ws/web
+trust:
+  allow_local: true
+generate:
+  plugins:
+    - local: %q
+      out: outw
+      opt: out_file=w.json
+  jobs:
+    web_only:
+      plugins:
+        - local: %q
+          out: outw_job
+          opt: out_file=wj.json
+`, pluginBin, pluginBin),
+			"web/web/v1/w.proto": "edition = \"2023\";\npackage web.v1;\nmessage W {}\n",
+		})
+
+		// 4a. From workspace root with single job `web_only` (single unit!) -> path MUST be `web/outw_job/wj.json`.
+		repSingle, err := Generate(ctx, GenerateOptions{
+			WorkingDir: wsSB.WorkDir,
+			CacheDir:   wsSB.CacheDir,
+			Cache:      wsSB.Cache,
+			Getenv:     wsSB.Getenv,
+			Jobs:       []string{"web_only"},
+			Check:      true,
+		})
+		if !errors.Is(err, ErrDrift) || len(repSingle.Drifts) != 1 || repSingle.Drifts[0].Path != "web/outw_job/wj.json" {
+			t.Fatalf("workspace root single-job drift = %#v (err=%v), want [web/outw_job/wj.json]", repSingle, err)
+		}
+
+		// 4b. From workspace root with `--all-jobs` -> uniform workspace-root-relative paths.
+		repAll, err := Generate(ctx, GenerateOptions{
+			WorkingDir: wsSB.WorkDir,
+			CacheDir:   wsSB.CacheDir,
+			Cache:      wsSB.Cache,
+			Getenv:     wsSB.Getenv,
+			AllJobs:    true,
+			Check:      true,
+		})
+		if !errors.Is(err, ErrDrift) || len(repAll.Drifts) != 4 ||
+			repAll.Drifts[0].Path != "svc/out1/1.json" ||
+			repAll.Drifts[1].Path != "svc/web/outw/w.json" ||
+			repAll.Drifts[2].Path != "web/outw/w.json" ||
+			repAll.Drifts[3].Path != "web/outw_job/wj.json" {
+			t.Fatalf("workspace root AllJobs drifts = %#v (err=%v)", repAll, err)
+		}
+
+		// 4c. From inside `svc/` targeting only `svc` -> relative to `svc/`: `out1/1.json`.
+		repMember, err := Generate(ctx, GenerateOptions{
+			WorkingDir: filepath.Join(wsSB.WorkDir, "svc"),
+			CacheDir:   wsSB.CacheDir,
+			Cache:      wsSB.Cache,
+			Getenv:     wsSB.Getenv,
+			Jobs:       []string{"first"},
+			Check:      true,
+		})
+		if !errors.Is(err, ErrDrift) || len(repMember.Drifts) != 1 || repMember.Drifts[0].Path != "out1/1.json" {
+			t.Fatalf("workspace member drift = %#v (err=%v), want [out1/1.json]", repMember, err)
+		}
+
+		// 4d. From inside `svc/` targeting `[".", "../web"]` where `svc` outputs `web/outw/w.json`
+		//     and `web` outputs `outw/w.json` -> MUST rebase uniformly to workspace root (no path collision!).
+		repCrossBoth, err := Generate(ctx, GenerateOptions{
+			WorkingDir: filepath.Join(wsSB.WorkDir, "svc"),
+			Targets:    []string{".", "../web"},
+			CacheDir:   wsSB.CacheDir,
+			Cache:      wsSB.Cache,
+			Getenv:     wsSB.Getenv,
+			Check:      true,
+		})
+		if !errors.Is(err, ErrDrift) || len(repCrossBoth.Drifts) != 2 ||
+			repCrossBoth.Drifts[0].Path != "svc/web/outw/w.json" ||
+			repCrossBoth.Drifts[1].Path != "web/outw/w.json" {
+			t.Fatalf("cross-member collision-free drifts = %#v (err=%v), want [svc/web/outw/w.json web/outw/w.json]", repCrossBoth, err)
+		}
+
+		// 4e. From inside `svc/` running single cross-member `--job web_only` against `../web` -> MUST preserve `web/` prefix!
+		repCrossSingle, err := Generate(ctx, GenerateOptions{
+			WorkingDir: filepath.Join(wsSB.WorkDir, "svc"),
+			Targets:    []string{"../web"},
+			Jobs:       []string{"web_only"},
+			CacheDir:   wsSB.CacheDir,
+			Cache:      wsSB.Cache,
+			Getenv:     wsSB.Getenv,
+			Check:      true,
+		})
+		if !errors.Is(err, ErrDrift) || len(repCrossSingle.Drifts) != 1 || repCrossSingle.Drifts[0].Path != "web/outw_job/wj.json" {
+			t.Fatalf("cross-member single job drift = %#v (err=%v), want [web/outw_job/wj.json]", repCrossSingle, err)
+		}
+
+		// 4f. From subdirectory `svc/svc/v1` inside member `svc/` -> rebases uniformly to module/workspace root!
+		repSubdir, err := Generate(ctx, GenerateOptions{
+			WorkingDir: filepath.Join(wsSB.WorkDir, "svc", "svc", "v1"),
+			Jobs:       []string{"first"},
+			CacheDir:   wsSB.CacheDir,
+			Cache:      wsSB.Cache,
+			Getenv:     wsSB.Getenv,
+			Check:      true,
+		})
+		if !errors.Is(err, ErrDrift) || len(repSubdir.Drifts) != 1 || repSubdir.Drifts[0].Path != "svc/out1/1.json" {
+			t.Fatalf("subdir drift = %#v (err=%v), want [svc/out1/1.json]", repSubdir, err)
+		}
+
+		// 4g. `--config` override inside CWD vs outside CWD.
+		cfgSB := pbtest.NewSandbox(t)
+		cfgSB.WriteFiles(t, map[string]string{
+			"sub/custom.pb.yaml": fmt.Sprintf(`module: example.com/cfg/sub
+trust:
+  allow_local: true
+generate:
+  plugins:
+    - local: %q
+      out: outc
+      opt: out_file=c.json
+`, pluginBin),
+			"sub/c/v1/c.proto": "edition = \"2023\";\npackage c.v1;\nmessage C {}\n",
+		})
+		cfgRaw, err := os.ReadFile(filepath.Join(cfgSB.WorkDir, "sub", "custom.pb.yaml"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfgManifest, err := config.ParseManifest(cfgRaw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		subDir := filepath.Join(cfgSB.WorkDir, "sub")
+		// Inside CWD (`WorkingDir = cfgSB.WorkDir`, `ConfigDir = cfgSB.WorkDir/sub`) -> `sub/outc/c.json`.
+		repCfgIn, err := Generate(ctx, GenerateOptions{
+			WorkingDir:     cfgSB.WorkDir,
+			ConfigOverride: cfgManifest,
+			ConfigDir:      subDir,
+			CacheDir:       cfgSB.CacheDir,
+			Cache:          cfgSB.Cache,
+			Getenv:         cfgSB.Getenv,
+			Check:          true,
+		})
+		if !errors.Is(err, ErrDrift) || len(repCfgIn.Drifts) != 1 || repCfgIn.Drifts[0].Path != "sub/outc/c.json" {
+			t.Fatalf("--config inside CWD drift = %#v (err=%v), want [sub/outc/c.json]", repCfgIn, err)
+		}
+		// Outside CWD (`WorkingDir = unrelatedDir`, `ConfigDir = cfgSB.WorkDir/sub`) -> `outc/c.json`.
+		unrelatedDir := t.TempDir()
+		repCfgOut, err := Generate(ctx, GenerateOptions{
+			WorkingDir:     unrelatedDir,
+			ConfigOverride: cfgManifest,
+			ConfigDir:      subDir,
+			CacheDir:       cfgSB.CacheDir,
+			Cache:          cfgSB.Cache,
+			Getenv:         cfgSB.Getenv,
+			Check:          true,
+		})
+		if !errors.Is(err, ErrDrift) || len(repCfgOut.Drifts) != 1 || repCfgOut.Drifts[0].Path != "outc/c.json" {
+			t.Fatalf("--config outside CWD drift = %#v (err=%v), want [outc/c.json]", repCfgOut, err)
+		}
+	}
+
+	// 5. Security, collision, binary-diff, dir-vs-file, and case-only-rename parity in `CheckDisk()`.
+	{
+		// 5a. Loose target becomes a directory between RecordPluginResponse and CheckDisk -> ErrOutput (matching Commit).
+		base := t.TempDir()
+		st, err := newOutputStaging(outputSafetyGuards{BaseDir: base, ResolutionRoots: []string{base}}, false, []config.PluginSpec{{Ref: "ghcr.io/a/p:v1", Out: "loose", Clean: false}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := st.RecordPluginResponse(0, "p", nil, marshalFiles(t, map[string]string{"out.go": "package loose\n"})); err != nil {
+			t.Fatal(err)
+		}
+		pbtest.WriteFilesIn(t, base, map[string]string{"loose/out.go/nested.txt": "x\n"})
+		if _, err := st.CheckDisk(); !errors.Is(err, ErrOutput) || !strings.Contains(err.Error(), "is a directory") {
+			t.Fatalf("loose target directory: got %v, want ErrOutput citing directory", err)
+		}
+
+		// 5b. On-disk case-folding collision on clean root (`Gen` on disk, `gen` declared) -> ErrOutput up front in newOutputStaging!
+		baseCF := t.TempDir()
+		pbtest.WriteFilesIn(t, baseCF, map[string]string{"Gen/old.go": "package gen\n"})
+		if _, err := newOutputStaging(outputSafetyGuards{BaseDir: baseCF, ResolutionRoots: []string{baseCF}}, true, []config.PluginSpec{{Ref: "ghcr.io/a/p:v1", Out: "gen", Clean: true}}); !errors.Is(err, ErrOutput) || !strings.Contains(err.Error(), "case-folding collision") {
+			t.Fatalf("on-disk clean root case collision: got %v, want ErrOutput citing case-folding collision", err)
+		}
+
+		// 5c. On-disk case-folding collision on loose file (`loose/Out.go` on disk, `loose/out.go` staged) -> ErrOutput in CheckDisk!
+		baseLooseCF := t.TempDir()
+		pbtest.WriteFilesIn(t, baseLooseCF, map[string]string{"loose/Out.go": "package loose\n"})
+		stLCF, err := newOutputStaging(outputSafetyGuards{BaseDir: baseLooseCF, ResolutionRoots: []string{baseLooseCF}}, false, []config.PluginSpec{{Ref: "ghcr.io/a/p:v1", Out: "loose", Clean: false}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := stLCF.RecordPluginResponse(0, "p", nil, marshalFiles(t, map[string]string{"out.go": "package loose\n"})); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := stLCF.CheckDisk(); !errors.Is(err, ErrOutput) || !strings.Contains(err.Error(), "case-folding collision") {
+			t.Fatalf("on-disk loose file case collision: got %v, want ErrOutput citing case-folding collision", err)
+		}
+
+		// 5d. Inside a `clean: true` dir, a case-only rename (`gen/Foo.go` -> `gen/foo.go`) AND a pre-existing dir at a staged file path (`gen/bar.go/x.txt` -> `gen/bar.go`)
+		//     MUST report exact missing/extra drifts cleanly on BOTH case-sensitive and case-insensitive filesystems!
+		baseCleanCases := t.TempDir()
+		pbtest.WriteFilesIn(t, baseCleanCases, map[string]string{
+			"gen/Foo.go":        "package gen\n",
+			"gen/bar.go/x.txt":  "old dir entry\n",
+			"gen/bin.dat":       string([]byte{0x00, 0x01, 0x02}),
+		})
+		stCC, err := newOutputStaging(outputSafetyGuards{BaseDir: baseCleanCases, ResolutionRoots: []string{baseCleanCases}}, true, []config.PluginSpec{{Ref: "ghcr.io/a/p:v1", Out: "gen", Clean: true}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := stCC.RecordPluginResponse(0, "p", nil, marshalFiles(t, map[string]string{
+			"foo.go":  "package gen\n",
+			"bar.go":  "package bar\n",
+			"bin.dat": string([]byte{0x00, 0x01, 0x03}),
+		})); err != nil {
+			t.Fatal(err)
+		}
+		drifts, err := stCC.CheckDisk()
+		if err != nil {
+			t.Fatalf("clean case-rename/dir-vs-file/binary CheckDisk: %v", err)
+		}
+		var sumBuf, diffBuf bytes.Buffer
+		_ = FormatDriftSummary(&sumBuf, drifts)
+		_ = FormatDriftDiff(&diffBuf, drifts)
+		wantSum := strings.Join([]string{
+			"extra\tgen/Foo.go",
+			"missing\tgen/bar.go",
+			"extra\tgen/bar.go/x.txt",
+			"modified\tgen/bin.dat",
+			"missing\tgen/foo.go",
+		}, "\n") + "\n"
+		if sumBuf.String() != wantSum {
+			t.Fatalf("clean special cases summary:\ngot:\n%s\nwant:\n%s", sumBuf.String(), wantSum)
+		}
+		if !strings.Contains(diffBuf.String(), "Binary files gen/bin.dat and gen/bin.dat differ\n") {
+			t.Fatalf("expected binary diff notice, got:\n%s", diffBuf.String())
+		}
+
+		// 5e. Late `.git` TOCTOU inside clean dir between `newOutputStaging` and `CheckDisk()` MUST fail closed!
+		baseGit := t.TempDir()
+		pbtest.WriteFilesIn(t, baseGit, map[string]string{"gen/a.go": "package gen\n"})
+		stGit, err := newOutputStaging(outputSafetyGuards{BaseDir: baseGit, ResolutionRoots: []string{baseGit}}, true, []config.PluginSpec{{Ref: "ghcr.io/a/p:v1", Out: "gen", Clean: true}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		pbtest.WriteFilesIn(t, baseGit, map[string]string{"gen/.git": "gitdir: ../.git\n"})
+		if _, err := stGit.CheckDisk(); !errors.Is(err, ErrOutput) || !strings.Contains(err.Error(), "contains protected VCS entry") {
+			t.Fatalf("CheckDisk late .git TOCTOU: got %v, want ErrOutput citing protected VCS entry", err)
+		}
+
+		// 5f. Nested declared clean dirs (`out: gen` + `out: gen/sub`) with stale differently-cased `gen/Sub/old.go`
+		//     inside the maximal clean root `gen` MUST succeed in `newOutputStaging`, report `extra gen/Sub/old.go`
+		//     + `missing gen/sub/new.go` in `CheckDisk()`, and replace cleanly on `Commit()`!
+		baseNestedCase := t.TempDir()
+		pbtest.WriteFilesIn(t, baseNestedCase, map[string]string{"gen/Sub/old.go": "package sub\n"})
+		stNC, err := newOutputStaging(
+			outputSafetyGuards{BaseDir: baseNestedCase, ResolutionRoots: []string{baseNestedCase}},
+			true,
+			[]config.PluginSpec{
+				{Ref: "ghcr.io/a/p0:v1", Out: "gen", Clean: true},
+				{Ref: "ghcr.io/a/p1:v1", Out: "gen/sub", Clean: true},
+			},
+		)
+		if err != nil {
+			t.Fatalf("nested clean with stale differently-cased subdir should succeed in newOutputStaging, got %v", err)
+		}
+		if err := stNC.RecordPluginResponse(0, "p0", nil, marshalFiles(t, nil)); err != nil {
+			t.Fatal(err)
+		}
+		if err := stNC.RecordPluginResponse(1, "p1", nil, marshalFiles(t, map[string]string{"new.go": "package sub\n"})); err != nil {
+			t.Fatal(err)
+		}
+		ncDrifts, err := stNC.CheckDisk()
+		if err != nil {
+			t.Fatalf("nested clean stale-case CheckDisk: %v", err)
+		}
+		if len(ncDrifts) != 2 ||
+			ncDrifts[0].Path != "gen/Sub/old.go" || ncDrifts[0].Kind != DriftExtra ||
+			ncDrifts[1].Path != "gen/sub/new.go" || ncDrifts[1].Kind != DriftMissing {
+			t.Fatalf("nested clean stale-case drifts = %#v, want [extra gen/Sub/old.go, missing gen/sub/new.go]", ncDrifts)
+		}
+		if _, err := stNC.Commit(); err != nil {
+			t.Fatalf("nested clean stale-case Commit: %v", err)
+		}
+		if postNC, err := stNC.CheckDisk(); err != nil || len(postNC) != 0 {
+			t.Fatalf("nested clean stale-case post-Commit CheckDisk: err=%v drifts=%#v", err, postNC)
+		}
+	}
 }

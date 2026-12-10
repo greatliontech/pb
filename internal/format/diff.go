@@ -14,8 +14,18 @@ import (
 // over the lines that differ with three lines of context, a last line
 // without a newline noted after it; empty where the two are equal.
 func Unified(path string, old, new []byte) []byte {
+	return UnifiedNames(path, path, old, new)
+}
+
+// UnifiedNames formats a 3-line-context unified diff with explicit old/new
+// header labels (for example `/dev/null` and `<path>` when a file is created or
+// deleted). Returns nil only when both labels and bytes are equal.
+func UnifiedNames(oldName, newName string, old, new []byte) []byte {
 	if bytes.Equal(old, new) {
-		return nil
+		if oldName == newName {
+			return nil
+		}
+		return []byte("--- " + oldName + "\n+++ " + newName + "\n")
 	}
 	res, err := gitlines.CompareBytes(context.Background(), old, new, gitlines.Options{
 		Algorithm:         gitlines.Minimal(),
@@ -26,7 +36,7 @@ func Unified(path string, old, new []byte) []byte {
 		return nil
 	}
 	var out bytes.Buffer
-	out.WriteString("--- " + path + "\n+++ " + path + "\n")
+	out.WriteString("--- " + oldName + "\n+++ " + newName + "\n")
 	for _, h := range res.Hunks {
 		os, oc := h.OldHeaderRange()
 		ns, nc := h.NewHeaderRange()

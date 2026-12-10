@@ -40,6 +40,7 @@ var (
 	ErrVerify   = fetch.ErrPluginVerify
 	ErrRunner   = errors.New("plugin execution failed")
 	ErrOutput   = errors.New("plugin output rejected")
+	ErrDrift    = errors.New("generated output is out of date")
 	ErrPublish  = errors.New("plugin build or publish failed")
 )
 

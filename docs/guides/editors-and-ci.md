@@ -132,7 +132,7 @@ repos:
 3. **`pb dep download --locked` + `pb dep verify`** — Warm `PBCACHE` and verify every archive digest, Git Merkle tree binding, OCI digest, and provenance signature offline.
 4. **`pb test --locked`** *(when authoring custom `*.rules.yaml` rules)* — Run local `*_test.proto` and `*.test.yaml` rule suites (exits `1` if invoked with zero rule test fixtures).
 5. **`pb check --locked --against origin/main`** (or `--against https://github.com/<org>/<repo>.git#main` in shallow clones) — Run lint and breaking-change checks.
-6. **`pb generate --locked && test -z "$(git status --porcelain -uall)"`** — Verify committed generated code is up to date with zero modified or untracked files.
+6. **`pb generate --check -d --locked`** — Verify committed generated code matches on disk without modifying files or `pb.lock` (flagging missing, modified, and stale `clean`-directory extra files with unified diffs).
 
 ### GitHub Actions (`pb-action`)
 
