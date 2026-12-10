@@ -282,7 +282,7 @@ git rm --ignore-unmatch buf.yaml buf.work.yaml buf.lock buf.gen*.yaml
 
 ### Migrated OCI plugin returns `MANIFEST_UNKNOWN`
 
-`pb migrate` preserves explicit `:vX.Y.Z` plugin tags from `buf.gen.yaml` verbatim. If your old `buf.gen.yaml` pinned a tag older than what [`pb-plugins`](https://github.com/greatliontech/pb-plugins) currently publishes (for example `protocolbuffers/go:v1.36.6` instead of `v1.36.12`), bump the tag in `pb.yaml` to a published tag and re-run `pb dep tidy`.
+When the OCI registry's tag listing is reachable, `pb migrate` catches unpublished explicit `:vX.Y.Z` catalog tags up front as `!!` lines naming the highest published tag and `--plugin` override. If `MANIFEST_UNKNOWN` still occurs during `pb dep tidy` — for example because `plugin_pull: never` was set, a registry mirror disabled `/tags/list`, or an explicit `--plugin` override named an unpublished tag in [`pb-plugins`](https://github.com/greatliontech/pb-plugins) — update the tag in `pb.yaml` to a published version and re-run `pb dep tidy`.
 
 ### Unmapped `modules[].excludes` or `PROTOVALIDATE`
 

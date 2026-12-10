@@ -52,7 +52,7 @@ pb generate --locked
 
 ### Notable Differences & Unmapped (`!!`) Features
 
-- **Pinned old BSR plugin tags stay verbatim**: `pb migrate` preserves explicit `:vX.Y.Z` tags from `buf.gen.yaml` without silently upgrading them (bump any unavailable historical tag if `pb dep tidy` reports `MANIFEST_UNKNOWN`).
+- **Pinned old BSR plugin tags are verified against the catalog**: `pb migrate` preserves published explicit `:vX.Y.Z` tags verbatim without silently upgrading them, and reports any unpublished catalog tag as an unmapped `!!` line naming the highest published tag and exact `--plugin` override (when `/tags/list` is unavailable or `plugin_pull: never` is set, explicit tags pass through verbatim).
 - **Non-goals (`PROTOVALIDATE`, `modules[].excludes`)**: Reported explicitly as `!!` lines rather than silently dropped. See [Troubleshooting: Buf Migration](troubleshooting.md#buf-migration-pb-migrate) for exact remediation steps.
 
 ---
@@ -245,7 +245,7 @@ generate:
 
 ## 4. Resolving Unmapped (`!!`) Dependencies and Plugins
 
-`pb migrate` never guesses Git origins or OCI registries for private or uncatalogued `buf.build/<owner>/<name>` modules or plugins. When an unmapped `!!` line is printed, remove any partially written `pb.yaml` / `pb.work` / `pb.lock` files from the inspection run and re-run with repeatable `--dep` and `--plugin` flags (plus `--module` if the checkout has no Git `origin` remote):
+`pb migrate` never guesses Git origins or OCI registries for private or uncatalogued `buf.build/<owner>/<name>` modules or plugins. If a `buf.gen.yaml` pins an older version of a catalog plugin that is not published in `pb-plugins`, `pb migrate` reports the missing tag along with the highest published tag and the exact `--plugin` flag to use. When an unmapped `!!` line is printed, remove any partially written `pb.yaml` / `pb.work` / `pb.lock` files from the inspection run and re-run with repeatable `--dep` and `--plugin` flags (plus `--module` if the checkout has no Git `origin` remote):
 
 ```sh
 rm -f pb.yaml pb.work pb.lock

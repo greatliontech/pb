@@ -574,7 +574,7 @@ type Options struct {
 
 	// Optional dependency-resolution, registry, and tidy overrides for hermetic tests and CLI wiring.
 	discovery       discovery
-	pluginTags      pluginTagLister
+	pluginTags      fetch.OCITagLister
 	Tidy            func(ctx context.Context) error
 	CacheDir        string
 	Cache           *fetch.Cache
@@ -675,9 +675,26 @@ func Run(ctx context.Context, opts Options) error {
 		disc = newClientDiscovery(client)
 	}
 
+	pullRes, err := ms.Resolve(config.KeyPluginPull, opts.PluginPullFlag, opts.PluginPullSet)
+	if err != nil {
+		return err
+	}
+	if _, err := fetch.ParsePullPolicy(pullRes.Value); err != nil {
+		return err
+	}
+
 	tagLister := opts.pluginTags
 	if tagLister == nil {
-		tagLister = newRemoteTagLister(opts.OCITransport, opts.OCIAuth, rawGetenv)
+		if pullRes.Value == "never" {
+			tagLister = func(ctx context.Context, _ string) ([]string, error) {
+				if err := ctx.Err(); err != nil {
+					return nil, err
+				}
+				return nil, errors.New("OCI tag listing disabled by plugin_pull=never")
+			}
+		} else {
+			tagLister = fetch.NewOCITagLister(opts.OCITransport, opts.OCIAuth, rawGetenv)
+		}
 	}
 
 	facts := slices.Clone(l.Facts)

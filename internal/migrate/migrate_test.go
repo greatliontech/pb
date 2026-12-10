@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"pgregory.net/rapid"
 	"regexp"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -170,18 +171,18 @@ func TestSpecTablesAndRulesetCorpusSync(t *testing.T) {
 	for _, bsrPlugin := range Catalog {
 		cache := make(map[string]tagListingResult)
 		wantRepo := "ghcr.io/greatliontech/pb-plugins/" + strings.TrimPrefix(bsrPlugin, "buf.build/")
-		refPinned, fPinned := resolveOCIPluginRef(context.Background(), "plugin "+bsrPlugin+":v1.0.0", bsrPlugin, "v1.0.0", Replacements{}, nil, cache)
-		if !fPinned.Mapped || refPinned != wantRepo+":v1.0.0" {
-			t.Fatalf("resolveOCIPluginRef(%s:v1.0.0) = (%q, %+v)", bsrPlugin, refPinned, fPinned)
+		refPinned, fPinned, err := resolveOCIPluginRef(context.Background(), "plugin "+bsrPlugin+":v1.0.0", bsrPlugin, "v1.0.0", Replacements{}, nil, cache)
+		if err != nil || !fPinned.Mapped || refPinned != wantRepo+":v1.0.0" {
+			t.Fatalf("resolveOCIPluginRef(%s:v1.0.0) = (%q, %+v, %v)", bsrPlugin, refPinned, fPinned, err)
 		}
-		refLatest, fLatest := resolveOCIPluginRef(context.Background(), "plugin "+bsrPlugin, bsrPlugin, "", Replacements{}, func(_ context.Context, repo string) ([]string, error) {
+		refLatest, fLatest, err := resolveOCIPluginRef(context.Background(), "plugin "+bsrPlugin, bsrPlugin, "", Replacements{}, func(_ context.Context, repo string) ([]string, error) {
 			if repo != wantRepo {
 				t.Fatalf("TagLister repo = %q, want %q", repo, wantRepo)
 			}
 			return []string{"latest", "v0.9.0", "v1.4.2"}, nil
 		}, cache)
-		if !fLatest.Mapped || refLatest != wantRepo+":v1.4.2" {
-			t.Fatalf("resolveOCIPluginRef(%s) = (%q, %+v)", bsrPlugin, refLatest, fLatest)
+		if err != nil || !fLatest.Mapped || refLatest != wantRepo+":v1.4.2" {
+			t.Fatalf("resolveOCIPluginRef(%s) = (%q, %+v, %v)", bsrPlugin, refLatest, fLatest, err)
 		}
 	}
 
@@ -2105,3 +2106,321 @@ rules:
 		t.Fatalf("expected no rulesets: when both lint and breaking are disabled, got:\n%s", disRaw)
 	}
 }
+
+// Witnesses: REQ-mig-generation
+func TestMigrateExplicitCatalogTagVerification(t *testing.T) {
+	ctx := context.Background()
+	_, clientOpts := startMockModuleProxy(t, loadBufRulesProxyModule(t, "v0.3.0"), loadPBRulesProxyModule(t, "v0.1.1"))
+
+	ociRT := startMockOCIRegistry(
+		t,
+		"ghcr.io/greatliontech/pb-plugins/protocolbuffers/go:v1.36.12",
+		"ghcr.io/greatliontech/pb-plugins/protocolbuffers/go:latest",
+		"ghcr.io/greatliontech/pb-plugins/grpc/go:v1.5.1",
+		"ghcr.io/greatliontech/pb-plugins/connectrpc/go:latest",
+	)
+
+	// 1. Mixed published (`grpc/go:v1.5.1`) + unpublished (`protocolbuffers/go:v1.36.11` when only
+	// `v1.36.12` is published): MUST emit and lock the published plugin cleanly without MANIFEST_UNKNOWN,
+	// omit the unpublished ref with an actionable `!!` hint naming the highest published tag and
+	// `--plugin` override, and preserve `buf.*` even when `--remove-buf` is set.
+	missingDir := t.TempDir()
+	pbtest.WriteFilesIn(t, missingDir, map[string]string{
+		"buf.yaml":        "version: v2\n",
+		"acme/v1/a.proto": "syntax = \"proto3\";\npackage acme.v1;\nmessage A {}\n",
+		"buf.gen.yaml": `version: v2
+plugins:
+  - remote: buf.build/protocolbuffers/go:v1.36.11
+    out: gen/go
+  - remote: buf.build/grpc/go:v1.5.1
+    out: gen/go
+`,
+	})
+	var rep bytes.Buffer
+	err := Run(ctx, Options{
+		Dir:           missingDir,
+		ModulePath:    "github.com/acme/missingtag",
+		RemoveBuf:     true,
+		Out:           &rep,
+		CacheDir:      t.TempDir(),
+		ClientOptions: clientOpts,
+		OCITransport:  ociRT,
+		Getenv:        func(string) string { return "" },
+	})
+	if !errors.Is(err, ErrUnmapped) {
+		t.Fatalf("expected ErrUnmapped for unpublished explicit tag, got %v\n%s", err, rep.String())
+	}
+	missingManifest, rerr := os.ReadFile(filepath.Join(missingDir, "pb.yaml"))
+	if rerr != nil {
+		t.Fatalf("read pb.yaml: %v", rerr)
+	}
+	if strings.Contains(string(missingManifest), "v1.36.11") {
+		t.Fatalf("unpublished plugin tag must not be emitted into pb.yaml:\n%s", string(missingManifest))
+	}
+	if !strings.Contains(string(missingManifest), "ghcr.io/greatliontech/pb-plugins/grpc/go:v1.5.1") {
+		t.Fatalf("published plugin should still be emitted into pb.yaml:\n%s", string(missingManifest))
+	}
+	missingLock, lerr := os.ReadFile(filepath.Join(missingDir, "pb.lock"))
+	if lerr != nil {
+		t.Fatalf("read pb.lock: %v", lerr)
+	}
+	if !strings.Contains(string(missingLock), "ghcr.io/greatliontech/pb-plugins/grpc/go:v1.5.1") {
+		t.Fatalf("published plugin should be pinned in pb.lock:\n%s", string(missingLock))
+	}
+	wantLine := "buf.gen.yaml plugins[0].remote buf.build/protocolbuffers/go:v1.36.11 !! tag v1.36.11 is not published in ghcr.io/greatliontech/pb-plugins/protocolbuffers/go (highest published: v1.36.12): pass --plugin buf.build/protocolbuffers/go=ghcr.io/greatliontech/pb-plugins/protocolbuffers/go:v1.36.12"
+	if !strings.Contains(rep.String(), wantLine) {
+		t.Fatalf("missing expected unmapped hint %q in report:\n%s", wantLine, rep.String())
+	}
+	if _, statErr := os.Stat(filepath.Join(missingDir, "buf.gen.yaml")); statErr != nil {
+		t.Fatalf("buf.gen.yaml should be preserved on ErrUnmapped even with --remove-buf: %v", statErr)
+	}
+
+	// 2. Following the printed `--plugin` hint succeeds end-to-end (including tidy and `--remove-buf`).
+	warmCache := t.TempDir()
+	overrideDir := t.TempDir()
+	pbtest.WriteFilesIn(t, overrideDir, map[string]string{
+		"buf.yaml":        "version: v2\n",
+		"acme/v1/a.proto": "syntax = \"proto3\";\npackage acme.v1;\nmessage A {}\n",
+		"buf.gen.yaml": `version: v2
+plugins:
+  - remote: buf.build/protocolbuffers/go:v1.36.11
+    out: gen/go
+`,
+	})
+	var overRep bytes.Buffer
+	if err := Run(ctx, Options{
+		Dir:        overrideDir,
+		ModulePath: "github.com/acme/missingtag",
+		RemoveBuf:  true,
+		Replacements: Replacements{
+			Plugins: map[string]string{
+				"buf.build/protocolbuffers/go": "ghcr.io/greatliontech/pb-plugins/protocolbuffers/go:v1.36.12",
+			},
+		},
+		Out:           &overRep,
+		CacheDir:      warmCache,
+		ClientOptions: clientOpts,
+		OCITransport:  ociRT,
+		Getenv:        func(string) string { return "" },
+	}); err != nil {
+		t.Fatalf("Run with suggested --plugin override failed: %v\n%s", err, overRep.String())
+	}
+	if _, statErr := os.Stat(filepath.Join(overrideDir, "buf.gen.yaml")); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("expected buf.gen.yaml removed after clean --remove-buf migration, stat=%v", statErr)
+	}
+
+	// 3. Unpublished explicit tag when repo has no stable `v*` tags reports `(no published v* tag found)`.
+	noVTagDir := t.TempDir()
+	pbtest.WriteFilesIn(t, noVTagDir, map[string]string{
+		"buf.yaml":        "version: v2\n",
+		"acme/v1/a.proto": "syntax = \"proto3\";\npackage acme.v1;\nmessage A {}\n",
+		"buf.gen.yaml": `version: v2
+plugins:
+  - remote: buf.build/connectrpc/go:v1.18.0
+    out: gen/go
+`,
+	})
+	var noVRep bytes.Buffer
+	if err := Run(ctx, Options{
+		Dir:           noVTagDir,
+		ModulePath:    "github.com/acme/novtag",
+		Out:           &noVRep,
+		CacheDir:      t.TempDir(),
+		ClientOptions: clientOpts,
+		OCITransport:  ociRT,
+		Getenv:        func(string) string { return "" },
+	}); !errors.Is(err, ErrUnmapped) {
+		t.Fatalf("expected ErrUnmapped when repo has no v* tags, got %v\n%s", err, noVRep.String())
+	}
+	wantNoV := "buf.gen.yaml plugins[0].remote buf.build/connectrpc/go:v1.18.0 !! tag v1.18.0 is not published in ghcr.io/greatliontech/pb-plugins/connectrpc/go (no published v* tag found): pass --plugin buf.build/connectrpc/go=<registry>/<repo>:<tag>"
+	if !strings.Contains(noVRep.String(), wantNoV) {
+		t.Fatalf("missing expected no-v-tag hint %q in report:\n%s", wantNoV, noVRep.String())
+	}
+
+	// 4. When `/tags/list` fails transiently or is disabled by a mirror, an explicit pinned tag
+	// still maps cleanly (letting tidy verify the manifest pull), whereas an unpinned catalog
+	// plugin still fails with an unmapped tag-listing fact. Also confirm nil cache is safe.
+	errCache := make(map[string]tagListingResult)
+	errLister := func(context.Context, string) ([]string, error) {
+		return nil, errors.New("403 tags/list disabled")
+	}
+	pinnedRef, pinnedFact, err := resolveOCIPluginRef(ctx, "buf.gen.yaml plugins[0]", "buf.build/protocolbuffers/go", "v1.36.12", Replacements{}, errLister, errCache)
+	if err != nil || !pinnedFact.Mapped || pinnedRef != "ghcr.io/greatliontech/pb-plugins/protocolbuffers/go:v1.36.12" {
+		t.Fatalf("explicit tag should survive tags/list error: ref=%q fact=%+v err=%v", pinnedRef, pinnedFact, err)
+	}
+	unpinnedRef, unpinnedFact, err := resolveOCIPluginRef(ctx, "buf.gen.yaml plugins[1]", "buf.build/protocolbuffers/go", "", Replacements{}, errLister, errCache)
+	if err != nil || unpinnedFact.Mapped || unpinnedRef != "" || !strings.Contains(unpinnedFact.Text, "listing tags for ghcr.io/greatliontech/pb-plugins/protocolbuffers/go failed") {
+		t.Fatalf("unpinned plugin must still report tags/list error: ref=%q fact=%+v err=%v", unpinnedRef, unpinnedFact, err)
+	}
+	if _, _, err := resolveOCIPluginRef(ctx, "buf.gen.yaml plugins[0]", "buf.build/protocolbuffers/go", "v1.36.12", Replacements{}, errLister, nil); err != nil {
+		t.Fatalf("nil cache should not fail: %v", err)
+	}
+
+	// 5. Multiple references to the same catalog repository share one cached tag listing call.
+	listCalls := 0
+	countingLister := func(_ context.Context, repo string) ([]string, error) {
+		listCalls++
+		return []string{"v1.36.12", "latest"}, nil
+	}
+	dedupDir := t.TempDir()
+	pbtest.WriteFilesIn(t, dedupDir, map[string]string{
+		"buf.yaml":        "version: v2\n",
+		"acme/v1/a.proto": "syntax = \"proto3\";\npackage acme.v1;\nmessage A {}\n",
+		"buf.gen.yaml": `version: v2
+plugins:
+  - remote: buf.build/protocolbuffers/go:v1.36.12
+    out: gen/go
+`,
+		"buf.gen.sdk.yaml": `version: v2
+plugins:
+  - remote: buf.build/protocolbuffers/go
+    out: sdk/go
+`,
+	})
+	var dedupRep bytes.Buffer
+	if err := Run(ctx, Options{
+		Dir:           dedupDir,
+		ModulePath:    "github.com/acme/deduptags",
+		Out:           &dedupRep,
+		CacheDir:      t.TempDir(),
+		ClientOptions: clientOpts,
+		OCITransport:  ociRT,
+		pluginTags:    countingLister,
+		Getenv:        func(string) string { return "" },
+	}); err != nil {
+		t.Fatalf("Run(dedup): %v\n%s", err, dedupRep.String())
+	}
+	if listCalls != 1 {
+		t.Fatalf("expected 1 cached tag-list call across buf.gen.yaml + buf.gen.sdk.yaml, got %d", listCalls)
+	}
+
+	// 6. `plugin_pull: never` MUST NOT issue any OCI network request during tag listing:
+	// explicit pinned plugins resolve offline against warm `PBCACHE`, and unpinned plugins
+	// fail fast offline without hitting the network.
+	pullIfNotPresent, err := fetch.ParsePullPolicy("if-not-present")
+	if err != nil {
+		t.Fatal(err)
+	}
+	acq, err := fetch.NewAcquirer(fetch.AcquirerOptions{
+		CacheDir:   warmCache,
+		PullPolicy: pullIfNotPresent,
+		Transport:  ociRT,
+		Getenv:     func(string) string { return "" },
+	})
+	if err != nil {
+		t.Fatalf("NewAcquirer(warmCache): %v", err)
+	}
+	resWarm, err := acq.ResolvePlugin(ctx, "ghcr.io/greatliontech/pb-plugins/protocolbuffers/go:v1.36.12", nil, false)
+	if err != nil {
+		_ = acq.Close()
+		t.Fatalf("ResolvePlugin(warmCache): %v", err)
+	}
+	imgWarm, err := acq.MaterializeOCIPlugin(ctx, resWarm, runtime.GOOS, runtime.GOARCH, false)
+	if err != nil {
+		_ = acq.Close()
+		t.Fatalf("MaterializeOCIPlugin(warmCache): %v", err)
+	}
+	_ = imgWarm.Hold.Release(ctx)
+	if err := acq.Close(); err != nil {
+		t.Fatalf("acq.Close(warmCache): %v", err)
+	}
+
+	forbidOCI := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		t.Errorf("unexpected outbound OCI HTTP request under plugin_pull=never: %s %s", req.Method, req.URL)
+		return nil, errors.New("network forbidden under plugin_pull=never")
+	})
+	offlinePinnedDir := t.TempDir()
+	pbtest.WriteFilesIn(t, offlinePinnedDir, map[string]string{
+		"buf.yaml":        "version: v2\n",
+		"acme/v1/a.proto": "syntax = \"proto3\";\npackage acme.v1;\nmessage A {}\n",
+		"buf.gen.yaml": `version: v2
+plugins:
+  - remote: buf.build/protocolbuffers/go:v1.36.12
+    out: gen/go
+`,
+	})
+	var offPinRep bytes.Buffer
+	if err := Run(ctx, Options{
+		Dir:            offlinePinnedDir,
+		ModulePath:     "github.com/acme/offlinepinned",
+		Out:            &offPinRep,
+		CacheDir:       warmCache,
+		ClientOptions:  clientOpts,
+		OCITransport:   forbidOCI,
+		PluginPullFlag: "never",
+		PluginPullSet:  true,
+		Getenv:         func(string) string { return "" },
+	}); err != nil {
+		t.Fatalf("offline explicit plugin migration under plugin_pull=never failed: %v\n%s", err, offPinRep.String())
+	}
+
+	offlineUnpinnedDir := t.TempDir()
+	pbtest.WriteFilesIn(t, offlineUnpinnedDir, map[string]string{
+		"buf.yaml":        "version: v2\n",
+		"acme/v1/a.proto": "syntax = \"proto3\";\npackage acme.v1;\nmessage A {}\n",
+		"buf.gen.yaml": `version: v2
+plugins:
+  - remote: buf.build/protocolbuffers/go
+    out: gen/go
+`,
+	})
+	var offUnpinRep bytes.Buffer
+	if err := Run(ctx, Options{
+		Dir:            offlineUnpinnedDir,
+		ModulePath:     "github.com/acme/offlineunpinned",
+		Out:            &offUnpinRep,
+		CacheDir:       warmCache,
+		ClientOptions:  clientOpts,
+		OCITransport:   forbidOCI,
+		PluginPullFlag: "never",
+		PluginPullSet:  true,
+		Getenv:         func(string) string { return "" },
+	}); !errors.Is(err, ErrUnmapped) || !strings.Contains(offUnpinRep.String(), "plugin_pull=never") {
+		t.Fatalf("expected offline unpinned plugin to fail fast with plugin_pull=never, got err=%v\n%s", err, offUnpinRep.String())
+	}
+
+	// 7. Caller context cancellation during catalog tag listing MUST abort Run before writing
+	// `pb.yaml` or rewriting `// buf:lint:ignore` comments in `.proto` files.
+	cancelDir := t.TempDir()
+	origProto := "syntax = \"proto3\";\npackage acme.v1;\n// buf:lint:ignore ENUM_ZERO_VALUE_SUFFIX\nenum Kind { KIND_UNSPECIFIED = 0; }\n"
+	pbtest.WriteFilesIn(t, cancelDir, map[string]string{
+		"buf.yaml":        "version: v2\n",
+		"acme/v1/a.proto": origProto,
+		"buf.gen.yaml": `version: v2
+plugins:
+  - remote: buf.build/protocolbuffers/go:v1.36.12
+    out: gen/go
+`,
+	})
+	cancelCtx, cancel := context.WithCancel(ctx)
+	var cancelRep bytes.Buffer
+	cancelErr := Run(cancelCtx, Options{
+		Dir:           cancelDir,
+		ModulePath:    "github.com/acme/canceltag",
+		Out:           &cancelRep,
+		CacheDir:      t.TempDir(),
+		ClientOptions: clientOpts,
+		pluginTags: func(context.Context, string) ([]string, error) {
+			cancel()
+			return nil, context.Canceled
+		},
+		Getenv: func(string) string { return "" },
+	})
+	if !errors.Is(cancelErr, context.Canceled) {
+		t.Fatalf("expected context.Canceled from Run on canceled tag listing, got %v\n%s", cancelErr, cancelRep.String())
+	}
+	if _, statErr := os.Stat(filepath.Join(cancelDir, "pb.yaml")); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("pb.yaml must not be written after context cancellation, stat=%v", statErr)
+	}
+	gotProto, err := os.ReadFile(filepath.Join(cancelDir, "acme/v1/a.proto"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(gotProto) != origProto {
+		t.Fatalf(".proto comments must not be rewritten after context cancellation:\n%s", string(gotProto))
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }

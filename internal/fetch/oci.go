@@ -2,6 +2,7 @@ package fetch
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/base64"
@@ -21,7 +22,9 @@ import (
 	"sync"
 
 	"github.com/google/go-containerregistry/pkg/authn"
+	"github.com/google/go-containerregistry/pkg/name"
 	v1 "github.com/google/go-containerregistry/pkg/v1"
+	"github.com/google/go-containerregistry/pkg/v1/remote"
 	"github.com/greatliontech/ocifs"
 	"github.com/greatliontech/provenance"
 
@@ -866,4 +869,210 @@ func ExtractOCIProcessConfig(ref string, cfg *v1.ConfigFile) (argv []string, env
 		workDir = "/"
 	}
 	return argv, env, workDir, nil
+}
+
+// OCITagLister lists OCI tags for a plugin repository (`<registry>/<repo>`).
+type OCITagLister func(ctx context.Context, repository string) ([]string, error)
+
+// NewOCITagLister constructs an OCI registry tag lister using `ocifs`'s
+// keychain (default keychain plus optional host-scoped auth overrides) and
+// optional HTTP transport (`REQ-mig-generation`, `REQ-mod-minimal-deps`).
+func NewOCITagLister(rt http.RoundTripper, ociAuth map[string]authn.AuthConfig, getenv func(string) string) OCITagLister {
+	kcOpts := []ocifs.Option{ocifs.WithEnableDefaultKeychain()}
+	if getenv != nil {
+		kcOpts = append(kcOpts, ocifs.WithGetenv(getenv))
+	}
+	for _, host := range slices.Sorted(maps.Keys(ociAuth)) {
+		kcOpts = append(kcOpts, ocifs.WithAuthSource(host, ociAuth[host]))
+	}
+	kc := ocifs.NewKeychain(kcOpts...)
+
+	return func(ctx context.Context, repository string) ([]string, error) {
+		repo, err := name.NewRepository(repository, name.StrictValidation)
+		if err != nil {
+			return nil, err
+		}
+		opts := []remote.Option{
+			remote.WithContext(ctx),
+			remote.WithAuthFromKeychain(kc),
+		}
+		if rt != nil {
+			opts = append(opts, remote.WithTransport(rt))
+		}
+		return remote.List(repo, opts...)
+	}
+}
+
+// SplitOCIPluginRef validates `<registry>/<repo>:<tag>` and returns
+// `(<registry>/<repo>, <tag>)`.
+func SplitOCIPluginRef(ref string) (repository, tag string, err error) {
+	if err := config.ValidateOCIPluginRef(ref); err != nil {
+		return "", "", err
+	}
+	idx := strings.LastIndexByte(ref, ':')
+	return ref[:idx], ref[idx+1:], nil
+}
+
+type parsedPluginVersionTag struct {
+	core []string
+	pre  []string
+}
+
+func parsePluginVersionTag(tag string) (parsedPluginVersionTag, bool) {
+	if len(tag) < 4 || tag[0] != 'v' {
+		return parsedPluginVersionTag{}, false
+	}
+	coreStr, preStr, hasPre := strings.Cut(tag[1:], "-")
+	coreParts := strings.Split(coreStr, ".")
+	if len(coreParts) < 2 {
+		return parsedPluginVersionTag{}, false
+	}
+	for _, seg := range coreParts {
+		if !isCanonicalDecimal(seg) {
+			return parsedPluginVersionTag{}, false
+		}
+	}
+	var preParts []string
+	if hasPre {
+		if preStr == "" {
+			return parsedPluginVersionTag{}, false
+		}
+		preParts = strings.Split(preStr, ".")
+		for _, seg := range preParts {
+			if seg == "" {
+				return parsedPluginVersionTag{}, false
+			}
+			allDigits := true
+			for i := 0; i < len(seg); i++ {
+				c := seg[i]
+				if c >= '0' && c <= '9' {
+					continue
+				}
+				allDigits = false
+				if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '-' {
+					continue
+				}
+				return parsedPluginVersionTag{}, false
+			}
+			if allDigits && len(seg) > 1 && seg[0] == '0' {
+				return parsedPluginVersionTag{}, false
+			}
+		}
+	}
+	return parsedPluginVersionTag{core: coreParts, pre: preParts}, true
+}
+
+func isCanonicalDecimal(s string) bool {
+	if s == "" || (len(s) > 1 && s[0] == '0') {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func cmpDecimalDigits(a, b string) int {
+	if len(a) != len(b) {
+		return cmp.Compare(len(a), len(b))
+	}
+	return strings.Compare(a, b)
+}
+
+func isAllASCIIDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+// IsStablePluginVersionTag reports whether `tag` is a canonical stable
+// `v<major>.<minor>[.<patch>...]` OCI plugin version tag without a prerelease suffix.
+func IsStablePluginVersionTag(tag string) bool {
+	p, ok := parsePluginVersionTag(tag)
+	return ok && len(p.pre) == 0
+}
+
+// ComparePluginVersionTag defines a total version precedence order over valid
+// `v<major>.<minor>[.<patch>...][-<prerelease>]` OCI plugin tags (`0` iff equal).
+// Returns `(0, false)` if either input is not a valid plugin version tag.
+func ComparePluginVersionTag(a, b string) (int, bool) {
+	pa, oka := parsePluginVersionTag(a)
+	pb, okb := parsePluginVersionTag(b)
+	if !oka || !okb {
+		return 0, false
+	}
+	for i := 0; i < len(pa.core) && i < len(pb.core); i++ {
+		if c := cmpDecimalDigits(pa.core[i], pb.core[i]); c != 0 {
+			return c, true
+		}
+	}
+	if len(pa.core) != len(pb.core) {
+		return cmp.Compare(len(pa.core), len(pb.core)), true
+	}
+	if len(pa.pre) == 0 && len(pb.pre) == 0 {
+		return 0, true
+	}
+	if len(pa.pre) == 0 {
+		return 1, true
+	}
+	if len(pb.pre) == 0 {
+		return -1, true
+	}
+	for i := 0; i < len(pa.pre) && i < len(pb.pre); i++ {
+		an, bn := isAllASCIIDigits(pa.pre[i]), isAllASCIIDigits(pb.pre[i])
+		switch {
+		case an && bn:
+			if c := cmpDecimalDigits(pa.pre[i], pb.pre[i]); c != 0 {
+				return c, true
+			}
+		case an:
+			return -1, true
+		case bn:
+			return 1, true
+		default:
+			if c := strings.Compare(pa.pre[i], pb.pre[i]); c != 0 {
+				return c, true
+			}
+		}
+	}
+	return cmp.Compare(len(pa.pre), len(pb.pre)), true
+}
+
+// HighestPluginVersionTag returns the highest stable `v*` plugin version tag
+// in `tags`, ignoring non-version tags, signatures, and prereleases (or `""` if none).
+func HighestPluginVersionTag(tags []string) string {
+	best := ""
+	for _, t := range tags {
+		if !IsStablePluginVersionTag(t) {
+			continue
+		}
+		if best == "" {
+			best = t
+			continue
+		}
+		if c, ok := ComparePluginVersionTag(best, t); ok && c < 0 {
+			best = t
+		}
+	}
+	return best
+}
+
+// ShouldAdvancePluginTag reports whether `latestTag` is a stable plugin version
+// tag strictly newer than `currentTag` (including superseding a prerelease of
+// the same or older core version, without ever suggesting a downgrade or
+// comparing non-version tags such as `latest`).
+func ShouldAdvancePluginTag(currentTag, latestTag string) bool {
+	if !IsStablePluginVersionTag(latestTag) {
+		return false
+	}
+	c, ok := ComparePluginVersionTag(latestTag, currentTag)
+	return ok && c > 0
 }

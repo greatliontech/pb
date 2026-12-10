@@ -5,21 +5,16 @@ import (
 	"errors"
 	"fmt"
 	"maps"
-	"net/http"
 	"path"
-	"regexp"
 	"slices"
 	"sort"
 	"strconv"
 	"strings"
 
-	"github.com/google/go-containerregistry/pkg/authn"
-	"github.com/google/go-containerregistry/pkg/name"
-	"github.com/google/go-containerregistry/pkg/v1/remote"
 	"github.com/greatliontech/glob"
-	"github.com/greatliontech/ocifs"
 
 	"github.com/greatliontech/pb/internal/config"
+	"github.com/greatliontech/pb/internal/fetch"
 )
 
 // catalogRegistry is the OCI registry prefix hosting the `pb-plugins` catalog (`REQ-mig-generation`).
@@ -113,62 +108,6 @@ func inPluginCatalog(bsrName string) bool {
 	return i < len(Catalog) && Catalog[i] == bsrName
 }
 
-// pluginTagLister lists OCI tags for a plugin repository (`<registry>/<repo>`).
-type pluginTagLister func(ctx context.Context, repository string) ([]string, error)
-
-// newRemoteTagLister constructs an OCI registry `TagLister` using optional transport, auth, and environment overrides.
-func newRemoteTagLister(rt http.RoundTripper, ociAuth map[string]authn.AuthConfig, getenv func(string) string) pluginTagLister {
-	kcOpts := []ocifs.Option{ocifs.WithEnableDefaultKeychain()}
-	if getenv != nil {
-		kcOpts = append(kcOpts, ocifs.WithGetenv(getenv))
-	}
-	for _, host := range slices.Sorted(maps.Keys(ociAuth)) {
-		kcOpts = append(kcOpts, ocifs.WithAuthSource(host, ociAuth[host]))
-	}
-	kc := ocifs.NewKeychain(kcOpts...)
-
-	return func(ctx context.Context, repository string) ([]string, error) {
-		repo, err := name.NewRepository(repository, name.StrictValidation)
-		if err != nil {
-			return nil, err
-		}
-		opts := []remote.Option{
-			remote.WithContext(ctx),
-			remote.WithAuthFromKeychain(kc),
-		}
-		if rt != nil {
-			opts = append(opts, remote.WithTransport(rt))
-		}
-		return remote.List(repo, opts...)
-	}
-}
-
-var pluginVersionTagRE = regexp.MustCompile(`^v(0|[1-9][0-9]*)(\.(0|[1-9][0-9]*))+$`)
-
-func highestVersionTag(tags []string) string {
-	best := ""
-	for _, t := range tags {
-		if pluginVersionTagRE.MatchString(t) && (best == "" || pluginTagLess(best, t)) {
-			best = t
-		}
-	}
-	return best
-}
-
-func pluginTagLess(a, b string) bool {
-	as := strings.Split(strings.TrimPrefix(a, "v"), ".")
-	bs := strings.Split(strings.TrimPrefix(b, "v"), ".")
-	for i := 0; i < len(as) && i < len(bs); i++ {
-		if len(as[i]) != len(bs[i]) {
-			return len(as[i]) < len(bs[i])
-		}
-		if as[i] != bs[i] {
-			return as[i] < bs[i]
-		}
-	}
-	return len(as) < len(bs)
-}
-
 var pluginUnmodeledReasons = map[string]string{
 	"strategy":      "pb generates deterministically over the configured request set",
 	"types":         "pb filters inputs by file/module globs rather than descriptor type names",
@@ -201,47 +140,84 @@ func isValidJobName(s string) bool {
 }
 
 type tagListingResult struct {
+	tags    map[string]bool
 	highest string
 	err     error
 }
 
-func resolveOCIPluginRef(ctx context.Context, key, bsrName, version string, repl Replacements, tags pluginTagLister, cache map[string]tagListingResult) (string, Fact) {
+func listCatalogTags(ctx context.Context, repo string, tags fetch.OCITagLister, cache map[string]tagListingResult) tagListingResult {
+	if tags == nil {
+		return tagListingResult{err: errors.New("no OCI registry tag lister configured")}
+	}
+	if cache != nil {
+		if res, seen := cache[repo]; seen {
+			return res
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return tagListingResult{err: err}
+	}
+	all, err := tags(ctx, repo)
+	if err != nil {
+		res := tagListingResult{err: err}
+		if cache != nil && ctx.Err() == nil {
+			cache[repo] = res
+		}
+		return res
+	}
+	tagSet := make(map[string]bool, len(all))
+	for _, t := range all {
+		tagSet[t] = true
+	}
+	res := tagListingResult{
+		tags:    tagSet,
+		highest: fetch.HighestPluginVersionTag(all),
+	}
+	if cache != nil {
+		cache[repo] = res
+	}
+	return res
+}
+
+func resolveOCIPluginRef(ctx context.Context, key, bsrName, version string, repl Replacements, tags fetch.OCITagLister, cache map[string]tagListingResult) (string, Fact, error) {
 	if ref, ok := repl.Plugins[bsrName]; ok {
-		return ref, mapped(key, "ref: "+ref+" (--plugin)")
+		return ref, mapped(key, "ref: "+ref+" (--plugin)"), nil
 	}
 	if !inPluginCatalog(bsrName) {
-		return "", unmapped(key, "not in the plugin catalog: pass --plugin "+bsrName+"=<registry>/<repo>:<tag>")
+		return "", unmapped(key, "not in the plugin catalog: pass --plugin "+bsrName+"=<registry>/<repo>:<tag>"), nil
 	}
 	repo := catalogRepository(bsrName)
 	if version != "" {
 		ref := repo + ":" + version
 		if err := config.ValidateOCIPluginRef(ref); err != nil {
-			return "", unmapped(key, "invalid OCI tag for version "+version+" ("+err.Error()+"): pass --plugin "+bsrName+"=<registry>/<repo>:<tag>")
+			return "", unmapped(key, "invalid OCI tag for version "+version+" ("+err.Error()+"): pass --plugin "+bsrName+"=<registry>/<repo>:<tag>"), nil
 		}
-		return ref, mapped(key, "ref: "+ref+" (catalog)")
-	}
-	res, seen := cache[repo]
-	if !seen {
-		if tags == nil {
-			res = tagListingResult{err: errors.New("no OCI registry tag lister configured")}
-		} else {
-			all, err := tags(ctx, repo)
-			if err != nil {
-				res = tagListingResult{err: err}
-			} else {
-				res = tagListingResult{highest: highestVersionTag(all)}
+		if tags != nil {
+			res := listCatalogTags(ctx, repo, tags, cache)
+			if res.err != nil && ctx.Err() != nil {
+				return "", Fact{}, ctx.Err()
+			}
+			if res.err == nil && !res.tags[version] {
+				if res.highest != "" {
+					return "", unmapped(key, "tag "+version+" is not published in "+repo+" (highest published: "+res.highest+"): pass --plugin "+bsrName+"="+repo+":"+res.highest), nil
+				}
+				return "", unmapped(key, "tag "+version+" is not published in "+repo+" (no published v* tag found): pass --plugin "+bsrName+"=<registry>/<repo>:<tag>"), nil
 			}
 		}
-		cache[repo] = res
+		return ref, mapped(key, "ref: "+ref+" (catalog)"), nil
+	}
+	res := listCatalogTags(ctx, repo, tags, cache)
+	if res.err != nil && ctx.Err() != nil {
+		return "", Fact{}, ctx.Err()
 	}
 	switch {
 	case res.err != nil:
-		return "", unmapped(key, "listing tags for "+repo+" failed ("+oneLine(res.err.Error())+"): specify a version or pass --plugin "+bsrName+"=<registry>/<repo>:<tag>")
+		return "", unmapped(key, "listing tags for "+repo+" failed ("+oneLine(res.err.Error())+"): specify a version or pass --plugin "+bsrName+"=<registry>/<repo>:<tag>"), nil
 	case res.highest == "":
-		return "", unmapped(key, "no published v* tag found in "+repo+": pass --plugin "+bsrName+"=<registry>/<repo>:<tag>")
+		return "", unmapped(key, "no published v* tag found in "+repo+": pass --plugin "+bsrName+"=<registry>/<repo>:<tag>"), nil
 	default:
 		ref := repo + ":" + res.highest
-		return ref, mapped(key, "ref: "+ref+" (catalog highest tag)")
+		return ref, mapped(key, "ref: "+ref+" (catalog highest tag)"), nil
 	}
 }
 
@@ -254,7 +230,7 @@ func resolveGeneration(
 	templates []genTemplate,
 	repl Replacements,
 	l *migLayout,
-	tags pluginTagLister,
+	tags fetch.OCITagLister,
 	stat statFunc,
 ) ([]Fact, error) {
 	if gen == nil && len(templates) == 0 {
@@ -350,7 +326,7 @@ func translateGenJob(
 	g *bufGen,
 	repl Replacements,
 	l *migLayout,
-	tags pluginTagLister,
+	tags fetch.OCITagLister,
 	tagCache map[string]tagListingResult,
 	stat statFunc,
 ) (config.GenerateJob, bool, []Fact, bool, error) {
@@ -389,7 +365,10 @@ func translateGenJob(
 		switch {
 		case p.Remote != "":
 			bsrName, ver := bsrSplit(p.Remote)
-			ref, fact := resolveOCIPluginRef(ctx, key+".remote "+p.Remote, bsrName, ver, repl, tags, tagCache)
+			ref, fact, rErr := resolveOCIPluginRef(ctx, key+".remote "+p.Remote, bsrName, ver, repl, tags, tagCache)
+			if rErr != nil {
+				return config.GenerateJob{}, false, nil, false, rErr
+			}
 			report(fact)
 			spec.Ref = ref
 			kept = ref != ""
