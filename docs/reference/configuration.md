@@ -104,10 +104,10 @@ trust:
       issuer: https://token.actions.githubusercontent.com
       san: https://github.com/acme/**
   plugins:
-    - prefix: ghcr.io/greatliontech/pb-plugins/
+    - prefix: ghcr.io/acme/
       posture: require-provenance
       issuer: https://token.actions.githubusercontent.com
-      san: https://github.com/greatliontech/pb-plugins/.github/workflows/publish.yaml@refs/heads/main
+      san: https://github.com/acme/plugins/.github/workflows/release.yml@refs/tags/**
 ```
 
 ### Top-Level `pb.yaml` Fields
@@ -313,7 +313,7 @@ generate:
 | `keys` | `string[]` | No | Non-empty list of full public keys (OpenSSH `ssh-ed25519 ...` lines or armored `PGP PUBLIC KEY BLOCK`s in `trust.modules`; PEM `PUBLIC KEY` SPKI blocks in `trust.plugins`). Mutually exclusive with `{issuer, san}`. |
 
 > [!IMPORTANT]
-> When no explicit `{issuer, san}` or `keys` is configured for a GitHub or GitLab module — including with no `trust.modules` entry and under default `allow-unsigned` — `pb` derives the default OIDC workflow identity from canonical GitHub (`https://github.com/<owner>/<repo>/.github/workflows/*@refs/**`) or GitLab (`https://gitlab.com/<ns>/<proj>//.gitlab-ci.yml@refs/**`) origin URLs. OCI plugin references have no implicit default OIDC identity: every `trust.plugins` rule with `require-provenance` **must** declare `{issuer, san}` or `keys`.
+> When no explicit `{issuer, san}` or `keys` is configured — including under default `allow-unsigned` with no `trust` block — `pb` derives default OIDC workflow identities automatically for canonical GitHub (`https://github.com/<owner>/<repo>/.github/workflows/*@refs/**`) and GitLab (`https://gitlab.com/<ns>/<proj>//.gitlab-ci.yml@refs/**`) modules/rulesets and for official `ghcr.io/greatliontech/pb-plugins/*` OCI plugins (`https://github.com/greatliontech/pb-plugins/.github/workflows/publish.yaml@refs/heads/main`). Third-party OCI plugins have no implicit default OIDC identity: every third-party `trust.plugins` rule with `require-provenance` **must** declare `{issuer, san}` or `keys`.
 
 Pinned public-key verification (OpenSSH key in `trust.modules[].keys`, PEM PKIX `PUBLIC KEY` SPKI block in `trust.plugins[].keys` — multiline YAML `|-` block scalars are accepted on input and normalized to quoted `\n` strings by `pb fmt`):
 

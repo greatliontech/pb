@@ -118,11 +118,11 @@ trust:
     - prefix: github.com/googleapis/googleapis
       posture: allow-unsigned
   plugins:
-    # First-party pb-plugins catalog (explicit issuer + san required for image-signature verification)
-    - prefix: ghcr.io/greatliontech/pb-plugins/
+    # Third-party OCI plugin verified via explicit keyless Sigstore OIDC
+    - prefix: ghcr.io/acme/protoc-gen-custom
       posture: require-provenance
       issuer: https://token.actions.githubusercontent.com
-      san: https://github.com/greatliontech/pb-plugins/.github/workflows/publish.yaml@refs/heads/main
+      san: https://github.com/acme/protoc-gen-custom/.github/workflows/release.yml@refs/tags/**
     # Internal OCI plugin signed with a static PKIX public key (`cosign sign --key`; YAML `|-` block input is canonicalized by `pb fmt`)
     - prefix: ghcr.io/acme/protoc-gen-acme
       posture: require-provenance
@@ -136,7 +136,7 @@ trust:
 | :--- | :--- |
 | **Precedence & defaults** | `trust.modules` (governing all direct and transitive `deps` modules and external `rulesets`) and `trust.plugins` select the longest matching `prefix`, falling back to `trust.posture` (`allow-unsigned` default; individual `modules[]`/`plugins[]` entries omitting `posture:` default to `require-provenance`). Embedded `google/protobuf/*` Well-Known Types are compiled into `pb` and never need trust rules. |
 | **Default Git OIDC identity** | For `github.com/<owner>/<repo>` and `gitlab.com/<ns>/<proj>` modules (direct or transitive, including `pb-rules` and `buf-rules`), `pb` derives canonical GitHub Actions (`https://github.com/<owner>/<repo>/.github/workflows/*@refs/**`) or GitLab CI (`https://gitlab.com/<ns>/<proj>//.gitlab-ci.yml@refs/**`) OIDC identities automatically — even with no `trust.modules` entry, and even under default `allow-unsigned` (locking verified provenance into `pb.lock` automatically when a GitHub/GitLab tag is signed). Non-GitHub/GitLab hosts require explicit `{issuer, san}` or `keys` under `require-provenance`. |
-| **Explicit OCI plugin identity** | OCI image names have no implicit source repository, so every `trust.plugins` rule with `require-provenance` **must** specify `{issuer, san}` or PEM SPKI `keys` (`-----BEGIN PUBLIC KEY-----`). Under default `allow-unsigned` without a matching rule, OCI plugins record `provenance: none` even when signed in the registry. |
+| **Default `pb-plugins` & third-party OCI plugin identity** | For official `ghcr.io/greatliontech/pb-plugins/*` images, `pb` derives the canonical Sigstore OIDC identity (`issuer: https://token.actions.githubusercontent.com`, `san: https://github.com/greatliontech/pb-plugins/.github/workflows/publish.yaml@refs/heads/main`) automatically — verifying and locking `image-signature` provenance into `pb.lock` even under default `allow-unsigned` with zero `trust.plugins` boilerplate, and working seamlessly under `trust.posture: require-provenance`. Third-party OCI images have no implicit source repository, so third-party `trust.plugins` rules with `require-provenance` **must** specify `{issuer, san}` or PEM SPKI `keys` (`-----BEGIN PUBLIC KEY-----`). |
 | **Sandbox tier (`min_tier`)** | Defaults to `OS` (Linux Landlock+seccomp, macOS Seatbelt, Windows AppContainer, or Linux `Strong` userns when available). Setting `min_tier: Strong` requires Linux unprivileged user namespaces or explicit `--runner docker\|podman` — it fails closed without auto-fallback on macOS, Windows, and userns-restricted Linux, so keep `OS` in portable cross-platform `pb.yaml` files. |
 | **Key kinds** | `trust.modules[].keys` accepts OpenSSH public-key lines and armored `PGP PUBLIC KEY BLOCK`s; `trust.plugins[].keys` accepts PEM `PUBLIC KEY` SPKI blocks. Cross-kind or fingerprint-only entries are rejected at config parse time. |
 
@@ -162,12 +162,13 @@ If `PBTRUSTEDROOT` / `trusted_root` is configured and unreadable or malformed, `
 
 `pb.lock` records verified provenance facts (`git-signed-tag`, `git-signed-commit`, `git-pinned-key`, `image-signature`, `image-pinned-key`, or `none`) alongside every digest and enforces no-downgrade holds on every reconciliation and read:
 
-| Existing `pb.lock` Pin | Incoming Artifact / Provenance | `pb dep tidy` / `download` | `pb dep update <target>` |
+| Existing `pb.lock` Pin | Incoming Artifact / Provenance | `pb dep tidy` / `download` / `get` / bulk `update` | Named `pb dep update <target>` |
 | :--- | :--- | :--- | :--- |
 | `provenance: none` | Verified provenance on **identical** digest | Allowed (upgrades pin in place) | Allowed |
-| Verified provenance | `provenance: none` (unsigned) | **Blocked** (downgrade refused) | Allowed if permitted by `trust` |
-| Verified identity/key `A` | Different OIDC `{issuer, san}` or key `B` | **Blocked** (identity change refused) | Allowed (explicit rotation) |
-| Pinned Git object / OCI digest `X` | Different signed Git object or re-tagged OCI digest `Y` | **Blocked** (silent re-tag refused) | Allowed (explicit rotation) |
+| Verified provenance (same version/tag) | `provenance: none` (unsigned) | **Blocked** (downgrade refused) | Allowed if permitted by `trust` |
+| Verified provenance (same module path or OCI repo) | Newer/other version or tag with `provenance: none` | **Blocked** (cross-version ratchet; requires explicit `allow-unsigned` prefix rule or named update) | Allowed if permitted by `trust` |
+| Verified identity/key `A` (same version/tag) | Different OIDC `{issuer, san}` or key `B` | **Blocked** (identity change refused) | Allowed (explicit rotation) |
+| Pinned Git object / OCI digest `X` (same version/tag) | Different signed Git object or re-tagged OCI digest `Y` | **Blocked** (silent re-tag refused) | Allowed (explicit rotation) |
 
 Re-verify every cached module, ruleset, and OCI plugin offline at any time (requires a populated `PBCACHE` — run `pb dep download --locked` first on a fresh CI runner):
 

@@ -124,7 +124,7 @@ pb clean --plugincache              # evict only cached OCI plugins and provenan
 ```
 
 > [!NOTE]
-> Running `pb dep update` with **no arguments** advances direct `deps` and external `rulesets` strictly forward (it never downgrades a version already above `@latest`, such as a newer prerelease or pseudo-version) and re-resolves all declared OCI plugin tags from their remote registries using `plugin_pull: always` (authorizing digest and provenance rotation in `pb.lock`). Pass explicit arguments (`pb dep update github.com/acme/common` or `pb dep update ghcr.io/acme/plugin:v1.0.0`) to restrict rotation to a single pin.
+> Running `pb dep update` with **no arguments** advances direct `deps` and external `rulesets` strictly forward (it never downgrades a version already above `@latest`, such as a newer prerelease or pseudo-version) and re-checks all declared OCI plugin tags from their remote registries using `plugin_pull: always` without silently authorizing digest re-tags or provenance downgrades. Pass explicit arguments (`pb dep update github.com/acme/common` or `pb dep update ghcr.io/acme/plugin:v1.0.0`) to explicitly authorize digest rotation or provenance changes for that pin.
 
 ---
 

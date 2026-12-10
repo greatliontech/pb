@@ -1144,12 +1144,22 @@ func (c *Client) VerifyLock(ctx context.Context, lf *config.LockFile) error {
 	if lf == nil {
 		return nil
 	}
+	modByCoord := make(map[string]config.ModulePin, len(lf.Modules))
 	for _, pin := range lf.Modules {
+		modByCoord[pin.Path+"@"+pin.Version] = pin
 		if _, _, err := c.cache.LoadVerified(ctx, "", pin, c.trustConfig, c.trustedRoot, c.originalPathsForPin(pin)...); err != nil {
 			return fmt.Errorf("modules %s@%s: %w", pin.Path, pin.Version, err)
 		}
 	}
 	for _, pin := range lf.Rulesets {
+		if mp, dup := modByCoord[pin.Path+"@"+pin.Version]; dup {
+			if err := config.VerifyNoDowngrade(mp.Provenance, pin.Provenance, pin.Path+"@"+pin.Version); err != nil {
+				return fmt.Errorf("rulesets %s@%s: %w: %v", pin.Path, pin.Version, ErrNoDowngrade, err)
+			}
+			if err := config.VerifyNoDowngrade(pin.Provenance, mp.Provenance, pin.Path+"@"+pin.Version); err != nil {
+				return fmt.Errorf("modules %s@%s: %w: %v", pin.Path, pin.Version, ErrNoDowngrade, err)
+			}
+		}
 		if _, _, err := c.cache.LoadVerified(ctx, "", pin, c.trustConfig, c.trustedRoot, c.originalPathsForPin(pin)...); err != nil {
 			return fmt.Errorf("rulesets %s@%s: %w", pin.Path, pin.Version, err)
 		}

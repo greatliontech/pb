@@ -76,8 +76,8 @@ pb generate               # run verified OCI plugins inside the native OS sandbo
 | Pillar | Guarantee |
 | :--- | :--- |
 | **Offline Git provenance** | Verifies Sigstore keyless OIDC (`gitsign` offline Rekor mode with embedded Fulcio X.509/PKIX proofs), OpenSSH, and OpenPGP signatures on tags and commits (`sha1` & `sha256`), mathematically bound to the archive's Git Merkle tree (`PBTRUSTEDROOT` supported for private or updated Sigstore roots). |
-| **Offline OCI plugin provenance** | Pins multi-platform OCI plugin manifest-list `sha256` digests and verifies attached OCI 1.1 Sigstore keyless bundles or static PEM PKIX public keys offline from cached carriers. |
-| **No-downgrade `pb.lock` holds** | Records verified provenance alongside every digest and refuses silent transitions to `none`, a different OIDC identity or key fingerprint, or a re-tagged OCI digest unless explicitly authorized with `pb dep update <target>`. |
+| **Offline OCI plugin provenance** | Pins multi-platform OCI plugin manifest-list `sha256` digests and verifies attached OCI 1.1 Sigstore keyless bundles (automatically for `ghcr.io/greatliontech/pb-plugins/*`, including under default `allow-unsigned`) or static PEM PKIX public keys offline from cached carriers. |
+| **No-downgrade `pb.lock` holds** | Records verified provenance alongside every digest and refuses silent transitions to `none` (on both pinned coordinates and version/tag bumps of already-verified modules or plugin repos), a different OIDC identity or key fingerprint, or a re-tagged OCI digest unless explicitly authorized with `pb dep update <target>` or an explicit `allow-unsigned` rule. |
 | **Native OS / namespace sandbox** | Runs OCI plugins inside an isolated rootfs (hiding `$HOME`/source trees) and `local` plugins with network denied, ambient host credentials scrubbed, bounded CPU/memory/PID limits (`2m` / `2 GiB` / `120s` CPU / `256` PIDs), atomic `os.Root` commits, and enforceable `trust.min_tier` (`OS` default, or `Strong` for Linux userns / `--runner docker\|podman`). |
 
 ```yaml title="trust/pb.yaml"
@@ -87,14 +87,9 @@ trust:
   modules:
     - prefix: github.com/googleapis/googleapis
       posture: allow-unsigned
-  plugins:
-    - prefix: ghcr.io/greatliontech/pb-plugins/
-      posture: require-provenance
-      issuer: https://token.actions.githubusercontent.com
-      san: https://github.com/greatliontech/pb-plugins/.github/workflows/publish.yaml@refs/heads/main
 ```
 
-Under `posture: require-provenance`, signed GitHub/GitLab modules (including `pb-rules`, `buf-rules`, and your own repos) derive canonical workflow OIDC identities automatically without repeating `trust.modules` entries, and embedded `google/protobuf/*` Well-Known Types need no trust rules. Add `min_tier: Strong` when enforcing Linux user-namespace or container-only isolation (omit it for cross-platform macOS/Windows/Linux repos). See [Supply-Chain Provenance & Trust Policy](docs/guides/provenance-and-trust.md) for signing workflows, SSH/OpenPGP/PKIX key pinning, `PBTRUSTEDROOT`, and the full threat model.
+Under both default `allow-unsigned` (opportunistic verify-and-lock with no-downgrade ratcheting) and `posture: require-provenance`, signed GitHub/GitLab modules (including `pb-rules`, `buf-rules`, and your own repos) and official `ghcr.io/greatliontech/pb-plugins/*` images derive canonical workflow OIDC identities automatically without repeating `trust.modules` or `trust.plugins` boilerplate, and embedded `google/protobuf/*` Well-Known Types need no trust rules. Add `min_tier: Strong` when enforcing Linux user-namespace or container-only isolation (omit it for cross-platform macOS/Windows/Linux repos). See [Supply-Chain Provenance & Trust Policy](docs/guides/provenance-and-trust.md) for signing workflows, SSH/OpenPGP/PKIX key pinning, `PBTRUSTEDROOT`, and the full threat model.
 
 ---
 

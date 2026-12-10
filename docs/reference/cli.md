@@ -401,7 +401,7 @@ pb dep get github.com/acme/legacy@none
 pb dep update [<module|ruleset|plugin-ref>[@<version>]...]
 ```
 
-With no arguments, advance all direct `deps` modules and external `rulesets` strictly forward to their highest available release versions (never downgrading an already-higher requirement) and re-resolve all declared OCI plugin tag references from their remote registries using `plugin_pull: always`, reconciling `pb.lock`. With explicit arguments, update only the named module(s), ruleset(s), or OCI plugin tag reference(s) (`<registry>/<repo>:<tag>`), explicitly authorizing digest/provenance rotation for re-tagged OCI plugins in `pb.lock`.
+With no arguments, advance all direct `deps` modules and external `rulesets` strictly forward to their highest available release versions (never downgrading an already-higher requirement) and re-resolve all declared OCI plugin tag references from their remote registries using `plugin_pull: always`, reconciling `pb.lock` while enforcing no-downgrade provenance holds (refusing silent digest re-tags or drops from verified provenance to `none`). With explicit arguments, update only the named module(s), ruleset(s), or OCI plugin tag reference(s) (`<registry>/<repo>:<tag>`), explicitly authorizing digest/provenance rotation for those targets in `pb.lock`.
 
 ```sh
 pb dep update

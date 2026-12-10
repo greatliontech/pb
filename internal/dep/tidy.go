@@ -42,8 +42,8 @@ type TidyOptions struct {
 	PluginPullSet             bool
 	DownloadOnly              bool            // `pb dep download` / post-`get`/`update`: keep `pb.yaml` `deps` untouched while populating cache & `pb.lock`
 	Locked                    bool            // `--locked`: fail closed if `pb.yaml` or `pb.lock` would change
-	RefreshModules            map[string]bool // `pb dep update`: module/ruleset paths (`"*"` for all) permitted to re-resolve pins
-	RefreshPlugins            map[string]bool // `pb dep update`: OCI plugin refs (`"*"` for all) permitted to re-resolve and advance digest pins
+	RefreshModules            map[string]bool // `pb dep update <target>`: explicitly named module/ruleset paths authorized to rotate/re-pin provenance or digests
+	RefreshPlugins            map[string]bool // `pb dep update`: `"*"` triggers `plugin_pull: always` re-resolution; explicitly named OCI plugin refs authorize digest/provenance rotation
 	PruneUnreachableOverrides bool            // set by `pb migrate` to prune `generate.overrides` referencing unused deps dropped by `tidy`
 	Getenv                    func(string) string
 }
@@ -52,7 +52,13 @@ type TidyOptions struct {
 // `pb.yaml` or `pb.work` workspace, minimizes `pb.yaml` `deps` via pure MVS (`mod.MinimalDeps`),
 // resolves and verifies all reachable external `modules`, transitive `rulesets`, and OCI `plugins`,
 // and writes canonical `pb.lock` (`REQ-mod-minimal-deps`, `REQ-mig-invocation`).
-func TidyProject(ctx context.Context, opts TidyOptions) (*config.LockFile, error) {
+func TidyProject(ctx context.Context, opts TidyOptions) (retLock *config.LockFile, retErr error) {
+	var manifestBackups []manifestBackup
+	defer func() {
+		if retErr != nil {
+			restoreManifestBackups(manifestBackups)
+		}
+	}()
 	getenv := opts.Getenv
 	workDir := opts.WorkingDir
 	if workDir == "" {
@@ -128,12 +134,14 @@ func TidyProject(ctx context.Context, opts TidyOptions) (*config.LockFile, error
 	}
 
 	// Read existing `pb.lock` if present so no-downgrade and existing pins hold (`REQ-trust-no-downgrade`).
+	var prevLock *config.LockFile
 	existingModPins := make(map[string]config.ModulePin)
 	existingRulePins := make(map[string]config.ModulePin)
 	existingPluginPins := make(map[string]config.PluginPin)
-	if prevLock, hasLock, lErr := config.ReadOptionalLockFile(layout.LockPath); lErr != nil {
+	if parsedLock, hasLock, lErr := config.ReadOptionalLockFile(layout.LockPath); lErr != nil {
 		return nil, lErr
 	} else if hasLock {
+		prevLock = parsedLock
 		for _, mp := range prevLock.Modules {
 			existingModPins[mp.Path+"@"+mp.Version] = mp
 		}
@@ -796,7 +804,7 @@ func TidyProject(ctx context.Context, opts TidyOptions) (*config.LockFile, error
 					return nil, fmt.Errorf("%w: %s deps are out of date (--locked forbids manifest drift)", fetch.ErrLockedDrift, u.manifestPath)
 				}
 				u.manifest.Deps = minDeps
-				if wErr := writeUpdatedManifest(u.manifestPath, u.manifest); wErr != nil {
+				if wErr := writeUpdatedManifestWithBackup(u.manifestPath, u.manifest, &manifestBackups); wErr != nil {
 					return nil, wErr
 				}
 			}
@@ -817,6 +825,20 @@ func TidyProject(ctx context.Context, opts TidyOptions) (*config.LockFile, error
 	activeBuildMods := maps.Clone(ownedModules)
 	for _, req := range finalBuildList {
 		activeBuildMods[req.Path] = true
+		if ownedModules[req.Path] {
+			continue
+		}
+		det, lErr := loader.load(req.Path, req.Version)
+		if lErr != nil {
+			return nil, lErr
+		}
+		if det.isLocal || det.pin == nil {
+			continue
+		}
+		allowDowngrade := isModuleRefreshAuthorized(opts.RefreshModules, req.Path, req.Version.String(), det.pin.Path, det.pin.Version)
+		if rErr := fetch.VerifyModulePinRatchet(layout.EffectiveTrust, prevLock, *det.pin, false, allowDowngrade); rErr != nil {
+			return nil, rErr
+		}
 	}
 
 	var modulePins []config.ModulePin
@@ -848,7 +870,7 @@ func TidyProject(ctx context.Context, opts TidyOptions) (*config.LockFile, error
 				if opts.Locked {
 					return nil, fmt.Errorf("%w: %s generate overrides are out of date (--locked forbids manifest drift)", fetch.ErrLockedDrift, u.manifestPath)
 				}
-				if wErr := writeUpdatedManifest(u.manifestPath, u.manifest); wErr != nil {
+				if wErr := writeUpdatedManifestWithBackup(u.manifestPath, u.manifest, &manifestBackups); wErr != nil {
 					return nil, wErr
 				}
 			}
@@ -996,6 +1018,10 @@ func TidyProject(ctx context.Context, opts TidyOptions) (*config.LockFile, error
 			return nil, fmt.Errorf("ruleset %s@%s: %w", cur.path, ver, lErr)
 		}
 		if det.pin != nil {
+			allowDowngrade := isModuleRefreshAuthorized(opts.RefreshModules, cur.path, ver.String(), det.pin.Path, det.pin.Version)
+			if rErr := fetch.VerifyModulePinRatchet(layout.EffectiveTrust, prevLock, *det.pin, true, allowDowngrade); rErr != nil {
+				return nil, fmt.Errorf("ruleset %s@%s: %w", cur.path, ver, rErr)
+			}
 			k := det.pin.Path + "@" + det.pin.Version
 			if !seenRulePin[k] {
 				seenRulePin[k] = true
@@ -1060,13 +1086,14 @@ func TidyProject(ctx context.Context, opts TidyOptions) (*config.LockFile, error
 		if len(opts.RefreshPlugins) > 0 {
 			alwaysPol, _ := fetch.ParsePullPolicy("always")
 			refreshAcquirer, aErr = fetch.NewAcquirer(fetch.AcquirerOptions{
-				CacheDir:    cacheDir,
-				PullPolicy:  alwaysPol,
-				TrustConfig: layout.EffectiveTrust,
-				TrustedRoot: tr,
-				Transport:   opts.OCITransport,
-				Auth:        opts.OCIAuth,
-				Getenv:      getenv,
+				CacheDir:               cacheDir,
+				PullPolicy:             alwaysPol,
+				TrustConfig:            layout.EffectiveTrust,
+				TrustedRoot:            tr,
+				AllowProvenanceUpgrade: !opts.Locked,
+				Transport:              opts.OCITransport,
+				Auth:                   opts.OCIAuth,
+				Getenv:                 getenv,
 			})
 			if aErr != nil {
 				return nil, aErr
@@ -1080,13 +1107,17 @@ func TidyProject(ctx context.Context, opts TidyOptions) (*config.LockFile, error
 				cp := ep
 				existing = &cp
 			}
-			allowUpdate := opts.RefreshPlugins["*"] || opts.RefreshPlugins[ref]
+			useRefresh := opts.RefreshPlugins["*"] || opts.RefreshPlugins[ref]
+			allowExplicitUpdate := opts.RefreshPlugins[ref]
 			acq := acquirer
-			if allowUpdate && refreshAcquirer != nil {
+			if useRefresh && refreshAcquirer != nil {
 				acq = refreshAcquirer
 			}
-			resolved, rErr := acq.ResolvePlugin(ctx, ref, existing, allowUpdate)
+			resolved, rErr := acq.ResolvePlugin(ctx, ref, existing, allowExplicitUpdate)
 			if rErr != nil {
+				return nil, rErr
+			}
+			if rErr := fetch.VerifyPluginPinRatchet(layout.EffectiveTrust, prevLock, resolved.Pin, allowExplicitUpdate); rErr != nil {
 				return nil, rErr
 			}
 			pluginPins = append(pluginPins, resolved.Pin)
@@ -1202,7 +1233,7 @@ func (l *moduleLoader) load(modPath string, ver mod.Version) (*cachedExtMod, err
 	if l.client == nil {
 		return nil, fmt.Errorf("cannot fetch %s@%s: no fetch client configured", fetchModPath, fetchVer)
 	}
-	allowModUpdate := l.refreshModules["*"] || l.refreshModules[modPath] || l.refreshModules[fetchModPath]
+	allowModUpdate := isModuleRefreshAuthorized(l.refreshModules, modPath, ver.String(), fetchModPath, fetchVer.String())
 	art, extractedDir, pin, fErr := l.client.Fetch(l.ctx, fetch.FetchRequest{
 		ModulePath:             fetchModPath,
 		OriginalModulePath:     origModPath,
@@ -1599,6 +1630,15 @@ func scanUnitLocalInputs(
 		}
 	}
 	return out, nil
+}
+
+func isModuleRefreshAuthorized(refresh map[string]bool, origPath, origVer, pinPath, pinVer string) bool {
+	if len(refresh) == 0 {
+		return false
+	}
+	return refresh[origPath] || refresh[pinPath] ||
+		(origVer != "" && refresh[origPath+"@"+origVer]) ||
+		(pinVer != "" && refresh[pinPath+"@"+pinVer])
 }
 
 func isPrunableDeadDepErr(err error) bool {

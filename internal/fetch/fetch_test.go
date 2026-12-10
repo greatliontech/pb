@@ -2353,7 +2353,8 @@ func TestTrustPolicyEvaluationAndNoDowngradeInvariant(t *testing.T) {
 	// 1. Default OIDC identity derivation (`REQ-trust-policy-eval`):
 	//    - GitHub `<owner>/<repo>` -> `https://token.actions.githubusercontent.com` + `https://github.com/<owner>/<repo>/.github/workflows/*@refs/**`
 	//    - GitLab `<ns>/<subns>/<proj>` -> `https://gitlab.com` + `https://gitlab.com/<ns>/<subns>/<proj>//.gitlab-ci.yml@refs/**`
-	//    - Custom Git forge & OCI plugins -> NO implicit default OIDC identity (`ErrTrustPolicy` under `require-provenance`)!
+	//    - Official `ghcr.io/greatliontech/pb-plugins/*` OCI plugins -> `https://token.actions.githubusercontent.com` + `https://github.com/greatliontech/pb-plugins/.github/workflows/publish.yaml@refs/heads/main`
+	//    - Custom Git forges & third-party OCI plugins -> NO implicit default OIDC identity (`ErrTrustPolicy` under `require-provenance`)!
 	issGH, sanGH, okGH := deriveDefaultOIDCIdentity("https://github.com/greatliontech/buf-rules")
 	if !okGH || issGH != "https://token.actions.githubusercontent.com" || sanGH != "https://github.com/greatliontech/buf-rules/.github/workflows/*@refs/**" {
 		t.Fatalf("unexpected GitHub default OIDC: ok=%v iss=%q san=%q", okGH, issGH, sanGH)
@@ -2366,12 +2367,81 @@ func TestTrustPolicyEvaluationAndNoDowngradeInvariant(t *testing.T) {
 		t.Fatal("custom Git hosts MUST NOT derive an implicit default OIDC identity")
 	}
 
+	for _, ref := range []string{
+		"ghcr.io/greatliontech/pb-plugins/protocolbuffers/go:v1.36.12",
+		"ghcr.io/greatliontech/pb-plugins/go:v1.36.0",
+		"ghcr.io/greatliontech/pb-plugins/protocolbuffers/go@sha256:" + strings.Repeat("ab", 32),
+		"ghcr.io/greatliontech/pb-plugins/protocolbuffers/go:v1.36.12@sha256:" + strings.Repeat("ab", 32),
+	} {
+		issP, sanP, okP := deriveDefaultPluginOIDCIdentity(ref)
+		if !okP || issP != gitHubActionsOIDCIssuer || sanP != pbPluginsDefaultOIDCSAN {
+			t.Fatalf("deriveDefaultPluginOIDCIdentity(%q) = (%q, %q, %v), want canonical pb-plugins OIDC", ref, issP, sanP, okP)
+		}
+	}
+	for _, nonDefaultRef := range []string{
+		"ghcr.io/acme/protoc-gen-go:v1.36.0",
+		"ghcr.io/greatliontech/pb-plugins-evil/go:v1.36.0",
+		"ghcr.io/greatliontech/other-plugin:v1.0.0",
+		"ghcr.io/greatliontech/pb-plugins:v1.0.0",
+		"ghcr.io/greatliontech/pb-plugins/../evil:v1.0.0",
+		"ghcr.io/greatliontech/pb-plugins//go:v1.0.0",
+		"ghcr.io/greatliontech/pb-plugins/./go:v1.0.0",
+		"ghcr.io/greatliontech/pb-plugins/go/:v1.0.0",
+	} {
+		if _, _, ok := deriveDefaultPluginOIDCIdentity(nonDefaultRef); ok {
+			t.Fatalf("third-party/lookalike OCI plugin %q MUST NOT derive pb-plugins default OIDC", nonDefaultRef)
+		}
+	}
+
 	reqPolicy := &config.TrustConfig{Posture: config.PostureRequireProvenance}
 	if _, err := EvaluateModuleTrustRule(reqPolicy, "git.corp.internal/acme/protos", "https://git.corp.internal/acme/protos"); !errors.Is(err, ErrTrustPolicy) {
 		t.Fatalf("custom host under require-provenance without explicit identity/keys must fail with ErrTrustPolicy, got %v", err)
 	}
-	if _, err := EvaluatePluginTrustRule(reqPolicy, "ghcr.io/greatliontech/pb-plugins/go:v1.36.0"); !errors.Is(err, ErrTrustPolicy) {
-		t.Fatalf("OCI plugin under require-provenance without explicit identity/keys must fail with ErrTrustPolicy, got %v", err)
+	for _, nonDefaultRef := range []string{
+		"ghcr.io/acme/protoc-gen-go:v1.36.0",
+		"ghcr.io/greatliontech/pb-plugins-evil/go:v1.36.0",
+		"ghcr.io/greatliontech/pb-plugins:v1.0.0",
+	} {
+		if _, err := EvaluatePluginTrustRule(reqPolicy, nonDefaultRef); !errors.Is(err, ErrTrustPolicy) {
+			t.Fatalf("third-party OCI plugin %q under require-provenance without explicit identity/keys must fail with ErrTrustPolicy, got %v", nonDefaultRef, err)
+		}
+	}
+	rPBReq, err := EvaluatePluginTrustRule(reqPolicy, "ghcr.io/greatliontech/pb-plugins/protocolbuffers/go:v1.36.12")
+	if err != nil || rPBReq.Posture != config.PostureRequireProvenance || rPBReq.IssuerGlob != gitHubActionsOIDCIssuer || rPBReq.SANGlob != pbPluginsDefaultOIDCSAN || rPBReq.ExplicitAllowUnsigned {
+		t.Fatalf("pb-plugins under require-provenance mismatch: %+v, err=%v", rPBReq, err)
+	}
+	rPBDefault, err := EvaluatePluginTrustRule(nil, "ghcr.io/greatliontech/pb-plugins/protocolbuffers/go:v1.36.12")
+	if err != nil || rPBDefault.Posture != config.PostureAllowUnsigned || rPBDefault.IssuerGlob != gitHubActionsOIDCIssuer || rPBDefault.SANGlob != pbPluginsDefaultOIDCSAN || rPBDefault.ExplicitAllowUnsigned {
+		t.Fatalf("pb-plugins under default allow-unsigned mismatch: %+v, err=%v", rPBDefault, err)
+	}
+	rPBExplicitAllow, err := EvaluatePluginTrustRule(&config.TrustConfig{
+		Posture: config.PostureRequireProvenance,
+		Plugins: []config.TrustRule{{Prefix: "ghcr.io/greatliontech/pb-plugins/", Posture: config.PostureAllowUnsigned}},
+	}, "ghcr.io/greatliontech/pb-plugins/protocolbuffers/go:v1.36.12")
+	if err != nil || rPBExplicitAllow.Posture != config.PostureAllowUnsigned || !rPBExplicitAllow.ExplicitAllowUnsigned || rPBExplicitAllow.SANGlob != pbPluginsDefaultOIDCSAN {
+		t.Fatalf("pb-plugins under explicit allow-unsigned prefix rule mismatch: %+v, err=%v", rPBExplicitAllow, err)
+	}
+	// VerifyLockedPluginPin accepts a canonical `pb-plugins` image-signature pin under default `allow-unsigned` AND `require-provenance`,
+	// while rejecting forged SAN/issuer even under default `allow-unsigned`.
+	pbPin := config.PluginPin{
+		Ref:    "ghcr.io/greatliontech/pb-plugins/protocolbuffers/go:v1.36.12",
+		Scheme: "oci",
+		Digest: "sha256:" + strings.Repeat("11", 32),
+		Provenance: config.ProvenanceRecord{
+			Type:     config.ProvImageSignature,
+			Identity: &config.OIDCIdentity{Issuer: gitHubActionsOIDCIssuer, SAN: pbPluginsDefaultOIDCSAN},
+		},
+	}
+	if err := VerifyLockedPluginPin(nil, pbPin); err != nil {
+		t.Fatalf("VerifyLockedPluginPin(nil, pb-plugins) failed: %v", err)
+	}
+	if err := VerifyLockedPluginPin(reqPolicy, pbPin); err != nil {
+		t.Fatalf("VerifyLockedPluginPin(require-provenance, pb-plugins) failed: %v", err)
+	}
+	forgedPBPin := pbPin
+	forgedPBPin.Provenance.Identity = &config.OIDCIdentity{Issuer: gitHubActionsOIDCIssuer, SAN: "https://github.com/evil/pb-plugins/.github/workflows/publish.yaml@refs/heads/main"}
+	if err := VerifyLockedPluginPin(nil, forgedPBPin); !errors.Is(err, ErrTrustPolicy) {
+		t.Fatalf("VerifyLockedPluginPin(nil, forged pb-plugins) = %v, want ErrTrustPolicy", err)
 	}
 
 	// 2. Longest-prefix segment matching across `trust.modules` and `trust.plugins` (never matching partial segment `acmecorp` for `acme`).
@@ -2741,6 +2811,361 @@ func TestTrustPolicyEvaluationAndNoDowngradeInvariant(t *testing.T) {
 	if _, err := verifyGitProvenance(context.Background(), gitVerifySubject{Root: "."}, nil, EffectiveTrustRule{}, nil, nil, 0); !errors.Is(err, ErrTrustPolicy) {
 		t.Fatalf("zero-value EffectiveTrustRule (empty Posture) must return ErrTrustPolicy, got %v", err)
 	}
+
+	// Cross-version / cross-tag provenance ratchet exhaustive Cartesian matrix + property (`REQ-trust-no-downgrade`).
+	t.Run("ProvenanceRatchetExhaustiveAndProperty", func(t *testing.T) {
+		t.Parallel()
+		const (
+			plugRepo      = "ghcr.io/greatliontech/pb-plugins/protocolbuffers/go"
+			otherPlugRepo = "ghcr.io/greatliontech/pb-plugins/bufbuild/es"
+			nextPlugRef   = plugRepo + ":v1.36.13"
+			modPath       = "github.com/acme/orders"
+			otherModPath  = "github.com/acme/billing"
+			nextModVer    = "v1.2.0"
+		)
+		verifiedPlugRec := config.ProvenanceRecord{
+			Type:     config.ProvImageSignature,
+			Identity: &config.OIDCIdentity{Issuer: gitHubActionsOIDCIssuer, SAN: pbPluginsDefaultOIDCSAN},
+		}
+		verifiedModRec := config.ProvenanceRecord{
+			Type:         config.ProvGitSignedTag,
+			ObjectFormat: "sha1",
+			Object:       strings.Repeat("ab", 20),
+			Repo:         "https://github.com/acme/orders",
+			Identity:     &config.OIDCIdentity{Issuer: gitHubActionsOIDCIssuer, SAN: "https://github.com/acme/orders/.github/workflows/release.yml@refs/tags/v1.1.0"},
+		}
+		mkModPin := func(p, v string, pr config.ProvenanceRecord) config.ModulePin {
+			return config.ModulePin{Path: p, Version: v, Digest: "h1:" + strings.Repeat("A", 43) + "=", Provenance: pr}
+		}
+
+		checkCell := func(t interface {
+			Helper()
+			Fatalf(string, ...any)
+		}, isPlugin bool, prevState int, prevInRulesets, forRuleset, reverseOrder, nextVerified, allowDowngrade, emptyNone bool, trustMode int, noiseMods, noiseRules []config.ModulePin, noisePlugs []config.PluginPin, shuffle func(n int) []int) {
+			t.Helper()
+			noneRec := config.ProvenanceRecord{Type: config.ProvNone}
+			if emptyNone {
+				noneRec = config.ProvenanceRecord{}
+			}
+			permuteMods := func(s []config.ModulePin) []config.ModulePin {
+				if shuffle == nil || len(s) <= 1 {
+					return s
+				}
+				perm := shuffle(len(s))
+				out := make([]config.ModulePin, len(s))
+				for i, idx := range perm {
+					out[i] = s[idx]
+				}
+				return out
+			}
+			permutePlugs := func(s []config.PluginPin) []config.PluginPin {
+				if shuffle == nil || len(s) <= 1 {
+					return s
+				}
+				perm := shuffle(len(s))
+				out := make([]config.PluginPin, len(s))
+				for i, idx := range perm {
+					out[i] = s[idx]
+				}
+				return out
+			}
+			permuteRules := func(s []config.TrustRule) []config.TrustRule {
+				if shuffle == nil || len(s) <= 1 {
+					return s
+				}
+				perm := shuffle(len(s))
+				out := make([]config.TrustRule, len(s))
+				for i, idx := range perm {
+					out[i] = s[idx]
+				}
+				return out
+			}
+
+			if isPlugin {
+				// Plugin prevState 0..8:
+				// 0: nil, 1: empty, 2: prev none, 3: prev verified (other), 4: prev verified (same),
+				// 5: prev verified (other repo), 6: mixed none + verified (both other),
+				// 7: prev verified (other) + same tag pinned none (authorized coexistence),
+				// 8: prev verified (same) + same tag pinned none (corrupted duplicate)
+				wantBlocked := !allowDowngrade && !nextVerified &&
+					(prevState == 4 || prevState == 8 || ((prevState == 3 || prevState == 6) && trustMode != 3))
+				var lock *config.LockFile
+				switch prevState {
+				case 0:
+					lock = nil
+				case 1:
+					lock = &config.LockFile{Version: 1}
+				case 2:
+					lock = &config.LockFile{Version: 1, Plugins: []config.PluginPin{{Ref: plugRepo + ":v1.36.12", Scheme: "oci", Digest: "sha256:" + strings.Repeat("aa", 32), Provenance: noneRec}}}
+				case 3:
+					lock = &config.LockFile{Version: 1, Plugins: []config.PluginPin{{Ref: plugRepo + ":v1.36.12", Scheme: "oci", Digest: "sha256:" + strings.Repeat("aa", 32), Provenance: verifiedPlugRec}}}
+				case 4:
+					lock = &config.LockFile{Version: 1, Plugins: []config.PluginPin{{Ref: nextPlugRef, Scheme: "oci", Digest: "sha256:" + strings.Repeat("aa", 32), Provenance: verifiedPlugRec}}}
+				case 5:
+					lock = &config.LockFile{Version: 1, Plugins: []config.PluginPin{{Ref: otherPlugRepo + ":v2.0.0", Scheme: "oci", Digest: "sha256:" + strings.Repeat("aa", 32), Provenance: verifiedPlugRec}}}
+				case 6:
+					lock = &config.LockFile{Version: 1, Plugins: []config.PluginPin{
+						{Ref: plugRepo + ":v1.36.11", Scheme: "oci", Digest: "sha256:" + strings.Repeat("aa", 32), Provenance: noneRec},
+						{Ref: plugRepo + ":v1.36.12", Scheme: "oci", Digest: "sha256:" + strings.Repeat("bb", 32), Provenance: verifiedPlugRec},
+					}}
+				case 7:
+					lock = &config.LockFile{Version: 1, Plugins: []config.PluginPin{
+						{Ref: plugRepo + ":v1.36.12", Scheme: "oci", Digest: "sha256:" + strings.Repeat("aa", 32), Provenance: verifiedPlugRec},
+						{Ref: nextPlugRef, Scheme: "oci", Digest: "sha256:" + strings.Repeat("bb", 32), Provenance: noneRec},
+					}}
+				case 8:
+					lock = &config.LockFile{Version: 1, Plugins: []config.PluginPin{
+						{Ref: nextPlugRef, Scheme: "oci", Digest: "sha256:" + strings.Repeat("aa", 32), Provenance: noneRec},
+						{Ref: nextPlugRef, Scheme: "oci", Digest: "sha256:" + strings.Repeat("bb", 32), Provenance: verifiedPlugRec},
+					}}
+				}
+				if lock != nil {
+					if len(noisePlugs) > 0 {
+						lock.Plugins = append(lock.Plugins, noisePlugs...)
+					}
+					if reverseOrder && len(lock.Plugins) > 1 {
+						slices.Reverse(lock.Plugins)
+					}
+					lock.Plugins = permutePlugs(lock.Plugins)
+				}
+				var tc *config.TrustConfig
+				switch trustMode {
+				case 1:
+					tc = &config.TrustConfig{Posture: config.PostureAllowUnsigned}
+				case 2:
+					tc = &config.TrustConfig{Posture: config.PostureRequireProvenance}
+				case 3:
+					tc = &config.TrustConfig{Posture: config.PostureAllowUnsigned, Plugins: []config.TrustRule{{Prefix: plugRepo, Posture: config.PostureAllowUnsigned}}}
+				case 4:
+					tc = &config.TrustConfig{Posture: config.PostureAllowUnsigned, Plugins: permuteRules([]config.TrustRule{
+						{Prefix: "ghcr.io/greatliontech/pb-plugins/", Posture: config.PostureAllowUnsigned},
+						{Prefix: plugRepo, Posture: config.PostureRequireProvenance},
+					})}
+				}
+				nextPin := config.PluginPin{Ref: nextPlugRef, Scheme: "oci", Digest: "sha256:" + strings.Repeat("cc", 32), Provenance: noneRec}
+				if nextVerified {
+					nextPin.Provenance = verifiedPlugRec
+				}
+				err := VerifyPluginPinRatchet(tc, lock, nextPin, allowDowngrade)
+				if wantBlocked {
+					if !errors.Is(err, ErrNoDowngrade) {
+						t.Fatalf("plugin ratchet: want ErrNoDowngrade (prevState=%d rev=%v nextVerified=%v allowDowngrade=%v trustMode=%d), got %v",
+							prevState, reverseOrder, nextVerified, allowDowngrade, trustMode, err)
+					}
+				} else if err != nil {
+					t.Fatalf("plugin ratchet: unexpected error (prevState=%d rev=%v nextVerified=%v allowDowngrade=%v trustMode=%d): %v",
+						prevState, reverseOrder, nextVerified, allowDowngrade, trustMode, err)
+				}
+				return
+			}
+
+			// Module / ruleset prevState 0..10:
+			// 0..6: nil, empty, prev none, prev verified (other), prev verified (same), prev verified (other mod), mixed none+verified (other)
+			// 7: authorized active same-section unsigned coexistence:
+			//    - forRuleset=true:  Modules has v1.1.0 (verified), Rulesets has v1.2.0 (none) -> allowed!
+			//    - forRuleset=false: Modules has v1.1.0 (verified) + v1.2.0 (none, SemVer max!) -> allowed!
+			// 8: corrupted same-coordinate duplicate across sections (v1.2.0 verified + v1.2.0 none) -> ALWAYS blocked!
+			// 9: superseded lower MVS edge in Modules (v0.9.0 none < v1.1.0 verified, next=v0.9.0) -> blocked!
+			// 10: cross-section sameUnsigned leakage (unsigned v0.9.0 in OTHER section, verified v1.1.0 in target section, next=v0.9.0) -> blocked!
+			curNextVer := nextModVer
+			if prevState == 9 || prevState == 10 {
+				curNextVer = "v0.9.0"
+			}
+			var lock *config.LockFile
+			addPin := func(lf *config.LockFile, pin config.ModulePin) {
+				if prevInRulesets {
+					lf.Rulesets = append(lf.Rulesets, pin)
+				} else {
+					lf.Modules = append(lf.Modules, pin)
+				}
+			}
+			addOtherSectionPin := func(lf *config.LockFile, pin config.ModulePin) {
+				if prevInRulesets {
+					lf.Modules = append(lf.Modules, pin)
+				} else {
+					lf.Rulesets = append(lf.Rulesets, pin)
+				}
+			}
+			switch prevState {
+			case 0:
+				lock = nil
+			case 1:
+				lock = &config.LockFile{Version: 1}
+			case 2:
+				lock = &config.LockFile{Version: 1}
+				addPin(lock, mkModPin(modPath, "v1.1.0", noneRec))
+			case 3:
+				lock = &config.LockFile{Version: 1}
+				addPin(lock, mkModPin(modPath, "v1.1.0", verifiedModRec))
+			case 4:
+				lock = &config.LockFile{Version: 1}
+				addPin(lock, mkModPin(modPath, curNextVer, verifiedModRec))
+			case 5:
+				lock = &config.LockFile{Version: 1}
+				otherRec := verifiedModRec
+				otherRec.Repo = "https://github.com/acme/billing"
+				addPin(lock, mkModPin(otherModPath, "v1.1.0", otherRec))
+			case 6:
+				lock = &config.LockFile{Version: 1}
+				addPin(lock, mkModPin(modPath, "v1.0.0", noneRec))
+				addPin(lock, mkModPin(modPath, "v1.1.0", verifiedModRec))
+			case 7:
+				lock = &config.LockFile{Version: 1}
+				if forRuleset {
+					lock.Modules = append(lock.Modules, mkModPin(modPath, "v1.1.0", verifiedModRec))
+					lock.Rulesets = append(lock.Rulesets, mkModPin(modPath, curNextVer, noneRec))
+				} else {
+					lock.Modules = append(lock.Modules, mkModPin(modPath, "v1.1.0", verifiedModRec))
+					lock.Modules = append(lock.Modules, mkModPin(modPath, curNextVer, noneRec))
+				}
+			case 8:
+				lock = &config.LockFile{Version: 1}
+				addPin(lock, mkModPin(modPath, curNextVer, noneRec))
+				addOtherSectionPin(lock, mkModPin(modPath, curNextVer, verifiedModRec))
+			case 9:
+				lock = &config.LockFile{Version: 1}
+				lock.Modules = append(lock.Modules, mkModPin(modPath, "v0.9.0", noneRec))
+				lock.Modules = append(lock.Modules, mkModPin(modPath, "v1.1.0", verifiedModRec))
+			case 10:
+				lock = &config.LockFile{Version: 1}
+				if forRuleset {
+					lock.Modules = append(lock.Modules, mkModPin(modPath, "v0.9.0", noneRec))
+					lock.Rulesets = append(lock.Rulesets, mkModPin(modPath, "v1.1.0", verifiedModRec))
+				} else {
+					lock.Rulesets = append(lock.Rulesets, mkModPin(modPath, "v0.9.0", noneRec))
+					lock.Modules = append(lock.Modules, mkModPin(modPath, "v1.1.0", verifiedModRec))
+				}
+			}
+			if lock != nil {
+				if len(noiseMods) > 0 {
+					lock.Modules = append(lock.Modules, noiseMods...)
+				}
+				if len(noiseRules) > 0 {
+					lock.Rulesets = append(lock.Rulesets, noiseRules...)
+				}
+				if reverseOrder {
+					slices.Reverse(lock.Modules)
+					slices.Reverse(lock.Rulesets)
+				}
+				lock.Modules = permuteMods(lock.Modules)
+				lock.Rulesets = permuteMods(lock.Rulesets)
+			}
+			var tc *config.TrustConfig
+			switch trustMode {
+			case 1:
+				tc = &config.TrustConfig{Posture: config.PostureAllowUnsigned}
+			case 2:
+				tc = &config.TrustConfig{Posture: config.PostureRequireProvenance}
+			case 3:
+				tc = &config.TrustConfig{Posture: config.PostureAllowUnsigned, Modules: []config.TrustRule{{Prefix: modPath, Posture: config.PostureAllowUnsigned}}}
+			case 4:
+				tc = &config.TrustConfig{Posture: config.PostureAllowUnsigned, Modules: permuteRules([]config.TrustRule{
+					{Prefix: "github.com/acme/", Posture: config.PostureAllowUnsigned},
+					{Prefix: modPath, Posture: config.PostureRequireProvenance},
+				})}
+			}
+			nextPin := mkModPin(modPath, curNextVer, noneRec)
+			if nextVerified {
+				nextPin.Provenance = verifiedModRec
+			}
+			err := VerifyModulePinRatchet(tc, lock, nextPin, forRuleset, allowDowngrade)
+			wantBlocked := !allowDowngrade && !nextVerified &&
+				(prevState == 4 || prevState == 8 || ((prevState == 3 || prevState == 6 || prevState == 9 || prevState == 10) && trustMode != 3))
+			if wantBlocked {
+				if !errors.Is(err, ErrNoDowngrade) {
+					t.Fatalf("module ratchet: want ErrNoDowngrade (prevState=%d prevInRulesets=%v forRuleset=%v rev=%v nextVerified=%v allowDowngrade=%v trustMode=%d), got %v",
+						prevState, prevInRulesets, forRuleset, reverseOrder, nextVerified, allowDowngrade, trustMode, err)
+				}
+			} else if err != nil {
+				t.Fatalf("module ratchet: unexpected error (prevState=%d prevInRulesets=%v forRuleset=%v rev=%v nextVerified=%v allowDowngrade=%v trustMode=%d): %v",
+					prevState, prevInRulesets, forRuleset, reverseOrder, nextVerified, allowDowngrade, trustMode, err)
+			}
+		}
+
+		// 1. Exhaustive Cartesian sweep over every single interaction cell (zero sampling blind spots!).
+		for _, isPlugin := range []bool{false, true} {
+			maxState := 10
+			if isPlugin {
+				maxState = 8
+			}
+			for prevState := 0; prevState <= maxState; prevState++ {
+				inRulesetVals := []bool{false}
+				forRulesetVals := []bool{false}
+				if !isPlugin {
+					inRulesetVals = []bool{false, true}
+					forRulesetVals = []bool{false, true}
+				}
+				for _, prevInRulesets := range inRulesetVals {
+					for _, forRuleset := range forRulesetVals {
+						for _, reverseOrder := range []bool{false, true} {
+							for _, nextVerified := range []bool{false, true} {
+								for _, allowDowngrade := range []bool{false, true} {
+									for _, emptyNone := range []bool{false, true} {
+										for trustMode := 0; trustMode <= 4; trustMode++ {
+											checkCell(t, isPlugin, prevState, prevInRulesets, forRuleset, reverseOrder, nextVerified, allowDowngrade, emptyNone, trustMode, nil, nil, nil, nil)
+										}
+									}
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+
+		// 2. Rapid randomized fuzz over unrelated noise pins, multi-element slice permutations, and TrustRule permutations.
+		rapid.Check(t, func(rt *rapid.T) {
+			isPlugin := rapid.Bool().Draw(rt, "isPlugin")
+			maxState := 10
+			if isPlugin {
+				maxState = 8
+			}
+			nNoise := rapid.IntRange(0, 5).Draw(rt, "nNoise")
+			var noiseMods, noiseRules []config.ModulePin
+			var noisePlugs []config.PluginPin
+			for i := range nNoise {
+				isVer := rapid.Bool().Draw(rt, fmt.Sprintf("noiseVer_%d", i))
+				prMod := config.ProvenanceRecord{Type: config.ProvNone}
+				prPlug := config.ProvenanceRecord{Type: config.ProvNone}
+				if isVer {
+					prMod = verifiedModRec
+					prMod.Repo = fmt.Sprintf("https://github.com/noise/repo%d", i)
+					prPlug = verifiedPlugRec
+				}
+				noiseMods = append(noiseMods, mkModPin(fmt.Sprintf("github.com/noise/repo%d", i), fmt.Sprintf("v0.%d.0", i+1), prMod))
+				noiseRules = append(noiseRules, mkModPin(fmt.Sprintf("github.com/noise/rule%d", i), fmt.Sprintf("v0.%d.0", i+1), prMod))
+				noisePlugs = append(noisePlugs, config.PluginPin{
+					Ref:        fmt.Sprintf("ghcr.io/noise/plug%d:v1.%d.0", i, i),
+					Scheme:     "oci",
+					Digest:     "sha256:" + strings.Repeat("ef", 32),
+					Provenance: prPlug,
+				})
+			}
+			shuffle := func(n int) []int {
+				idxs := make([]int, n)
+				for i := range idxs {
+					idxs[i] = i
+				}
+				return rapid.Permutation(idxs).Draw(rt, fmt.Sprintf("perm_%d", n))
+			}
+			checkCell(
+				rt,
+				isPlugin,
+				rapid.IntRange(0, maxState).Draw(rt, "prevState"),
+				rapid.Bool().Draw(rt, "prevInRulesets"),
+				rapid.Bool().Draw(rt, "forRuleset"),
+				false,
+				rapid.Bool().Draw(rt, "nextVerified"),
+				rapid.Bool().Draw(rt, "allowDowngrade"),
+				rapid.Bool().Draw(rt, "emptyNone"),
+				rapid.IntRange(0, 4).Draw(rt, "trustMode"),
+				noiseMods,
+				noiseRules,
+				noisePlugs,
+				shuffle,
+			)
+		})
+	})
 
 	// Also verify end-to-end `Client.Fetch` with `ExistingPin`: refuses downgrade when `AllowPinUpdate == false`,
 	// and succeeds when `AllowPinUpdate == true` (`pb dep update <target>`)!

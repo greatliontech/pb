@@ -481,17 +481,30 @@ func (a *Acquirer) verifyIdentity(ctx context.Context, id ocifs.ResolvedIdentity
 	}
 
 	digestStr := id.Digest.String()
-	needProvenance := rule.Posture == config.PostureRequireProvenance ||
-		(av.existingPin != nil && !av.allowPinUpdate && av.existingPin.Provenance.Type != "" && av.existingPin.Provenance.Type != config.ProvNone)
+	hasVerifier := len(rule.Keys) > 0 || (rule.IssuerGlob != "" && rule.SANGlob != "")
+	existingVerified := av.existingPin != nil && !av.allowPinUpdate && isVerifiedProvenance(av.existingPin.Provenance)
+	needProvenance := rule.Posture == config.PostureRequireProvenance || existingVerified
+	wantOpportunistic := hasVerifier && !needProvenance &&
+		(av.existingPin == nil || av.allowPinUpdate || av.allowProvenanceUpgrade)
+
+	if !needProvenance && !wantOpportunistic {
+		av.verifiedPin = config.PluginPin{
+			Ref:        av.declaredRef,
+			Scheme:     "oci",
+			Digest:     digestStr,
+			Provenance: config.ProvenanceRecord{Type: config.ProvNone},
+		}
+		return nil
+	}
 
 	if av.pullPolicy != ocifs.PullAlways {
 		cached, hasCached, lErr := a.evidence.Load(digestStr)
 		if lErr != nil {
 			return lErr
 		}
-		if hasCached || av.pullPolicy == ocifs.PullNever || !needProvenance {
+		if hasCached || av.pullPolicy == ocifs.PullNever {
 			rec, vErr := VerifyOCIPluginProvenance(ctx, av.declaredRef, digestStr, toProvenanceCarriers(cached), rule, av.trustedRoot)
-			if vErr == nil {
+			if vErr == nil && (!wantOpportunistic || av.pullPolicy == ocifs.PullNever || isVerifiedProvenance(rec)) {
 				cand := config.PluginPin{
 					Ref:        av.declaredRef,
 					Scheme:     "oci",
@@ -527,7 +540,7 @@ func (a *Acquirer) verifyIdentity(ctx context.Context, id ocifs.ResolvedIdentity
 				if av.pullPolicy == ocifs.PullNever {
 					return transErr
 				}
-			} else if av.pullPolicy == ocifs.PullNever {
+			} else if av.pullPolicy == ocifs.PullNever && vErr != nil {
 				return vErr
 			}
 		}
@@ -548,22 +561,20 @@ func (a *Acquirer) verifyIdentity(ctx context.Context, id ocifs.ResolvedIdentity
 		}
 		discovered = append(discovered, carrier)
 
-		if needProvenance {
-			rec, vErr := VerifyOCIPluginProvenance(ctx, av.declaredRef, digestStr, toProvenanceCarriers([]ocifs.Carrier{carrier}), rule, av.trustedRoot)
-			if vErr == nil && rec.Type != config.ProvNone {
-				cand := config.PluginPin{
-					Ref:        av.declaredRef,
-					Scheme:     "oci",
-					Digest:     digestStr,
-					Provenance: rec,
+		rec, vErr := VerifyOCIPluginProvenance(ctx, av.declaredRef, digestStr, toProvenanceCarriers([]ocifs.Carrier{carrier}), rule, av.trustedRoot)
+		if vErr == nil && isVerifiedProvenance(rec) {
+			cand := config.PluginPin{
+				Ref:        av.declaredRef,
+				Scheme:     "oci",
+				Digest:     digestStr,
+				Provenance: rec,
+			}
+			if av.existingPin == nil || VerifyPluginPinTransition(*av.existingPin, cand, av.allowPinUpdate) == nil {
+				if sErr := a.evidence.Save(digestStr, []ocifs.Carrier{carrier}); sErr != nil {
+					return sErr
 				}
-				if av.existingPin == nil || VerifyPluginPinTransition(*av.existingPin, cand, av.allowPinUpdate) == nil {
-					if sErr := a.evidence.Save(digestStr, []ocifs.Carrier{carrier}); sErr != nil {
-						return sErr
-					}
-					av.verifiedPin = cand
-					return nil
-				}
+				av.verifiedPin = cand
+				return nil
 			}
 		}
 	}
@@ -586,7 +597,7 @@ func (a *Acquirer) verifyIdentity(ctx context.Context, id ocifs.ResolvedIdentity
 			return err
 		}
 	}
-	if len(discovered) > 0 {
+	if len(discovered) > 0 && isVerifiedProvenance(rec) {
 		if err := a.evidence.Save(digestStr, discovered); err != nil {
 			return err
 		}

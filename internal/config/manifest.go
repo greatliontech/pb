@@ -1312,6 +1312,19 @@ func parsePosture(n ast.Node, where string) (TrustPosture, error) {
 	}
 }
 
+// PBPluginsOCIRoot is the canonical OCI repository prefix for the official
+// `pb-plugins` catalog whose images derive a built-in Sigstore OIDC identity
+// (`REQ-trust-policy-eval`).
+const PBPluginsOCIRoot = "ghcr.io/greatliontech/pb-plugins"
+
+// IsPBPluginsTrustPrefix reports whether a `trust.plugins[].prefix` rule is
+// scoped strictly within the official `pb-plugins` catalog (`PBPluginsOCIRoot`
+// or a `/`-delimited subpath beneath it), allowing `require-provenance` without
+// repeating explicit `{issuer, san}` or `keys`.
+func IsPBPluginsTrustPrefix(prefix string) bool {
+	return prefix == PBPluginsOCIRoot || strings.HasPrefix(prefix, PBPluginsOCIRoot+"/")
+}
+
 func parseTrustRules(n ast.Node, where string, isPlugin bool) ([]TrustRule, error) {
 	seq, ok := n.(*ast.SequenceNode)
 	if !ok {
@@ -1407,7 +1420,7 @@ func parseTrustRules(n ast.Node, where string, isPlugin bool) ([]TrustRule, erro
 		if r.Posture == PostureAllowUnsigned && (hasOIDC || len(r.Keys) > 0) {
 			return nil, fmt.Errorf("%w: %s: allow-unsigned rule cannot declare identity or keys", ErrInvalidSchema, iw)
 		}
-		if isPlugin && r.Posture == PostureRequireProvenance && !hasOIDC && len(r.Keys) == 0 {
+		if isPlugin && r.Posture == PostureRequireProvenance && !hasOIDC && len(r.Keys) == 0 && !IsPBPluginsTrustPrefix(r.Prefix) {
 			return nil, fmt.Errorf("%w: %s: plugin require-provenance rule must specify {issuer, san} or keys", ErrInvalidSchema, iw)
 		}
 		out = append(out, r)

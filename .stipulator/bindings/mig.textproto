@@ -78,7 +78,7 @@ bindings {
   backend: "go"
   symbol: "github.com/greatliontech/pb/internal/dep.TidyProject"
   role: BINDING_ROLE_IMPLEMENTS
-  shape_hash: "0a048c8859c20d8bde4e91ec731f7181352240a3f0702a42855868c632be40a8"
+  shape_hash: "616cd682f22567e17443dd84133e6a4e657e68575dad76f30156416a811565da"
 }
 
 bindings {

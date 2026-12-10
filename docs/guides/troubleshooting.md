@@ -99,7 +99,7 @@ pb dep update ghcr.io/acme/protoc-gen-acme:v1.0.0
 ```
 
 > [!NOTE]
-> Untargeted `pb dep update` (with no arguments) **never** downgrades a module or ruleset pinned to a newer pseudo-version or prerelease ahead of the latest release tag, and refreshes all locked OCI plugin tags with `plugin_pull: always`. Targeted `pb dep update <owned-workspace-module>` is rejected because workspace members are edited locally.
+> Untargeted `pb dep update` (with no arguments) **never** downgrades a module or ruleset pinned to a newer pseudo-version or prerelease ahead of the latest release tag, and re-checks all locked OCI plugin tags with `plugin_pull: always` while still refusing silent digest re-tags or provenance drops (pass explicit named targets to authorize rotation or provenance downgrades). Targeted `pb dep update <owned-workspace-module>` is rejected because workspace members are edited locally.
 
 ### Where are `PBDIRECT` and `PBNOSUM`?
 
@@ -223,19 +223,19 @@ git -c gitsign.rekorMode=offline tag -s v1.0.0 -m "Release v1.0.0"
 
 Or use [`greatliontech/semrel-action@v0`](https://github.com/greatliontech/semrel-action) (`v0.1.1+`) with `sign-tag: gitsign` and `id-token: write` (`sign-tag` defaults to `none`), which enables offline Rekor mode automatically.
 
-### OCI plugin shows `provenance: none` in `pb.lock` even though it is signed
+### Third-party OCI plugin shows `provenance: none` in `pb.lock` even though it is signed
 
-Under `trust.posture: allow-unsigned` with no matching `trust.plugins` rule, OCI plugins record `provenance: none` because OCI image names have no implicit source-repo OIDC identity. Add an explicit `trust.plugins` rule naming `{issuer, san}` (or `keys:`) and re-run `pb dep tidy` to upgrade the pin in place to `image-signature` (or `image-pinned-key`):
+Official `ghcr.io/greatliontech/pb-plugins/*` images verify and lock `image-signature` automatically (even under default `allow-unsigned`). Third-party OCI image names have no implicit source-repo OIDC identity, so under default `allow-unsigned` without a matching rule they record `provenance: none`. Add an explicit `trust.plugins` rule naming `{issuer, san}` (or `keys:`) and re-run `pb dep tidy` to upgrade the pin in place to `image-signature` (or `image-pinned-key`):
 
 ```yaml title="oci-trust/pb.yaml"
 module: github.com/acme/orders
 trust:
   posture: allow-unsigned
   plugins:
-    - prefix: ghcr.io/greatliontech/pb-plugins/
+    - prefix: ghcr.io/acme/protoc-gen-custom
       posture: require-provenance
       issuer: https://token.actions.githubusercontent.com
-      san: https://github.com/greatliontech/pb-plugins/.github/workflows/publish.yaml@refs/heads/main
+      san: https://github.com/acme/protoc-gen-custom/.github/workflows/release.yml@refs/tags/**
 ```
 
 ```sh

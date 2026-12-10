@@ -93,8 +93,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-trust-policy-eval"
-  content_hash: "066c8436dac8fda1aa1f97cc595ba8d4ccabc2aef96304fd575d06ec15fc14b2"
-  source_hash: "ddc95977df78190401664e13ee79210e7ae5a89c5b22a43ce103c4df11af6173"
+  content_hash: "ad78670985eaa1273739a3c4b908147c52654daf5438dbb94448fea1b60f5657"
+  source_hash: "6b22e2c0b40685cb8a23718c114f76b2fa71660635470b834f68174c907d0466"
   backend: "go"
   symbol: "github.com/greatliontech/pb/internal/fetch.EvaluateModuleTrustRule"
   role: BINDING_ROLE_IMPLEMENTS
@@ -103,8 +103,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-trust-policy-eval"
-  content_hash: "066c8436dac8fda1aa1f97cc595ba8d4ccabc2aef96304fd575d06ec15fc14b2"
-  source_hash: "ddc95977df78190401664e13ee79210e7ae5a89c5b22a43ce103c4df11af6173"
+  content_hash: "ad78670985eaa1273739a3c4b908147c52654daf5438dbb94448fea1b60f5657"
+  source_hash: "6b22e2c0b40685cb8a23718c114f76b2fa71660635470b834f68174c907d0466"
   backend: "go"
   symbol: "github.com/greatliontech/pb/internal/fetch.OCIRepositoryOf"
   role: BINDING_ROLE_IMPLEMENTS
@@ -113,8 +113,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-trust-policy-eval"
-  content_hash: "066c8436dac8fda1aa1f97cc595ba8d4ccabc2aef96304fd575d06ec15fc14b2"
-  source_hash: "ddc95977df78190401664e13ee79210e7ae5a89c5b22a43ce103c4df11af6173"
+  content_hash: "ad78670985eaa1273739a3c4b908147c52654daf5438dbb94448fea1b60f5657"
+  source_hash: "6b22e2c0b40685cb8a23718c114f76b2fa71660635470b834f68174c907d0466"
   backend: "go"
   symbol: "github.com/greatliontech/pb/internal/fetch.EvaluatePluginTrustRule"
   role: BINDING_ROLE_IMPLEMENTS
@@ -123,8 +123,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-trust-policy-eval"
-  content_hash: "066c8436dac8fda1aa1f97cc595ba8d4ccabc2aef96304fd575d06ec15fc14b2"
-  source_hash: "ddc95977df78190401664e13ee79210e7ae5a89c5b22a43ce103c4df11af6173"
+  content_hash: "ad78670985eaa1273739a3c4b908147c52654daf5438dbb94448fea1b60f5657"
+  source_hash: "6b22e2c0b40685cb8a23718c114f76b2fa71660635470b834f68174c907d0466"
   backend: "go"
   symbol: "github.com/greatliontech/pb/internal/fetch.TestTrustPolicyEvaluationAndNoDowngradeInvariant"
   role: BINDING_ROLE_TESTS
@@ -133,8 +133,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-trust-no-downgrade"
-  content_hash: "8ce304a44cf153123bf1ce58815edd82c7a5f81e93034e7e67c4695da5bcea63"
-  source_hash: "aa0c719c07ac1d1c5ffad52defeaf9c671b6b6cff131a443283bc7045c8115e4"
+  content_hash: "da66fe763438a1ed1f1ee1c00328bcea4fdca3bf3a13969cca88d321b2137a8b"
+  source_hash: "cf6346fc70d7b0a1cd9ca29b41642d110919c8cedf7d7c01d4f45e5e320d4556"
   backend: "go"
   symbol: "github.com/greatliontech/pb/internal/fetch.VerifyLockedModulePin"
   role: BINDING_ROLE_IMPLEMENTS
@@ -143,8 +143,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-trust-no-downgrade"
-  content_hash: "8ce304a44cf153123bf1ce58815edd82c7a5f81e93034e7e67c4695da5bcea63"
-  source_hash: "aa0c719c07ac1d1c5ffad52defeaf9c671b6b6cff131a443283bc7045c8115e4"
+  content_hash: "da66fe763438a1ed1f1ee1c00328bcea4fdca3bf3a13969cca88d321b2137a8b"
+  source_hash: "cf6346fc70d7b0a1cd9ca29b41642d110919c8cedf7d7c01d4f45e5e320d4556"
   backend: "go"
   symbol: "github.com/greatliontech/pb/internal/fetch.VerifyLockedPluginPin"
   role: BINDING_ROLE_IMPLEMENTS
@@ -153,8 +153,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-trust-no-downgrade"
-  content_hash: "8ce304a44cf153123bf1ce58815edd82c7a5f81e93034e7e67c4695da5bcea63"
-  source_hash: "aa0c719c07ac1d1c5ffad52defeaf9c671b6b6cff131a443283bc7045c8115e4"
+  content_hash: "da66fe763438a1ed1f1ee1c00328bcea4fdca3bf3a13969cca88d321b2137a8b"
+  source_hash: "cf6346fc70d7b0a1cd9ca29b41642d110919c8cedf7d7c01d4f45e5e320d4556"
   backend: "go"
   symbol: "github.com/greatliontech/pb/internal/config.VerifyNoDowngrade"
   role: BINDING_ROLE_IMPLEMENTS
@@ -163,8 +163,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-trust-no-downgrade"
-  content_hash: "8ce304a44cf153123bf1ce58815edd82c7a5f81e93034e7e67c4695da5bcea63"
-  source_hash: "aa0c719c07ac1d1c5ffad52defeaf9c671b6b6cff131a443283bc7045c8115e4"
+  content_hash: "da66fe763438a1ed1f1ee1c00328bcea4fdca3bf3a13969cca88d321b2137a8b"
+  source_hash: "cf6346fc70d7b0a1cd9ca29b41642d110919c8cedf7d7c01d4f45e5e320d4556"
   backend: "go"
   symbol: "github.com/greatliontech/pb/internal/fetch.TestTrustPolicyEvaluationAndNoDowngradeInvariant"
   role: BINDING_ROLE_TESTS
@@ -219,4 +219,44 @@ bindings {
   symbol: "github.com/greatliontech/pb/internal/gen.TestOCIPluginProvenanceCarriersAndOfflineEvidenceStore"
   role: BINDING_ROLE_TESTS
   shape_hash: "1cfa5dadaa489e5a847f5734c0f75b906ea8bfc04ec92e3d4bd04ede4b2d210a"
+}
+
+bindings {
+  requirement_id: "REQ-trust-no-downgrade"
+  content_hash: "da66fe763438a1ed1f1ee1c00328bcea4fdca3bf3a13969cca88d321b2137a8b"
+  source_hash: "cf6346fc70d7b0a1cd9ca29b41642d110919c8cedf7d7c01d4f45e5e320d4556"
+  backend: "go"
+  symbol: "github.com/greatliontech/pb/internal/fetch.VerifyModulePinRatchet"
+  role: BINDING_ROLE_IMPLEMENTS
+  shape_hash: "e99cc417203298856d7f146a0ea538035bec62247f0302c6c68da6a28986f493"
+}
+
+bindings {
+  requirement_id: "REQ-trust-no-downgrade"
+  content_hash: "da66fe763438a1ed1f1ee1c00328bcea4fdca3bf3a13969cca88d321b2137a8b"
+  source_hash: "cf6346fc70d7b0a1cd9ca29b41642d110919c8cedf7d7c01d4f45e5e320d4556"
+  backend: "go"
+  symbol: "github.com/greatliontech/pb/internal/fetch.VerifyPluginPinRatchet"
+  role: BINDING_ROLE_IMPLEMENTS
+  shape_hash: "ab72885f915f64cd4dbfc4fc9722bbca690b66f838490226e9708b42e3a48434"
+}
+
+bindings {
+  requirement_id: "REQ-trust-policy-eval"
+  content_hash: "ad78670985eaa1273739a3c4b908147c52654daf5438dbb94448fea1b60f5657"
+  source_hash: "6b22e2c0b40685cb8a23718c114f76b2fa71660635470b834f68174c907d0466"
+  backend: "go"
+  symbol: "github.com/greatliontech/pb/internal/gen.TestPBPluginsDefaultOIDCOpportunisticVerifyAndCrossTagRatchet"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "65fcb3783089fe01b6ad6e40fcef32c8bf7c3d4c4fc4bcf035a55a6f226d536b"
+}
+
+bindings {
+  requirement_id: "REQ-trust-no-downgrade"
+  content_hash: "da66fe763438a1ed1f1ee1c00328bcea4fdca3bf3a13969cca88d321b2137a8b"
+  source_hash: "cf6346fc70d7b0a1cd9ca29b41642d110919c8cedf7d7c01d4f45e5e320d4556"
+  backend: "go"
+  symbol: "github.com/greatliontech/pb/internal/dep.TestCrossVersionAndCrossTagProvenanceRatchetEndToEnd"
+  role: BINDING_ROLE_TESTS
+  shape_hash: "5075b341bc618f607c6d66a5856a80c00f5dc02ca5570a8141f9ef530b9b37d7"
 }

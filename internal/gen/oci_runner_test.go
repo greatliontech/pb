@@ -1758,3 +1758,657 @@ func TestOCIPluginProvenanceUpgradeFromNoneAndExecutableNormalization(t *testing
 		}
 	}
 }
+
+func TestPBPluginsDefaultOIDCOpportunisticVerifyAndCrossTagRatchet(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	pluginBin := buildStaticTestPluginBinary(t)
+	sig := provtest.New(t)
+	hostPlat := runtime.GOOS + "/" + runtime.GOARCH
+
+	const (
+		pbIssuer = "https://token.actions.githubusercontent.com"
+		pbSAN    = "https://github.com/greatliontech/pb-plugins/.github/workflows/publish.yaml@refs/heads/main"
+		wrongSAN = "https://github.com/greatliontech/pb-plugins/.github/workflows/evil.yaml@refs/heads/main"
+	)
+
+	reg := newReferrersTestRegistry()
+	rt := newHostBoundTransport("ghcr.io", reg)
+
+	binData, err := os.ReadFile(pluginBin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pushDistinct := func(ref, marker string) *ocifs.Published {
+		t.Helper()
+		dir := t.TempDir()
+		entryName := "/bin/protoc-gen-pbtest"
+		if runtime.GOOS == "windows" {
+			entryName += ".exe"
+		}
+		full := filepath.Join(dir, filepath.FromSlash(strings.TrimPrefix(entryName, "/")))
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, binData, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "marker.txt"), []byte(marker), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		pub, pErr := PushPlugin(ctx, PushPluginOptions{
+			Reference:  ref,
+			Entrypoint: []string{entryName},
+			Platforms:  map[string]string{hostPlat: dir},
+			Transport:  rt,
+			Getenv:     func(string) string { return "" },
+		})
+		if pErr != nil {
+			t.Fatalf("PushPlugin(%s): %v", ref, pErr)
+		}
+		return pub
+	}
+
+	// Publish distinct-digest images:
+	// - signed official pb-plugins v1.36.12 and v1.36.14 (valid canonical OIDC)
+	// - unsigned official pb-plugins v1.36.13
+	// - wrong-SAN official pb-plugins v1.36.15
+	// - tampered-bundle official pb-plugins v1.36.16
+	// - signed third-party ghcr.io/acme/other:v1.0.0
+	refSigned1 := "ghcr.io/greatliontech/pb-plugins/protocolbuffers/go:v1.36.12"
+	pubSigned1 := pushDistinct(refSigned1, "v1.36.12")
+	bundle1 := sig.Bundle(t, pubSigned1.Digest.String(), pbSAN, pbIssuer, provtest.BundleOptions{})
+	attachBundleReferrer(t, rt, "ghcr.io/greatliontech/pb-plugins/protocolbuffers/go", pubSigned1.Digest, 512, bundle1.JSON)
+
+	refUnsigned := "ghcr.io/greatliontech/pb-plugins/protocolbuffers/go:v1.36.13"
+	pubUnsigned := pushDistinct(refUnsigned, "v1.36.13")
+
+	refSigned2 := "ghcr.io/greatliontech/pb-plugins/protocolbuffers/go:v1.36.14"
+	pubSigned2 := pushDistinct(refSigned2, "v1.36.14")
+	bundle2 := sig.Bundle(t, pubSigned2.Digest.String(), pbSAN, pbIssuer, provtest.BundleOptions{})
+	attachBundleReferrer(t, rt, "ghcr.io/greatliontech/pb-plugins/protocolbuffers/go", pubSigned2.Digest, 512, bundle2.JSON)
+
+	refWrongSAN := "ghcr.io/greatliontech/pb-plugins/protocolbuffers/go:v1.36.15"
+	pubWrongSAN := pushDistinct(refWrongSAN, "v1.36.15")
+	bundleWrong := sig.Bundle(t, pubWrongSAN.Digest.String(), wrongSAN, pbIssuer, provtest.BundleOptions{})
+	attachBundleReferrer(t, rt, "ghcr.io/greatliontech/pb-plugins/protocolbuffers/go", pubWrongSAN.Digest, 512, bundleWrong.JSON)
+
+	refTampered := "ghcr.io/greatliontech/pb-plugins/protocolbuffers/go:v1.36.16"
+	pubTampered := pushDistinct(refTampered, "v1.36.16")
+	// Attach bundle signed for `pubSigned1`'s digest to `pubTampered` (digest mismatch / tampered subject).
+	attachBundleReferrer(t, rt, "ghcr.io/greatliontech/pb-plugins/protocolbuffers/go", pubTampered.Digest, 512, bundle1.JSON)
+
+	refThirdParty := "ghcr.io/acme/other:v1.0.0"
+	pubThirdParty := pushDistinct(refThirdParty, "third-party")
+	bundleThird := sig.Bundle(t, pubThirdParty.Digest.String(), pbSAN, pbIssuer, provtest.BundleOptions{})
+	attachBundleReferrer(t, rt, "ghcr.io/acme/other", pubThirdParty.Digest, 512, bundleThird.JSON)
+
+	seenDigests := map[string]bool{
+		pubSigned1.Digest.String():    true,
+		pubUnsigned.Digest.String():   true,
+		pubSigned2.Digest.String():    true,
+		pubWrongSAN.Digest.String():   true,
+		pubTampered.Digest.String():   true,
+		pubThirdParty.Digest.String(): true,
+	}
+	if len(seenDigests) != 6 {
+		t.Fatalf("expected 6 distinct test image digests, got %d", len(seenDigests))
+	}
+
+	cacheDir := t.TempDir()
+	// 1. Default allow-unsigned (nil TrustConfig) opportunistically verifies and locks `pb-plugins`!
+	acqDefault, err := fetch.NewAcquirer(fetch.AcquirerOptions{
+		CacheDir:    cacheDir,
+		PullPolicy:  ocifs.PullIfNotPresent,
+		TrustedRoot: sig.TrustedRoot(),
+		Transport:   rt,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	res1, err := acqDefault.ResolvePlugin(ctx, refSigned1, nil, false)
+	if err != nil {
+		t.Fatalf("ResolvePlugin(default allow-unsigned, pb-plugins signed): %v", err)
+	}
+	if res1.Pin.Provenance.Type != config.ProvImageSignature || res1.Pin.Provenance.Identity == nil || res1.Pin.Provenance.Identity.SAN != pbSAN {
+		t.Fatalf("expected opportunistic image-signature with canonical pb-plugins SAN, got %+v", res1.Pin.Provenance)
+	}
+
+	// 2. Third-party signed image under default allow-unsigned stays `none` and does NOT cache carriers.
+	resThird, err := acqDefault.ResolvePlugin(ctx, refThirdParty, nil, false)
+	if err != nil {
+		t.Fatalf("ResolvePlugin(default allow-unsigned, third-party): %v", err)
+	}
+	if resThird.Pin.Provenance.Type != config.ProvNone {
+		t.Fatalf("third-party plugin under default allow-unsigned should record none, got %+v", resThird.Pin.Provenance)
+	}
+	if _, hasEv, _ := acqDefault.Evidence().Load(resThird.Pin.Digest); hasEv {
+		t.Fatal("third-party plugin under verifier-less allow-unsigned must not persist unverified carriers")
+	}
+
+	// 3. Wrong-SAN & tampered-subject `pb-plugins` under fresh allow-unsigned degrade to `none` WITHOUT polluting EvidenceStore.
+	for _, badRef := range []string{refWrongSAN, refTampered} {
+		resBad, bErr := acqDefault.ResolvePlugin(ctx, badRef, nil, false)
+		if bErr != nil {
+			t.Fatalf("ResolvePlugin(fresh allow-unsigned, %s): %v", badRef, bErr)
+		}
+		if resBad.Pin.Provenance.Type != config.ProvNone {
+			t.Fatalf("%s must not lock image-signature, got %+v", badRef, resBad.Pin.Provenance)
+		}
+		if _, hasEv, _ := acqDefault.Evidence().Load(resBad.Pin.Digest); hasEv {
+			t.Fatalf("%s invalid carrier must not be saved into EvidenceStore", badRef)
+		}
+	}
+
+	// 4. Unsigned `pb-plugins` under fresh allow-unsigned succeeds with `none`.
+	resUns, err := acqDefault.ResolvePlugin(ctx, refUnsigned, nil, false)
+	if err != nil {
+		t.Fatalf("ResolvePlugin(fresh allow-unsigned, unsigned pb-plugins): %v", err)
+	}
+	if resUns.Pin.Provenance.Type != config.ProvNone {
+		t.Fatalf("unsigned pb-plugins should record none, got %+v", resUns.Pin.Provenance)
+	}
+	_ = acqDefault.Close()
+
+	// 5. Offline PullNever re-verifies cached `pb-plugins` signature with zero network I/O!
+	rt.SetOffline(true)
+	acqOffline, err := fetch.NewAcquirer(fetch.AcquirerOptions{
+		CacheDir:    cacheDir,
+		PullPolicy:  ocifs.PullNever,
+		TrustedRoot: sig.TrustedRoot(),
+		Transport:   rt,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := acqOffline.ResolvePlugin(ctx, refSigned1, &res1.Pin, false); err != nil {
+		t.Fatalf("offline PullNever verification of opportunistically locked pb-plugins failed: %v", err)
+	}
+	_ = acqOffline.Close()
+	rt.SetOffline(false)
+
+	// 6. `trust.posture: require-provenance` with ZERO `trust.plugins` rules:
+	//    - valid `pb-plugins` passes
+	//    - unsigned & wrong-SAN `pb-plugins` fail ErrProvenanceRejected
+	//    - third-party plugin fails ErrTrustPolicy
+	reqTrust := &config.TrustConfig{Posture: config.PostureRequireProvenance}
+	acqReq, err := fetch.NewAcquirer(fetch.AcquirerOptions{
+		CacheDir:    t.TempDir(),
+		PullPolicy:  ocifs.PullIfNotPresent,
+		TrustConfig: reqTrust,
+		TrustedRoot: sig.TrustedRoot(),
+		Transport:   rt,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r, err := acqReq.ResolvePlugin(ctx, refSigned1, nil, false); err != nil || r.Pin.Provenance.Type != config.ProvImageSignature {
+		t.Fatalf("require-provenance without trust.plugins should verify pb-plugins: res=%+v err=%v", r, err)
+	}
+	if _, err := acqReq.ResolvePlugin(ctx, refUnsigned, nil, false); !errors.Is(err, fetch.ErrProvenanceRejected) {
+		t.Fatalf("unsigned pb-plugins under require-provenance = %v, want ErrProvenanceRejected", err)
+	}
+	if _, err := acqReq.ResolvePlugin(ctx, refWrongSAN, nil, false); !errors.Is(err, fetch.ErrProvenanceRejected) {
+		t.Fatalf("wrong-SAN pb-plugins under require-provenance = %v, want ErrProvenanceRejected", err)
+	}
+	if _, err := acqReq.ResolvePlugin(ctx, refTampered, nil, false); !errors.Is(err, fetch.ErrProvenanceRejected) {
+		t.Fatalf("tampered pb-plugins under require-provenance = %v, want ErrProvenanceRejected", err)
+	}
+	if _, err := acqReq.ResolvePlugin(ctx, refThirdParty, nil, false); !errors.Is(err, fetch.ErrTrustPolicy) {
+		t.Fatalf("third-party plugin under require-provenance without rule = %v, want ErrTrustPolicy", err)
+	}
+	_ = acqReq.Close()
+
+	// 7. Existing `none` pin for `pb-plugins` upgrades to `image-signature` under allow-unsigned
+	//    ONLY when `AllowProvenanceUpgrade: true` (stays `none` when false — including on warm shared
+	//    `EvidenceStore` caches, `PullNever`, and `PullAlways`!).
+	nonePin := config.PluginPin{
+		Ref:        refSigned1,
+		Scheme:     "oci",
+		Digest:     pubSigned1.Digest.String(),
+		Provenance: config.ProvenanceRecord{Type: config.ProvNone},
+	}
+	upgradeCache := t.TempDir()
+	for _, tc := range []struct {
+		name  string
+		cache string
+		pull  ocifs.PullPolicy
+	}{
+		{"cold_if_not_present", upgradeCache, ocifs.PullIfNotPresent},
+		{"warm_shared_evidence_if_not_present", cacheDir, ocifs.PullIfNotPresent},
+		{"warm_shared_evidence_pull_never", cacheDir, ocifs.PullNever},
+		{"cold_pull_always", upgradeCache, ocifs.PullAlways},
+		{"warm_shared_evidence_pull_always", cacheDir, ocifs.PullAlways},
+	} {
+		acqNoUpg, aErr := fetch.NewAcquirer(fetch.AcquirerOptions{
+			CacheDir:    tc.cache,
+			PullPolicy:  tc.pull,
+			TrustedRoot: sig.TrustedRoot(),
+			Transport:   rt,
+		})
+		if aErr != nil {
+			t.Fatal(aErr)
+		}
+		rStayNone, rErr := acqNoUpg.ResolvePlugin(ctx, refSigned1, &nonePin, false)
+		_ = acqNoUpg.Close()
+		if rErr != nil || rStayNone.Pin.Provenance.Type != config.ProvNone {
+			t.Fatalf("case %s: AllowProvenanceUpgrade=false on existing none pin must stay none: res=%+v err=%v", tc.name, rStayNone, rErr)
+		}
+	}
+	// Verifier-less third-party plugin under PullAlways + allow-unsigned stays `none` without caching carriers.
+	thirdAlwaysCache := t.TempDir()
+	acqThirdAlways, err := fetch.NewAcquirer(fetch.AcquirerOptions{
+		CacheDir:    thirdAlwaysCache,
+		PullPolicy:  ocifs.PullAlways,
+		TrustedRoot: sig.TrustedRoot(),
+		Transport:   rt,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rTA, rErr := acqThirdAlways.ResolvePlugin(ctx, refThirdParty, nil, false); rErr != nil || rTA.Pin.Provenance.Type != config.ProvNone {
+		t.Fatalf("third-party under PullAlways + default allow-unsigned: res=%+v err=%v", rTA, rErr)
+	}
+	if _, hasEv, _ := acqThirdAlways.Evidence().Load(pubThirdParty.Digest.String()); hasEv {
+		t.Fatal("third-party under PullAlways + default allow-unsigned must not save carriers")
+	}
+	_ = acqThirdAlways.Close()
+
+	acqUpg, err := fetch.NewAcquirer(fetch.AcquirerOptions{
+		CacheDir:               upgradeCache,
+		PullPolicy:             ocifs.PullIfNotPresent,
+		TrustedRoot:            sig.TrustedRoot(),
+		AllowProvenanceUpgrade: true,
+		Transport:              rt,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rUpgraded, err := acqUpg.ResolvePlugin(ctx, refSigned1, &nonePin, false)
+	if err != nil || rUpgraded.Pin.Provenance.Type != config.ProvImageSignature || rUpgraded.Pin.Digest != nonePin.Digest {
+		t.Fatalf("AllowProvenanceUpgrade=true under allow-unsigned should upgrade pb-plugins none -> image-signature: res=%+v err=%v", rUpgraded, err)
+	}
+	_ = acqUpg.Close()
+
+	// 8. End-to-end `gen.Generate` cross-tag ratchet on `pb.lock` (under default allow-unsigned):
+	//    - initial Generate locks signed `:v1.36.12`
+	//    - bumping to unsigned `:v1.36.13` fails closed with `ErrNoDowngrade` (leaving `pb.lock` untouched!)
+	//    - bumping to signed `:v1.36.14` succeeds
+	//    - explicit `trust.plugins` `posture: allow-unsigned` prefix rule permits bumping to unsigned `:v1.36.13`
+	//    - third-party signed plugin bumping to unsigned `:v1.1.0` with explicit `posture: allow-unsigned` succeeds
+	//    - multi-job coexistence (signed `:v1.36.12` + already-pinned unsigned `:v1.36.13`) passes `Generate(Locked: true)`
+	projDir := t.TempDir()
+	genCache := t.TempDir()
+	writeManifest := func(ref, trustBlock string) {
+		t.Helper()
+		yml := fmt.Sprintf("module: github.com/acme/demo\ngenerate:\n  plugins:\n    - ref: %s\n      out: gen\n%s", ref, trustBlock)
+		if err := os.WriteFile(filepath.Join(projDir, "pb.yaml"), []byte(yml), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	pbtest.WriteFilesIn(t, projDir, map[string]string{
+		"demo/v1/a.proto": "syntax = \"proto3\";\npackage demo.v1;\nmessage A {}\n",
+	})
+	writeManifest(refSigned1, "")
+
+	runGen := func(optsMod ...func(*GenerateOptions)) error {
+		gOpts := GenerateOptions{
+			WorkingDir:   projDir,
+			CacheDir:     genCache,
+			TrustedRoot:  sig.TrustedRoot(),
+			OCITransport: rt,
+			UpdateLock:   true,
+		}
+		for _, fn := range optsMod {
+			fn(&gOpts)
+		}
+		_, gErr := Generate(ctx, gOpts)
+		return gErr
+	}
+	if err := runGen(); err != nil {
+		t.Fatalf("initial Generate(signed v1.36.12): %v", err)
+	}
+	lockBefore, err := os.ReadFile(filepath.Join(projDir, "pb.lock"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(lockBefore), "type: image-signature") {
+		t.Fatalf("expected initial pb.lock to lock image-signature, got:\n%s", lockBefore)
+	}
+
+	// Bump to unsigned `:v1.36.13` without explicit opt-out -> MUST fail ErrNoDowngrade and leave pb.lock untouched!
+	writeManifest(refUnsigned, "")
+	if err := runGen(); !errors.Is(err, fetch.ErrNoDowngrade) {
+		t.Fatalf("Generate(unsigned v1.36.13 after verified v1.36.12) = %v, want ErrNoDowngrade", err)
+	}
+	lockAfterFail, _ := os.ReadFile(filepath.Join(projDir, "pb.lock"))
+	if !bytes.Equal(lockBefore, lockAfterFail) {
+		t.Fatalf("pb.lock mutated on failed ratchet:\nbefore:\n%s\nafter:\n%s", lockBefore, lockAfterFail)
+	}
+
+	// Bump to signed `:v1.36.14` -> MUST succeed!
+	writeManifest(refSigned2, "")
+	if err := runGen(); err != nil {
+		t.Fatalf("Generate(signed v1.36.14): %v", err)
+	}
+
+	// Explicit `trust.plugins` `posture: allow-unsigned` prefix rule -> permits unsigned `:v1.36.13`!
+	writeManifest(refUnsigned, "trust:\n  plugins:\n    - prefix: ghcr.io/greatliontech/pb-plugins/protocolbuffers/go\n      posture: allow-unsigned\n")
+	if err := runGen(); err != nil {
+		t.Fatalf("Generate(unsigned v1.36.13 with explicit allow-unsigned prefix rule): %v", err)
+	}
+
+	// Third-party signed plugin (`ghcr.io/acme/other:v1.0.0`) bumping to unsigned `:v1.1.0`
+	// with explicit `posture: allow-unsigned` rule MUST succeed in `Generate` (not fail on superseded `:v1.0.0`)!
+	refThirdUnsigned := "ghcr.io/acme/other:v1.1.0"
+	_ = pushDistinct(refThirdUnsigned, "third-party-unsigned")
+	thirdProj := t.TempDir()
+	pbtest.WriteFilesIn(t, thirdProj, map[string]string{
+		"demo/v1/a.proto": "syntax = \"proto3\";\npackage demo.v1;\nmessage A {}\n",
+	})
+	writeThird := func(ref, trustBlock string) {
+		t.Helper()
+		yml := fmt.Sprintf("module: github.com/acme/third\ngenerate:\n  plugins:\n    - ref: %s\n      out: gen\n%s", ref, trustBlock)
+		if err := os.WriteFile(filepath.Join(thirdProj, "pb.yaml"), []byte(yml), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeThird(refThirdParty, fmt.Sprintf("trust:\n  plugins:\n    - prefix: ghcr.io/acme/other\n      posture: require-provenance\n      issuer: %s\n      san: %s\n", pbIssuer, pbSAN))
+	if _, err := Generate(ctx, GenerateOptions{
+		WorkingDir:   thirdProj,
+		CacheDir:     genCache,
+		TrustedRoot:  sig.TrustedRoot(),
+		OCITransport: rt,
+		UpdateLock:   true,
+	}); err != nil {
+		t.Fatalf("initial Generate(signed third-party): %v", err)
+	}
+	writeThird(refThirdUnsigned, "trust:\n  plugins:\n    - prefix: ghcr.io/acme/other\n      posture: allow-unsigned\n")
+	if _, err := Generate(ctx, GenerateOptions{
+		WorkingDir:   thirdProj,
+		CacheDir:     genCache,
+		TrustedRoot:  sig.TrustedRoot(),
+		OCITransport: rt,
+		UpdateLock:   true,
+	}); err != nil {
+		t.Fatalf("Generate(unsigned third-party v1.1.0 with explicit allow-unsigned rule after signed v1.0.0): %v", err)
+	}
+	// Superseded signed `:v1.0.0` MUST have been pruned from `pb.lock` so subsequent `--locked` passes!
+	thirdLockBytes, err := os.ReadFile(filepath.Join(thirdProj, "pb.lock"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(thirdLockBytes), refThirdParty) {
+		t.Fatalf("expected superseded third-party pin %s to be pruned from pb.lock:\n%s", refThirdParty, thirdLockBytes)
+	}
+	if _, err := Generate(ctx, GenerateOptions{
+		WorkingDir:   thirdProj,
+		CacheDir:     genCache,
+		Locked:       true,
+		TrustedRoot:  sig.TrustedRoot(),
+		OCITransport: rt,
+	}); err != nil {
+		t.Fatalf("Generate(Locked: true) after explicit allow-unsigned third-party transition: %v", err)
+	}
+
+	// Upgrade unsigned -> signed -> silent rollback to unsigned MUST fail closed with `ErrNoDowngrade`
+	// because upgrading pruned the stale unsigned `:v1.36.13` pin from `pb.lock`!
+	rollbackProj := t.TempDir()
+	pbtest.WriteFilesIn(t, rollbackProj, map[string]string{
+		"demo/v1/a.proto": "syntax = \"proto3\";\npackage demo.v1;\nmessage A {}\n",
+	})
+	writeRB := func(ref string) {
+		t.Helper()
+		yml := fmt.Sprintf("module: github.com/acme/rb\ngenerate:\n  plugins:\n    - ref: %s\n      out: gen\n", ref)
+		if err := os.WriteFile(filepath.Join(rollbackProj, "pb.yaml"), []byte(yml), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeRB(refUnsigned)
+	if _, err := Generate(ctx, GenerateOptions{
+		WorkingDir:   rollbackProj,
+		CacheDir:     genCache,
+		TrustedRoot:  sig.TrustedRoot(),
+		OCITransport: rt,
+		UpdateLock:   true,
+	}); err != nil {
+		t.Fatalf("rollbackProj initial unsigned Generate: %v", err)
+	}
+	writeRB(refSigned2)
+	if _, err := Generate(ctx, GenerateOptions{
+		WorkingDir:   rollbackProj,
+		CacheDir:     genCache,
+		TrustedRoot:  sig.TrustedRoot(),
+		OCITransport: rt,
+		UpdateLock:   true,
+	}); err != nil {
+		t.Fatalf("rollbackProj upgrade to signed Generate: %v", err)
+	}
+	writeRB(refUnsigned)
+	if _, err := Generate(ctx, GenerateOptions{
+		WorkingDir:   rollbackProj,
+		CacheDir:     genCache,
+		TrustedRoot:  sig.TrustedRoot(),
+		OCITransport: rt,
+		UpdateLock:   true,
+	}); !errors.Is(err, fetch.ErrNoDowngrade) {
+		t.Fatalf("rollbackProj silent rollback signed -> previously-used unsigned = %v, want ErrNoDowngrade", err)
+	}
+
+	// Multi-job coexistence: `pb.lock` holds both verified `:v1.36.12` and previously-authorized unsigned `:v1.36.13` ->
+	// `Generate(AllJobs: true, Locked: true)` MUST succeed (not deadlock on its own lockfile)!
+	coexistProj := t.TempDir()
+	pbtest.WriteFilesIn(t, coexistProj, map[string]string{
+		"demo/v1/a.proto": "syntax = \"proto3\";\npackage demo.v1;\nmessage A {}\n",
+		"pb.yaml": fmt.Sprintf(
+			"module: github.com/acme/coexist\ngenerate:\n  plugins:\n    - ref: %s\n      out: gen1\n  jobs:\n    alt:\n      plugins:\n        - ref: %s\n          out: gen2\n",
+			refSigned1, refUnsigned,
+		),
+	})
+	coexistLock, err := config.FormatLock(&config.LockFile{
+		Version: 1,
+		Plugins: []config.PluginPin{
+			res1.Pin,
+			{Ref: refUnsigned, Scheme: "oci", Digest: pubUnsigned.Digest.String(), Provenance: config.ProvenanceRecord{Type: config.ProvNone}},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(coexistProj, "pb.lock"), coexistLock, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Generate(ctx, GenerateOptions{
+		WorkingDir:   coexistProj,
+		CacheDir:     genCache,
+		AllJobs:      true,
+		Locked:       true,
+		TrustedRoot:  sig.TrustedRoot(),
+		OCITransport: rt,
+	}); err != nil {
+		t.Fatalf("Generate(AllJobs, Locked) on authorized multi-job signed+unsigned coexistence lockfile: %v", err)
+	}
+
+	// 9. Multi-job partial run MUST NOT prune verified ratchet anchor for an unresolved job, and
+	//    `--plugin-override` MUST NOT mutate `pb.lock` or erase the verified ratchet anchor!
+	partialProj := t.TempDir()
+	pbtest.WriteFilesIn(t, partialProj, map[string]string{
+		"demo/v1/a.proto": "syntax = \"proto3\";\npackage demo.v1;\nmessage A {}\n",
+		"pb.yaml": fmt.Sprintf(
+			"module: github.com/acme/partial\ngenerate:\n  plugins:\n    - ref: %s\n      out: gen_other\n  jobs:\n    alt:\n      plugins:\n        - ref: %s\n          out: gen_go\n",
+			refThirdUnsigned, refSigned1,
+		),
+	})
+	if _, err := Generate(ctx, GenerateOptions{
+		WorkingDir:   partialProj,
+		CacheDir:     genCache,
+		AllJobs:      true,
+		UpdateLock:   true,
+		TrustedRoot:  sig.TrustedRoot(),
+		OCITransport: rt,
+	}); err != nil {
+		t.Fatalf("partialProj initial AllJobs Generate: %v", err)
+	}
+	partialLockInitial, _ := os.ReadFile(filepath.Join(partialProj, "pb.lock"))
+	// Edit jobs.alt to unsigned `:v1.36.13`, then run ONLY the default job -> MUST preserve verified `:v1.36.12`!
+	partialEdited := fmt.Sprintf(
+		"module: github.com/acme/partial\ngenerate:\n  plugins:\n    - ref: %s\n      out: gen_other\n  jobs:\n    alt:\n      plugins:\n        - ref: %s\n          out: gen_go\n",
+		refThirdUnsigned, refUnsigned,
+	)
+	if err := os.WriteFile(filepath.Join(partialProj, "pb.yaml"), []byte(partialEdited), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Generate(ctx, GenerateOptions{
+		WorkingDir:   partialProj,
+		CacheDir:     genCache,
+		UpdateLock:   true,
+		TrustedRoot:  sig.TrustedRoot(),
+		OCITransport: rt,
+	}); err != nil {
+		t.Fatalf("partialProj default-job-only Generate: %v", err)
+	}
+	partialLockAfterDefault, _ := os.ReadFile(filepath.Join(partialProj, "pb.lock"))
+	if !strings.Contains(string(partialLockAfterDefault), refSigned1) {
+		t.Fatalf("default-job Generate pruned verified anchor %s for unresolved jobs.alt:\n%s", refSigned1, partialLockAfterDefault)
+	}
+	if _, err := Generate(ctx, GenerateOptions{
+		WorkingDir:   partialProj,
+		CacheDir:     genCache,
+		Jobs:         []string{"alt"},
+		UpdateLock:   true,
+		TrustedRoot:  sig.TrustedRoot(),
+		OCITransport: rt,
+	}); !errors.Is(err, fetch.ErrNoDowngrade) {
+		t.Fatalf("partialProj Generate(--job alt) after default-job run = %v, want ErrNoDowngrade", err)
+	}
+
+	// `--plugin-override` on unsigned `:v1.36.13` (both alone AND mixed with a non-overridden sibling via `AllJobs: true`)
+	// MUST NOT create or mutate `pb.lock`, and MUST NOT delete verified `:v1.36.12`!
+	if err := os.WriteFile(filepath.Join(partialProj, "pb.lock"), partialLockInitial, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Generate(ctx, GenerateOptions{
+		WorkingDir:      partialProj,
+		CacheDir:        genCache,
+		Jobs:            []string{"alt"},
+		PluginOverrides: map[string]string{refUnsigned: pluginBin},
+		UpdateLock:      true,
+		TrustedRoot:     sig.TrustedRoot(),
+		OCITransport:    rt,
+	}); err != nil {
+		t.Fatalf("partialProj Generate(--job alt, --plugin-override): %v", err)
+	}
+	partialLockAfterOv, _ := os.ReadFile(filepath.Join(partialProj, "pb.lock"))
+	if !bytes.Equal(partialLockInitial, partialLockAfterOv) {
+		t.Fatalf("--plugin-override mutated pb.lock:\nbefore:\n%s\nafter:\n%s", partialLockInitial, partialLockAfterOv)
+	}
+	// Mixed non-overridden (`default`: refThirdUnsigned) + overridden (`alt`: refUnsigned) on a checkout with NO `pb.lock`
+	// MUST NOT create `pb.lock`, and with an existing `pb.lock` MUST leave it untouched!
+	if _, err := Generate(ctx, GenerateOptions{
+		WorkingDir:      partialProj,
+		CacheDir:        genCache,
+		AllJobs:         true,
+		PluginOverrides: map[string]string{refUnsigned: pluginBin},
+		UpdateLock:      true,
+		TrustedRoot:     sig.TrustedRoot(),
+		OCITransport:    rt,
+	}); err != nil {
+		t.Fatalf("partialProj Generate(AllJobs, mixed --plugin-override): %v", err)
+	}
+	partialLockAfterMixedOv, _ := os.ReadFile(filepath.Join(partialProj, "pb.lock"))
+	if !bytes.Equal(partialLockInitial, partialLockAfterMixedOv) {
+		t.Fatalf("mixed --plugin-override mutated pb.lock:\nbefore:\n%s\nafter:\n%s", partialLockInitial, partialLockAfterMixedOv)
+	}
+	mixedNoLockProj := t.TempDir()
+	pbtest.WriteFilesIn(t, mixedNoLockProj, map[string]string{
+		"demo/v1/a.proto": "syntax = \"proto3\";\npackage demo.v1;\nmessage A {}\n",
+		"pb.yaml":         partialEdited,
+	})
+	if _, err := Generate(ctx, GenerateOptions{
+		WorkingDir:      mixedNoLockProj,
+		CacheDir:        genCache,
+		AllJobs:         true,
+		PluginOverrides: map[string]string{refUnsigned: pluginBin},
+		UpdateLock:      true,
+		TrustedRoot:     sig.TrustedRoot(),
+		OCITransport:    rt,
+	}); err != nil {
+		t.Fatalf("mixedNoLockProj Generate(AllJobs, mixed --plugin-override): %v", err)
+	}
+	if _, stErr := os.Stat(filepath.Join(mixedNoLockProj, "pb.lock")); !errors.Is(stErr, os.ErrNotExist) {
+		t.Fatalf("mixed --plugin-override must not create pb.lock, stat err=%v", stErr)
+	}
+	if _, err := Generate(ctx, GenerateOptions{
+		WorkingDir:   partialProj,
+		CacheDir:     genCache,
+		Jobs:         []string{"alt"},
+		UpdateLock:   true,
+		TrustedRoot:  sig.TrustedRoot(),
+		OCITransport: rt,
+	}); !errors.Is(err, fetch.ErrNoDowngrade) {
+		t.Fatalf("partialProj Generate(--job alt) after --plugin-override = %v, want ErrNoDowngrade", err)
+	}
+
+	// `--config` override (both with `Module != ""` and `Module == ""`) sharing `ConfigDir == partialProj`
+	// MUST NOT mutate `pb.lock` (preserving both `modules:` and verified `plugins:` anchors byte-for-byte)!
+	parsedPartialLock, err := config.ParseLock(partialLockInitial)
+	if err != nil {
+		t.Fatal(err)
+	}
+	parsedPartialLock.Modules = []config.ModulePin{{
+		Path:       "github.com/acme/anchored",
+		Version:    "v1.0.0",
+		Digest:     "h1:" + strings.Repeat("A", 43) + "=",
+		Provenance: config.ProvenanceRecord{Type: config.ProvNone},
+	}}
+	partialLockWithMod, err := config.FormatLock(parsedPartialLock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(partialProj, "pb.lock"), partialLockWithMod, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name string
+		cfg  *config.Manifest
+	}{
+		{
+			name: "module_set",
+			cfg: &config.Manifest{
+				Module: "github.com/acme/partial",
+				Generate: &config.GenerateConfig{
+					GenerateJob: config.GenerateJob{
+						Plugins: []config.PluginSpec{{Ref: refThirdUnsigned, Out: "gen_alt"}},
+					},
+				},
+			},
+		},
+		{
+			name: "module_empty",
+			cfg: &config.Manifest{
+				Generate: &config.GenerateConfig{
+					GenerateJob: config.GenerateJob{
+						Inputs:  []config.InputSpec{{Path: "."}},
+						Plugins: []config.PluginSpec{{Ref: refThirdUnsigned, Out: "gen_alt2"}},
+					},
+				},
+			},
+		},
+	} {
+		if _, err := Generate(ctx, GenerateOptions{
+			WorkingDir:     partialProj,
+			ConfigOverride: tc.cfg,
+			ConfigDir:      partialProj,
+			CacheDir:       genCache,
+			UpdateLock:     true,
+			TrustedRoot:    sig.TrustedRoot(),
+			OCITransport:   rt,
+		}); err != nil {
+			t.Fatalf("partialProj Generate(ConfigOverride %s): %v", tc.name, err)
+		}
+		gotLock, _ := os.ReadFile(filepath.Join(partialProj, "pb.lock"))
+		if !bytes.Equal(partialLockWithMod, gotLock) {
+			t.Fatalf("ConfigOverride %s mutated pb.lock:\nbefore:\n%s\nafter:\n%s", tc.name, partialLockWithMod, gotLock)
+		}
+	}
+}

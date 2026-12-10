@@ -146,6 +146,47 @@ func (g *GitOrigin) DirectClientOptions(tb T) *fetch.ClientOptions {
 	}
 }
 
+// MultiGitDirectClientOptions returns *fetch.ClientOptions routing direct VCS
+// resolution across multiple in-memory GitOrigins keyed by `<owner>/<repo>`.
+func MultiGitDirectClientOptions(tb T, byRepoPath map[string]*GitOrigin) *fetch.ClientOptions {
+	markHelper(tb)
+	srcs, err := fetch.ParseProxyList("direct")
+	if err != nil {
+		tb.Fatalf("pbtest.MultiGitDirectClientOptions: %v", err)
+	}
+	pool := x509.NewCertPool()
+	norm := make(map[string]*GitOrigin, len(byRepoPath))
+	var fallback *GitOrigin
+	for _, k := range slices.Sorted(maps.Keys(byRepoPath)) {
+		g := byRepoPath[k]
+		pool.AddCert(g.srv.Certificate())
+		clean := strings.TrimSuffix(strings.Trim(k, "/"), ".git")
+		norm[clean] = g
+		if fallback == nil {
+			fallback = g
+		}
+	}
+	direct := fetch.NewDirectGitSource(fetch.DirectGitOptions{
+		RootCAs: pool,
+		HTTPSDialURLMapper: func(orig fetch.Origin) string {
+			clean := strings.TrimSuffix(strings.Trim(orig.RepoPath, "/"), ".git")
+			if g, ok := norm[clean]; ok {
+				return g.srv.URL + "/" + orig.DialRepoPath
+			}
+			if fallback != nil {
+				return fallback.srv.URL + "/" + orig.DialRepoPath
+			}
+			return orig.HTTPSDialURL
+		},
+	})
+	return &fetch.ClientOptions{
+		ProxySources:  srcs,
+		RootCAs:       pool,
+		Direct:        direct,
+		MetaURLMapper: func(string) string { return "" },
+	}
+}
+
 // Approvals returns a snapshot of recorded upload-pack approval requests.
 func (g *GitOrigin) Approvals() []transport.UploadApprovalRequest {
 	return g.repo.Approvals()

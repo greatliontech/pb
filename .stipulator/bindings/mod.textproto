@@ -108,7 +108,7 @@ bindings {
   backend: "go"
   symbol: "github.com/greatliontech/pb/internal/dep.TidyProject"
   role: BINDING_ROLE_IMPLEMENTS
-  shape_hash: "0a048c8859c20d8bde4e91ec731f7181352240a3f0702a42855868c632be40a8"
+  shape_hash: "616cd682f22567e17443dd84133e6a4e657e68575dad76f30156416a811565da"
 }
 
 bindings {
@@ -118,7 +118,7 @@ bindings {
   backend: "go"
   symbol: "github.com/greatliontech/pb/internal/dep.Get"
   role: BINDING_ROLE_IMPLEMENTS
-  shape_hash: "e56b36e3d92c47ac699175600191d8835e339a3004cba54806d95bd0498f8e93"
+  shape_hash: "a66f7a42fa9e814a02aaf761261c2dc96cf7f9e866918a4d090754d7c5c0b177"
 }
 
 bindings {
@@ -128,7 +128,7 @@ bindings {
   backend: "go"
   symbol: "github.com/greatliontech/pb/internal/dep.Update"
   role: BINDING_ROLE_IMPLEMENTS
-  shape_hash: "5720dd0983981b79d441ea7e64d516f5e38f5975ba3103dd931cb5cdbd052471"
+  shape_hash: "9f7c53b7f2af8892be694c2180d8d0d907f322a346beb2f8f68ae521953c080b"
 }
 
 bindings {

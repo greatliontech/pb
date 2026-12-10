@@ -179,7 +179,7 @@ jobs:
 
 ### Scheduled `pb dep update` Pull Request Workflow
 
-Keep direct `.proto` module versions, external rulesets, and OCI plugin digests fresh automatically on a weekly schedule:
+Keep direct `.proto` module versions and external rulesets fresh automatically on a weekly schedule (while failing closed if any upstream module or OCI plugin silently drops provenance or re-tags an immutable digest):
 
 ```yaml title=".github/workflows/proto-update.yml"
 name: Update Protobuf Dependencies

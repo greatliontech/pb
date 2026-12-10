@@ -376,10 +376,15 @@ func Generate(ctx context.Context, opts GenerateOptions) (*GenerateReport, error
 	if err != nil {
 		return nil, err
 	}
-	// Re-evaluate all existing locked plugin pins against active trust policy (`REQ-trust-no-downgrade`).
+	// Re-evaluate existing locked plugin pins against active trust policy (`REQ-trust-no-downgrade`).
+	// When unlocked, skip unreferenced pins so explicit `allow-unsigned` cross-tag transitions are
+	// governed by `VerifyPluginPinRatchet` rather than failing on superseded tags.
 	if existingLock != nil {
 		for _, pin := range existingLock.Plugins {
 			if _, overridden := loadedOverrides[pin.Ref]; overridden {
+				continue
+			}
+			if !opts.Locked && !seenOCIRef[pin.Ref] {
 				continue
 			}
 			if err := fetch.VerifyLockedPluginPin(effTrust, pin); err != nil {
@@ -426,6 +431,9 @@ func Generate(ctx context.Context, opts GenerateOptions) (*GenerateReport, error
 			if rErr != nil {
 				return nil, rErr
 			}
+			if rErr := fetch.VerifyPluginPinRatchet(effTrust, existingLock, res.Pin, false); rErr != nil {
+				return nil, rErr
+			}
 			resolvedByRef[ref] = res
 			pinnedList = append(pinnedList, res.Pin)
 		}
@@ -440,7 +448,7 @@ func Generate(ctx context.Context, opts GenerateOptions) (*GenerateReport, error
 		}
 	}
 
-	if err := syncGenerateLockfile(world, existingLock, onDiskLockBytes, hasDiskLock, pinnedList, opts.Locked, opts.UpdateLock); err != nil {
+	if err := syncGenerateLockfile(world, opts.ConfigOverride, loadedOverrides, existingLock, onDiskLockBytes, hasDiskLock, pinnedList, opts.Locked, opts.UpdateLock); err != nil {
 		return nil, err
 	}
 
@@ -938,6 +946,8 @@ func readProjectLock(world *schema.World, overlay *schema.Overlay, locked bool) 
 
 func syncGenerateLockfile(
 	world *schema.World,
+	cfgOverride *config.Manifest,
+	loadedOverrides map[string]*loadedOverride,
 	existingLock *config.LockFile,
 	onDiskRaw []byte,
 	hasDiskLock bool,
@@ -946,6 +956,9 @@ func syncGenerateLockfile(
 	updateLock bool,
 ) error {
 	if world == nil || world.LockPath == "" {
+		return nil
+	}
+	if !locked && (len(loadedOverrides) > 0 || cfgOverride != nil || world.HasConfigOverride()) {
 		return nil
 	}
 
@@ -961,7 +974,30 @@ func syncGenerateLockfile(
 	}
 
 	byRef := make(map[string]config.PluginPin, len(merged.Plugins)+len(newPins))
+	pruneStale := !locked && updateLock && (world.Mode == schema.ModeStandalone || world.Mode == schema.ModeWorkspace)
+	var declaredRefs map[string]bool
+	var unresolvedRepos map[string]bool
+	if pruneStale {
+		declaredRefs = collectDeclaredOCIPluginRefs(world)
+		existingRefSet := make(map[string]bool, len(merged.Plugins))
+		for _, p := range merged.Plugins {
+			existingRefSet[p.Ref] = true
+		}
+		newRefSet := make(map[string]bool, len(newPins))
+		for _, p := range newPins {
+			newRefSet[p.Ref] = true
+		}
+		unresolvedRepos = make(map[string]bool)
+		for dRef := range declaredRefs {
+			if !newRefSet[dRef] && !existingRefSet[dRef] {
+				unresolvedRepos[fetch.OCIRepositoryOf(dRef)] = true
+			}
+		}
+	}
 	for _, p := range merged.Plugins {
+		if pruneStale && !declaredRefs[p.Ref] && !unresolvedRepos[fetch.OCIRepositoryOf(p.Ref)] {
+			continue
+		}
 		byRef[p.Ref] = p
 	}
 	for _, p := range newPins {
@@ -993,4 +1029,33 @@ func syncGenerateLockfile(
 	}
 	world.Lock = merged
 	return nil
+}
+
+func collectDeclaredOCIPluginRefs(world *schema.World) map[string]bool {
+	declared := make(map[string]bool)
+	addManifest := func(m *config.Manifest) {
+		if m == nil || m.Generate == nil {
+			return
+		}
+		for _, pl := range m.Generate.Plugins {
+			if pl.Ref != "" {
+				declared[pl.Ref] = true
+			}
+		}
+		for _, job := range m.Generate.Jobs {
+			for _, pl := range job.Plugins {
+				if pl.Ref != "" {
+					declared[pl.Ref] = true
+				}
+			}
+		}
+	}
+	if world != nil {
+		for _, src := range world.Sources {
+			if src.IsOwned() {
+				addManifest(src.Manifest)
+			}
+		}
+	}
+	return declared
 }

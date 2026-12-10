@@ -50,6 +50,7 @@ const (
 	EvidenceGitSignedCommit = "git-signed-commit"
 	gitHubActionsOIDCIssuer = "https://token.actions.githubusercontent.com"
 	gitLabCIOIDCIssuer      = "https://gitlab.com"
+	pbPluginsDefaultOIDCSAN = "https://github.com/greatliontech/pb-plugins/.github/workflows/publish.yaml@refs/heads/main"
 )
 
 var loadEmbeddedRootOnce = sync.OnceValues(func() (*provenance.TrustedRoot, error) {
@@ -344,10 +345,11 @@ func formatProvenanceEnvelope(items []gitEvidence) ([]byte, error) {
 
 // EffectiveTrustRule represents the resolved longest-prefix trust decision for one module, ruleset, or OCI plugin (`REQ-trust-policy-eval`).
 type EffectiveTrustRule struct {
-	Posture    config.TrustPosture
-	IssuerGlob string
-	SANGlob    string
-	Keys       []provenance.PinnedKey
+	Posture               config.TrustPosture
+	ExplicitAllowUnsigned bool // true when a matching trust.modules/trust.plugins prefix rule explicitly set posture: allow-unsigned
+	IssuerGlob            string
+	SANGlob               string
+	Keys                  []provenance.PinnedKey
 }
 
 // matchSegmentPrefix reports whether `subject` matches `prefix` on a `/` segment boundary
@@ -453,7 +455,10 @@ func evaluateTrustRule(
 			return EffectiveTrustRule{}, false, fmt.Errorf("%w: %s rule %q with posture %q must not specify keys or {issuer, san}", ErrTrustPolicy, section, matched.Prefix, posture)
 		}
 	}
-	out := EffectiveTrustRule{Posture: posture}
+	out := EffectiveTrustRule{
+		Posture:               posture,
+		ExplicitAllowUnsigned: matched != nil && posture == config.PostureAllowUnsigned,
+	}
 	if matched != nil && len(matched.Keys) > 0 {
 		keys, err := parseKeys(matched.Keys)
 		if err != nil {
@@ -516,6 +521,23 @@ func OCIRepositoryOf(ref string) string {
 	return withoutDigest
 }
 
+// deriveDefaultPluginOIDCIdentity derives the canonical default `{issuer, san}`
+// OIDC identity for official `pb-plugins` OCI images strictly under
+// `ghcr.io/greatliontech/pb-plugins/*` (`REQ-trust-policy-eval`).
+func deriveDefaultPluginOIDCIdentity(pluginRef string) (issuerGlob, sanGlob string, ok bool) {
+	repoPart := OCIRepositoryOf(pluginRef)
+	prefix := config.PBPluginsOCIRoot + "/"
+	if !strings.HasPrefix(repoPart, prefix) || len(repoPart) <= len(prefix) {
+		return "", "", false
+	}
+	for seg := range strings.SplitSeq(repoPart[len(prefix):], "/") {
+		if seg == "" || seg == "." || seg == ".." {
+			return "", "", false
+		}
+	}
+	return gitHubActionsOIDCIssuer, pbPluginsDefaultOIDCSAN, true
+}
+
 // EvaluatePluginTrustRule resolves the longest-prefix `trust.plugins` rule for `pluginRef` (`REQ-trust-policy-eval`).
 func EvaluatePluginTrustRule(tc *config.TrustConfig, pluginRef string) (EffectiveTrustRule, error) {
 	withoutDigest, _, _ := strings.Cut(pluginRef, "@")
@@ -540,8 +562,13 @@ func EvaluatePluginTrustRule(tc *config.TrustConfig, pluginRef string) (Effectiv
 	if err != nil || explicitVerifier {
 		return out, err
 	}
+	if iss, san, ok := deriveDefaultPluginOIDCIdentity(pluginRef); ok {
+		out.IssuerGlob = iss
+		out.SANGlob = san
+		return out, nil
+	}
 	if out.Posture == config.PostureRequireProvenance {
-		return EffectiveTrustRule{}, fmt.Errorf("%w: OCI plugin %q requires provenance under trust policy, and OCI plugins have no implicit default OIDC identity; configure explicit {issuer, san} or pinned PKIX keys", ErrTrustPolicy, pluginRef)
+		return EffectiveTrustRule{}, fmt.Errorf("%w: OCI plugin %q requires provenance under trust policy, and this OCI plugin has no implicit default OIDC identity; configure explicit {issuer, san} or pinned PKIX keys", ErrTrustPolicy, pluginRef)
 	}
 	return out, nil
 }
@@ -895,6 +922,18 @@ func validateProvenanceOrigin(modPath, ver, repoURL, subtree string) (Origin, er
 	}, nil
 }
 
+func fallbackOriginURLForPath(modPath string) string {
+	segs := strings.Split(modPath, "/")
+	if len(segs) >= 3 {
+		return "https://" + segs[0] + "/" + segs[1] + "/" + segs[2]
+	}
+	return "https://" + modPath
+}
+
+func isVerifiedProvenance(pr config.ProvenanceRecord) bool {
+	return pr.Type != "" && pr.Type != config.ProvNone
+}
+
 // VerifyLockedModulePin re-evaluates a pinned `pb.lock` module or ruleset provenance record
 // against the active `TrustConfig` (`REQ-trust-no-downgrade`).
 func VerifyLockedModulePin(tc *config.TrustConfig, pin config.ModulePin) error {
@@ -909,13 +948,7 @@ func VerifyLockedModulePin(tc *config.TrustConfig, pin config.ModulePin) error {
 	}
 	repoURL := pr.Repo
 	if repoURL == "" {
-		// Derive synthetic https://<host>/<first-two-segments> when checking an unsigned pin against a newly tightened policy.
-		segs := strings.Split(pin.Path, "/")
-		if len(segs) >= 3 {
-			repoURL = "https://" + segs[0] + "/" + segs[1] + "/" + segs[2]
-		} else {
-			repoURL = "https://" + pin.Path
-		}
+		repoURL = fallbackOriginURLForPath(pin.Path)
 	}
 	rule, err := EvaluateModuleTrustRule(tc, pin.Path, repoURL)
 	if err != nil {
@@ -1085,4 +1118,145 @@ func VerifyPluginPinTransition(prev, next config.PluginPin, allowUpdate bool) er
 		return fmt.Errorf("%w: %v", ErrNoDowngrade, err)
 	}
 	return nil
+}
+
+// VerifyModulePinRatchet enforces cross-version no-downgrade (`REQ-trust-no-downgrade`):
+// when `existingLock` holds any verified provenance pin for `next.Path` (across
+// `modules` or `rulesets`), resolving another version of `next.Path` MUST NOT
+// silently drop to `provenance: none` unless authorized by `allowDowngrade`
+// (explicit named `pb dep update <target>`), an explicit `posture: allow-unsigned`
+// `trust.modules` prefix rule in `tc`, or an already-pinned active unsigned entry
+// at the exact same coordinate in the target section (`forRuleset`: `rulesets`;
+// `!forRuleset`: SemVer maximum in `modules`, excluding superseded MVS edges).
+// Same-coordinate verified -> none drops always fail unless `allowDowngrade` is true.
+func VerifyModulePinRatchet(
+	tc *config.TrustConfig,
+	existingLock *config.LockFile,
+	next config.ModulePin,
+	forRuleset bool,
+	allowDowngrade bool,
+) error {
+	if allowDowngrade || existingLock == nil || isVerifiedProvenance(next.Provenance) {
+		return nil
+	}
+	var prevVerified *config.ModulePin
+	scanVerified := func(pins []config.ModulePin) *config.ModulePin {
+		for i := range pins {
+			p := &pins[i]
+			if p.Path != next.Path || !isVerifiedProvenance(p.Provenance) {
+				continue
+			}
+			if p.Version == next.Version {
+				return p
+			}
+			if prevVerified == nil {
+				prevVerified = p
+			}
+		}
+		return nil
+	}
+	if same := scanVerified(existingLock.Modules); same != nil {
+		return fmt.Errorf("%w: %s@%s is unsigned, but pb.lock pins verified %s provenance (run `pb dep update %s@%s` to re-pin explicitly)",
+			ErrNoDowngrade, next.Path, next.Version, same.Provenance.Type, next.Path, next.Version)
+	}
+	if same := scanVerified(existingLock.Rulesets); same != nil {
+		return fmt.Errorf("%w: %s@%s is unsigned, but pb.lock pins verified %s provenance (run `pb dep update %s@%s` to re-pin explicitly)",
+			ErrNoDowngrade, next.Path, next.Version, same.Provenance.Type, next.Path, next.Version)
+	}
+	if prevVerified == nil {
+		return nil
+	}
+	if isActiveUnsignedPinInSection(existingLock, next.Path, next.Version, forRuleset) {
+		return nil
+	}
+	repoURL := prevVerified.Provenance.Repo
+	if repoURL == "" {
+		repoURL = fallbackOriginURLForPath(next.Path)
+	}
+	if rule, err := EvaluateModuleTrustRule(tc, next.Path, repoURL); err == nil && rule.ExplicitAllowUnsigned {
+		return nil
+	}
+	return fmt.Errorf("%w: %s@%s is unsigned, but pb.lock pins verified %s provenance for %s@%s (run `pb dep update %s@%s` or add an explicit allow-unsigned trust.modules rule if intentional)",
+		ErrNoDowngrade, next.Path, next.Version, prevVerified.Provenance.Type, prevVerified.Path, prevVerified.Version, next.Path, next.Version)
+}
+
+func isActiveUnsignedPinInSection(existingLock *config.LockFile, modPath, verStr string, forRuleset bool) bool {
+	if forRuleset {
+		for i := range existingLock.Rulesets {
+			p := &existingLock.Rulesets[i]
+			if p.Path == modPath && p.Version == verStr && !isVerifiedProvenance(p.Provenance) {
+				return true
+			}
+		}
+		return false
+	}
+	nextVer, err := mod.ParseVersion(verStr)
+	if err != nil {
+		return false
+	}
+	foundExactUnsigned := false
+	for i := range existingLock.Modules {
+		p := &existingLock.Modules[i]
+		if p.Path != modPath {
+			continue
+		}
+		pv, pErr := mod.ParseVersion(p.Version)
+		if pErr != nil {
+			return false
+		}
+		// Under pure MVS, any strictly lower version in `pb.lock.modules` was a
+		// superseded edge and cannot excuse a downgrade from a higher selected version.
+		if mod.Compare(pv, nextVer) > 0 {
+			return false
+		}
+		if p.Version == verStr && !isVerifiedProvenance(p.Provenance) {
+			foundExactUnsigned = true
+		}
+	}
+	return foundExactUnsigned
+}
+
+// VerifyPluginPinRatchet enforces cross-tag no-downgrade (`REQ-trust-no-downgrade`):
+// when `existingLock` holds any verified provenance pin for the same OCI
+// repository (`OCIRepositoryOf(next.Ref)`), resolving another tag of that
+// repository MUST NOT silently drop to `provenance: none` unless authorized by
+// `allowDowngrade` (explicit named `pb dep update <ref>`) or an explicit
+// `posture: allow-unsigned` `trust.plugins` prefix rule in `tc`. Same-tag drops
+// always fail unless `allowDowngrade` is true.
+func VerifyPluginPinRatchet(
+	tc *config.TrustConfig,
+	existingLock *config.LockFile,
+	next config.PluginPin,
+	allowDowngrade bool,
+) error {
+	if allowDowngrade || existingLock == nil || isVerifiedProvenance(next.Provenance) {
+		return nil
+	}
+	nextRepo := OCIRepositoryOf(next.Ref)
+	var prevVerified *config.PluginPin
+	sameUnsigned := false
+	for i := range existingLock.Plugins {
+		p := &existingLock.Plugins[i]
+		if !isVerifiedProvenance(p.Provenance) {
+			if p.Ref == next.Ref {
+				sameUnsigned = true
+			}
+			continue
+		}
+		if p.Ref == next.Ref {
+			return fmt.Errorf("%w: plugin %s is unsigned, but pb.lock pins verified %s provenance (run `pb dep update %s` to re-pin explicitly)",
+				ErrNoDowngrade, next.Ref, p.Provenance.Type, next.Ref)
+		}
+		if OCIRepositoryOf(p.Ref) == nextRepo && prevVerified == nil {
+			prevVerified = p
+		}
+	}
+	if prevVerified == nil || sameUnsigned {
+		return nil
+	}
+	if rule, err := EvaluatePluginTrustRule(tc, next.Ref); err == nil && rule.ExplicitAllowUnsigned {
+		return nil
+	}
+	return fmt.Errorf("%w: plugin %s is unsigned, but pb.lock pins verified %s provenance for %s (run `pb dep update %s` or add an explicit allow-unsigned trust.plugins rule if intentional)",
+		ErrNoDowngrade, next.Ref, prevVerified.Provenance.Type, prevVerified.Ref, next.Ref)
 }

@@ -420,6 +420,11 @@ trust:
     - prefix: ghcr.io/acme/
       issuer: https://token.actions.githubusercontent.com
       san: https://github.com/acme/*
+    - prefix: ghcr.io/greatliontech/pb-plugins
+    - prefix: ghcr.io/greatliontech/pb-plugins/
+      posture: require-provenance
+    - prefix: ghcr.io/greatliontech/pb-plugins/protocolbuffers/go
+      posture: require-provenance
 `,
 			`module: github.com/acme/payments
 rulesets: {}
@@ -563,6 +568,22 @@ breaking:
 				yml:  "module: github.com/acme/payments\ntrust:\n  plugins:\n    - prefix: ghcr.io/acme/\n",
 			},
 			{
+				name: "trust_plugin_pb_plugins_lookalike_without_identity_rejected",
+				yml:  "module: github.com/acme/payments\ntrust:\n  plugins:\n    - prefix: ghcr.io/greatliontech/pb-plugins-evil/\n",
+			},
+			{
+				name: "trust_plugin_org_too_broad_without_identity_rejected",
+				yml:  "module: github.com/acme/payments\ntrust:\n  plugins:\n    - prefix: ghcr.io/greatliontech/\n",
+			},
+			{
+				name: "trust_plugin_pb_plugins_bare_tag_without_identity_rejected",
+				yml:  "module: github.com/acme/payments\ntrust:\n  plugins:\n    - prefix: ghcr.io/greatliontech/pb-plugins:v1\n",
+			},
+			{
+				name: "trust_plugin_pb_plugins_allow_unsigned_with_issuer_rejected",
+				yml:  "module: github.com/acme/payments\ntrust:\n  plugins:\n    - prefix: ghcr.io/greatliontech/pb-plugins/\n      posture: allow-unsigned\n      issuer: https://token.actions.githubusercontent.com\n      san: https://github.com/greatliontech/pb-plugins/.github/workflows/publish.yaml@refs/heads/main\n",
+			},
+			{
 				name: "unknown_top_key_rejected",
 				yml:  "module: github.com/acme/payments\nextra_key: true\n",
 			},
@@ -597,6 +618,9 @@ replace:
   github.com/acme/common: ./common
 trust:
   posture: allow-unsigned
+  plugins:
+    - prefix: ghcr.io/greatliontech/pb-plugins/
+      posture: require-provenance
 `
 		if _, err := config.ParseWork([]byte(validWork)); err != nil {
 			t.Fatalf("ParseWork(valid) failed: %v", err)
@@ -610,6 +634,8 @@ trust:
 			"use: []\n",
 			"use:\n  - a\ndeps: {}\n",
 			"use:\n  - a\ntrust:\n  plugins:\n    - prefix: ghcr.io/acme/\n",
+			"use:\n  - a\ntrust:\n  plugins:\n    - prefix: ghcr.io/greatliontech/pb-plugins-evil/\n",
+			"use:\n  - a\ntrust:\n  plugins:\n    - prefix: ghcr.io/greatliontech/\n",
 			"use:\n  - a/../b\n",
 			"use:\n  - a\nreplace:\n  github.com/acme/common: vendor/common\n",
 			"use:\n  - a\nreplace:\n  github.com/acme/common: github.com/acme/fork@v1.0.0-01\n",

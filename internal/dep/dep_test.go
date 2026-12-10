@@ -1966,3 +1966,905 @@ rulesets:
 		}
 	}
 }
+
+func TestCrossVersionAndCrossTagProvenanceRatchetEndToEnd(t *testing.T) {
+	ctx := context.Background()
+	sig := provtest.New(t)
+	hostPlat := runtime.GOOS + "/" + runtime.GOARCH
+
+	const (
+		ghIssuer = "https://token.actions.githubusercontent.com"
+		pbSAN    = "https://github.com/greatliontech/pb-plugins/.github/workflows/publish.yaml@refs/heads/main"
+	)
+
+	// 1. Build Git origin hosting `github.com/acme/signed` (v0.9.0 unsigned, v1.0.0 signed, v1.1.0 signed, v1.2.0 unsigned)
+	//    and `github.com/acme/wrapper` (v1.0.0 unsigned, depending on older unsigned `github.com/acme/signed@v0.9.0`).
+	gitSigned := pbtest.NewGitOrigin(t, object.SHA1)
+	gitSigned.SetRepoPath("acme/signed")
+	addSignedVer := func(ver string, sign bool) {
+		tree := gitSigned.Repo().BuildTree(t, []pbtest.RepoFile{
+			{Path: "pb.yaml", Mode: object.ModeRegular, Data: []byte("module: github.com/acme/signed\n")},
+			{Path: "signed/v1/s.proto", Mode: object.ModeRegular, Data: []byte("syntax = \"proto3\";\npackage signed.v1;\nmessage S { string v = 1; }\n")},
+			{Path: "rules.rules.yaml", Mode: object.ModeRegular, Data: []byte("celEnv: 1\nrules:\n  - id: S_RULE\n    kind: lint\n    target: file\n    severity: error\n    cel: \"true\"\n    message: ok\n")},
+		})
+		c := gitSigned.PersistRawCommit(t, gittest.MustUnsignedCommitBytes(tree.ID(), nil, pbtest.DefaultCommitTime, "release "+ver+"\n"))
+		peeled := c.ID()
+		gitSigned.SetBranch("main", c.ID())
+		if sign {
+			san := fmt.Sprintf("https://github.com/acme/signed/.github/workflows/release.yml@refs/tags/%s", ver)
+			leaf, leafKey := sig.Leaf(t, san, ghIssuer)
+			tagRaw := sig.SignedTag(t, leaf, leafKey, gittest.MustUnsignedTagBytes(c.ID(), ver, pbtest.DefaultCommitTime, ver+"\n"), provtest.TagOptions{})
+			tg := gitSigned.PersistRawTag(t, tagRaw)
+			gitSigned.Repo().SetRef("refs/tags/"+ver, tg.ID(), &peeled)
+		} else {
+			gitSigned.Repo().SetRef("refs/tags/"+ver, c.ID(), nil)
+		}
+	}
+	addSignedVer("v0.9.0", false)
+	addSignedVer("v1.0.0", true)
+	addSignedVer("v1.1.0", true)
+
+	gitWrapper := pbtest.NewGitOrigin(t, object.SHA1)
+	gitWrapper.SetRepoPath("acme/wrapper")
+	wTree := gitWrapper.Repo().BuildTree(t, []pbtest.RepoFile{
+		{Path: "pb.yaml", Mode: object.ModeRegular, Data: []byte("module: github.com/acme/wrapper\ndeps:\n  github.com/acme/signed: v0.9.0\n")},
+		{Path: "wrap/v1/w.proto", Mode: object.ModeRegular, Data: []byte("syntax = \"proto3\";\npackage wrap.v1;\nimport \"signed/v1/s.proto\";\nmessage W { signed.v1.S s = 1; }\n")},
+	})
+	wCommit := gitWrapper.PersistRawCommit(t, gittest.MustUnsignedCommitBytes(wTree.ID(), nil, pbtest.DefaultCommitTime, "v1.0.0\n"))
+	gitWrapper.SetBranch("main", wCommit.ID())
+	gitWrapper.Repo().SetRef("refs/tags/v1.0.0", wCommit.ID(), nil)
+
+	combinedOpts := pbtest.MultiGitDirectClientOptions(t, map[string]*pbtest.GitOrigin{
+		"acme/signed":  gitSigned,
+		"acme/wrapper": gitWrapper,
+	})
+	combinedOpts.TrustedRoot = sig.TrustedRoot()
+
+	// 2. Build OCI registry hosting official `ghcr.io/greatliontech/pb-plugins/protocolbuffers/go`
+	//    with signed `:v1.36.12` and unsigned `:v1.36.13`.
+	ociHandler := ocitest.NewReferrersHandler()
+	ociRT := ocitest.NewHostBoundTransport("ghcr.io", ociHandler)
+	plugTree1 := t.TempDir()
+	pbtest.WriteFilesIn(t, plugTree1, map[string]string{"bin/gen": "#!/bin/sh\necho v1\n"})
+	plugRef1 := "ghcr.io/greatliontech/pb-plugins/protocolbuffers/go:v1.36.12"
+	pubPlug1, err := gen.PushPlugin(ctx, gen.PushPluginOptions{
+		Reference:  plugRef1,
+		Entrypoint: []string{"/bin/gen"},
+		Platforms:  map[string]string{hostPlat: plugTree1},
+		Transport:  ociRT,
+		Getenv:     func(string) string { return "" },
+	})
+	if err != nil {
+		t.Fatalf("PushPlugin(v1.36.12): %v", err)
+	}
+	b1 := sig.Bundle(t, pubPlug1.Digest.String(), pbSAN, ghIssuer, provtest.BundleOptions{})
+	ocitest.AttachBundleReferrer(t, ociRT, "ghcr.io/greatliontech/pb-plugins/protocolbuffers/go", pubPlug1.Digest, 512, b1.JSON)
+
+	plugTree2 := t.TempDir()
+	pbtest.WriteFilesIn(t, plugTree2, map[string]string{"bin/gen": "#!/bin/sh\necho v2\n"})
+	plugRef2 := "ghcr.io/greatliontech/pb-plugins/protocolbuffers/go:v1.36.13"
+	if _, err := gen.PushPlugin(ctx, gen.PushPluginOptions{
+		Reference:  plugRef2,
+		Entrypoint: []string{"/bin/gen"},
+		Platforms:  map[string]string{hostPlat: plugTree2},
+		Transport:  ociRT,
+		Getenv:     func(string) string { return "" },
+	}); err != nil {
+		t.Fatalf("PushPlugin(v1.36.13): %v", err)
+	}
+
+	sb := pbtest.NewSandbox(t)
+	sb.WriteFiles(t, map[string]string{
+		"pb.yaml": fmt.Sprintf(`module: github.com/acme/consumer
+deps:
+  github.com/acme/signed: v1.0.0
+rulesets:
+  s: github.com/acme/signed@v1.0.0
+generate:
+  plugins:
+    - ref: %s
+      out: gen
+`, plugRef1),
+		"app/v1/a.proto": "syntax = \"proto3\";\npackage app.v1;\nimport \"signed/v1/s.proto\";\nmessage A { signed.v1.S s = 1; }\n",
+	})
+
+	tidyOpts := func() TidyOptions {
+		return TidyOptions{
+			WorkingDir:    sb.WorkDir,
+			CacheDir:      sb.CacheDir,
+			Cache:         sb.Cache,
+			ClientOptions: combinedOpts,
+			TrustedRoot:   sig.TrustedRoot(),
+			OCITransport:  ociRT,
+			Getenv:        sb.Getenv,
+		}
+	}
+	depOpts := func() Options {
+		return Options{
+			WorkingDir:    sb.WorkDir,
+			CacheDir:      sb.CacheDir,
+			Cache:         sb.Cache,
+			ClientOptions: combinedOpts,
+			TrustedRoot:   sig.TrustedRoot(),
+			OCITransport:  ociRT,
+			Getenv:        sb.Getenv,
+		}
+	}
+
+	// 3. Initial TidyProject with ZERO `trust:` config opportunistically verifies & locks BOTH Git module/ruleset AND pb-plugins!
+	lf, err := TidyProject(ctx, tidyOpts())
+	if err != nil {
+		t.Fatalf("initial TidyProject: %v", err)
+	}
+	if len(lf.Modules) != 1 || lf.Modules[0].Provenance.Type != config.ProvGitSignedTag {
+		t.Fatalf("expected verified git-signed-tag module pin, got %+v", lf.Modules)
+	}
+	if len(lf.Rulesets) != 1 || lf.Rulesets[0].Provenance.Type != config.ProvGitSignedTag {
+		t.Fatalf("expected verified git-signed-tag ruleset pin, got %+v", lf.Rulesets)
+	}
+	if len(lf.Plugins) != 1 || lf.Plugins[0].Provenance.Type != config.ProvImageSignature {
+		t.Fatalf("expected verified image-signature pb-plugins pin, got %+v", lf.Plugins)
+	}
+
+	// Offline `pb dep verify` passes with zero `trust:` config!
+	if err := Verify(ctx, depOpts()); err != nil {
+		t.Fatalf("offline Verify after opportunistic lock: %v", err)
+	}
+
+	// 4. Adding `github.com/acme/wrapper@v1.0.0` (whose pb.yaml cites older unsigned `signed@v0.9.0`) MUST SUCCEED
+	//    because MVS keeps verified `signed@v1.0.0` as the selected version!
+	sb.WriteFiles(t, map[string]string{
+		"app/v1/a.proto": "syntax = \"proto3\";\npackage app.v1;\nimport \"signed/v1/s.proto\";\nimport \"wrap/v1/w.proto\";\nmessage A { signed.v1.S s = 1; wrap.v1.W w = 2; }\n",
+	})
+	if err := Get(ctx, depOpts(), []string{"github.com/acme/wrapper@v1.0.0"}); err != nil {
+		t.Fatalf("Get(wrapper citing superseded unsigned v0.9.0) must succeed when MVS keeps verified v1.0.0: %v", err)
+	}
+
+	// 4b. Superseded MVS edge (`signed@v0.9.0` none) alongside selected verified `signed@v1.0.0` in `pb.lock.modules`
+	//     MUST NOT excuse downgrading `signed` to `v0.9.0` via `Get`, `TidyProject`, `schema.LoadWorld`, or `check.LoadRulesets`!
+	manifestAtV10WithWrap, _ := os.ReadFile(filepath.Join(sb.WorkDir, "pb.yaml"))
+	lockAtV10WithWrap, _ := os.ReadFile(filepath.Join(sb.WorkDir, "pb.lock"))
+	parsedV10WrapLock, err := config.ParseLock(lockAtV10WithWrap)
+	if err != nil {
+		t.Fatalf("ParseLock(lockAtV10WithWrap): %v", err)
+	}
+	var sawSupersededV09None, sawSelectedV10Verified bool
+	for _, mp := range parsedV10WrapLock.Modules {
+		if mp.Path == "github.com/acme/signed" && mp.Version == "v0.9.0" && mp.Provenance.Type == config.ProvNone {
+			sawSupersededV09None = true
+		}
+		if mp.Path == "github.com/acme/signed" && mp.Version == "v1.0.0" && mp.Provenance.Type == config.ProvGitSignedTag {
+			sawSelectedV10Verified = true
+		}
+	}
+	if !sawSupersededV09None || !sawSelectedV10Verified {
+		t.Fatalf("expected lockAtV10WithWrap.Modules to hold BOTH superseded signed@v0.9.0 (none) AND selected signed@v1.0.0 (git-signed-tag), got %+v", parsedV10WrapLock.Modules)
+	}
+	if err := Get(ctx, depOpts(), []string{"github.com/acme/signed@v0.9.0"}); !errors.Is(err, fetch.ErrNoDowngrade) {
+		t.Fatalf("Get(downgrade to superseded unsigned MVS edge v0.9.0) = %v, want ErrNoDowngrade", err)
+	}
+	dropFloorYAML := strings.Replace(string(manifestAtV10WithWrap), "  github.com/acme/signed: v1.0.0\n", "", 1)
+	if err := os.WriteFile(filepath.Join(sb.WorkDir, "pb.yaml"), []byte(dropFloorYAML), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := TidyProject(ctx, tidyOpts()); !errors.Is(err, fetch.ErrNoDowngrade) {
+		t.Fatalf("TidyProject(dropping v1.0.0 floor to superseded unsigned v0.9.0) = %v, want ErrNoDowngrade", err)
+	}
+	if _, err := schema.LoadWorld(ctx, schema.WorldOptions{
+		WorkingDir:    sb.WorkDir,
+		Cache:         sb.Cache,
+		TrustedRoot:   sig.TrustedRoot(),
+		ClientOptions: combinedOpts,
+		Getenv:        sb.Getenv,
+	}); !errors.Is(err, fetch.ErrNoDowngrade) {
+		t.Fatalf("schema.LoadWorld(dropping v1.0.0 floor to superseded unsigned v0.9.0) = %v, want ErrNoDowngrade", err)
+	}
+	// Restore v1.0.0 manifest + lock before checking ruleset cross-section leakage against superseded `v0.9.0`.
+	if err := os.WriteFile(filepath.Join(sb.WorkDir, "pb.yaml"), manifestAtV10WithWrap, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(sb.WorkDir, "pb.lock"), lockAtV10WithWrap, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	wAtV10, err := schema.LoadWorld(ctx, schema.WorldOptions{
+		WorkingDir:    sb.WorkDir,
+		Cache:         sb.Cache,
+		TrustedRoot:   sig.TrustedRoot(),
+		ClientOptions: combinedOpts,
+		Getenv:        sb.Getenv,
+	})
+	if err != nil {
+		t.Fatalf("schema.LoadWorld(v1.0.0 with wrapper): %v", err)
+	}
+	if _, _, err := check.LoadRulesets(ctx, check.RulesetLoadOptions{
+		World:         wAtV10,
+		Cache:         sb.Cache,
+		TrustedRoot:   sig.TrustedRoot(),
+		ClientOptions: combinedOpts,
+		Getenv:        sb.Getenv,
+	}, []config.RulesetImport{{Alias: "s", Path: "github.com/acme/signed", Version: "v0.9.0"}}); !errors.Is(err, fetch.ErrNoDowngrade) {
+		t.Fatalf("check.LoadRulesets(unsigned v0.9.0 when Modules holds superseded v0.9.0 + verified v1.0.0) = %v, want ErrNoDowngrade", err)
+	}
+
+	// 5. Bumping `github.com/acme/signed` to signed `v1.1.0` (different @refs/tags/v1.1.0 SAN) via bulk `Update(nil)` MUST SUCCEED!
+	if err := Update(ctx, depOpts(), nil); err != nil {
+		t.Fatalf("bulk Update(v1.0.0 -> signed v1.1.0): %v", err)
+	}
+	mAfterV11, _ := sb.ReadManifest(t, ".")
+	if mAfterV11.Deps["github.com/acme/signed"] != "v1.1.0" || mAfterV11.Rulesets["s"].Version != "v1.1.0" {
+		t.Fatalf("expected v1.1.0 after signed update, got deps=%v rulesets=%v", mAfterV11.Deps, mAfterV11.Rulesets)
+	}
+
+	// 6. Publish UNSIGNED `v1.2.0` on `github.com/acme/signed`:
+	//    - bulk `Update(nil)` MUST fail `ErrNoDowngrade` AND leave `pb.yaml` restored at `v1.1.0`!
+	//    - `Get("github.com/acme/signed@v1.2.0")` MUST fail `ErrNoDowngrade` AND leave `pb.yaml` restored at `v1.1.0`!
+	addSignedVer("v1.2.0", false)
+	manifestBeforeV12, _ := os.ReadFile(filepath.Join(sb.WorkDir, "pb.yaml"))
+	if err := Update(ctx, depOpts(), nil); !errors.Is(err, fetch.ErrNoDowngrade) {
+		t.Fatalf("bulk Update(v1.1.0 -> unsigned v1.2.0) = %v, want ErrNoDowngrade", err)
+	}
+	manifestAfterBulkFail, _ := os.ReadFile(filepath.Join(sb.WorkDir, "pb.yaml"))
+	if string(manifestAfterBulkFail) != string(manifestBeforeV12) {
+		t.Fatalf("bulk Update failed to roll back pb.yaml on ErrNoDowngrade:\nbefore:\n%s\nafter:\n%s", manifestBeforeV12, manifestAfterBulkFail)
+	}
+	if err := Get(ctx, depOpts(), []string{"github.com/acme/signed@v1.2.0"}); !errors.Is(err, fetch.ErrNoDowngrade) {
+		t.Fatalf("Get(v1.1.0 -> unsigned v1.2.0) = %v, want ErrNoDowngrade", err)
+	}
+	manifestAfterGetFail, _ := os.ReadFile(filepath.Join(sb.WorkDir, "pb.yaml"))
+	if string(manifestAfterGetFail) != string(manifestBeforeV12) {
+		t.Fatalf("Get failed to roll back pb.yaml on ErrNoDowngrade:\nbefore:\n%s\nafter:\n%s", manifestBeforeV12, manifestAfterGetFail)
+	}
+
+	// 7. Manual `pb.yaml` bump to unsigned `v1.2.0` MUST fail `ErrNoDowngrade` across `TidyProject`, `schema.LoadWorld`, AND `check.LoadRulesets`!
+	bumpedYAML := strings.ReplaceAll(string(manifestBeforeV12), "v1.1.0", "v1.2.0")
+	if err := os.WriteFile(filepath.Join(sb.WorkDir, "pb.yaml"), []byte(bumpedYAML), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := TidyProject(ctx, tidyOpts()); !errors.Is(err, fetch.ErrNoDowngrade) {
+		t.Fatalf("TidyProject(manual bump to unsigned v1.2.0) = %v, want ErrNoDowngrade", err)
+	}
+	if _, err := schema.LoadWorld(ctx, schema.WorldOptions{
+		WorkingDir:    sb.WorkDir,
+		Cache:         sb.Cache,
+		TrustedRoot:   sig.TrustedRoot(),
+		ClientOptions: combinedOpts,
+		Getenv:        sb.Getenv,
+	}); !errors.Is(err, fetch.ErrNoDowngrade) {
+		t.Fatalf("schema.LoadWorld(manual bump to unsigned v1.2.0) = %v, want ErrNoDowngrade", err)
+	}
+	// Restore deps to v1.1.0 while keeping rulesets at unsigned v1.2.0 so `check.LoadRulesets` hits the ratchet directly!
+	rulesetOnlyBump := strings.Replace(string(manifestBeforeV12), "s: github.com/acme/signed@v1.1.0", "s: github.com/acme/signed@v1.2.0", 1)
+	if err := os.WriteFile(filepath.Join(sb.WorkDir, "pb.yaml"), []byte(rulesetOnlyBump), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	wForCheck, err := schema.LoadWorld(ctx, schema.WorldOptions{
+		WorkingDir:    sb.WorkDir,
+		Cache:         sb.Cache,
+		TrustedRoot:   sig.TrustedRoot(),
+		ClientOptions: combinedOpts,
+		Getenv:        sb.Getenv,
+	})
+	if err != nil {
+		t.Fatalf("schema.LoadWorld for check test: %v", err)
+	}
+	if _, _, err := check.LoadRulesets(ctx, check.RulesetLoadOptions{
+		World:         wForCheck,
+		Cache:         sb.Cache,
+		TrustedRoot:   sig.TrustedRoot(),
+		ClientOptions: combinedOpts,
+		Getenv:        sb.Getenv,
+	}, []config.RulesetImport{{Alias: "s", Path: "github.com/acme/signed", Version: "v1.2.0"}}); !errors.Is(err, fetch.ErrNoDowngrade) {
+		t.Fatalf("check.LoadRulesets(unsigned ruleset v1.2.0 after verified v1.1.0) = %v, want ErrNoDowngrade", err)
+	}
+
+	// 7b. Cross-section modules -> rulesets drop: `pb.lock` holds verified `signed@v1.1.0` in `modules` ONLY
+	//     (removed from `rulesets`), user drops `signed` from `deps` and adds unsigned `signed@v1.2.0` under `rulesets:`.
+	//     `check.Lint(UpdateLock: true)` MUST fail with `ErrNoDowngrade` and leave `pb.lock` untouched!
+	lockBeforeV12, err := os.ReadFile(filepath.Join(sb.WorkDir, "pb.lock"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	lockV11, err := config.ParseLock(lockBeforeV12)
+	if err != nil {
+		t.Fatal(err)
+	}
+	modsOnlyLockBytes, err := config.FormatLock(&config.LockFile{
+		Version: 1,
+		Modules: lockV11.Modules,
+		Plugins: lockV11.Plugins,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	crossSecDir := t.TempDir()
+	pbtest.WriteFilesIn(t, crossSecDir, map[string]string{
+		"pb.yaml":       "module: github.com/acme/consumer\nrulesets:\n  s: github.com/acme/signed@v1.2.0\n",
+		"pb.lock":       string(modsOnlyLockBytes),
+		"app/v1/a.proto": "syntax = \"proto3\";\npackage app.v1;\nmessage A {}\n",
+	})
+	if _, err := check.Lint(ctx, check.LintOptions{
+		WorkingDir:    crossSecDir,
+		Cache:         sb.Cache,
+		TrustedRoot:   sig.TrustedRoot(),
+		ClientOptions: combinedOpts,
+		UpdateLock:    true,
+		Getenv:        sb.Getenv,
+	}); !errors.Is(err, fetch.ErrNoDowngrade) {
+		t.Fatalf("check.Lint(cross-section modules->rulesets unsigned v1.2.0 after verified modules v1.1.0) = %v, want ErrNoDowngrade", err)
+	}
+	lockAfterCrossSec, _ := os.ReadFile(filepath.Join(crossSecDir, "pb.lock"))
+	if string(modsOnlyLockBytes) != string(lockAfterCrossSec) {
+		t.Fatalf("check.Lint mutated pb.lock on cross-section downgrade refusal:\nbefore:\n%s\nafter:\n%s", modsOnlyLockBytes, lockAfterCrossSec)
+	}
+
+	// 7c. OfflineOnly (`pb lsp`) rejects a corrupted same-coordinate lockfile (`modules: verified`, `rulesets: none`)!
+	var verifiedV11Pin config.ModulePin
+	for _, mp := range lockV11.Modules {
+		if mp.Path == "github.com/acme/signed" && mp.Version == "v1.1.0" {
+			verifiedV11Pin = mp
+			break
+		}
+	}
+	unsignedV11Pin := verifiedV11Pin
+	unsignedV11Pin.Provenance = config.ProvenanceRecord{Type: config.ProvNone}
+	corruptOfflineLock := &config.LockFile{
+		Version:  1,
+		Modules:  []config.ModulePin{verifiedV11Pin},
+		Rulesets: []config.ModulePin{unsignedV11Pin},
+	}
+	if _, _, err := check.LoadRulesets(ctx, check.RulesetLoadOptions{
+		World:       &schema.World{Lock: corruptOfflineLock, PreExistingLock: corruptOfflineLock},
+		Cache:       sb.Cache,
+		TrustedRoot: sig.TrustedRoot(),
+		OfflineOnly: true,
+		Getenv:      sb.Getenv,
+	}, []config.RulesetImport{{Alias: "s", Path: "github.com/acme/signed", Version: "v1.1.0"}}); !errors.Is(err, fetch.ErrNoDowngrade) {
+		t.Fatalf("check.LoadRulesets(OfflineOnly, corrupted same-coord modules=verified/rulesets=none) = %v, want ErrNoDowngrade", err)
+	}
+
+	// 7d. `dep.Verify` / `Client.VerifyLock` MUST reject a corrupted same-coordinate lockfile (`modules: verified`, `rulesets: none`)!
+	corruptVerifyDir := t.TempDir()
+	corruptLockBytes, err := config.FormatLock(corruptOfflineLock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pbtest.WriteFilesIn(t, corruptVerifyDir, map[string]string{
+		"pb.yaml": "module: github.com/acme/corrupt\n",
+		"pb.lock": string(corruptLockBytes),
+	})
+	if err := Verify(ctx, Options{
+		WorkingDir:    corruptVerifyDir,
+		CacheDir:      sb.CacheDir,
+		Cache:         sb.Cache,
+		ClientOptions: combinedOpts,
+		TrustedRoot:   sig.TrustedRoot(),
+		Getenv:        sb.Getenv,
+	}); !errors.Is(err, fetch.ErrNoDowngrade) {
+		t.Fatalf("Verify(corrupted same-coord modules=verified/rulesets=none) = %v, want ErrNoDowngrade", err)
+	}
+
+	// 7e. Ruleset upgrade -> silent rollback via `check.Lint(UpdateLock: true)`:
+	//     unsigned v0.9.0 -> upgrade to signed v1.0.0 (prunes stale v0.9.0!) -> rollback to unsigned v0.9.0 MUST fail `ErrNoDowngrade`!
+	rsRollbackDir := t.TempDir()
+	pbtest.WriteFilesIn(t, rsRollbackDir, map[string]string{
+		"pb.yaml":        "module: github.com/acme/rsrb\nrulesets:\n  s: github.com/acme/signed@v0.9.0\n",
+		"app/v1/a.proto": "syntax = \"proto3\";\npackage app.v1;\nmessage A {}\n",
+	})
+	runLintIn := func(dir string) error {
+		_, lErr := check.Lint(ctx, check.LintOptions{
+			WorkingDir:    dir,
+			Cache:         sb.Cache,
+			TrustedRoot:   sig.TrustedRoot(),
+			ClientOptions: combinedOpts,
+			UpdateLock:    true,
+			Getenv:        sb.Getenv,
+		})
+		return lErr
+	}
+	if err := runLintIn(rsRollbackDir); err != nil {
+		t.Fatalf("rsRollbackDir initial unsigned v0.9.0 Lint: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(rsRollbackDir, "pb.yaml"), []byte("module: github.com/acme/rsrb\nrulesets:\n  s: github.com/acme/signed@v1.0.0\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := runLintIn(rsRollbackDir); err != nil {
+		t.Fatalf("rsRollbackDir upgrade to signed v1.0.0 Lint: %v", err)
+	}
+	rsLockAfterUpgrade, _ := os.ReadFile(filepath.Join(rsRollbackDir, "pb.lock"))
+	if strings.Contains(string(rsLockAfterUpgrade), "v0.9.0") {
+		t.Fatalf("expected stale unsigned v0.9.0 ruleset pin to be pruned on upgrade, got:\n%s", rsLockAfterUpgrade)
+	}
+	if err := os.WriteFile(filepath.Join(rsRollbackDir, "pb.yaml"), []byte("module: github.com/acme/rsrb\nrulesets:\n  s: github.com/acme/signed@v0.9.0\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := runLintIn(rsRollbackDir); !errors.Is(err, fetch.ErrNoDowngrade) {
+		t.Fatalf("rsRollbackDir rollback signed v1.0.0 -> unsigned v0.9.0 = %v, want ErrNoDowngrade", err)
+	}
+
+	// 7f. Fresh project with NO `pb.lock` on disk declaring signed `deps` v1.1.0 and unsigned `rulesets` v1.2.0:
+	//     `check.Lint` MUST succeed (matching `TidyProject` when no pre-existing `pb.lock` exists)!
+	freshNoLockDir := t.TempDir()
+	pbtest.WriteFilesIn(t, freshNoLockDir, map[string]string{
+		"pb.yaml":        "module: github.com/acme/fresh\ndeps:\n  github.com/acme/signed: v1.1.0\nrulesets:\n  s: github.com/acme/signed@v1.2.0\n",
+		"app/v1/a.proto": "syntax = \"proto3\";\npackage app.v1;\nimport \"signed/v1/s.proto\";\nmessage A { signed.v1.S s = 1; }\n",
+	})
+	if err := runLintIn(freshNoLockDir); err != nil {
+		t.Fatalf("fresh project with no pb.lock on disk should succeed in check.Lint: %v", err)
+	}
+
+	// 7g. Multi-member workspace `check.Lint(UpdateLock: true)`:
+	//     member `b` (using authorized unsigned v1.2.0) MUST NOT prune member `a`'s verified v1.0.0 anchor
+	//     when `a` has been edited to unresolved unsigned v0.9.0!
+	wsDir := t.TempDir()
+	pbtest.WriteFilesIn(t, wsDir, map[string]string{
+		"pb.work":          "use:\n  - a\n  - b\n",
+		"a/pb.yaml":        "module: github.com/acme/ws_a\nrulesets:\n  s: github.com/acme/signed@v1.0.0\n",
+		"a/a.proto":        "syntax = \"proto3\";\npackage ws.a;\nmessage A {}\n",
+		"b/pb.yaml":        "module: github.com/acme/ws_b\nrulesets:\n  s: github.com/acme/signed@v1.2.0\n",
+		"b/b.proto":        "syntax = \"proto3\";\npackage ws.b;\nmessage B {}\n",
+	})
+	if _, err := TidyProject(ctx, TidyOptions{
+		WorkingDir:    wsDir,
+		CacheDir:      sb.CacheDir,
+		Cache:         sb.Cache,
+		ClientOptions: combinedOpts,
+		TrustedRoot:   sig.TrustedRoot(),
+		Getenv:        sb.Getenv,
+		RefreshModules: map[string]bool{
+			"github.com/acme/signed@v1.2.0": true,
+		},
+	}); err != nil {
+		t.Fatalf("wsDir initial TidyProject: %v", err)
+	}
+	// Edit `a/pb.yaml` to unsigned `v0.9.0`, then lint `b` ONLY -> must NOT prune verified `v1.0.0`!
+	if err := os.WriteFile(filepath.Join(wsDir, "a", "pb.yaml"), []byte("module: github.com/acme/ws_a\nrulesets:\n  s: github.com/acme/signed@v0.9.0\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := runLintIn(filepath.Join(wsDir, "b")); err != nil {
+		t.Fatalf("wsDir Lint(b): %v", err)
+	}
+	wsLockAfterB, _ := os.ReadFile(filepath.Join(wsDir, "pb.lock"))
+	if !strings.Contains(string(wsLockAfterB), "version: v1.0.0") {
+		t.Fatalf("Lint(b) pruned verified v1.0.0 anchor while member a had unresolved v0.9.0:\n%s", wsLockAfterB)
+	}
+	if err := runLintIn(filepath.Join(wsDir, "a")); !errors.Is(err, fetch.ErrNoDowngrade) {
+		t.Fatalf("wsDir Lint(a, unsigned v0.9.0 after Lint(b)) = %v, want ErrNoDowngrade", err)
+	}
+
+	// 7g-ii. Multi-member workspace transitive ruleset pin preservation:
+	//        member `a` imports `github.com/acme/rsa@v1.0.0` (which transitively imports `github.com/acme/signed@v1.0.0`),
+	//        member `b` imports `github.com/acme/signed@v1.1.0`. Running `check.Lint(UpdateLock: true)` across the
+	//        workspace MUST preserve transitive `signed@v1.0.0` so subsequent `check.Lint(Locked: true)` passes!
+	gitRsA := pbtest.NewGitOrigin(t, object.SHA1)
+	gitRsA.SetRepoPath("acme/rsa")
+	rsATree := gitRsA.Repo().BuildTree(t, []pbtest.RepoFile{
+		{Path: "pb.yaml", Mode: object.ModeRegular, Data: []byte("module: github.com/acme/rsa\n")},
+		{Path: "a.rules.yaml", Mode: object.ModeRegular, Data: []byte("celEnv: 1\nimports:\n  - path: github.com/acme/signed\n    version: v1.0.0\n    alias: s\nrules: []\n")},
+	})
+	rsACommit := gitRsA.PersistRawCommit(t, gittest.MustUnsignedCommitBytes(rsATree.ID(), nil, pbtest.DefaultCommitTime, "v1.0.0\n"))
+	gitRsA.SetBranch("main", rsACommit.ID())
+	gitRsA.Repo().SetRef("refs/tags/v1.0.0", rsACommit.ID(), nil)
+	wsTransOpts := pbtest.MultiGitDirectClientOptions(t, map[string]*pbtest.GitOrigin{
+		"acme/signed": gitSigned,
+		"acme/rsa":    gitRsA,
+	})
+	wsTransOpts.TrustedRoot = sig.TrustedRoot()
+	wsTransDir := t.TempDir()
+	pbtest.WriteFilesIn(t, wsTransDir, map[string]string{
+		"pb.work":   "use:\n  - a\n  - b\n",
+		"a/pb.yaml": "module: github.com/acme/wstrans_a\nrulesets:\n  ra: github.com/acme/rsa@v1.0.0\n",
+		"a/a.proto": "syntax = \"proto3\";\npackage wstrans.a;\nmessage A {}\n",
+		"b/pb.yaml": "module: github.com/acme/wstrans_b\nrulesets:\n  sb: github.com/acme/signed@v1.1.0\n",
+		"b/b.proto": "syntax = \"proto3\";\npackage wstrans.b;\nmessage B {}\n",
+	})
+	if _, err := check.Lint(ctx, check.LintOptions{
+		WorkingDir:    wsTransDir,
+		Cache:         sb.Cache,
+		TrustedRoot:   sig.TrustedRoot(),
+		ClientOptions: wsTransOpts,
+		UpdateLock:    true,
+		Getenv:        sb.Getenv,
+	}); err != nil {
+		t.Fatalf("wsTransDir Lint(UpdateLock: true): %v", err)
+	}
+	if _, err := check.Lint(ctx, check.LintOptions{
+		WorkingDir:    wsTransDir,
+		Cache:         sb.Cache,
+		TrustedRoot:   sig.TrustedRoot(),
+		ClientOptions: wsTransOpts,
+		Locked:        true,
+		Getenv:        sb.Getenv,
+	}); err != nil {
+		t.Fatalf("wsTransDir Lint(Locked: true) after UpdateLock (transitive ruleset pin preservation): %v", err)
+	}
+
+	// Also verify `check.Lint` with `TrustedRoot == nil` (relying on `ClientOptions.TrustedRoot`) still
+	// verifies cached keyless sibling rulesets during offline pruning AND prunes stale unsigned pins!
+	wsLazyDir := t.TempDir()
+	pbtest.WriteFilesIn(t, wsLazyDir, map[string]string{
+		"pb.work":   "use:\n  - a\n  - b\n",
+		"a/pb.yaml": "module: github.com/acme/wslazy_a\nrulesets:\n  ra: github.com/acme/rsa@v1.0.0\n",
+		"a/a.proto": "syntax = \"proto3\";\npackage wslazy.a;\nmessage A {}\n",
+		"b/pb.yaml": "module: github.com/acme/wslazy_b\nrulesets:\n  sb: github.com/acme/signed@v0.9.0\n",
+		"b/b.proto": "syntax = \"proto3\";\npackage wslazy.b;\nmessage B {}\n",
+	})
+	if _, err := check.Lint(ctx, check.LintOptions{
+		WorkingDir:    wsLazyDir,
+		Cache:         sb.Cache,
+		ClientOptions: wsTransOpts, // TrustedRoot intentionally omitted on LintOptions!
+		UpdateLock:    true,
+		Getenv:        sb.Getenv,
+	}); err != nil {
+		t.Fatalf("wsLazyDir initial Lint: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(wsLazyDir, "b", "pb.yaml"), []byte("module: github.com/acme/wslazy_b\nrulesets:\n  sb: github.com/acme/signed@v1.1.0\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := check.Lint(ctx, check.LintOptions{
+		WorkingDir:    wsLazyDir,
+		Cache:         sb.Cache,
+		ClientOptions: wsTransOpts, // TrustedRoot intentionally omitted on LintOptions!
+		UpdateLock:    true,
+		Getenv:        sb.Getenv,
+	}); err != nil {
+		t.Fatalf("wsLazyDir upgrade Lint(TrustedRoot==nil): %v", err)
+	}
+	wsLazyLock, _ := os.ReadFile(filepath.Join(wsLazyDir, "pb.lock"))
+	if strings.Contains(string(wsLazyLock), "version: v0.9.0") || !strings.Contains(string(wsLazyLock), "version: v1.0.0") || !strings.Contains(string(wsLazyLock), "version: v1.1.0") {
+		t.Fatalf("expected wsLazyDir pb.lock to prune v0.9.0 while keeping v1.0.0 and v1.1.0:\n%s", wsLazyLock)
+	}
+
+	// `--config` override (with `Module != ""`, with `Module == ""`, or with a preloaded non-override `World`
+	// plus local `replace:`) MUST NOT mutate `pb.lock` (preserving both `modules:` and `rulesets:` anchors)!
+	cfgOvDir := t.TempDir()
+	pbtest.WriteFilesIn(t, cfgOvDir, map[string]string{
+		"pb.yaml":               "module: github.com/acme/cfgov\ndeps:\n  github.com/acme/signed: v1.1.0\nrulesets:\n  s: github.com/acme/signed@v1.1.0\n",
+		"app/v1/a.proto":        "syntax = \"proto3\";\npackage cfgov.v1;\nimport \"signed/v1/s.proto\";\nmessage A { signed.v1.S s = 1; }\n",
+		"alt/v1/b.proto":        "syntax = \"proto3\";\npackage alt.v1;\nmessage B {}\n",
+		"local_rs/r.rules.yaml": "celEnv: 1\nrules: []\n",
+	})
+	if _, err := TidyProject(ctx, TidyOptions{
+		WorkingDir:    cfgOvDir,
+		CacheDir:      sb.CacheDir,
+		Cache:         sb.Cache,
+		ClientOptions: wsTransOpts,
+		TrustedRoot:   sig.TrustedRoot(),
+		Getenv:        sb.Getenv,
+	}); err != nil {
+		t.Fatalf("cfgOvDir initial TidyProject: %v", err)
+	}
+	cfgOvLockBefore, err := os.ReadFile(filepath.Join(cfgOvDir, "pb.lock"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	preloadedCfgWorld, err := schema.LoadWorld(ctx, schema.WorldOptions{
+		WorkingDir:    cfgOvDir,
+		Cache:         sb.Cache,
+		TrustedRoot:   sig.TrustedRoot(),
+		ClientOptions: wsTransOpts,
+		Getenv:        sb.Getenv,
+	})
+	if err != nil {
+		t.Fatalf("cfgOvDir LoadWorld: %v", err)
+	}
+	for _, tc := range []struct {
+		name    string
+		world   *schema.World
+		targets []string
+		cfg     *config.Manifest
+	}{
+		{
+			name: "module_set",
+			cfg: &config.Manifest{
+				Module: "github.com/acme/cfgov",
+				Root:   "alt",
+				Rulesets: map[string]config.RulesetTarget{
+					"ra": {Path: "github.com/acme/rsa", Version: "v1.0.0"},
+				},
+			},
+		},
+		{
+			name:    "module_empty",
+			targets: []string{filepath.Join(cfgOvDir, "alt")},
+			cfg: &config.Manifest{
+				Rulesets: map[string]config.RulesetTarget{
+					"ra": {Path: "github.com/acme/rsa", Version: "v1.0.0"},
+				},
+			},
+		},
+		{
+			name:  "preloaded_world_with_replace_override",
+			world: preloadedCfgWorld,
+			cfg: &config.Manifest{
+				Module: "github.com/acme/cfgov",
+				Replace: map[string]config.ReplaceTarget{
+					"github.com/acme/signed": {Dir: "./local_rs"},
+				},
+				Rulesets: map[string]config.RulesetTarget{
+					"ra": {Path: "github.com/acme/rsa", Version: "v1.0.0"},
+				},
+			},
+		},
+	} {
+		if _, err := check.Lint(ctx, check.LintOptions{
+			World:          tc.world,
+			WorkingDir:     cfgOvDir,
+			Targets:        tc.targets,
+			ConfigOverride: tc.cfg,
+			ConfigDir:      cfgOvDir,
+			Cache:          sb.Cache,
+			TrustedRoot:    sig.TrustedRoot(),
+			ClientOptions:  wsTransOpts,
+			UpdateLock:     true,
+			Getenv:         sb.Getenv,
+		}); err != nil {
+			t.Fatalf("cfgOvDir Lint(ConfigOverride %s): %v", tc.name, err)
+		}
+		gotLock, _ := os.ReadFile(filepath.Join(cfgOvDir, "pb.lock"))
+		if string(gotLock) != string(cfgOvLockBefore) {
+			t.Fatalf("ConfigOverride %s mutated pb.lock:\nbefore:\n%s\nafter:\n%s", tc.name, cfgOvLockBefore, gotLock)
+		}
+	}
+	// Direct `check.LoadRulesets` with `ReplacementsOverride` + `UpdateLock: true` MUST ALSO leave `pb.lock` untouched!
+	if _, _, err := check.LoadRulesets(ctx, check.RulesetLoadOptions{
+		World: preloadedCfgWorld,
+		ReplacementsOverride: map[string]mod.ResolvedReplace{
+			"github.com/acme/signed": {RawDir: "./local_rs", AbsDir: filepath.Join(cfgOvDir, "local_rs")},
+		},
+		Cache:         sb.Cache,
+		TrustedRoot:   sig.TrustedRoot(),
+		ClientOptions: wsTransOpts,
+		UpdateLock:    true,
+		Getenv:        sb.Getenv,
+	}, []config.RulesetImport{{Alias: "ra", Path: "github.com/acme/rsa", Version: "v1.0.0"}}); err != nil {
+		t.Fatalf("direct LoadRulesets(ReplacementsOverride, UpdateLock: true): %v", err)
+	}
+	if gotLock, _ := os.ReadFile(filepath.Join(cfgOvDir, "pb.lock")); string(gotLock) != string(cfgOvLockBefore) {
+		t.Fatalf("direct LoadRulesets(ReplacementsOverride) mutated pb.lock:\nbefore:\n%s\nafter:\n%s", cfgOvLockBefore, gotLock)
+	}
+
+	// 7h. Cross-section same-coordinate re-tag protection in `check.LoadRulesets` and `schema.LoadWorld`:
+	//     when `pb.lock` pins verified `signed@v1.0.0` in ONE section, fetching the SAME coordinate in the OTHER
+	//     section against a re-tagged digest MUST fail closed (never bypassing ExistingPin)!
+	retagOrigin := pbtest.NewGitOrigin(t, object.SHA1)
+	retagOrigin.SetRepoPath("acme/signed")
+	retagTree := retagOrigin.Repo().BuildTree(t, []pbtest.RepoFile{
+		{Path: "pb.yaml", Mode: object.ModeRegular, Data: []byte("module: github.com/acme/signed\n")},
+		{Path: "signed/v1/s.proto", Mode: object.ModeRegular, Data: []byte("syntax = \"proto3\";\npackage signed.v1;\nmessage S { string retagged = 1; }\n")},
+		{Path: "rules.rules.yaml", Mode: object.ModeRegular, Data: []byte("celEnv: 1\nrules: []\n")},
+	})
+	retagCommit := retagOrigin.PersistRawCommit(t, gittest.MustUnsignedCommitBytes(retagTree.ID(), nil, pbtest.DefaultCommitTime, "retag v1.0.0\n"))
+	retagPeeled := retagCommit.ID()
+	retagOrigin.SetBranch("main", retagCommit.ID())
+	retagLeaf, retagKey := sig.Leaf(t, "https://github.com/acme/signed/.github/workflows/release.yml@refs/tags/v1.0.0", ghIssuer)
+	retagTagRaw := sig.SignedTag(t, retagLeaf, retagKey, gittest.MustUnsignedTagBytes(retagCommit.ID(), "v1.0.0", pbtest.DefaultCommitTime, "retag\n"), provtest.TagOptions{})
+	retagTagObj := retagOrigin.PersistRawTag(t, retagTagRaw)
+	retagOrigin.Repo().SetRef("refs/tags/v1.0.0", retagTagObj.ID(), &retagPeeled)
+	retagOpts := pbtest.MultiGitDirectClientOptions(t, map[string]*pbtest.GitOrigin{
+		"acme/signed": retagOrigin,
+	})
+	retagOpts.TrustedRoot = sig.TrustedRoot()
+	retagCache := pbtest.NewSandbox(t).Cache
+	var verifiedV10Pin config.ModulePin
+	for _, mp := range parsedV10WrapLock.Modules {
+		if mp.Path == "github.com/acme/signed" && mp.Version == "v1.0.0" {
+			verifiedV10Pin = mp
+			break
+		}
+	}
+	// modules -> rulesets re-tag rejected by `check.Lint`:
+	modToRuleDir := t.TempDir()
+	mOnlyLock, _ := config.FormatLock(&config.LockFile{Version: 1, Modules: []config.ModulePin{verifiedV10Pin}})
+	pbtest.WriteFilesIn(t, modToRuleDir, map[string]string{
+		"pb.yaml":        "module: github.com/acme/m2r\nrulesets:\n  s: github.com/acme/signed@v1.0.0\n",
+		"pb.lock":        string(mOnlyLock),
+		"app/v1/a.proto": "syntax = \"proto3\";\npackage app.v1;\nmessage A {}\n",
+	})
+	if _, err := check.Lint(ctx, check.LintOptions{
+		WorkingDir:    modToRuleDir,
+		Cache:         retagCache,
+		TrustedRoot:   sig.TrustedRoot(),
+		ClientOptions: retagOpts,
+		Getenv:        sb.Getenv,
+	}); !errors.Is(err, mod.ErrDigestMismatch) && !errors.Is(err, fetch.ErrNoDowngrade) {
+		t.Fatalf("check.Lint cross-section same-coord re-tag = %v, want ErrDigestMismatch or ErrNoDowngrade", err)
+	}
+	// rulesets -> modules re-tag rejected by `schema.LoadWorld`:
+	ruleToModDir := t.TempDir()
+	rOnlyLock, _ := config.FormatLock(&config.LockFile{Version: 1, Rulesets: []config.ModulePin{verifiedV10Pin}})
+	pbtest.WriteFilesIn(t, ruleToModDir, map[string]string{
+		"pb.yaml":        "module: github.com/acme/r2m\ndeps:\n  github.com/acme/signed: v1.0.0\n",
+		"pb.lock":        string(rOnlyLock),
+		"app/v1/a.proto": "syntax = \"proto3\";\npackage app.v1;\nimport \"signed/v1/s.proto\";\nmessage A { signed.v1.S s = 1; }\n",
+	})
+	if _, err := schema.LoadWorld(ctx, schema.WorldOptions{
+		WorkingDir:    ruleToModDir,
+		Cache:         retagCache,
+		TrustedRoot:   sig.TrustedRoot(),
+		ClientOptions: retagOpts,
+		Getenv:        sb.Getenv,
+	}); !errors.Is(err, mod.ErrDigestMismatch) && !errors.Is(err, fetch.ErrNoDowngrade) {
+		t.Fatalf("schema.LoadWorld cross-section same-coord re-tag = %v, want ErrDigestMismatch or ErrNoDowngrade", err)
+	}
+
+	// 7i. Non-direct `pb dep update <transitive>@v9.9.9` MUST fail when v9.9.9 is not selected,
+	//     roll back `pb.yaml` and `pb.lock` byte-for-byte, AND MUST NOT unlock re-pinning of the
+	//     actual verified transitive coordinate (`signed@v1.0.0` imported via `rsa@v1.0.0`)!
+	transDir := t.TempDir()
+	pbtest.WriteFilesIn(t, transDir, map[string]string{
+		"pb.yaml":        "module: github.com/acme/trans\nrulesets:\n  ra: github.com/acme/rsa@v1.0.0\n",
+		"app/v1/a.proto": "syntax = \"proto3\";\npackage app.v1;\nmessage A {}\n",
+	})
+	if _, err := TidyProject(ctx, TidyOptions{
+		WorkingDir:    transDir,
+		CacheDir:      sb.CacheDir,
+		Cache:         sb.Cache,
+		ClientOptions: wsTransOpts,
+		TrustedRoot:   sig.TrustedRoot(),
+		Getenv:        sb.Getenv,
+	}); err != nil {
+		t.Fatalf("transDir initial TidyProject: %v", err)
+	}
+	transYAMLBefore, _ := os.ReadFile(filepath.Join(transDir, "pb.yaml"))
+	transLockBefore, _ := os.ReadFile(filepath.Join(transDir, "pb.lock"))
+	if err := Update(ctx, Options{
+		WorkingDir:    transDir,
+		CacheDir:      sb.CacheDir,
+		Cache:         sb.Cache,
+		ClientOptions: wsTransOpts,
+		TrustedRoot:   sig.TrustedRoot(),
+		Getenv:        sb.Getenv,
+	}, []string{"github.com/acme/signed@v9.9.9"}); err == nil || !strings.Contains(err.Error(), "not selected") {
+		t.Fatalf("Update(non-direct unselected signed@v9.9.9) = %v, want 'not selected' error", err)
+	}
+	if gotYAML, _ := os.ReadFile(filepath.Join(transDir, "pb.yaml")); string(gotYAML) != string(transYAMLBefore) {
+		t.Fatalf("Update(unselected signed@v9.9.9) mutated pb.yaml:\nbefore:\n%s\nafter:\n%s", transYAMLBefore, gotYAML)
+	}
+	if gotLock, _ := os.ReadFile(filepath.Join(transDir, "pb.lock")); string(gotLock) != string(transLockBefore) {
+		t.Fatalf("Update(unselected signed@v9.9.9) mutated pb.lock:\nbefore:\n%s\nafter:\n%s", transLockBefore, gotLock)
+	}
+	// Against a re-tagged upstream `signed@v1.0.0` on a cold cache, passing `signed@v9.9.9` MUST fail
+	// digest/provenance verification on `signed@v1.0.0` (proving `v1.0.0` was NOT unlocked)!
+	retagTransOpts := pbtest.MultiGitDirectClientOptions(t, map[string]*pbtest.GitOrigin{
+		"acme/signed": retagOrigin,
+		"acme/rsa":    gitRsA,
+	})
+	retagTransOpts.TrustedRoot = sig.TrustedRoot()
+	coldTransSB := pbtest.NewSandbox(t)
+	if err := Update(ctx, Options{
+		WorkingDir:    transDir,
+		CacheDir:      coldTransSB.CacheDir,
+		Cache:         coldTransSB.Cache,
+		ClientOptions: retagTransOpts,
+		TrustedRoot:   sig.TrustedRoot(),
+		Getenv:        coldTransSB.Getenv,
+	}, []string{"github.com/acme/signed@v9.9.9"}); !errors.Is(err, mod.ErrDigestMismatch) && !errors.Is(err, fetch.ErrNoDowngrade) {
+		t.Fatalf("Update(signed@v9.9.9 against re-tagged signed@v1.0.0) = %v, want ErrDigestMismatch or ErrNoDowngrade", err)
+	}
+
+	// 7j. Bare direct `pb dep update github.com/acme/signed` MUST scope refresh strictly to the updated
+	//     direct version (`v1.1.0`) and NOT unlock re-pinning of an untargeted transitive version (`v1.0.0` via `rsa@v1.0.0`)!
+	bareScopeDir := t.TempDir()
+	pbtest.WriteFilesIn(t, bareScopeDir, map[string]string{
+		"pb.yaml":        "module: github.com/acme/barescope\ndeps:\n  github.com/acme/signed: v1.0.0\nrulesets:\n  ra: github.com/acme/rsa@v1.0.0\n",
+		"app/v1/a.proto": "syntax = \"proto3\";\npackage app.v1;\nimport \"signed/v1/s.proto\";\nmessage A { signed.v1.S s = 1; }\n",
+	})
+	if _, err := TidyProject(ctx, TidyOptions{
+		WorkingDir:    bareScopeDir,
+		CacheDir:      sb.CacheDir,
+		Cache:         sb.Cache,
+		ClientOptions: wsTransOpts,
+		TrustedRoot:   sig.TrustedRoot(),
+		Getenv:        sb.Getenv,
+	}); err != nil {
+		t.Fatalf("bareScopeDir initial TidyProject: %v", err)
+	}
+	// Build a second origin hosting valid signed `v1.1.0` (highest release) alongside re-tagged `v1.0.0`!
+	bareUpdOrigin := pbtest.NewGitOrigin(t, object.SHA1)
+	bareUpdOrigin.SetRepoPath("acme/signed")
+	addBareVer := func(ver, msg string) {
+		tr := bareUpdOrigin.Repo().BuildTree(t, []pbtest.RepoFile{
+			{Path: "pb.yaml", Mode: object.ModeRegular, Data: []byte("module: github.com/acme/signed\n")},
+			{Path: "signed/v1/s.proto", Mode: object.ModeRegular, Data: []byte("syntax = \"proto3\";\npackage signed.v1;\nmessage S { string " + msg + " = 1; }\n")},
+			{Path: "rules.rules.yaml", Mode: object.ModeRegular, Data: []byte("celEnv: 1\nrules: []\n")},
+		})
+		c := bareUpdOrigin.PersistRawCommit(t, gittest.MustUnsignedCommitBytes(tr.ID(), nil, pbtest.DefaultCommitTime, ver+"\n"))
+		peeled := c.ID()
+		bareUpdOrigin.SetBranch("main", c.ID())
+		leaf, key := sig.Leaf(t, fmt.Sprintf("https://github.com/acme/signed/.github/workflows/release.yml@refs/tags/%s", ver), ghIssuer)
+		tgRaw := sig.SignedTag(t, leaf, key, gittest.MustUnsignedTagBytes(c.ID(), ver, pbtest.DefaultCommitTime, ver+"\n"), provtest.TagOptions{})
+		tgObj := bareUpdOrigin.PersistRawTag(t, tgRaw)
+		bareUpdOrigin.Repo().SetRef("refs/tags/"+ver, tgObj.ID(), &peeled)
+	}
+	addBareVer("v1.0.0", "retagged_v10")
+	addBareVer("v1.1.0", "fresh_v11")
+	bareUpdOpts := pbtest.MultiGitDirectClientOptions(t, map[string]*pbtest.GitOrigin{
+		"acme/signed": bareUpdOrigin,
+		"acme/rsa":    gitRsA,
+	})
+	bareUpdOpts.TrustedRoot = sig.TrustedRoot()
+	bareScopeYAMLBefore, _ := os.ReadFile(filepath.Join(bareScopeDir, "pb.yaml"))
+	coldBareSB := pbtest.NewSandbox(t)
+	if err := Update(ctx, Options{
+		WorkingDir:    bareScopeDir,
+		CacheDir:      coldBareSB.CacheDir,
+		Cache:         coldBareSB.Cache,
+		ClientOptions: bareUpdOpts,
+		TrustedRoot:   sig.TrustedRoot(),
+		Getenv:        coldBareSB.Getenv,
+	}, []string{"github.com/acme/signed"}); !errors.Is(err, mod.ErrDigestMismatch) && !errors.Is(err, fetch.ErrNoDowngrade) {
+		t.Fatalf("bare Update(github.com/acme/signed) unlocked untargeted re-tagged transitive v1.0.0: err=%v", err)
+	}
+	if gotYAML, _ := os.ReadFile(filepath.Join(bareScopeDir, "pb.yaml")); string(gotYAML) != string(bareScopeYAMLBefore) {
+		t.Fatalf("bare Update failed to roll back pb.yaml after transitive v1.0.0 re-tag failure:\nbefore:\n%s\nafter:\n%s", bareScopeYAMLBefore, gotYAML)
+	}
+
+	// 8. Escape hatch 1 (explicit `trust.modules` `posture: allow-unsigned` prefix rule) AND
+	//    Escape hatch 2 (explicit named `pb dep update <target>`): both succeed!
+	optOutYAML := bumpedYAML + "trust:\n  modules:\n    - prefix: github.com/acme/signed\n      posture: allow-unsigned\n"
+	if err := os.WriteFile(filepath.Join(sb.WorkDir, "pb.yaml"), []byte(optOutYAML), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	lockBackupV11, _ := os.ReadFile(filepath.Join(sb.WorkDir, "pb.lock"))
+	if _, err := TidyProject(ctx, tidyOpts()); err != nil {
+		t.Fatalf("TidyProject with explicit allow-unsigned module prefix rule: %v", err)
+	}
+	// Restore verified v1.1.0 lock + manifest (without opt-out) to verify named `pb dep update <target>` escape hatch!
+	if err := os.WriteFile(filepath.Join(sb.WorkDir, "pb.lock"), lockBackupV11, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(sb.WorkDir, "pb.yaml"), manifestBeforeV12, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := Update(ctx, depOpts(), []string{"github.com/acme/signed@v1.2.0"}); err != nil {
+		t.Fatalf("explicit named Update(signed@v1.2.0): %v", err)
+	}
+
+	// 9. Cross-tag & same-tag OCI plugin ratchet via `TidyProject` / bulk `Update(nil)` / named `Update(ref)`:
+	//    `pb.lock` currently pins verified `:v1.36.12`.
+	//    a) First verify cross-tag bump to unsigned `:v1.36.13` fails `TidyProject` and bulk `Update(nil)`.
+	curManifestBytes, _ := os.ReadFile(filepath.Join(sb.WorkDir, "pb.yaml"))
+	bumpedPlugYAML := strings.Replace(string(curManifestBytes), plugRef1, plugRef2, 1)
+	if err := os.WriteFile(filepath.Join(sb.WorkDir, "pb.yaml"), []byte(bumpedPlugYAML), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := TidyProject(ctx, tidyOpts()); !errors.Is(err, fetch.ErrNoDowngrade) {
+		t.Fatalf("TidyProject(unsigned pb-plugins v1.36.13 after verified v1.36.12) = %v, want ErrNoDowngrade", err)
+	}
+	if err := Update(ctx, depOpts(), nil); !errors.Is(err, fetch.ErrNoDowngrade) {
+		t.Fatalf("bulk Update(unsigned pb-plugins v1.36.13) = %v, want ErrNoDowngrade", err)
+	}
+	//    b) Same-tag re-tag of `:v1.36.12` to an unsigned image MUST fail bulk `Update(nil)`,
+	//       while explicit named `Update(plugRef1)` succeeds under `allow-unsigned`!
+	if err := os.WriteFile(filepath.Join(sb.WorkDir, "pb.yaml"), curManifestBytes, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	plugTreeRetag := t.TempDir()
+	pbtest.WriteFilesIn(t, plugTreeRetag, map[string]string{"bin/gen": "#!/bin/sh\necho retagged\n"})
+	if _, err := gen.PushPlugin(ctx, gen.PushPluginOptions{
+		Reference:  plugRef1,
+		Entrypoint: []string{"/bin/gen"},
+		Platforms:  map[string]string{hostPlat: plugTreeRetag},
+		Force:      true,
+		Transport:  ociRT,
+		Getenv:     func(string) string { return "" },
+	}); err != nil {
+		t.Fatalf("PushPlugin(retag %s): %v", plugRef1, err)
+	}
+	if err := Update(ctx, depOpts(), nil); !errors.Is(err, fetch.ErrNoDowngrade) {
+		t.Fatalf("bulk Update(re-tagged unsigned %s) = %v, want ErrNoDowngrade", plugRef1, err)
+	}
+	if err := Update(ctx, depOpts(), []string{plugRef1}); err != nil {
+		t.Fatalf("explicit named Update(re-tagged %s): %v", plugRef1, err)
+	}
+	//    c) Also verify named `Update(plugRef2)` succeeds on cross-tag bump from verified pin!
+	if err := os.WriteFile(filepath.Join(sb.WorkDir, "pb.lock"), lockBackupV11, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(sb.WorkDir, "pb.yaml"), []byte(strings.Replace(string(manifestBeforeV12), plugRef1, plugRef2, 1)), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := Update(ctx, depOpts(), []string{plugRef2}); err != nil {
+		t.Fatalf("explicit named Update(%s): %v", plugRef2, err)
+	}
+}

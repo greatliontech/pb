@@ -491,7 +491,14 @@
       "then": {
         "anyOf": [
           { "required": ["issuer", "san"] },
-          { "required": ["keys"] }
+          { "required": ["keys"] },
+          {
+            "properties": {
+              "prefix": {
+                "pattern": "^ghcr\\.io/greatliontech/pb-plugins(/|$)"
+              }
+            }
+          }
         ]
       }
     },

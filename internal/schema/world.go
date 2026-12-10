@@ -79,6 +79,8 @@ type World struct {
 	EffectiveTrust         *config.TrustConfig
 	LockPath               string
 	Lock                   *config.LockFile
+	PreExistingLock        *config.LockFile // immutable on-disk/overlay pb.lock read before updating Lock
+	PreExistingLockLoaded  bool             // true once LoadWorld checked disk/overlay for pb.lock
 	Sources                []ModuleSource
 	Replacements           map[string]mod.ResolvedReplace
 	BuildList              []mod.Requirement
@@ -90,6 +92,11 @@ type World struct {
 	cfgDir                 string            // base directory of cfgOverride
 	hasExplicitIncludes    bool              // true when `-I` include roots were passed explicitly
 	defaultManifestEntries []string          // explicit file targets when manifest-free mode omitted -I
+}
+
+// HasConfigOverride reports whether this world was loaded with an explicit `--config` override.
+func (w *World) HasConfigOverride() bool {
+	return w != nil && w.cfgOverride != nil
 }
 
 // WorldOptions configures unified source-graph loading (`REQ-schema-worlds`).
@@ -519,10 +526,16 @@ func resolveExternalModules(
 	if err != nil {
 		return err
 	}
+	w.PreExistingLock = existingLock
+	w.PreExistingLockLoaded = true
 	lockPinsByKey := make(map[string]config.ModulePin)
+	crossSectionPinsByKey := make(map[string]config.ModulePin)
 	if existingLock != nil {
 		for _, pin := range existingLock.Modules {
 			lockPinsByKey[pin.Path+"@"+pin.Version] = pin
+		}
+		for _, pin := range existingLock.Rulesets {
+			crossSectionPinsByKey[pin.Path+"@"+pin.Version] = pin
 		}
 	}
 
@@ -705,11 +718,18 @@ func resolveExternalModules(
 		if clErr != nil {
 			return cachedNode{}, clErr
 		}
+		fetchExistingPin := existingPin
+		if fetchExistingPin == nil {
+			if cp, ok := crossSectionPinsByKey[fetchKey]; ok {
+				cpCopy := cp
+				fetchExistingPin = &cpCopy
+			}
+		}
 		art, dir, pin, fErr := cl.Fetch(ctx, fetch.FetchRequest{
 			ModulePath:         fetchMod,
 			OriginalModulePath: origMod,
 			Version:            fetchVer,
-			ExistingPin:        existingPin,
+			ExistingPin:        fetchExistingPin,
 		})
 		if fErr != nil {
 			return cachedNode{}, fErr
@@ -740,6 +760,11 @@ func resolveExternalModules(
 		cn, lErr := loadNode(r.Path, r.Version)
 		if lErr != nil {
 			return lErr
+		}
+		if cn.pin != nil {
+			if rErr := fetch.VerifyModulePinRatchet(effectiveTrust, existingLock, *cn.pin, false, false); rErr != nil {
+				return rErr
+			}
 		}
 		if cn.src.Module != "" {
 			w.Sources = append(w.Sources, cn.src)

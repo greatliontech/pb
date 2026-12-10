@@ -2438,7 +2438,7 @@ func runLintPass(ctx context.Context, world *schema.World, opts LintOptions) (*R
 			TrustedRoot:          opts.TrustedRoot,
 			Locked:               opts.Locked,
 			OfflineOnly:          opts.OfflineOnly,
-			UpdateLock:           opts.UpdateLock,
+			UpdateLock:           opts.UpdateLock && opts.ConfigOverride == nil,
 			Getenv:               opts.Getenv,
 		}, u.manifest.RulesetImports())
 		if rErr != nil {
@@ -2660,7 +2660,7 @@ func runBreakingUnit(
 		TrustedRoot:          opts.TrustedRoot,
 		Locked:               opts.Locked,
 		OfflineOnly:          opts.OfflineOnly,
-		UpdateLock:           opts.UpdateLock,
+		UpdateLock:           opts.UpdateLock && opts.ConfigOverride == nil,
 		Getenv:               opts.Getenv,
 	}, u.manifest.RulesetImports())
 	if rErr != nil {

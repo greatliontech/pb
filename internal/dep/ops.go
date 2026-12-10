@@ -70,10 +70,16 @@ func InitManifest(ctx context.Context, dir, explicitModule string, getenv func(s
 	return modPath, nil
 }
 
-// writeUpdatedManifest atomically rewrites an existing `pb.yaml` manifest while
-// preserving YAML `#` comments and file permissions (failing closed on symlinks
-// or non-regular targets).
-func writeUpdatedManifest(manifestPath string, m *config.Manifest) error {
+type manifestBackup struct {
+	path    string
+	data    []byte
+	existed bool
+}
+
+// writeUpdatedManifestWithBackup atomically rewrites an existing `pb.yaml`
+// manifest while recording its pre-mutation bytes in `backups` (once per path)
+// so a subsequent verification/ratchet failure can roll disk state back cleanly.
+func writeUpdatedManifestWithBackup(manifestPath string, m *config.Manifest, backups *[]manifestBackup) error {
 	var prevSrc []byte
 	existed := false
 	st, err := os.Lstat(manifestPath)
@@ -98,9 +104,48 @@ func writeUpdatedManifest(manifestPath string, m *config.Manifest) error {
 		return err
 	}
 	if existed {
-		return config.WriteAtomicExistingRegularFile(manifestPath, formatted, 0)
+		err = config.WriteAtomicExistingRegularFile(manifestPath, formatted, 0)
+	} else {
+		err = config.WriteAtomicRegularFileMkdir(manifestPath, formatted, 0o644)
 	}
-	return config.WriteAtomicRegularFileMkdir(manifestPath, formatted, 0o644)
+	if err != nil {
+		return err
+	}
+	if backups != nil {
+		alreadySaved := false
+		for _, b := range *backups {
+			if b.path == manifestPath {
+				alreadySaved = true
+				break
+			}
+		}
+		if !alreadySaved {
+			*backups = append(*backups, manifestBackup{
+				path:    manifestPath,
+				data:    prevSrc,
+				existed: existed,
+			})
+		}
+	}
+	return nil
+}
+
+func restoreManifestBackups(backups []manifestBackup) {
+	for i := len(backups) - 1; i >= 0; i-- {
+		b := backups[i]
+		if b.existed {
+			_ = config.WriteAtomicExistingRegularFile(b.path, b.data, 0)
+		} else {
+			_ = os.Remove(b.path)
+		}
+	}
+}
+
+// writeUpdatedManifest atomically rewrites an existing `pb.yaml` manifest while
+// preserving YAML `#` comments and file permissions (failing closed on symlinks
+// or non-regular targets).
+func writeUpdatedManifest(manifestPath string, m *config.Manifest) error {
+	return writeUpdatedManifestWithBackup(manifestPath, m, nil)
 }
 
 func resolveEnvAndLayout(opts Options) (*fetch.BootstrappedEnv, *config.ProjectLayout, func(string) string, string, error) {
@@ -238,7 +283,13 @@ func Why(ctx context.Context, wOpts schema.WorldOptions, target string) (string,
 // Get adds, upgrades, downgrades, or removes (`@none`) module dependencies on
 // the active manifest via pure MVS (`mod.ApplyGet` + `mod.MinimalDeps`), then
 // populates the local cache and `pb.lock` (`REQ-mod-minimal-deps`).
-func Get(ctx context.Context, opts Options, args []string) error {
+func Get(ctx context.Context, opts Options, args []string) (retErr error) {
+	var backups []manifestBackup
+	defer func() {
+		if retErr != nil {
+			restoreManifestBackups(backups)
+		}
+	}()
 	env, layout, getenv, workDir, err := resolveEnvAndLayout(opts)
 	if err != nil {
 		return err
@@ -373,7 +424,7 @@ func Get(ctx context.Context, opts Options, args []string) error {
 		minDeps = nil
 	}
 	targetManifest.Deps = minDeps
-	if err := writeUpdatedManifest(targetManifestPath, targetManifest); err != nil {
+	if err := writeUpdatedManifestWithBackup(targetManifestPath, targetManifest, &backups); err != nil {
 		return err
 	}
 
@@ -411,7 +462,13 @@ func shouldAdvanceVersion(cur string, candidate mod.Version) bool {
 // Update advances named or all direct modules/rulesets to their highest SemVer
 // release or explicitly re-resolves a named `<path>@<version>` or OCI plugin
 // `<ref>`, updating manifests and `pb.lock` (`REQ-mod-minimal-deps`).
-func Update(ctx context.Context, opts Options, args []string) error {
+func Update(ctx context.Context, opts Options, args []string) (retErr error) {
+	var backups []manifestBackup
+	defer func() {
+		if retErr != nil {
+			restoreManifestBackups(backups)
+		}
+	}()
 	env, layout, getenv, workDir, err := resolveEnvAndLayout(opts)
 	if err != nil {
 		return err
@@ -493,11 +550,14 @@ func Update(ctx context.Context, opts Options, args []string) error {
 
 	refreshMods := make(map[string]bool)
 	refreshPlugins := make(map[string]bool)
+	var mustResolveNonDirect []string
 	pullFlag := ""
 	pullSet := false
 
 	if len(args) == 0 {
-		refreshMods["*"] = true
+		// Bulk `pb dep update` advances direct modules/rulesets forward and re-checks
+		// OCI plugin registries with `plugin_pull: always`, without bypassing
+		// `REQ-trust-no-downgrade` (which requires an explicit named target).
 		refreshPlugins["*"] = true
 		pullFlag = "always"
 		pullSet = true
@@ -545,7 +605,7 @@ func Update(ctx context.Context, opts Options, args []string) error {
 				}
 			}
 			if changed {
-				if wErr := writeUpdatedManifest(u.manifestPath, u.manifest); wErr != nil {
+				if wErr := writeUpdatedManifestWithBackup(u.manifestPath, u.manifest, &backups); wErr != nil {
 					return wErr
 				}
 			}
@@ -578,8 +638,8 @@ func Update(ctx context.Context, opts Options, args []string) error {
 				if hasAt && query != "" && query != rr.Version.String() {
 					return fmt.Errorf("cannot update %q to %q: pinned to %s@%s by replace directive", modPath, query, rr.Module, rr.Version)
 				}
-				refreshMods[modPath] = true
-				refreshMods[rr.Module] = true
+				refreshMods[modPath+"@"+rr.Version.String()] = true
+				refreshMods[rr.Module+"@"+rr.Version.String()] = true
 				continue
 			}
 
@@ -612,9 +672,17 @@ func Update(ctx context.Context, opts Options, args []string) error {
 						lockedVersions = append(lockedVersions, rp.Version)
 					}
 				}
-				if len(lockedVersions) > 0 && (!hasAt || query == "" || slices.Contains(lockedVersions, query)) {
-					refreshMods[modPath] = true
-					continue
+				if len(lockedVersions) > 0 {
+					if !hasAt || query == "" {
+						refreshMods[modPath] = true
+						continue
+					}
+					if v, vErr := mod.ParseVersion(query); vErr == nil {
+						coord := modPath + "@" + v.String()
+						refreshMods[coord] = true
+						mustResolveNonDirect = append(mustResolveNonDirect, coord)
+						continue
+					}
 				}
 			}
 
@@ -630,7 +698,6 @@ func Update(ctx context.Context, opts Options, args []string) error {
 			if rErr != nil {
 				return rErr
 			}
-			refreshMods[modPath] = true
 
 			shouldSet := func(cur string) bool {
 				if explicitQuery {
@@ -642,22 +709,32 @@ func Update(ctx context.Context, opts Options, args []string) error {
 			for _, u := range units {
 				changed := false
 				if curVer, ok := u.manifest.Deps[modPath]; ok {
+					effVer := curVer
 					if shouldSet(curVer) {
-						u.manifest.Deps[modPath] = vi.Version.String()
+						effVer = vi.Version.String()
+						u.manifest.Deps[modPath] = effVer
 						changed = true
+					}
+					if effVer != "" {
+						refreshMods[modPath+"@"+effVer] = true
 					}
 				}
 				for alias, target := range u.manifest.Rulesets {
 					if target.Path == modPath {
+						effVer := target.Version
 						if shouldSet(target.Version) {
-							target.Version = vi.Version.String()
+							effVer = vi.Version.String()
+							target.Version = effVer
 							u.manifest.Rulesets[alias] = target
 							changed = true
+						}
+						if effVer != "" {
+							refreshMods[modPath+"@"+effVer] = true
 						}
 					}
 				}
 				if changed {
-					if wErr := writeUpdatedManifest(u.manifestPath, u.manifest); wErr != nil {
+					if wErr := writeUpdatedManifestWithBackup(u.manifestPath, u.manifest, &backups); wErr != nil {
 						return wErr
 					}
 				}
@@ -665,7 +742,16 @@ func Update(ctx context.Context, opts Options, args []string) error {
 		}
 	}
 
-	_, err = TidyProject(ctx, TidyOptions{
+	var prevLockBytes []byte
+	prevLockExisted := false
+	if len(mustResolveNonDirect) > 0 && layout.LockPath != "" {
+		if raw, rErr := os.ReadFile(layout.LockPath); rErr == nil {
+			prevLockBytes = raw
+			prevLockExisted = true
+		}
+	}
+
+	lf, err := TidyProject(ctx, TidyOptions{
 		WorkingDir:      workDir,
 		CacheDir:        env.CacheDir,
 		Cache:           env.Cache,
@@ -682,7 +768,33 @@ func Update(ctx context.Context, opts Options, args []string) error {
 		RefreshPlugins:  refreshPlugins,
 		Getenv:          getenv,
 	})
-	return err
+	if err != nil {
+		return err
+	}
+	if len(mustResolveNonDirect) > 0 {
+		resolvedCoords := make(map[string]bool)
+		if lf != nil {
+			for _, mp := range lf.Modules {
+				resolvedCoords[mp.Path+"@"+mp.Version] = true
+			}
+			for _, rp := range lf.Rulesets {
+				resolvedCoords[rp.Path+"@"+rp.Version] = true
+			}
+		}
+		for _, coord := range mustResolveNonDirect {
+			if !resolvedCoords[coord] {
+				if layout.LockPath != "" {
+					if prevLockExisted {
+						_ = config.WriteAtomicRegularFile(layout.LockPath, prevLockBytes, 0o644)
+					} else {
+						_ = os.Remove(layout.LockPath)
+					}
+				}
+				return fmt.Errorf("target %q is not selected by the project or workspace", coord)
+			}
+		}
+	}
+	return nil
 }
 
 func selectTargetManifestForGet(layout *config.ProjectLayout) (*config.Manifest, string, []config.MemberManifest, error) {
