@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"os"
 	"os/exec"
@@ -1986,5 +1987,192 @@ func TestCheckReportJSONUnescapedErrorPropagationAndHelpPolish(t *testing.T) {
 	rChk := execCLI(t, tmp, envMap, "", nil, nil, "check", "--help")
 	if rChk.code != 0 || strings.Contains(rChk.stdout, "—") {
 		t.Fatalf("pb check --help still contains emdash: %+v", rChk)
+	}
+}
+
+func TestGeneratePluginOverrideAndPluginBaseCLI(t *testing.T) {
+	baseTmp := t.TempDir()
+	envMap := map[string]string{
+		"XDG_CONFIG_HOME": filepath.Join(baseTmp, "cfg"),
+		"XDG_CACHE_HOME":  filepath.Join(baseTmp, "cache"),
+		"HOME":            filepath.Join(baseTmp, "home"),
+		"PATH":            os.Getenv("PATH"),
+	}
+
+	// 1. `--plugin-override <ref>=<bare-binary>` preserves bare binary name for PATH lookup
+	//    (does NOT prepend workDir), trims whitespace, and rejects duplicate `<ref>`.
+	if runtime.GOOS != "windows" {
+		pathBinDir := filepath.Join(baseTmp, "pathbin")
+		if err := os.MkdirAll(pathBinDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		// Build a tiny real Go protoc plugin binary in `pathBinDir` (outside `projDir`) so sandboxed
+		// execution works hermetically without needing `/bin/sh`!
+		srcDir := filepath.Join(baseTmp, "plugsrc")
+		pbtest.WriteFilesIn(t, srcDir, map[string]string{
+			"go.mod": "module example.com/testplug\n\ngo 1.24\n",
+			"main.go": `package main
+
+import (
+	"io"
+	"os"
+)
+
+func main() {
+	_, _ = io.ReadAll(os.Stdin)
+	// Minimal CodeGeneratorResponse: file { name: "ok.txt" content: "from-path\n" }
+	name := "ok.txt"
+	content := "from-path\n"
+	var fileMsg []byte
+	fileMsg = append(fileMsg, 0x0a, byte(len(name)))
+	fileMsg = append(fileMsg, name...)
+	fileMsg = append(fileMsg, 0x7a, byte(len(content)))
+	fileMsg = append(fileMsg, content...)
+	var resp []byte
+	resp = append(resp, 0x7a, byte(len(fileMsg)))
+	resp = append(resp, fileMsg...)
+	_, _ = os.Stdout.Write(resp)
+}
+`,
+		})
+		bareName := "protoc-gen-bare-override-test"
+		builtBin := filepath.Join(pathBinDir, bareName)
+		buildCmd := exec.Command("go", "build", "-o", builtBin, ".")
+		buildCmd.Dir = srcDir
+		buildCmd.Env = append(os.Environ(), "CGO_ENABLED=0")
+		if out, err := buildCmd.CombinedOutput(); err != nil {
+			t.Fatalf("go build mock plugin: %v\n%s", err, out)
+		}
+
+		projDir := filepath.Join(baseTmp, "proj")
+		pbtest.WriteFilesIn(t, projDir, map[string]string{
+			"pb.yaml": `module: github.com/acme/ovtest
+generate:
+  plugins:
+    - ref: ghcr.io/acme/demo:v1.0.0
+      out: gen
+`,
+			"a.proto": "syntax = \"proto3\";\npackage acme.v1;\nmessage M {}\n",
+		})
+		pathEnv := maps.Clone(envMap)
+		pathEnv["PATH"] = pathBinDir + string(os.PathListSeparator) + envMap["PATH"]
+
+		// Bare binary with surrounding whitespace around ref and target resolves via PATH!
+		rBare := execCLI(t, projDir, pathEnv, "", nil, nil,
+			"generate", "--plugin-override", " ghcr.io/acme/demo:v1.0.0 = "+bareName+" ",
+		)
+		if rBare.code != 0 {
+			t.Fatalf("pb generate --plugin-override (bare PATH binary): %+v", rBare)
+		}
+		if got, err := os.ReadFile(filepath.Join(projDir, "gen/ok.txt")); err != nil || string(got) != "from-path\n" {
+			t.Fatalf("generated gen/ok.txt = (%q, %v), want from-path", got, err)
+		}
+
+		// Duplicate `--plugin-override` for the same ref fails closed!
+		rDup := execCLI(t, projDir, pathEnv, "", nil, nil,
+			"generate",
+			"--plugin-override", "ghcr.io/acme/demo:v1.0.0="+bareName,
+			"--plugin-override", " ghcr.io/acme/demo:v1.0.0 ="+bareName,
+		)
+		if rDup.code == 0 || !strings.Contains(rDup.stderr, "duplicate --plugin-override") {
+			t.Fatalf("duplicate --plugin-override = %+v, want duplicate error", rDup)
+		}
+	}
+
+	// 2. `pb plugin build`/`push` unprefixed default `--base`, per-platform override, duplicate default rejection,
+	//    `--from` + `--base` rejection, and updated `--help` documentation.
+	reg := pbtest.NewOCIRegistry(t)
+	rt := reg.DirectTransport()
+	baseA := filepath.Join(baseTmp, "base_amd64")
+	baseB := filepath.Join(baseTmp, "base_arm64")
+	plugA := filepath.Join(baseTmp, "plug_amd64")
+	plugB := filepath.Join(baseTmp, "plug_arm64")
+	pbtest.WriteFilesIn(t, baseA, map[string]string{"bin/base": "base-amd64\n"})
+	pbtest.WriteFilesIn(t, baseB, map[string]string{"bin/base": "base-arm64\n"})
+	pbtest.WriteFilesIn(t, plugA, map[string]string{"protoc-gen-acme": "plug-amd64\n"})
+	pbtest.WriteFilesIn(t, plugB, map[string]string{"protoc-gen-acme": "plug-arm64\n"})
+
+	baseTagRef := reg.Host() + "/base/cc:v1"
+	rPushBase := execCLI(t, baseTmp, envMap, "", nil, rt,
+		"plugin", "push", baseTagRef,
+		"--entrypoint", "/bin/base",
+		"--platform", "linux/amd64="+baseA,
+		"--platform", "linux/arm64="+baseB,
+	)
+	if rPushBase.code != 0 {
+		t.Fatalf("pb plugin push base: %+v", rPushBase)
+	}
+	_, baseDigest, ok := strings.Cut(strings.TrimSpace(rPushBase.stdout), "@")
+	if !ok || !strings.HasPrefix(baseDigest, "sha256:") {
+		t.Fatalf("unexpected push base output: %q", rPushBase.stdout)
+	}
+	baseDigestRef := reg.Host() + "/base/cc@" + baseDigest
+
+	outDefault := filepath.Join(baseTmp, "layout-default")
+	rDef := execCLI(t, baseTmp, envMap, "", nil, rt,
+		"plugin", "build", "--out", outDefault,
+		"--entrypoint", "/protoc-gen-acme",
+		"--platform", "linux/amd64="+plugA,
+		"--platform", "linux/arm64="+plugB,
+		"--base", baseDigestRef,
+	)
+	if rDef.code != 0 {
+		t.Fatalf("pb plugin build (unprefixed --base): %+v", rDef)
+	}
+	outExplicit := filepath.Join(baseTmp, "layout-explicit")
+	rExp := execCLI(t, baseTmp, envMap, "", nil, rt,
+		"plugin", "build", "--out", outExplicit,
+		"--entrypoint", "/protoc-gen-acme",
+		"--platform", "linux/amd64="+plugA,
+		"--platform", "linux/arm64="+plugB,
+		"--base", "linux/amd64="+baseDigestRef,
+		"--base", "linux/arm64="+baseDigestRef,
+	)
+	if rExp.code != 0 {
+		t.Fatalf("pb plugin build (explicit --base): %+v", rExp)
+	}
+	if strings.TrimSpace(rDef.stdout) != strings.TrimSpace(rExp.stdout) {
+		t.Fatalf("unprefixed --base digest %q != explicit --base digest %q", strings.TrimSpace(rDef.stdout), strings.TrimSpace(rExp.stdout))
+	}
+
+	// Duplicate default `--base` fails closed!
+	rDupBase := execCLI(t, baseTmp, envMap, "", nil, rt,
+		"plugin", "build", "--out", filepath.Join(baseTmp, "layout-dup"),
+		"--entrypoint", "/protoc-gen-acme",
+		"--platform", "linux/amd64="+plugA,
+		"--base", baseDigestRef,
+		"--base", baseDigestRef,
+	)
+	if rDupBase.code == 0 || !strings.Contains(rDupBase.stderr, "duplicate default --base") {
+		t.Fatalf("duplicate default --base = %+v, want duplicate error", rDupBase)
+	}
+
+	// Malformed `--base` without `=` or `@` fails closed!
+	rBadBase := execCLI(t, baseTmp, envMap, "", nil, rt,
+		"plugin", "build", "--out", filepath.Join(baseTmp, "layout-bad"),
+		"--entrypoint", "/protoc-gen-acme",
+		"--platform", "linux/amd64="+plugA,
+		"--base", "linux/amd64",
+	)
+	if rBadBase.code == 0 || !strings.Contains(rBadBase.stderr, "[<os>/<arch>=]<repo>@sha256:<hex>") {
+		t.Fatalf("malformed --base = %+v, want format error", rBadBase)
+	}
+
+	// `pb plugin push --from` + unprefixed `--base` fails closed!
+	rFromBase := execCLI(t, baseTmp, envMap, "", nil, rt,
+		"plugin", "push", reg.Host()+"/acme/bad:v1",
+		"--from", outDefault,
+		"--base", baseDigestRef,
+	)
+	if rFromBase.code == 0 || !strings.Contains(rFromBase.stderr, "--from cannot be combined") {
+		t.Fatalf("push --from + default --base = %+v, want --from conflict", rFromBase)
+	}
+
+	// `--help` on `plugin build` and `plugin push` documents automatic 0755 `entrypoint[0]` and unprefixed `--base`.
+	for _, sub := range []string{"build", "push"} {
+		rh := execCLI(t, baseTmp, envMap, "", nil, nil, "plugin", sub, "--help")
+		if rh.code != 0 || !strings.Contains(rh.stdout, "entrypoint[0]") || !strings.Contains(rh.stdout, "[<os>/<arch>=]<repo>@sha256:<hex>") {
+			t.Fatalf("pb plugin %s --help missing updated docs: %+v", sub, rh)
+		}
 	}
 }

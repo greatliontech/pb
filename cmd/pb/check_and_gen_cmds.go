@@ -367,14 +367,19 @@ for machine-readable NDJSON drift records).`,
 			overrideMap := make(map[string]string, len(overrides))
 			for _, raw := range overrides {
 				ref, target, ok := strings.Cut(raw, "=")
-				if !ok || strings.TrimSpace(ref) == "" || strings.TrimSpace(target) == "" {
+				ref = strings.TrimSpace(ref)
+				target = strings.TrimSpace(target)
+				if !ok || ref == "" || target == "" {
 					return fmt.Errorf("invalid --plugin-override %q (expected <ref>=<executable-or-oci-layout>)", raw)
 				}
-				absTarget := target
-				if !filepath.IsAbs(absTarget) {
-					absTarget = filepath.Join(mc.workDir, absTarget)
+				if _, dup := overrideMap[ref]; dup {
+					return fmt.Errorf("duplicate --plugin-override for %q", ref)
 				}
-				overrideMap[strings.TrimSpace(ref)] = absTarget
+				resolvedTarget := target
+				if strings.ContainsAny(target, `/\`) && !filepath.IsAbs(target) {
+					resolvedTarget = filepath.Join(mc.workDir, target)
+				}
+				overrideMap[ref] = resolvedTarget
 			}
 
 			rep, err := gen.Generate(c.Context(), gen.GenerateOptions{
@@ -449,7 +454,7 @@ func pluginCmd(env *cliEnv) *cobra.Command {
 		Short: "Build and publish reproducible multi-platform OCI plugin images",
 		Long: `Build bit-for-bit reproducible multi-platform OCI plugin image indexes without a
 container daemon and publish them to OCI registries with immutable tag protection.`,
-		Example: `  pb plugin build --out ./dist/oci --entrypoint /protoc-gen-acme --executable protoc-gen-acme \
+		Example: `  pb plugin build --out ./dist/oci --entrypoint /protoc-gen-acme \
     --platform linux/amd64=./dist/linux_amd64 --platform darwin/arm64=./dist/darwin_arm64
   pb plugin push ghcr.io/acme/protoc-gen-acme:v1.0.0 --from ./dist/oci`,
 		Args:              cobra.NoArgs,
@@ -460,15 +465,15 @@ container daemon and publish them to OCI registries with immutable tag protectio
 	return cmd
 }
 
-func parsePlatformMapFlags(wd string, rawPlats, rawBases []string, resolvePaths bool) (map[string]string, map[string]string, error) {
+func parsePlatformMapFlags(wd string, rawPlats, rawBases []string, resolvePaths bool) (map[string]string, map[string]string, string, error) {
 	plats := make(map[string]string, len(rawPlats))
 	for _, raw := range rawPlats {
 		plat, val, err := gen.ParsePlatformFlag(raw)
 		if err != nil {
-			return nil, nil, err
+			return nil, nil, "", err
 		}
 		if _, dup := plats[plat]; dup {
-			return nil, nil, fmt.Errorf("duplicate --platform %q", plat)
+			return nil, nil, "", fmt.Errorf("duplicate --platform %q", plat)
 		}
 		if resolvePaths && !filepath.IsAbs(val) {
 			val = filepath.Join(wd, val)
@@ -476,17 +481,25 @@ func parsePlatformMapFlags(wd string, rawPlats, rawBases []string, resolvePaths 
 		plats[plat] = val
 	}
 	bases := make(map[string]string, len(rawBases))
+	var defaultBase string
 	for _, raw := range rawBases {
-		plat, val, err := gen.ParsePlatformFlag(raw)
+		plat, val, err := gen.ParseBaseFlag(raw)
 		if err != nil {
-			return nil, nil, err
+			return nil, nil, "", err
+		}
+		if plat == "" {
+			if defaultBase != "" {
+				return nil, nil, "", fmt.Errorf("duplicate default --base")
+			}
+			defaultBase = val
+			continue
 		}
 		if _, dup := bases[plat]; dup {
-			return nil, nil, fmt.Errorf("duplicate --base %q", plat)
+			return nil, nil, "", fmt.Errorf("duplicate --base %q", plat)
 		}
 		bases[plat] = val
 	}
-	return plats, bases, nil
+	return plats, bases, defaultBase, nil
 }
 
 func pluginBuildCmd(env *cliEnv) *cobra.Command {
@@ -497,13 +510,27 @@ func pluginBuildCmd(env *cliEnv) *cobra.Command {
 		Use:   "build",
 		Short: "Build a reproducible multi-platform OCI Image Layout directory",
 		Long: `Assemble per-platform rootfs directories (and optional digest-pinned --base
-images) into a bit-for-bit reproducible multi-platform OCI Image Layout at
---out <dir> without a container daemon, printing the sha256 index digest.`,
+images or multi-platform indexes) into a bit-for-bit reproducible multi-platform
+OCI Image Layout at --out <dir> without a container daemon, printing the sha256
+index digest.
+
+The first --entrypoint argument must exist as a regular file inside every
+--platform directory and is marked 0755 executable automatically (use --executable
+only for additional helper binaries). Each --base preserves all base layers intact
+beneath the appended plugin layer. Pass --base <repo>@sha256:<hex> once to apply
+a multi-platform index to every platform, or --base <os>/<arch>=<repo>@sha256:<hex>
+to set or override a specific platform.`,
 		Example: `  pb plugin build --out ./dist/oci \
     --entrypoint /protoc-gen-acme \
-    --executable protoc-gen-acme \
     --platform linux/amd64=./dist/linux_amd64 \
-    --platform darwin/arm64=./dist/darwin_arm64`,
+    --platform darwin/arm64=./dist/darwin_arm64
+
+  # Layer all platforms atop one multi-platform base index digest
+  pb plugin build --out ./dist/oci \
+    --entrypoint /protoc-gen-acme \
+    --platform linux/amd64=./dist/linux_amd64 \
+    --platform linux/arm64=./dist/linux_arm64 \
+    --base gcr.io/distroless/cc-debian13@sha256:<hex>`,
 		Args:              cobra.NoArgs,
 		ValidArgsFunction: cobra.NoFileCompletions,
 		RunE: func(c *cobra.Command, _ []string) error {
@@ -515,7 +542,7 @@ images) into a bit-for-bit reproducible multi-platform OCI Image Layout at
 			if out != "" && !filepath.IsAbs(out) {
 				out = filepath.Join(wd, out)
 			}
-			plats, bases, err := parsePlatformMapFlags(wd, rawPlatforms, rawBases, true)
+			plats, bases, defaultBase, err := parsePlatformMapFlags(wd, rawPlatforms, rawBases, true)
 			if err != nil {
 				return err
 			}
@@ -525,6 +552,7 @@ images) into a bit-for-bit reproducible multi-platform OCI Image Layout at
 				Executables: executables,
 				Platforms:   plats,
 				Bases:       bases,
+				DefaultBase: defaultBase,
 				Transport:   env.ociTransport,
 				Getenv:      env.rawGetenv(),
 			})
@@ -536,10 +564,10 @@ images) into a bit-for-bit reproducible multi-platform OCI Image Layout at
 		},
 	}
 	cmd.Flags().StringVar(&outDir, "out", "", "destination directory for OCI Image Layout (required)")
-	cmd.Flags().StringArrayVar(&entrypoint, "entrypoint", nil, "plugin container entrypoint argument (repeatable)")
-	cmd.Flags().StringArrayVar(&executables, "executable", nil, "rootfs path marked 0755 executable, e.g. /bin/helper or bin/helper (repeatable)")
+	cmd.Flags().StringArrayVar(&entrypoint, "entrypoint", nil, "plugin container entrypoint argument (repeatable, with entrypoint[0] marked 0755 automatically)")
+	cmd.Flags().StringArrayVar(&executables, "executable", nil, "additional rootfs path marked 0755 executable, e.g. /bin/helper or bin/helper (repeatable)")
 	cmd.Flags().StringArrayVar(&rawPlatforms, "platform", nil, "<os>/<arch>=<rootfs-dir> platform entry (repeatable)")
-	cmd.Flags().StringArrayVar(&rawBases, "base", nil, "<os>/<arch>=<repo>@sha256:<hex> optional base image (repeatable)")
+	cmd.Flags().StringArrayVar(&rawBases, "base", nil, "[<os>/<arch>=]<repo>@sha256:<hex> optional digest-pinned base image or multi-platform index (repeatable)")
 	_ = cmd.MarkFlagRequired("out")
 	_ = cmd.MarkFlagDirname("out")
 	registerPlatformFlagCompletions(cmd, env)
@@ -557,14 +585,17 @@ func pluginPushCmd(env *cliEnv) *cobra.Command {
 		Long: `Build and push a multi-platform OCI plugin image index (or push an existing OCI
 Image Layout directory built by 'pb plugin build' via --from) to <registry>/<repo>:<tag>,
 authenticating via Docker/Podman/OCI credential helpers and refusing to overwrite
-an existing tag pointing to a different digest unless --force is given.`,
+an existing tag pointing to a different digest unless --force is given.
+
+When building inline, entrypoint[0] must exist inside every --platform tree and is
+marked 0755 executable automatically. --base accepts either an unprefixed default
+<repo>@sha256:<hex> or per-platform <os>/<arch>=<repo>@sha256:<hex> overrides.`,
 		Example: `  # Push a pre-built OCI Image Layout directory
   pb plugin push ghcr.io/acme/protoc-gen-acme:v1.0.0 --from ./dist/oci
 
   # Build and push in one step
   pb plugin push ghcr.io/acme/protoc-gen-acme:v1.0.0 \
     --entrypoint /protoc-gen-acme \
-    --executable protoc-gen-acme \
     --platform linux/amd64=./dist/linux_amd64`,
 		Args:              cobra.ExactArgs(1),
 		ValidArgsFunction: completePluginPushRef(env),
@@ -578,8 +609,9 @@ an existing tag pointing to a different digest unless --force is given.`,
 				from = filepath.Join(wd, from)
 			}
 			var plats, bases map[string]string
+			var defaultBase string
 			if len(rawPlatforms) > 0 || len(rawBases) > 0 {
-				plats, bases, err = parsePlatformMapFlags(wd, rawPlatforms, rawBases, true)
+				plats, bases, defaultBase, err = parsePlatformMapFlags(wd, rawPlatforms, rawBases, true)
 				if err != nil {
 					return err
 				}
@@ -591,6 +623,7 @@ an existing tag pointing to a different digest unless --force is given.`,
 				Executables: executables,
 				Platforms:   plats,
 				Bases:       bases,
+				DefaultBase: defaultBase,
 				Force:       force,
 				Transport:   env.ociTransport,
 				Getenv:      env.rawGetenv(),
@@ -603,10 +636,10 @@ an existing tag pointing to a different digest unless --force is given.`,
 		},
 	}
 	cmd.Flags().StringVar(&fromDir, "from", "", "existing OCI Image Layout directory built by `pb plugin build`")
-	cmd.Flags().StringArrayVar(&entrypoint, "entrypoint", nil, "plugin container entrypoint argument (repeatable)")
-	cmd.Flags().StringArrayVar(&executables, "executable", nil, "rootfs path marked 0755 executable, e.g. /bin/helper or bin/helper (repeatable)")
+	cmd.Flags().StringArrayVar(&entrypoint, "entrypoint", nil, "plugin container entrypoint argument (repeatable, with entrypoint[0] marked 0755 automatically)")
+	cmd.Flags().StringArrayVar(&executables, "executable", nil, "additional rootfs path marked 0755 executable, e.g. /bin/helper or bin/helper (repeatable)")
 	cmd.Flags().StringArrayVar(&rawPlatforms, "platform", nil, "<os>/<arch>=<rootfs-dir> platform entry (repeatable)")
-	cmd.Flags().StringArrayVar(&rawBases, "base", nil, "<os>/<arch>=<repo>@sha256:<hex> optional base image (repeatable)")
+	cmd.Flags().StringArrayVar(&rawBases, "base", nil, "[<os>/<arch>=]<repo>@sha256:<hex> optional digest-pinned base image or multi-platform index (repeatable)")
 	cmd.Flags().BoolVar(&force, "force", false, "overwrite existing remote tag even when pointing to a different digest")
 	_ = cmd.MarkFlagDirname("from")
 	registerPlatformFlagCompletions(cmd, env)

@@ -17,6 +17,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/greatliontech/ocifs"
 	"github.com/greatliontech/sandbox"
@@ -282,7 +283,7 @@ func (r *sandboxRunner) execSandbox(
 
 	es, waitErr := sb.Wait()
 	if waitErr != nil && !(runCtx.Err() != nil && errors.Is(waitErr, runCtx.Err())) {
-		return nil, fmt.Errorf("%w: waiting for %s: %w (stderr: %s)", ErrRunner, label, waitErr, tailStderr(stderr.Bytes()))
+		return nil, fmt.Errorf("%w: waiting for %s: %w (stderr: %s)", ErrRunner, label, waitErr, excerptStderr(stderr.Bytes()))
 	}
 
 	st, stErr := sb.Stats()
@@ -336,15 +337,98 @@ func judgeSandboxOutcome(
 		return fmt.Errorf("%w: %s exceeded CPU time limit (%ds, %s)", ErrBoundExceeded, label, limits.CPUSeconds, st.Accounting)
 	}
 	if killed {
-		return fmt.Errorf("%w: %s terminated forcibly (exit %d, signal %v; stderr: %s)", ErrRunner, label, es.Code, es.Signal, tailStderr(stderr))
+		return fmt.Errorf("%w: %s terminated forcibly (exit %d, signal %v; stderr: %s)", ErrRunner, label, es.Code, es.Signal, excerptStderr(stderr))
 	}
 	if es.Code != 0 {
-		return fmt.Errorf("%w: %s exited with code %d: %s", ErrRunner, label, es.Code, tailStderr(stderr))
+		return fmt.Errorf("%w: %s exited with code %d: %s", ErrRunner, label, es.Code, excerptStderr(stderr))
 	}
 	return nil
 }
 
+// verifyHostExecutableForOS checks that `p` exists, is a regular file (following symlinks),
+// and is executable on Unix platforms, returning an absolute canonical path.
+func verifyHostExecutableForOS(goos, p string) (string, error) {
+	absPath, err := filepath.Abs(p)
+	if err != nil {
+		return "", err
+	}
+	fi, err := os.Stat(absPath)
+	if err != nil {
+		return "", err
+	}
+	if fi.IsDir() {
+		return "", fmt.Errorf("%q is a directory, not an executable", p)
+	}
+	if !fi.Mode().IsRegular() {
+		return "", fmt.Errorf("%q is not a regular executable file", p)
+	}
+	if goos != "windows" && fi.Mode()&0o111 == 0 {
+		return "", fmt.Errorf("%q is not executable", p)
+	}
+	if eval, eErr := config.EvalExistingPath(absPath); eErr == nil {
+		return eval, nil
+	}
+	return filepath.Clean(absPath), nil
+}
+
+var windowsExecExts = []string{".exe", ".cmd", ".bat", ".com"}
+
+func hasWindowsExecExt(p string) bool {
+	return slices.Contains(windowsExecExts, strings.ToLower(filepath.Ext(p)))
+}
+
+func hostExecutableExts(goos, cmdName string) []string {
+	if goos != "windows" {
+		return []string{""}
+	}
+	if hasWindowsExecExt(cmdName) {
+		return []string{""}
+	}
+	// Never match an extensionless (or dot-versioned) POSIX `#!/bin/sh` shim ahead of Windows executables.
+	return windowsExecExts
+}
+
+// resolveHostExecutablePathForOS verifies `p` (probing Windows executable extensions
+// first when `goos == "windows"` and `p` does not already end in one) and returns
+// an absolute canonical path.
+func resolveHostExecutablePathForOS(goos, p string) (string, error) {
+	if goos == "windows" && !hasWindowsExecExt(p) {
+		for _, ext := range windowsExecExts {
+			if resolved, err := verifyHostExecutableForOS(goos, p+ext); err == nil {
+				return resolved, nil
+			}
+		}
+	}
+	return verifyHostExecutableForOS(goos, p)
+}
+
+// lookupExecutableInPath searches strictly inside `pathEnv` (never falling back to
+// ambient `os.Getenv("PATH")`) so caller-supplied `Getenv` overrides remain hermetic.
+func lookupExecutableInPath(cmdName, pathEnv string) (string, error) {
+	return lookupExecutableInPathForOS(runtime.GOOS, cmdName, pathEnv)
+}
+
+func lookupExecutableInPathForOS(goos, cmdName, pathEnv string) (string, error) {
+	exts := hostExecutableExts(goos, cmdName)
+	for _, dir := range filepath.SplitList(pathEnv) {
+		if dir == "" {
+			continue
+		}
+		for _, ext := range exts {
+			cand := filepath.Join(dir, cmdName+ext)
+			if resolved, err := verifyHostExecutableForOS(goos, cand); err == nil {
+				return resolved, nil
+			}
+		}
+	}
+	return "", &exec.Error{Name: cmdName, Err: exec.ErrNotFound}
+}
+
 func resolveHostExecutable(cmdName, baseDir, pathEnv string) (string, error) {
+	return resolveHostExecutableForOS(runtime.GOOS, cmdName, baseDir, pathEnv)
+}
+
+func resolveHostExecutableForOS(goos, cmdName, baseDir, pathEnv string) (string, error) {
 	if strings.ContainsAny(cmdName, `/\`) {
 		p := cmdName
 		if !filepath.IsAbs(p) {
@@ -358,43 +442,9 @@ func resolveHostExecutable(cmdName, baseDir, pathEnv string) (string, error) {
 				p = abs
 			}
 		}
-		if eval, err := config.EvalExistingPath(p); err == nil {
-			p = eval
-		}
-		return p, nil
+		return resolveHostExecutablePathForOS(goos, p)
 	}
-
-	// Resolve against explicit `pathEnv` so caller-supplied `Getenv` overrides work deterministically.
-	exts := []string{""}
-	if runtime.GOOS == "windows" {
-		exts = []string{"", ".exe", ".cmd", ".bat", ".com"}
-	}
-	for dir := range strings.SplitSeq(pathEnv, string(filepath.ListSeparator)) {
-		if dir == "" {
-			continue
-		}
-		for _, ext := range exts {
-			cand := filepath.Join(dir, cmdName+ext)
-			fi, err := os.Stat(cand)
-			if err == nil && !fi.IsDir() {
-				if runtime.GOOS != "windows" && fi.Mode()&0o111 == 0 {
-					continue
-				}
-				if eval, eErr := config.EvalExistingPath(cand); eErr == nil {
-					return eval, nil
-				}
-				return filepath.Clean(cand), nil
-			}
-		}
-	}
-	lp, err := exec.LookPath(cmdName)
-	if err != nil {
-		return "", err
-	}
-	if eval, eErr := config.EvalExistingPath(lp); eErr == nil {
-		return eval, nil
-	}
-	return lp, nil
+	return lookupExecutableInPathForOS(goos, cmdName, pathEnv)
 }
 
 // scrubbedLocalEnv returns a minimal non-nil environment slice for `local`
@@ -500,11 +550,11 @@ func (r *containerRunner) Probe(ctx context.Context, wantArch string) (*containe
 		// Daemonless rootless podman on Linux exposes host platform under `podman info`.
 		infoOut, infoStderr, iErr := r.runCLI(probeCtx, cli, nil, "info", "--format", "{{.Host.Os}} {{.Host.Arch}}")
 		if iErr != nil {
-			return nil, fmt.Errorf("%s info failed: %w (%s)", r.cliName(), iErr, tailStderr(infoStderr))
+			return nil, fmt.Errorf("%s info failed: %w (%s)", r.cliName(), iErr, excerptStderr(infoStderr))
 		}
 		_, _ = fmt.Sscan(string(infoOut), &engOS, &engArch)
 	} else if vErr != nil {
-		return nil, fmt.Errorf("%s version failed: %w (%s)", r.cliName(), vErr, tailStderr(stderr))
+		return nil, fmt.Errorf("%s version failed: %w (%s)", r.cliName(), vErr, excerptStderr(stderr))
 	}
 
 	if engOS == "" || engArch == "" {
@@ -562,7 +612,7 @@ func (r *containerRunner) RunOCI(
 	imageID := loadedHash.String()
 
 	if _, loadStderr, lErr := r.runCLI(ctx, info.cli, &archBuf, "load"); lErr != nil {
-		return nil, fmt.Errorf("%w: %s load for %s: %v (%s)", ErrRunner, r.cliName(), img.Ref, lErr, tailStderr(loadStderr))
+		return nil, fmt.Errorf("%w: %s load for %s: %v (%s)", ErrRunner, r.cliName(), img.Ref, lErr, excerptStderr(loadStderr))
 	}
 
 	var rnd [8]byte
@@ -602,7 +652,7 @@ func (r *containerRunner) RunOCI(
 		if runCtx.Err() != nil && ctx.Err() == nil {
 			return nil, fmt.Errorf("%w: %s exceeded wall-clock timeout (%s) on %s", ErrBoundExceeded, img.Ref, limits.Timeout, r.cliName())
 		}
-		return nil, fmt.Errorf("%w: %s run %s failed: %v (%s)", ErrRunner, r.cliName(), img.Ref, runErr, tailStderr(stderr))
+		return nil, fmt.Errorf("%w: %s run %s failed: %v (%s)", ErrRunner, r.cliName(), img.Ref, runErr, excerptStderr(stderr))
 	}
 
 	return &runResult{
@@ -614,14 +664,44 @@ func (r *containerRunner) RunOCI(
 	}, nil
 }
 
-func tailStderr(raw []byte) string {
+// excerptStderr formats plugin or container stderr for error reporting, preserving
+// up to 4096 bytes verbatim and otherwise keeping a UTF-8-safe head (~2048 bytes)
+// and tail (~2048 bytes) separated by an omitted-byte count so both panic/error
+// headers and final diagnostics survive truncation.
+func excerptStderr(raw []byte) string {
 	s := strings.TrimSpace(string(raw))
-	const maxLen = 512
-	if len(s) > maxLen {
-		return "..." + s[len(s)-maxLen:]
-	}
 	if s == "" {
 		return "<empty stderr>"
 	}
-	return s
+	const (
+		maxLen  = 4096
+		headMax = 2048
+		tailMax = 2048
+	)
+	if len(s) <= maxLen {
+		return s
+	}
+	headEnd := headMax
+	for steps := 0; headEnd > 0 && !utf8.RuneStart(s[headEnd]) && steps < utf8.UTFMax-1; steps++ {
+		headEnd--
+	}
+	if headEnd < len(s) && !utf8.RuneStart(s[headEnd]) {
+		headEnd = headMax
+	}
+	tailStart := len(s) - tailMax
+	for steps := 0; tailStart < len(s) && !utf8.RuneStart(s[tailStart]) && steps < utf8.UTFMax-1; steps++ {
+		tailStart++
+	}
+	if tailStart < len(s) && !utf8.RuneStart(s[tailStart]) {
+		tailStart = len(s) - tailMax
+	}
+	if tailStart <= headEnd {
+		return s
+	}
+	omitted := tailStart - headEnd
+	unit := "bytes"
+	if omitted == 1 {
+		unit = "byte"
+	}
+	return fmt.Sprintf("%s\n... (%d %s omitted) ...\n%s", s[:headEnd], omitted, unit, s[tailStart:])
 }

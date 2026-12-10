@@ -198,7 +198,6 @@ Build and push a multi-platform plugin image without a Docker daemon:
 ```sh
 pb plugin push ghcr.io/acme/protoc-gen-acme:v1.0.0 \
   --entrypoint /protoc-gen-acme \
-  --executable protoc-gen-acme \
   --platform linux/amd64=./dist/linux_amd64 \
   --platform linux/arm64=./dist/linux_arm64 \
   --platform darwin/arm64=./dist/darwin_arm64 \

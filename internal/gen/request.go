@@ -1326,7 +1326,9 @@ func buildCodeGeneratorRequestAndFiles(inputs *CompiledInputs, plugin config.Plu
 	if len(fileToGenerate) == 0 {
 		protoFile := make([]*descriptorpb.FileDescriptorProto, 0, len(entryOrder))
 		for _, p := range entryOrder {
-			protoFile = append(protoFile, proto.Clone(inputs.Protos[p]).(*descriptorpb.FileDescriptorProto))
+			cloned := proto.Clone(inputs.Protos[p]).(*descriptorpb.FileDescriptorProto)
+			stripPbIgnoreSourceCodeInfo(cloned)
+			protoFile = append(protoFile, cloned)
 		}
 		req := &pluginpb.CodeGeneratorRequest{
 			ProtoFile: protoFile,
@@ -1341,7 +1343,9 @@ func buildCodeGeneratorRequestAndFiles(inputs *CompiledInputs, plugin config.Plu
 		File: make([]*descriptorpb.FileDescriptorProto, 0, len(entryOrder)),
 	}
 	for _, p := range entryOrder {
-		fds.File = append(fds.File, proto.Clone(inputs.Protos[p]).(*descriptorpb.FileDescriptorProto))
+		cloned := proto.Clone(inputs.Protos[p]).(*descriptorpb.FileDescriptorProto)
+		stripPbIgnoreSourceCodeInfo(cloned)
+		fds.File = append(fds.File, cloned)
 	}
 	descSet, err := descriptor.BuildFileDescriptorSet(fds, descriptor.BuildOptions{
 		Fallback: wkt.FallbackResolver(),
@@ -1364,4 +1368,39 @@ func buildCodeGeneratorRequestAndFiles(inputs *CompiledInputs, plugin config.Plu
 		}
 	}
 	return req, targetFiles, nil
+}
+
+// stripPbIgnoreSourceCodeInfo removes `// pb:ignore` directive lines from a cloned
+// `FileDescriptorProto`'s `SourceCodeInfo` comments so internal `pb` suppression directives
+// never leak into generated code documentation (`REQ-codegen-request`, `REQ-rule-suppressions`).
+func stripPbIgnoreSourceCodeInfo(fdp *descriptorpb.FileDescriptorProto) {
+	if fdp == nil || fdp.SourceCodeInfo == nil {
+		return
+	}
+	for _, loc := range fdp.SourceCodeInfo.Location {
+		if loc.LeadingComments != nil {
+			cleaned := check.StripPbIgnoreCommentText(loc.GetLeadingComments())
+			if cleaned == "" {
+				loc.LeadingComments = nil
+			} else {
+				loc.LeadingComments = proto.String(cleaned)
+			}
+		}
+		if loc.TrailingComments != nil {
+			cleaned := check.StripPbIgnoreCommentText(loc.GetTrailingComments())
+			if cleaned == "" {
+				loc.TrailingComments = nil
+			} else {
+				loc.TrailingComments = proto.String(cleaned)
+			}
+		}
+		if len(loc.LeadingDetachedComments) > 0 {
+			cleaned := check.StripPbIgnoreDetached(loc.LeadingDetachedComments)
+			if len(cleaned) == 0 {
+				loc.LeadingDetachedComments = nil
+			} else {
+				loc.LeadingDetachedComments = cleaned
+			}
+		}
+	}
 }

@@ -10,8 +10,8 @@ import (
 	"io"
 	"net/http"
 	"os"
-	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -50,25 +50,38 @@ type loadedOverride struct {
 // loadPluginOverride inspects `source` for `--plugin-override <ref>=<source>`
 // (`REQ-codegen-oci-verify`): directories and OCI/docker-save tar archives load
 // as local OCI image indexes (materialized via `ocifs` with `Hold` and
-// `ExportVerified`), while other regular files resolve as host executables.
+// `ExportVerified`), while other regular files resolve as host executables
+// (searching `pathEnv` first for bare names without leaking ambient `PATH`).
 // Neither form reads or writes `pb.lock`.
-func loadPluginOverride(ctx context.Context, ref, source string, baseDir string) (*loadedOverride, error) {
+func loadPluginOverride(ctx context.Context, ref, source, baseDir, pathEnv string) (*loadedOverride, error) {
+	return loadPluginOverrideForOS(ctx, runtime.GOOS, ref, source, baseDir, pathEnv)
+}
+
+func loadPluginOverrideForOS(ctx context.Context, goos, ref, source, baseDir, pathEnv string) (*loadedOverride, error) {
+	ref = strings.TrimSpace(ref)
+	source = strings.TrimSpace(source)
 	if err := config.ValidateOCIPluginRef(ref); err != nil {
 		return nil, fmt.Errorf("%w: --plugin-override %q: %v", ErrConfig, ref, err)
 	}
-	if strings.TrimSpace(source) == "" {
+	if source == "" {
 		return nil, fmt.Errorf("%w: --plugin-override for %s has empty target", ErrConfig, ref)
 	}
 
 	resolvedPath := source
 	hasSep := strings.ContainsAny(source, `/\`)
 	if !hasSep {
-		if lp, err := exec.LookPath(source); err == nil {
+		if lp, err := lookupExecutableInPathForOS(goos, source, pathEnv); err == nil {
 			resolvedPath = lp
 		} else if baseDir != "" {
 			cand := filepath.Join(baseDir, source)
 			if _, sErr := os.Stat(cand); sErr == nil {
 				resolvedPath = cand
+			} else if execPath, rErr := resolveHostExecutablePathForOS(goos, cand); rErr == nil {
+				return &loadedOverride{
+					Kind:       overrideExecutable,
+					Executable: execPath,
+					Cleanup:    func() {},
+				}, nil
 			} else {
 				return nil, fmt.Errorf("%w: --plugin-override %s=%s: %v", ErrConfig, ref, source, err)
 			}
@@ -87,17 +100,16 @@ func loadPluginOverride(ctx context.Context, ref, source string, baseDir string)
 		}
 	}
 
-	fi, err := os.Stat(resolvedPath)
+	if fi, err := os.Stat(resolvedPath); err == nil && (fi.IsDir() || isOCIOrDockerTarArchive(resolvedPath)) {
+		return loadOCIOverride(ctx, ref, resolvedPath, fi.IsDir())
+	}
+	execPath, err := resolveHostExecutablePathForOS(goos, resolvedPath)
 	if err != nil {
 		return nil, fmt.Errorf("%w: --plugin-override %s=%s: %v", ErrConfig, ref, source, err)
 	}
-
-	if fi.IsDir() || isOCIOrDockerTarArchive(resolvedPath) {
-		return loadOCIOverride(ctx, ref, resolvedPath, fi.IsDir())
-	}
 	return &loadedOverride{
 		Kind:       overrideExecutable,
-		Executable: resolvedPath,
+		Executable: execPath,
 		Cleanup:    func() {},
 	}, nil
 }

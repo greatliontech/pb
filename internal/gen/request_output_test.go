@@ -5536,3 +5536,335 @@ func TestFormatDriftJSONMatrix(t *testing.T) {
 		}
 	}
 }
+
+func TestCodeGeneratorRequestStripsPbIgnoreCommentsAndDefaultBase(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	// 1. `buildCodeGeneratorRequest` strips `// pb:ignore` lines from `LeadingComments`,
+	//    `TrailingComments`, and `LeadingDetachedComments` on both `ProtoFile` (including
+	//    non-generated dependencies and empty `file_to_generate` runs) and
+	//    `SourceFileDescriptors`, without mutating `inputs.Protos` in place.
+	projDir := t.TempDir()
+	pbtest.WriteFilesIn(t, projDir, map[string]string{
+		"pb.yaml": "module: github.com/acme/strip\n",
+		"acme/v1/dep.proto": `syntax = "proto3";
+package acme.v1;
+
+// pb:ignore pb:COMMENT_MESSAGE pure ignore on dep
+message DepMsg {
+  // Dep field doc.
+  // pb:ignore pb:FIELD_LOWER_SNAKE_CASE
+  string depField = 1; // pb:ignore pb:TRAILING_DEP
+}
+`,
+		"acme/v1/main.proto": `syntax = "proto3";
+package acme.v1;
+import "acme/v1/dep.proto";
+
+// pb:ignore pb:DETACHED_ONLY
+
+// Detached doc kept.
+// pb:ignore pb:DETACHED_MIXED
+
+// Main message doc.
+// pb:ignore pb:COMMENT_MESSAGE keep doc above
+message MainMsg {
+  // pb:ignore pb:COMMENT_FIELD pure ignore leading
+  string badName = 1; // pb:ignore pb:FIELD_LOWER_SNAKE_CASE
+  // Field two doc.
+  DepMsg dep = 2; // Trailing doc kept.
+}
+`,
+	})
+	world, err := schema.LoadWorld(ctx, schema.WorldOptions{WorkingDir: projDir})
+	if err != nil {
+		t.Fatalf("LoadWorld: %v", err)
+	}
+	inputs, err := ResolveInputs(ctx, InputOptions{World: world, BaseDir: projDir})
+	if err != nil {
+		t.Fatalf("ResolveInputs: %v", err)
+	}
+
+	assertNoPbIgnore := func(label string, files []*descriptorpb.FileDescriptorProto) {
+		t.Helper()
+		for _, f := range files {
+			if f.GetSourceCodeInfo() == nil {
+				continue
+			}
+			for _, loc := range f.GetSourceCodeInfo().GetLocation() {
+				if strings.Contains(loc.GetLeadingComments(), "pb:ignore") {
+					t.Errorf("%s (%s): leading comment leaked pb:ignore: %q", label, f.GetName(), loc.GetLeadingComments())
+				}
+				if strings.Contains(loc.GetTrailingComments(), "pb:ignore") {
+					t.Errorf("%s (%s): trailing comment leaked pb:ignore: %q", label, f.GetName(), loc.GetTrailingComments())
+				}
+				for _, det := range loc.GetLeadingDetachedComments() {
+					if strings.Contains(det, "pb:ignore") {
+						t.Errorf("%s (%s): detached comment leaked pb:ignore: %q", label, f.GetName(), det)
+					}
+				}
+			}
+		}
+	}
+
+	// Non-empty `file_to_generate` (main.proto generated, dep.proto dependency).
+	req, err := buildCodeGeneratorRequest(inputs, config.PluginSpec{
+		Ref:   "ghcr.io/acme/demo:v1.0.0",
+		Out:   "gen",
+		Files: []string{"acme/v1/main.proto"},
+	})
+	if err != nil {
+		t.Fatalf("buildCodeGeneratorRequest: %v", err)
+	}
+	if !slices.Equal(req.GetFileToGenerate(), []string{"acme/v1/main.proto"}) {
+		t.Fatalf("file_to_generate = %v, want [acme/v1/main.proto]", req.GetFileToGenerate())
+	}
+	if len(req.GetSourceFileDescriptors()) != 1 || req.GetSourceFileDescriptors()[0].GetName() != "acme/v1/main.proto" {
+		t.Fatalf("source_file_descriptors = %d files, want [acme/v1/main.proto]", len(req.GetSourceFileDescriptors()))
+	}
+	assertNoPbIgnore("ProtoFile", req.GetProtoFile())
+	assertNoPbIgnore("SourceFileDescriptors", req.GetSourceFileDescriptors())
+
+	// Verify real doc comments survive on BOTH `ProtoFile` AND `SourceFileDescriptors`,
+	// while pure `// pb:ignore` blocks become nil/dropped (not empty strings!).
+	var sawMainDoc, sawDetachedDoc, sawTrailingDoc, sawDepDoc bool
+	var sawPureLeadNil, sawPureTrailNil, sawPureDetDropped bool
+	for _, f := range req.GetProtoFile() {
+		for _, loc := range f.GetSourceCodeInfo().GetLocation() {
+			if loc.LeadingComments != nil && *loc.LeadingComments == "" {
+				t.Errorf("ProtoFile (%s): pure pb:ignore leading comment left non-nil empty string", f.GetName())
+			}
+			if loc.TrailingComments != nil && *loc.TrailingComments == "" {
+				t.Errorf("ProtoFile (%s): pure pb:ignore trailing comment left non-nil empty string", f.GetName())
+			}
+			for _, det := range loc.LeadingDetachedComments {
+				if strings.TrimSpace(det) == "" {
+					t.Errorf("ProtoFile (%s): pure pb:ignore detached comment left blank entry", f.GetName())
+				}
+			}
+			if f.GetName() == "acme/v1/main.proto" {
+				if slices.Equal(loc.GetPath(), []int32{4, 0}) {
+					// MainMsg: leading doc kept, detached pure-ignore dropped leaving exactly 1 detached doc.
+					if strings.Contains(loc.GetLeadingComments(), "Main message doc.") {
+						sawMainDoc = true
+					}
+					if len(loc.GetLeadingDetachedComments()) == 1 && strings.Contains(loc.GetLeadingDetachedComments()[0], "Detached doc kept.") {
+						sawDetachedDoc = true
+						sawPureDetDropped = true
+					}
+				}
+				if slices.Equal(loc.GetPath(), []int32{4, 0, 2, 0}) {
+					// badName field: pure pb:ignore leading AND trailing must both be nil!
+					if loc.LeadingComments == nil {
+						sawPureLeadNil = true
+					}
+					if loc.TrailingComments == nil {
+						sawPureTrailNil = true
+					}
+				}
+			}
+			if strings.Contains(loc.GetLeadingComments(), "Dep field doc.") {
+				sawDepDoc = true
+			}
+			if strings.Contains(loc.GetTrailingComments(), "Trailing doc kept.") {
+				sawTrailingDoc = true
+			}
+		}
+	}
+	if !sawMainDoc || !sawDepDoc || !sawDetachedDoc || !sawTrailingDoc {
+		t.Fatalf("expected non-directive docs to survive: main=%v dep=%v detached=%v trailing=%v", sawMainDoc, sawDepDoc, sawDetachedDoc, sawTrailingDoc)
+	}
+	if !sawPureLeadNil || !sawPureTrailNil || !sawPureDetDropped {
+		t.Fatalf("expected pure pb:ignore blocks to become nil/dropped: leadNil=%v trailNil=%v detDropped=%v", sawPureLeadNil, sawPureTrailNil, sawPureDetDropped)
+	}
+	var srcSawMainDoc, srcSawDetachedDoc, srcSawTrailingDoc bool
+	for _, loc := range req.GetSourceFileDescriptors()[0].GetSourceCodeInfo().GetLocation() {
+		if strings.Contains(loc.GetLeadingComments(), "Main message doc.") {
+			srcSawMainDoc = true
+		}
+		if strings.Contains(loc.GetTrailingComments(), "Trailing doc kept.") {
+			srcSawTrailingDoc = true
+		}
+		for _, det := range loc.GetLeadingDetachedComments() {
+			if strings.Contains(det, "Detached doc kept.") {
+				srcSawDetachedDoc = true
+			}
+		}
+	}
+	if !srcSawMainDoc || !srcSawDetachedDoc || !srcSawTrailingDoc {
+		t.Fatalf("expected surviving docs in SourceFileDescriptors: main=%v detached=%v trailing=%v", srcSawMainDoc, srcSawDetachedDoc, srcSawTrailingDoc)
+	}
+
+	// Empty `file_to_generate` branch WITH non-empty `entryOrder` (WKT selected with `IncludeWKT: false`)
+	// must still strip `// pb:ignore` from `req.ProtoFile`!
+	wktPath := "google/protobuf/empty.proto"
+	wktClone := proto.Clone(inputs.Protos["acme/v1/main.proto"]).(*descriptorpb.FileDescriptorProto)
+	wktClone.Name = proto.String(wktPath)
+	wktClone.Dependency = nil
+	wktClone.OptionDependency = nil
+	emptyInputs := &CompiledInputs{
+		Order:             []string{wktPath},
+		Protos:            map[string]*descriptorpb.FileDescriptorProto{wktPath: wktClone},
+		Targets:           []string{wktPath},
+		ConfiguredTargets: []string{wktPath},
+	}
+	emptyReq, err := buildCodeGeneratorRequest(emptyInputs, config.PluginSpec{
+		Ref: "ghcr.io/acme/demo:v1.0.0",
+		Out: "gen",
+	})
+	if err != nil {
+		t.Fatalf("buildCodeGeneratorRequest(empty file_to_generate): %v", err)
+	}
+	if len(emptyReq.GetFileToGenerate()) != 0 || len(emptyReq.GetProtoFile()) != 1 {
+		t.Fatalf("emptyReq got file_to_generate=%d proto_file=%d, want 0 and 1", len(emptyReq.GetFileToGenerate()), len(emptyReq.GetProtoFile()))
+	}
+	assertNoPbIgnore("emptyProtoFile", emptyReq.GetProtoFile())
+
+	// Raw `inputs.Protos` must NOT be mutated in place (still retains original `pb:ignore` comments).
+	rawHasIgnore := false
+	for _, loc := range inputs.Protos["acme/v1/main.proto"].GetSourceCodeInfo().GetLocation() {
+		if strings.Contains(loc.GetLeadingComments(), "pb:ignore") {
+			rawHasIgnore = true
+			break
+		}
+	}
+	if !rawHasIgnore {
+		t.Fatal("buildCodeGeneratorRequest mutated inputs.Protos in place")
+	}
+
+	// 2. `ParseBaseFlag`, `DefaultBase`, and per-platform `Bases` override in `BuildPlugin`/`PushPlugin`.
+	if plat, val, err := ParseBaseFlag("gcr.io/distroless/cc@sha256:abc"); err != nil || plat != "" || val != "gcr.io/distroless/cc@sha256:abc" {
+		t.Fatalf("ParseBaseFlag(unprefixed) = (%q, %q, %v)", plat, val, err)
+	}
+	if plat, val, err := ParseBaseFlag("linux/amd64=gcr.io/distroless/cc@sha256:abc"); err != nil || plat != "linux/amd64" || val != "gcr.io/distroless/cc@sha256:abc" {
+		t.Fatalf("ParseBaseFlag(prefixed) = (%q, %q, %v)", plat, val, err)
+	}
+	for _, bad := range []string{"", "   ", "linux/amd64", "=gcr.io/a@sha256:1", "linux/amd64=", "@", "repo@", "@sha256:abc", "linux/amd64=foo", "linux/amd64=repo@", "linux/amd64=@sha256:abc"} {
+		if _, _, err := ParseBaseFlag(bad); !errors.Is(err, ErrPublish) {
+			t.Fatalf("ParseBaseFlag(%q) = %v, want ErrPublish", bad, err)
+		}
+	}
+
+	// Multi-platform base index published to mock OCI registry, then used via `DefaultBase`
+	// across 2 platforms vs explicit per-platform `Bases` (must produce bit-for-bit identical digest),
+	// plus per-platform override winning over `DefaultBase`.
+	reg := pbtest.NewOCIRegistry(t)
+	rt := reg.DirectTransport()
+	baseTrees := make(map[string]string, 2)
+	pluginTrees := make(map[string]string, 2)
+	altBaseTrees := make(map[string]string, 1)
+	for _, plat := range []string{"linux/amd64", "linux/arm64"} {
+		bDir := filepath.Join(t.TempDir(), "base-"+strings.ReplaceAll(plat, "/", "_"))
+		pbtest.WriteFilesIn(t, bDir, map[string]string{
+			"etc/base-plat": plat + "\n",
+			"bin/base":      "base-" + plat + "\n",
+		})
+		baseTrees[plat] = bDir
+		pDir := filepath.Join(t.TempDir(), "plug-"+strings.ReplaceAll(plat, "/", "_"))
+		pbtest.WriteFilesIn(t, pDir, map[string]string{
+			"bin/protoc-gen-demo": "demo-" + plat + "\n",
+		})
+		pluginTrees[plat] = pDir
+	}
+	altDir := filepath.Join(t.TempDir(), "alt-base")
+	pbtest.WriteFilesIn(t, altDir, map[string]string{
+		"etc/alt-base": "alt-arm64\n",
+		"bin/base":     "alt\n",
+	})
+	altBaseTrees["linux/arm64"] = altDir
+
+	baseRef := reg.Host() + "/base/multi:v1"
+	pubBase, err := PushPlugin(ctx, PushPluginOptions{
+		Reference:  baseRef,
+		Entrypoint: []string{"/bin/base"},
+		Platforms:  baseTrees,
+		Transport:  rt,
+	})
+	if err != nil {
+		t.Fatalf("PushPlugin(base multi): %v", err)
+	}
+	baseDigestRef := reg.Host() + "/base/multi@" + pubBase.Digest.String()
+
+	altBaseRef := reg.Host() + "/base/alt:v1"
+	pubAlt, err := PushPlugin(ctx, PushPluginOptions{
+		Reference:  altBaseRef,
+		Entrypoint: []string{"/bin/base"},
+		Platforms:  altBaseTrees,
+		Transport:  rt,
+	})
+	if err != nil {
+		t.Fatalf("PushPlugin(alt base): %v", err)
+	}
+	altDigestRef := reg.Host() + "/base/alt@" + pubAlt.Digest.String()
+
+	builtDefault, err := BuildPlugin(ctx, BuildPluginOptions{
+		OutDir:      filepath.Join(t.TempDir(), "out-default"),
+		Entrypoint:  []string{"/bin/protoc-gen-demo"},
+		Platforms:   pluginTrees,
+		DefaultBase: baseDigestRef,
+		Transport:   rt,
+	})
+	if err != nil {
+		t.Fatalf("BuildPlugin(DefaultBase): %v", err)
+	}
+	builtExplicit, err := BuildPlugin(ctx, BuildPluginOptions{
+		OutDir:     filepath.Join(t.TempDir(), "out-explicit"),
+		Entrypoint: []string{"/bin/protoc-gen-demo"},
+		Platforms:  pluginTrees,
+		Bases: map[string]string{
+			"linux/amd64": baseDigestRef,
+			"linux/arm64": baseDigestRef,
+		},
+		Transport: rt,
+	})
+	if err != nil {
+		t.Fatalf("BuildPlugin(explicit Bases): %v", err)
+	}
+	if builtDefault.Digest != builtExplicit.Digest {
+		t.Fatalf("DefaultBase digest %s != explicit per-platform Bases digest %s", builtDefault.Digest, builtExplicit.Digest)
+	}
+
+	builtOverride, err := BuildPlugin(ctx, BuildPluginOptions{
+		OutDir:      filepath.Join(t.TempDir(), "out-override"),
+		Entrypoint:  []string{"/bin/protoc-gen-demo"},
+		Platforms:   pluginTrees,
+		DefaultBase: baseDigestRef,
+		Bases:       map[string]string{"linux/arm64": altDigestRef},
+		Transport:   rt,
+	})
+	if err != nil {
+		t.Fatalf("BuildPlugin(DefaultBase + override): %v", err)
+	}
+	if builtOverride.Digest == builtDefault.Digest {
+		t.Fatalf("per-platform Bases override did not override DefaultBase (same digest %s)", builtOverride.Digest)
+	}
+
+	// Validation guards: empty key in Bases, empty value in Bases, and --from + DefaultBase.
+	if _, err := BuildPlugin(ctx, BuildPluginOptions{
+		OutDir:     filepath.Join(t.TempDir(), "bad-empty-key"),
+		Entrypoint: []string{"/bin/protoc-gen-demo"},
+		Platforms:  pluginTrees,
+		Bases:      map[string]string{"": baseDigestRef},
+		Transport:  rt,
+	}); !errors.Is(err, ErrPublish) {
+		t.Fatalf("BuildPlugin(empty Bases key) = %v, want ErrPublish", err)
+	}
+	if _, err := BuildPlugin(ctx, BuildPluginOptions{
+		OutDir:     filepath.Join(t.TempDir(), "bad-empty-val"),
+		Entrypoint: []string{"/bin/protoc-gen-demo"},
+		Platforms:  pluginTrees,
+		Bases:      map[string]string{"linux/amd64": "  "},
+		Transport:  rt,
+	}); !errors.Is(err, ErrPublish) {
+		t.Fatalf("BuildPlugin(empty Bases value) = %v, want ErrPublish", err)
+	}
+	if _, err := PushPlugin(ctx, PushPluginOptions{
+		Reference:   reg.Host() + "/plugins/bad:v1",
+		FromDir:     filepath.Join(t.TempDir(), "unused"),
+		DefaultBase: baseDigestRef,
+		Transport:   rt,
+	}); !errors.Is(err, ErrPublish) || !strings.Contains(err.Error(), "--from cannot be combined") {
+		t.Fatalf("PushPlugin(--from + DefaultBase) = %v, want --from conflict ErrPublish", err)
+	}
+}

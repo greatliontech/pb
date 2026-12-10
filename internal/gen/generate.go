@@ -192,8 +192,12 @@ func Generate(ctx context.Context, opts GenerateOptions) (*GenerateReport, error
 	if overrideBaseDir == "" && len(units) > 0 {
 		overrideBaseDir = units[0].baseDir
 	}
-	for _, ref := range slices.Sorted(maps.Keys(opts.PluginOverrides)) {
-		lo, oErr := loadPluginOverride(ctx, ref, opts.PluginOverrides[ref], overrideBaseDir)
+	for _, rawRef := range slices.Sorted(maps.Keys(opts.PluginOverrides)) {
+		ref := strings.TrimSpace(rawRef)
+		if _, dup := loadedOverrides[ref]; dup {
+			return nil, fmt.Errorf("%w: duplicate --plugin-override for %q", ErrConfig, ref)
+		}
+		lo, oErr := loadPluginOverride(ctx, ref, opts.PluginOverrides[rawRef], overrideBaseDir, getenv("PATH"))
 		if oErr != nil {
 			return nil, oErr
 		}
@@ -460,13 +464,16 @@ func Generate(ctx context.Context, opts GenerateOptions) (*GenerateReport, error
 	if sbRunner == nil {
 		sbRunner = &sandboxRunner{}
 	}
+	containerLookPath := func(file string) (string, error) {
+		return lookupExecutableInPath(file, getenv("PATH"))
+	}
 	dockerRunner := opts.dockerRunner
 	if dockerRunner == nil {
-		dockerRunner = &containerRunner{Engine: runnerDocker}
+		dockerRunner = &containerRunner{Engine: runnerDocker, LookPath: containerLookPath}
 	}
 	podmanRunner := opts.podmanRunner
 	if podmanRunner == nil {
-		podmanRunner = &containerRunner{Engine: runnerPodman}
+		podmanRunner = &containerRunner{Engine: runnerPodman, LookPath: containerLookPath}
 	}
 
 	totalRuns := 0

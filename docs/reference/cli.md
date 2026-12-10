@@ -532,14 +532,13 @@ Assemble per-platform rootfs directories (and optional digest-pinned `--base` im
 | :--- | :--- | :--- | :--- |
 | `--out <dir>` | `string` | *(required)* | Destination directory for the OCI Image Layout. |
 | `--entrypoint <arg>` | `string[]` | `[]` | Plugin container entrypoint argument (repeatable, with `entrypoint[0]` marked `0755` automatically). |
-| `--executable <path>` | `string[]` | `[]` | Rootfs file path marked `0755` executable, accepting `/bin/helper` or `bin/helper` (repeatable). |
+| `--executable <path>` | `string[]` | `[]` | Additional rootfs file path marked `0755` executable, accepting `/bin/helper` or `bin/helper` (repeatable, since `entrypoint[0]` is marked automatically). |
 | `--platform <os>/<arch>=<dir>` | `string[]` | `[]` | Per-platform rootfs directory mapping (repeatable). |
-| `--base <os>/<arch>=<repo>@sha256:<hex>` | `string[]` | `[]` | Optional digest-pinned base image or multi-platform OCI index per platform (repeatable, preserving all base layers beneath the appended plugin layer). |
+| `--base [<os>/<arch>=]<repo>@sha256:<hex>` | `string[]` | `[]` | Optional digest-pinned base image or multi-platform OCI index (repeatable, preserving all base layers beneath the appended plugin layer). Pass without `<os>/<arch>=` to apply one multi-platform index to every platform lacking a per-platform override. |
 
 ```sh
 pb plugin build --out dist/oci \
   --entrypoint /protoc-gen-acme \
-  --executable protoc-gen-acme \
   --platform linux/amd64=dist/linux_amd64 \
   --platform darwin/arm64=dist/darwin_arm64
 ```
@@ -556,9 +555,9 @@ Build and push a multi-platform OCI plugin image index (or push an existing OCI 
 | :--- | :--- | :--- | :--- |
 | `--from <dir>` | `string` | `""` | Push an existing OCI Image Layout directory built by `pb plugin build` (mutually exclusive with build flags). |
 | `--entrypoint <arg>` | `string[]` | `[]` | Plugin container entrypoint argument (repeatable, with `entrypoint[0]` marked `0755` automatically). |
-| `--executable <path>` | `string[]` | `[]` | Rootfs file path marked `0755` executable, accepting `/bin/helper` or `bin/helper` (repeatable). |
+| `--executable <path>` | `string[]` | `[]` | Additional rootfs file path marked `0755` executable, accepting `/bin/helper` or `bin/helper` (repeatable, since `entrypoint[0]` is marked automatically). |
 | `--platform <os>/<arch>=<dir>` | `string[]` | `[]` | Per-platform rootfs directory mapping (repeatable). |
-| `--base <os>/<arch>=<repo>@sha256:<hex>` | `string[]` | `[]` | Optional digest-pinned base image or multi-platform OCI index per platform (repeatable, preserving all base layers beneath the appended plugin layer). |
+| `--base [<os>/<arch>=]<repo>@sha256:<hex>` | `string[]` | `[]` | Optional digest-pinned base image or multi-platform OCI index (repeatable, preserving all base layers beneath the appended plugin layer). Pass without `<os>/<arch>=` to apply one multi-platform index to every platform lacking a per-platform override. |
 | `--force` | `bool` | `false` | Overwrite an existing remote tag even when pointing to a different digest. |
 
 ```sh

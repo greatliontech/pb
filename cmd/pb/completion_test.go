@@ -531,6 +531,27 @@ generate:
 	if len(baseAfterEq.values) != 0 || baseAfterEq.directive != cobra.ShellCompDirectiveNoFileComp {
 		t.Fatalf("plugin --base after '=': got %v (%v)", baseAfterEq.values, baseAfterEq.directive)
 	}
+	baseAfterDefault := runComplete(t, projDir, poisonEnv, poisonClientOpts, netGuard,
+		"plugin", "build", "--out", "dist", "--base", "gcr.io/distroless/cc@sha256:0123", "--base", "linux/",
+	)
+	if !slices.Contains(baseAfterDefault.values, "linux/amd64=") || !slices.Contains(baseAfterDefault.values, "linux/arm64=") {
+		t.Fatalf("plugin --base after unprefixed default base: got %v, want linux/* platform override completions", baseAfterDefault.values)
+	}
+	baseAfterUnprefixedPlat := runComplete(t, projDir, poisonEnv, poisonClientOpts, netGuard,
+		"plugin", "build", "--out", "dist", "--base", "linux/amd64", "--base", "linux/",
+	)
+	if !slices.Contains(baseAfterUnprefixedPlat.values, "linux/amd64=") {
+		t.Fatalf("plugin --base without '=' falsely suppressed linux/amd64=: got %v", baseAfterUnprefixedPlat.values)
+	}
+	baseAfterDefaultAndOverride := runComplete(t, projDir, poisonEnv, poisonClientOpts, netGuard,
+		"plugin", "build", "--out", "dist",
+		"--base", "gcr.io/distroless/cc@sha256:0123",
+		"--base", "linux/amd64=gcr.io/alt@sha256:4567",
+		"--base", "linux/",
+	)
+	if !slices.Equal(baseAfterDefaultAndOverride.values, []string{"linux/arm64="}) {
+		t.Fatalf("plugin --base dedup with default + linux/amd64 override: got %v, want [linux/arm64=]", baseAfterDefaultAndOverride.values)
+	}
 	pushRef := runComplete(t, projDir, poisonEnv, poisonClientOpts, netGuard, "plugin", "push", "ghcr.io/greatliontech/pb-plugins/grpc")
 	if !slices.Equal(pushRef.values, []string{"ghcr.io/greatliontech/pb-plugins/grpc/go:v1.6.1"}) {
 		t.Fatalf("plugin push <ref>: got %v", pushRef.values)

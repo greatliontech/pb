@@ -8,9 +8,11 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"maps"
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/google/go-containerregistry/pkg/authn"
@@ -32,21 +34,25 @@ type BuildPluginOptions struct {
 	Executables []string
 	// Platforms maps `<os>/<arch>` to its local rootfs directory.
 	Platforms map[string]string
-	// Bases optionally maps `<os>/<arch>` to `<repo>@sha256:<hex>`.
-	Bases     map[string]string
-	Transport http.RoundTripper
-	Keychain  authn.Keychain
-	Getenv    func(string) string
+	// Bases optionally maps `<os>/<arch>` to `<repo>@sha256:<hex>`, overriding `DefaultBase`.
+	Bases map[string]string
+	// DefaultBase optionally specifies `<repo>@sha256:<hex>` applied to every platform
+	// lacking an explicit entry in `Bases`.
+	DefaultBase string
+	Transport   http.RoundTripper
+	Keychain    authn.Keychain
+	Getenv      func(string) string
 }
 
 // PushPluginOptions configures `PushPlugin` (`pb plugin push <ref>`).
 type PushPluginOptions struct {
 	Reference   string
-	FromDir     string // mutually exclusive with Entrypoint/Executables/Platforms/Bases
+	FromDir     string // mutually exclusive with Entrypoint/Executables/Platforms/Bases/DefaultBase
 	Entrypoint  []string
 	Executables []string
 	Platforms   map[string]string
 	Bases       map[string]string
+	DefaultBase string
 	Force       bool
 	Transport   http.RoundTripper
 	Keychain    authn.Keychain
@@ -65,7 +71,7 @@ func resolvePublishKeychain(kc authn.Keychain, getenv func(string) string) authn
 }
 
 // ParsePlatformFlag parses a `<os>/<arch>=<value>` CLI flag argument (used by
-// `--platform` and `--base` on `pb plugin {build, push}`).
+// `--platform` and per-platform `--base` on `pb plugin {build, push}`).
 func ParsePlatformFlag(raw string) (platform, value string, err error) {
 	plat, val, ok := strings.Cut(strings.TrimSpace(raw), "=")
 	if !ok || plat == "" || val == "" {
@@ -74,6 +80,32 @@ func ParsePlatformFlag(raw string) (platform, value string, err error) {
 	osName, arch, ok := strings.Cut(plat, "/")
 	if !ok || osName == "" || arch == "" || strings.Contains(arch, "/") {
 		return "", "", fmt.Errorf("%w: invalid platform %q in %q (want <os>/<arch>)", ErrPublish, plat, raw)
+	}
+	return plat, val, nil
+}
+
+// ParseBaseFlag parses a `--base` CLI flag argument accepting either a
+// per-platform `<os>/<arch>=<repo>@sha256:<hex>` override or an unprefixed
+// default `<repo>@sha256:<hex>` (returned with empty `platform`) applied to
+// every platform lacking an explicit override.
+func ParseBaseFlag(raw string) (platform, value string, err error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", "", fmt.Errorf("%w: --base must not be empty", ErrPublish)
+	}
+	var plat, val string
+	if strings.Contains(trimmed, "=") {
+		var pErr error
+		plat, val, pErr = ParsePlatformFlag(trimmed)
+		if pErr != nil {
+			return "", "", pErr
+		}
+	} else {
+		val = trimmed
+	}
+	repo, digest, ok := strings.Cut(val, "@")
+	if !ok || strings.TrimSpace(repo) == "" || strings.TrimSpace(digest) == "" {
+		return "", "", fmt.Errorf("%w: --base %q must have form [<os>/<arch>=]<repo>@sha256:<hex>", ErrPublish, raw)
 	}
 	return plat, val, nil
 }
@@ -105,6 +137,7 @@ func assembleBuildRequest(
 	executables []string,
 	platforms map[string]string,
 	bases map[string]string,
+	defaultBase string,
 	rt http.RoundTripper,
 	kc authn.Keychain,
 ) (ocifs.BuildRequest, error) {
@@ -122,16 +155,28 @@ func assembleBuildRequest(
 		}
 		normExecs[i] = norm
 	}
-	for basePlat := range bases {
+	defaultBase = strings.TrimSpace(defaultBase)
+	for _, basePlat := range slices.Sorted(maps.Keys(bases)) {
+		baseVal := bases[basePlat]
+		if basePlat == "" {
+			return ocifs.BuildRequest{}, fmt.Errorf("%w: --base platform key must not be empty (use DefaultBase for an unprefixed default base)", ErrPublish)
+		}
 		if _, exists := platforms[basePlat]; !exists {
 			return ocifs.BuildRequest{}, fmt.Errorf("%w: --base platform %q has no matching --platform entry", ErrPublish, basePlat)
+		}
+		if strings.TrimSpace(baseVal) == "" {
+			return ocifs.BuildRequest{}, fmt.Errorf("%w: --base for platform %q must not be empty", ErrPublish, basePlat)
 		}
 	}
 	trees := make(map[string]ocifs.PlatformTree, len(platforms))
 	for plat, dir := range platforms {
+		baseRef := strings.TrimSpace(bases[plat])
+		if baseRef == "" {
+			baseRef = defaultBase
+		}
 		trees[plat] = ocifs.PlatformTree{
 			Dir:  dir,
-			Base: bases[plat],
+			Base: baseRef,
 		}
 	}
 	return ocifs.BuildRequest{
@@ -159,7 +204,7 @@ func BuildPlugin(ctx context.Context, opts BuildPluginOptions) (*ocifs.BuiltInde
 		return nil, fmt.Errorf("%w: stat %s: %v", ErrPublish, absOut, lErr)
 	}
 
-	req, err := assembleBuildRequest(opts.Entrypoint, opts.Executables, opts.Platforms, opts.Bases, opts.Transport, resolvePublishKeychain(opts.Keychain, opts.Getenv))
+	req, err := assembleBuildRequest(opts.Entrypoint, opts.Executables, opts.Platforms, opts.Bases, opts.DefaultBase, opts.Transport, resolvePublishKeychain(opts.Keychain, opts.Getenv))
 	if err != nil {
 		return nil, err
 	}
@@ -205,13 +250,13 @@ func PushPlugin(ctx context.Context, opts PushPluginOptions) (*ocifs.Published, 
 		return nil, fmt.Errorf("%w: %v", ErrPublish, err)
 	}
 	if strings.TrimSpace(opts.FromDir) != "" {
-		if len(opts.Entrypoint) > 0 || len(opts.Executables) > 0 || len(opts.Platforms) > 0 || len(opts.Bases) > 0 {
+		if len(opts.Entrypoint) > 0 || len(opts.Executables) > 0 || len(opts.Platforms) > 0 || len(opts.Bases) > 0 || strings.TrimSpace(opts.DefaultBase) != "" {
 			return nil, fmt.Errorf("%w: --from cannot be combined with --entrypoint, --executable, --platform, or --base", ErrPublish)
 		}
 		return pushPluginFromLayoutDir(ctx, opts)
 	}
 
-	buildReq, err := assembleBuildRequest(opts.Entrypoint, opts.Executables, opts.Platforms, opts.Bases, opts.Transport, resolvePublishKeychain(opts.Keychain, opts.Getenv))
+	buildReq, err := assembleBuildRequest(opts.Entrypoint, opts.Executables, opts.Platforms, opts.Bases, opts.DefaultBase, opts.Transport, resolvePublishKeychain(opts.Keychain, opts.Getenv))
 	if err != nil {
 		return nil, err
 	}

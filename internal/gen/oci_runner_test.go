@@ -21,6 +21,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/google/go-containerregistry/pkg/name"
 	v1 "github.com/google/go-containerregistry/pkg/v1"
@@ -2455,5 +2456,288 @@ func TestPBPluginsDefaultOIDCOpportunisticVerifyAndCrossTagRatchet(t *testing.T)
 		if !bytes.Equal(partialLockWithMod, gotLock) {
 			t.Fatalf("ConfigOverride %s mutated pb.lock:\nbefore:\n%s\nafter:\n%s", tc.name, partialLockWithMod, gotLock)
 		}
+	}
+}
+
+func TestExcerptStderrHeadTailUTF8AndHostExecutableHermetic(t *testing.T) {
+	t.Parallel()
+
+	// 1. `excerptStderr` boundary table (empty, exact 4096, 4097, panic header + footer, multi-byte UTF-8 boundaries).
+	if got := excerptStderr(nil); got != "<empty stderr>" {
+		t.Fatalf("excerptStderr(nil) = %q", got)
+	}
+	if got := excerptStderr([]byte("  \n\t  ")); got != "<empty stderr>" {
+		t.Fatalf("excerptStderr(whitespace) = %q", got)
+	}
+	exact4096 := strings.Repeat("a", 4096)
+	if got := excerptStderr([]byte(exact4096)); got != exact4096 {
+		t.Fatalf("excerptStderr(4096) truncated: len=%d", len(got))
+	}
+	over1 := "H" + strings.Repeat("m", 4095) + "T"
+	if got := excerptStderr([]byte(over1)); !strings.HasPrefix(got, "H") || !strings.HasSuffix(got, "T") || !strings.Contains(got, "... (1 byte omitted) ...") {
+		t.Fatalf("excerptStderr(4097) = %q", got)
+	}
+	panicLog := "panic: boom header\n" + strings.Repeat("frame line 0123456789\n", 400) + "fatal tail marker"
+	ex := excerptStderr([]byte(panicLog))
+	if !strings.HasPrefix(ex, "panic: boom header\n") || !strings.HasSuffix(ex, "fatal tail marker") || !strings.Contains(ex, "bytes omitted") {
+		t.Fatalf("excerptStderr(panicLog) lost header or tail: %q", ex)
+	}
+	// Multi-byte UTF-8 runes straddling both 2048 and len-2048 boundaries.
+	utf8Payload := strings.Repeat("a", 2046) + "🚀" + strings.Repeat("中", 1000) + "🎯" + strings.Repeat("z", 2046)
+	exUTF8 := excerptStderr([]byte(utf8Payload))
+	if !utf8.ValidString(exUTF8) {
+		t.Fatalf("excerptStderr split UTF-8 rune: %q", exUTF8)
+	}
+	if !strings.HasPrefix(exUTF8, strings.Repeat("a", 2046)) || !strings.HasSuffix(exUTF8, strings.Repeat("z", 2046)) {
+		t.Fatalf("excerptStderr UTF-8 head/tail corrupted")
+	}
+	// Non-UTF-8 continuation runs (`0x80`) must NOT collapse head/tail to empty!
+	nonUTF8 := bytes.Repeat([]byte{0x80}, 5000)
+	exNonUTF8 := excerptStderr(nonUTF8)
+	if !strings.Contains(exNonUTF8, "... (904 bytes omitted) ...") || len(exNonUTF8) < 4096 {
+		t.Fatalf("excerptStderr collapsed non-UTF-8 payload: len=%d", len(exNonUTF8))
+	}
+	mixedBad := append(append([]byte("ERR_HEAD:"), bytes.Repeat([]byte{0x80}, 4500)...), []byte(":ERR_TAIL")...)
+	exMixed := excerptStderr(mixedBad)
+	if !strings.HasPrefix(exMixed, "ERR_HEAD:") || !strings.HasSuffix(exMixed, ":ERR_TAIL") {
+		t.Fatalf("excerptStderr lost ASCII head/tail around non-UTF-8 middle")
+	}
+
+	// Property test: arbitrary valid UTF-8 inputs ALWAYS produce valid UTF-8 and obey size/prefix/suffix invariants.
+	rapid.Check(t, func(rt *rapid.T) {
+		n := rapid.IntRange(0, 2600).Draw(rt, "n")
+		var b strings.Builder
+		alphabet := []string{"a", "é", "中", "🚀", "\n", " "}
+		for range n {
+			b.WriteString(alphabet[rapid.IntRange(0, len(alphabet)-1).Draw(rt, "ch")])
+		}
+		raw := []byte(b.String())
+		trimmed := strings.TrimSpace(b.String())
+		got := excerptStderr(raw)
+		if !utf8.ValidString(got) {
+			rt.Fatalf("excerptStderr produced invalid UTF-8 for len=%d", len(raw))
+		}
+		if trimmed == "" {
+			if got != "<empty stderr>" {
+				rt.Fatalf("empty trimmed input got %q", got)
+			}
+			return
+		}
+		if len(trimmed) <= 4096 {
+			if got != trimmed {
+				rt.Fatalf("short input (len=%d) altered", len(trimmed))
+			}
+			return
+		}
+		if !strings.Contains(got, " omitted) ...") {
+			rt.Fatalf("long input (len=%d) missing omission marker", len(trimmed))
+		}
+		parts := strings.SplitN(got, "\n... (", 2)
+		if len(parts) != 2 || !strings.HasPrefix(trimmed, parts[0]) {
+			rt.Fatalf("head mismatch for len=%d", len(trimmed))
+		}
+		tailParts := strings.SplitN(parts[1], ") ...\n", 2)
+		if len(tailParts) != 2 || !strings.HasSuffix(trimmed, tailParts[1]) {
+			rt.Fatalf("tail mismatch for len=%d", len(trimmed))
+		}
+	})
+
+	// 2. `resolveHostExecutable` and `loadPluginOverride` never leak ambient `os.Getenv("PATH")`
+	//    and reject missing, directory, and non-executable slash-containing paths.
+	emptyPathDir := t.TempDir()
+	// Pick a bare executable name guaranteed to exist on the host's ambient PATH.
+	ambientCmd := "sh"
+	if runtime.GOOS == "windows" {
+		ambientCmd = "cmd"
+	}
+	if _, err := exec.LookPath(ambientCmd); err == nil {
+		if got, err := resolveHostExecutable(ambientCmd, emptyPathDir, ""); !errors.Is(err, exec.ErrNotFound) {
+			t.Fatalf("resolveHostExecutable(%q, empty pathEnv) leaked ambient PATH: got=%q err=%v", ambientCmd, got, err)
+		}
+		if got, err := resolveHostExecutable(ambientCmd, emptyPathDir, emptyPathDir); !errors.Is(err, exec.ErrNotFound) {
+			t.Fatalf("resolveHostExecutable(%q, isolated pathEnv) leaked ambient PATH: got=%q err=%v", ambientCmd, got, err)
+		}
+		if _, err := loadPluginOverride(context.Background(), "ghcr.io/acme/p:v1", ambientCmd, emptyPathDir, emptyPathDir); !errors.Is(err, ErrConfig) {
+			t.Fatalf("loadPluginOverride(%q, isolated pathEnv) leaked ambient PATH: %v", ambientCmd, err)
+		}
+	}
+
+	// Custom isolated PATH resolves bare executable cleanly in both `resolveHostExecutable` and `loadPluginOverride`.
+	customBinDir := t.TempDir()
+	customName := "protoc-gen-hermetic"
+	if runtime.GOOS == "windows" {
+		customName += ".cmd"
+	}
+	customExe := filepath.Join(customBinDir, customName)
+	if err := os.WriteFile(customExe, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	gotPath, err := resolveHostExecutable(strings.TrimSuffix(customName, ".cmd"), emptyPathDir, customBinDir)
+	if err != nil || filepath.Base(gotPath) != customName {
+		t.Fatalf("resolveHostExecutable(custom pathEnv) = (%q, %v)", gotPath, err)
+	}
+	lo, err := loadPluginOverride(context.Background(), " ghcr.io/acme/p:v1 ", " "+strings.TrimSuffix(customName, ".cmd")+" ", emptyPathDir, customBinDir)
+	if err != nil || lo.Kind != overrideExecutable || filepath.Base(lo.Executable) != customName {
+		t.Fatalf("loadPluginOverride(custom pathEnv + whitespace) = (%+v, %v)", lo, err)
+	}
+	lo.Cleanup()
+
+	// Slash-containing paths: missing file, directory, and non-executable file (on Unix) fail closed!
+	baseDir := t.TempDir()
+	subDir := filepath.Join(baseDir, "adir")
+	if err := os.MkdirAll(subDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	nonExec := filepath.Join(baseDir, "notexec")
+	if err := os.WriteFile(nonExec, []byte("plain text"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := resolveHostExecutable("./does-not-exist", baseDir, ""); err == nil {
+		t.Fatal("resolveHostExecutable accepted missing relative path")
+	}
+	if _, err := resolveHostExecutable("./adir", baseDir, ""); err == nil || !strings.Contains(err.Error(), "directory") {
+		t.Fatalf("resolveHostExecutable(./adir) = %v, want directory error", err)
+	}
+	if runtime.GOOS != "windows" {
+		if _, err := resolveHostExecutable("./notexec", baseDir, ""); err == nil || !strings.Contains(err.Error(), "not executable") {
+			t.Fatalf("resolveHostExecutable(./notexec) = %v, want not executable error", err)
+		}
+		if _, err := loadPluginOverride(context.Background(), "ghcr.io/acme/p:v1", "./notexec", baseDir, ""); !errors.Is(err, ErrConfig) || !strings.Contains(err.Error(), "not executable") {
+			t.Fatalf("loadPluginOverride(./notexec) = %v, want not executable ErrConfig", err)
+		}
+	}
+
+	// Relative PATH entry returns an absolute canonical path (never a relative path that breaks under temp WorkDir).
+	if cwd, err := os.Getwd(); err == nil {
+		if relPath, rErr := filepath.Rel(cwd, customBinDir); rErr == nil {
+			relGot, err := resolveHostExecutable(strings.TrimSuffix(customName, ".cmd"), emptyPathDir, relPath)
+			if err != nil || !filepath.IsAbs(relGot) {
+				t.Fatalf("resolveHostExecutable(relative PATH %q) = (%q, %v), want absolute path", relPath, relGot, err)
+			}
+		}
+	}
+
+	// Windows extension precedence (via `*ForOS("windows", ...)`):
+	// - extensionless & dot-versioned POSIX shims must NOT beat `.cmd`/`.exe` on PATH or slash paths,
+	// - dot-containing slash paths (`./sub/protoc-gen-acme.v2`) resolve `.v2.exe`,
+	// - `loadPluginOverrideForOS("windows", ...)` selects `.cmd` over co-located POSIX shim.
+	winBin := t.TempDir()
+	pbtest.WriteFilesIn(t, winBin, map[string]string{
+		"protoc-gen-shim":           "#!/bin/sh\n",
+		"protoc-gen-shim.cmd":       "@echo off\r\n",
+		"protoc-gen-acme.v2":        "#!/bin/sh\n",
+		"protoc-gen-acme.v2.cmd":    "@echo off\r\n",
+		"sub/tool.exe":              "MZ",
+		"sub/protoc-gen-acme.v2.exe": "MZ",
+		"nm/protoc-gen-es":          "#!/bin/sh\n",
+		"nm/protoc-gen-es.cmd":      "@echo off\r\n",
+	})
+	winGot, err := lookupExecutableInPathForOS("windows", "protoc-gen-shim", winBin)
+	if err != nil || filepath.Base(winGot) != "protoc-gen-shim.cmd" || !filepath.IsAbs(winGot) {
+		t.Fatalf("lookupExecutableInPathForOS(windows) = (%q, %v), want protoc-gen-shim.cmd", winGot, err)
+	}
+	winDotPath, err := lookupExecutableInPathForOS("windows", "protoc-gen-acme.v2", winBin)
+	if err != nil || filepath.Base(winDotPath) != "protoc-gen-acme.v2.cmd" || !filepath.IsAbs(winDotPath) {
+		t.Fatalf("lookupExecutableInPathForOS(windows, dot-name) = (%q, %v), want protoc-gen-acme.v2.cmd", winDotPath, err)
+	}
+	winSlash, err := resolveHostExecutableForOS("windows", "./sub/tool", winBin, "")
+	if err != nil || filepath.Base(winSlash) != "tool.exe" || !filepath.IsAbs(winSlash) {
+		t.Fatalf("resolveHostExecutableForOS(windows, ./sub/tool) = (%q, %v), want tool.exe", winSlash, err)
+	}
+	winDotSlash, err := resolveHostExecutableForOS("windows", "./sub/protoc-gen-acme.v2", winBin, "")
+	if err != nil || filepath.Base(winDotSlash) != "protoc-gen-acme.v2.exe" || !filepath.IsAbs(winDotSlash) {
+		t.Fatalf("resolveHostExecutableForOS(windows, ./sub/protoc-gen-acme.v2) = (%q, %v), want protoc-gen-acme.v2.exe", winDotSlash, err)
+	}
+	winOv, err := loadPluginOverrideForOS(context.Background(), "windows", "ghcr.io/acme/es:v1", "./nm/protoc-gen-es", winBin, "")
+	if err != nil || winOv.Kind != overrideExecutable || filepath.Base(winOv.Executable) != "protoc-gen-es.cmd" {
+		t.Fatalf("loadPluginOverrideForOS(windows, shim+cmd) = (%+v, %v), want protoc-gen-es.cmd", winOv, err)
+	}
+	winOv.Cleanup()
+
+	// Hermetic `containerRunner.LookPath` wiring inside `Generate` (`RunnerFlag: "docker"`):
+	// positive control runs custom-PATH stub `docker` (emitting sentinel stderr), while
+	// negative control with empty `PATH` fails with "not found" without leaking ambient `PATH`.
+	ociLayoutDir := filepath.Join(t.TempDir(), "docker-probe-layout")
+	plugTree := t.TempDir()
+	pbtest.WriteFilesIn(t, plugTree, map[string]string{"bin/protoc-gen-demo": "stub\n"})
+	if _, err := BuildPlugin(context.Background(), BuildPluginOptions{
+		OutDir:     ociLayoutDir,
+		Entrypoint: []string{"/bin/protoc-gen-demo"},
+		Platforms:  map[string]string{"linux/amd64": plugTree, "linux/arm64": plugTree},
+	}); err != nil {
+		t.Fatalf("BuildPlugin(docker probe layout): %v", err)
+	}
+	dockerProj := t.TempDir()
+	pbtest.WriteFilesIn(t, dockerProj, map[string]string{
+		"pb.yaml": "module: github.com/acme/dprobe\ngenerate:\n  plugins:\n    - ref: ghcr.io/acme/demo:v1.0.0\n      out: gen\n",
+		"a.proto": "syntax = \"proto3\";\npackage acme.v1;\nmessage M {}\n",
+	})
+	stubDir := t.TempDir()
+	stubName := "docker"
+	stubBody := "#!/bin/sh\necho PB_DOCKER_STUB_SENTINEL >&2\nexit 1\n"
+	if runtime.GOOS == "windows" {
+		stubName = "docker.cmd"
+		stubBody = "@echo PB_DOCKER_STUB_SENTINEL 1>&2\r\n@exit /b 1\r\n"
+	}
+	if err := os.WriteFile(filepath.Join(stubDir, stubName), []byte(stubBody), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	_, posErr := Generate(context.Background(), GenerateOptions{
+		WorkingDir:      dockerProj,
+		CacheDir:        t.TempDir(),
+		RunnerFlag:      "docker",
+		RunnerFlagSet:   true,
+		PluginOverrides: map[string]string{"ghcr.io/acme/demo:v1.0.0": ociLayoutDir},
+		Getenv: func(k string) string {
+			if k == "PATH" {
+				return stubDir
+			}
+			return ""
+		},
+	})
+	if posErr == nil || !strings.Contains(posErr.Error(), "PB_DOCKER_STUB_SENTINEL") {
+		t.Fatalf("Generate(docker, custom PATH stub) = %v, want PB_DOCKER_STUB_SENTINEL", posErr)
+	}
+	_, negErr := Generate(context.Background(), GenerateOptions{
+		WorkingDir:      dockerProj,
+		CacheDir:        t.TempDir(),
+		RunnerFlag:      "docker",
+		RunnerFlagSet:   true,
+		PluginOverrides: map[string]string{"ghcr.io/acme/demo:v1.0.0": ociLayoutDir},
+		Getenv:          func(string) string { return "" },
+	})
+	if negErr == nil || !strings.Contains(negErr.Error(), "not found") {
+		t.Fatalf("Generate(docker, empty PATH) = %v, want docker not found error", negErr)
+	}
+
+	// Padded & duplicate `GenerateOptions.PluginOverrides` keys: trimmed key matches `p.Ref`,
+	// while duplicate trimmed keys fail closed with `ErrConfig`.
+	ovProj := t.TempDir()
+	pbtest.WriteFilesIn(t, ovProj, map[string]string{
+		"pb.yaml": "module: github.com/acme/ovpad\ngenerate:\n  plugins:\n    - ref: ghcr.io/acme/demo:v1.0.0\n      out: gen\n",
+		"a.proto": "syntax = \"proto3\";\npackage acme.v1;\nmessage M {}\n",
+	})
+	if _, err := Generate(context.Background(), GenerateOptions{
+		WorkingDir: ovProj,
+		CacheDir:   t.TempDir(),
+		PluginOverrides: map[string]string{
+			"ghcr.io/acme/demo:v1.0.0":   customExe,
+			" ghcr.io/acme/demo:v1.0.0 ": customExe,
+		},
+		Getenv: func(string) string { return "" },
+	}); !errors.Is(err, ErrConfig) || !strings.Contains(err.Error(), "duplicate --plugin-override") {
+		t.Fatalf("Generate(duplicate padded PluginOverrides) = %v, want duplicate ErrConfig", err)
+	}
+	// Single padded key must match `p.Ref` (executing the local override instead of failing on remote OCI pull).
+	padPlug := buildStaticTestPluginBinary(t)
+	if _, err := Generate(context.Background(), GenerateOptions{
+		WorkingDir: ovProj,
+		CacheDir:   t.TempDir(),
+		PluginOverrides: map[string]string{
+			" ghcr.io/acme/demo:v1.0.0 ": padPlug,
+		},
+		Getenv: func(string) string { return "" },
+	}); err != nil {
+		t.Fatalf("Generate(padded PluginOverrides key): %v", err)
 	}
 }

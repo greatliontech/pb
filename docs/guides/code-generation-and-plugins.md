@@ -357,7 +357,7 @@ For plugin authors, `pb` implements the standard `protoc` stdio protobuf plugin 
 | Aspect | Deterministic Behavior |
 | :--- | :--- |
 | **`file_to_generate`** | Selected target files, plus transitive non-WKT imports if `include_imports: true`, plus embedded WKTs if `include_wkt: true`. |
-| **`proto_file` & `source_file_descriptors`** | `proto_file` carries the full reachable `dependency` and `option_dependency` closure in post-order topological order (`RETENTION_SOURCE` options and pruned `SourceCodeInfo` stripped **strictly** from `file_to_generate` entries while preserved on non-generated deps), and `source_file_descriptors` carries full source-retention descriptors strictly for `file_to_generate`. |
+| **`proto_file` & `source_file_descriptors`** | `proto_file` carries the full reachable `dependency` and `option_dependency` closure in post-order topological order (`// pb:ignore` directive lines stripped from `SourceCodeInfo` comments, and `RETENTION_SOURCE` options and pruned `SourceCodeInfo` stripped **strictly** from `file_to_generate` entries while preserved on non-generated deps), and `source_file_descriptors` carries full source-retention descriptors strictly for `file_to_generate` (also with `// pb:ignore` stripped from `SourceCodeInfo`). |
 | **`parameter` & environment** | `opt` verbatim when scalar, or joined with `,` in declaration order when a list. `compiler_version` and ambient host environment variables are omitted/scrubbed for reproducible output across machines. |
 | **Feature enforcement** | Response decoded with an isolated empty extension registry. Enforces `FEATURE_PROTO3_OPTIONAL` and `FEATURE_SUPPORTS_EDITIONS` inclusive `[minimum_edition, maximum_edition]` bounds across non-exempted `file_to_generate` entries (`google/protobuf/*` exempt). |
 | **Continuation & insertion points** | Assembles unnamed continuation chunks and splices `@@protoc_insertion_point(<name>)` patches (line-start and inline `/* ... */`, shifting `<filename>.pb.meta` `GeneratedCodeInfo` byte offsets) in plugin declaration order against files from earlier plugins (fails closed if the target file or marker is missing). |
@@ -378,7 +378,6 @@ GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o d
 # Build local OCI Image Layout first (prints deterministic sha256:<hex> index digest)
 pb plugin build --out dist/oci \
   --entrypoint /protoc-gen-acme \
-  --executable protoc-gen-acme \
   --platform linux/amd64=dist/linux_amd64 \
   --platform linux/arm64=dist/linux_arm64 \
   --platform darwin/arm64=dist/darwin_arm64 \
@@ -388,15 +387,14 @@ pb plugin build --out dist/oci \
 pb plugin push ghcr.io/acme/protoc-gen-acme:v1.0.0 --from dist/oci
 ```
 
-For dynamically linked plugins or plugins shipping a bundled runtime (Node, CPython, JVM, or glibc), layer your per-platform directory trees atop digest-pinned base images via repeatable `--base <os>/<arch>=<repo>@sha256:<hex>`. Each `--base` digest may reference either a single-platform image or a multi-platform OCI index (in which case `pb` automatically selects the matching `<os>/<arch>` child manifest). `pb` preserves all layers of the base image intact beneath your appended plugin layer and strips upstream base annotations, labels, and history. `--entrypoint`'s first element must still exist as a regular file inside every `--platform` tree and is never resolved from `--base`:
+For dynamically linked plugins or plugins shipping a bundled runtime (Node, CPython, JVM, or glibc), layer your per-platform directory trees atop digest-pinned base images via `--base <repo>@sha256:<hex>` (applied to every platform lacking a per-platform override) or repeatable `--base <os>/<arch>=<repo>@sha256:<hex>`. Each `--base` digest may reference either a single-platform image or a multi-platform OCI index (in which case `pb` automatically selects the matching `<os>/<arch>` child manifest). `pb` preserves all layers of the base image intact beneath your appended plugin layer and strips upstream base annotations, labels, and history. `--entrypoint`'s first element must still exist as a regular file inside every `--platform` tree (marked `0755` automatically, so pass `--executable` only for extra helper binaries) and is never resolved from `--base`:
 
 ```sh
 pb plugin build --out dist/oci \
   --entrypoint /protoc-gen-custom \
   --platform linux/amd64=dist/linux_amd64 \
   --platform linux/arm64=dist/linux_arm64 \
-  --base linux/amd64=gcr.io/distroless/cc-debian13@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef \
-  --base linux/arm64=gcr.io/distroless/cc-debian13@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+  --base gcr.io/distroless/cc-debian13@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
 ```
 
 To sign the published index for `require-provenance` consumers, see [Supply-Chain Provenance & Trust Policy](provenance-and-trust.md).

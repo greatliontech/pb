@@ -642,8 +642,7 @@ func completePlatformFlag(env *cliEnv, flagName string, completeDirsAfterEq bool
 		used := make(map[string]bool)
 		if already, err := cmd.Flags().GetStringArray(flagName); err == nil {
 			for _, raw := range already {
-				plat, _, _ := strings.Cut(strings.TrimSpace(raw), "=")
-				if plat != "" {
+				if plat, _, hasEq := strings.Cut(strings.TrimSpace(raw), "="); hasEq && plat != "" {
 					used[plat] = true
 				}
 			}
