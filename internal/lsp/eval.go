@@ -30,12 +30,17 @@ import (
 	"github.com/greatliontech/pb/internal/schema"
 )
 
+type publishedFixEdit struct {
+	uri  uri.URI
+	edit check.TextEdit
+}
+
 // publishedDiagnostic pairs a published `protocol.Diagnostic` with check/project metadata
 // used by `textDocument/codeAction` (`REQ-editor-refactoring-and-actions`).
 type publishedDiagnostic struct {
 	diag                   protocol.Diagnostic
 	rule                   string
-	fix                    *check.TextEdit
+	fixes                  []publishedFixEdit
 	projectRoot            string
 	disallowCommentIgnores bool
 }
@@ -1759,10 +1764,31 @@ func (s *Server) runLiveLint(
 			if targetURI == "" {
 				continue
 			}
-			var fixCopy *check.TextEdit
-			if f.Fix != nil {
-				cp := *f.Fix
-				fixCopy = &cp
+			var fixes []publishedFixEdit
+			if rawFixes := f.AllFixes(); len(rawFixes) > 0 {
+				fixes = make([]publishedFixEdit, 0, len(rawFixes))
+				allMapped := true
+				for _, ed := range rawFixes {
+					edPath := cmp.Or(ed.Path, f.Path)
+					if edPath == "" {
+						allMapped = false
+						break
+					}
+					srcIdx, ok := providers[edPath]
+					if !ok || !world.Sources[srcIdx].IsOwned() {
+						allMapped = false
+						break
+					}
+					hp := world.Sources[srcIdx].ProtoHostPath[edPath]
+					if hp == "" {
+						allMapped = false
+						break
+					}
+					fixes = append(fixes, publishedFixEdit{uri: dc.normalizeURI(filePathToURI(hp)), edit: ed})
+				}
+				if !allMapped {
+					fixes = nil
+				}
 			}
 			dc.add(targetURI, publishedDiagnostic{
 				diag: protocol.Diagnostic{
@@ -1773,7 +1799,7 @@ func (s *Server) runLiveLint(
 					Message:  protocol.String(f.Message),
 				},
 				rule:                   f.Rule,
-				fix:                    fixCopy,
+				fixes:                  fixes,
 				projectRoot:            cmp.Or(world.RootDir, cfgDir),
 				disallowCommentIgnores: disallow,
 			})

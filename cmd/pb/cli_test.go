@@ -22,6 +22,7 @@ import (
 	"github.com/greatliontech/ocifs"
 	"github.com/spf13/cobra"
 
+	"github.com/greatliontech/pb/internal/check"
 	"github.com/greatliontech/pb/internal/config"
 	"github.com/greatliontech/pb/internal/dep"
 	"github.com/greatliontech/pb/internal/fetch"
@@ -1940,5 +1941,50 @@ func TestLsFilesAndConvertDescriptorSetSkipMachineContextAndRejectBadFlags(t *te
 		if r.code == 0 || !strings.Contains(r.stderr, "must not be empty") {
 			t.Fatalf("pb lint %q = %+v, want empty target error", emptyT, r)
 		}
+	}
+}
+
+type errWriter struct{ err error }
+
+func (w errWriter) Write([]byte) (int, error) { return 0, w.err }
+
+func TestCheckReportJSONUnescapedErrorPropagationAndHelpPolish(t *testing.T) {
+	// 1. `--format json` preserves `<`, `>`, `&` without HTML escaping and surfaces write errors.
+	var out bytes.Buffer
+	rep := &check.Report{
+		Findings: []check.Finding{{
+			Rule:     "r:HTML",
+			Severity: check.SeverityWarning,
+			Message:  "expected <foo> & <bar>",
+			Path:     "a.proto",
+			Line:     1,
+			Column:   1,
+		}},
+	}
+	if err := emitCheckReport(rep, "json", &out, io.Discard); err != nil {
+		t.Fatalf("emitCheckReport(json): %v", err)
+	}
+	if strings.Contains(out.String(), `\u003c`) || !strings.Contains(out.String(), `"expected <foo> & <bar>"`) {
+		t.Fatalf("emitCheckReport HTML-escaped JSON output: %s", out.String())
+	}
+	writeBoom := errors.New("broken pipe")
+	if err := emitCheckReport(rep, "json", errWriter{err: writeBoom}, io.Discard); !errors.Is(err, writeBoom) {
+		t.Fatalf("emitCheckReport(failing writer) = %v, want %v", err, writeBoom)
+	}
+
+	// 2. `pb breaking --help` documents `<module>@<version>` on `--against`; `pb check --help` omits emdashes.
+	tmp := t.TempDir()
+	envMap := map[string]string{
+		"XDG_CONFIG_HOME": filepath.Join(tmp, "cfg"),
+		"XDG_CACHE_HOME":  filepath.Join(tmp, "cache"),
+		"HOME":            filepath.Join(tmp, "home"),
+	}
+	rBrk := execCLI(t, tmp, envMap, "", nil, nil, "breaking", "--help")
+	if rBrk.code != 0 || !strings.Contains(rBrk.stdout, "<module>@<version>") {
+		t.Fatalf("pb breaking --help missing <module>@<version>: %+v", rBrk)
+	}
+	rChk := execCLI(t, tmp, envMap, "", nil, nil, "check", "--help")
+	if rChk.code != 0 || strings.Contains(rChk.stdout, "—") {
+		t.Fatalf("pb check --help still contains emdash: %+v", rChk)
 	}
 }

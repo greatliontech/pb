@@ -44,8 +44,9 @@ func emitCheckReport(rep *check.Report, outFormat string, stdout, stderr io.Writ
 		}
 	case "json":
 		enc := json.NewEncoder(stdout)
+		enc.SetEscapeHTML(false)
 		for _, f := range rep.Findings {
-			_ = enc.Encode(jsonFinding{
+			if err := enc.Encode(jsonFinding{
 				Rule:      f.Rule,
 				Severity:  string(f.Severity),
 				Message:   f.Message,
@@ -55,7 +56,9 @@ func emitCheckReport(rep *check.Report, outFormat string, stdout, stderr io.Writ
 				EndLine:   f.EndLine,
 				EndColumn: f.EndColumn,
 				Base:      f.Base,
-			})
+			}); err != nil {
+				return err
+			}
 		}
 	default:
 		return fmt.Errorf("invalid --format %q (expected text or json)", outFormat)
@@ -180,7 +183,7 @@ version recorded in pb.lock).`,
 			return emitCheckReport(rep, outFormat, c.OutOrStdout(), c.ErrOrStderr())
 		},
 	}
-	cmd.Flags().StringVar(&against, "against", "", "baseline reference (git rev, dir, .binpb, <repo>.git#<ref>, or pinned)")
+	cmd.Flags().StringVar(&against, "against", "", "baseline reference (git rev, dir, .binpb, <repo>.git#<ref>, <module>@<version>, or pinned)")
 	cmd.Flags().StringVar(&outFormat, "format", "text", "diagnostic output format: text | json")
 	cmd.Flags().StringArrayVarP(&includeDirs, "include", "I", nil, "manifest-free include root directory (repeatable)")
 	cmd.Flags().StringVar(&configPath, "config", "", "explicit pb.yaml configuration file")
@@ -199,8 +202,8 @@ func checkCmd(env *cliEnv) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "check [targets...]",
 		Short: "Run lint rules and (when --against or breaking.against is set) breaking-change checks",
-		Long: `Run lint rules and — whenever --against or breaking.against in pb.yaml is
-configured — breaking-change checks in a single unified pass.`,
+		Long: `Run lint rules and, whenever --against or breaking.against in pb.yaml is
+configured, breaking-change checks in a single unified pass.`,
 		Example: `  # Run lint and configured breaking checks
   pb check
 

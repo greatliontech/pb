@@ -1,6 +1,7 @@
 package check
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"errors"
@@ -2210,7 +2211,6 @@ func resolveCheckUnits(world *schema.World, override *config.Manifest, overrideD
 }
 
 func partitionWorkspaceTargets(world *schema.World, owned []schema.ModuleSource, cliTargets []string) [][]string {
-	sep := string(filepath.Separator)
 	out := make([][]string, len(owned))
 
 	canonDir := func(p string) string {
@@ -2225,10 +2225,6 @@ func partitionWorkspaceTargets(world *schema.World, owned []schema.ModuleSource,
 	for i, s := range owned {
 		modDirs[i] = canonDir(s.ModuleDir)
 		incDirs[i] = canonDir(s.IncludeDir)
-	}
-
-	isInsideOrEq := func(child, parent string) bool {
-		return child == parent || strings.HasPrefix(child, parent+sep)
 	}
 
 	for _, rawT := range cliTargets {
@@ -2266,7 +2262,7 @@ func partitionWorkspaceTargets(world *schema.World, owned []schema.ModuleSource,
 			if tClean == modDirs[i] {
 				isExactMemberDir = true
 			}
-			if isInsideOrEq(modDirs[i], tClean) || isInsideOrEq(incDirs[i], tClean) {
+			if config.IsPathInsideOrEqual(modDirs[i], tClean) || config.IsPathInsideOrEqual(incDirs[i], tClean) {
 				matchedMember[i] = true
 				matchedAny = true
 			}
@@ -2275,7 +2271,7 @@ func partitionWorkspaceTargets(world *schema.World, owned []schema.ModuleSource,
 			bestIdx := -1
 			bestModLen := -1
 			for i := range owned {
-				if isInsideOrEq(tClean, incDirs[i]) || (!matchedAny && isInsideOrEq(tClean, modDirs[i])) {
+				if config.IsPathInsideOrEqual(tClean, incDirs[i]) || (!matchedAny && config.IsPathInsideOrEqual(tClean, modDirs[i])) {
 					if len(modDirs[i]) > bestModLen {
 						bestModLen = len(modDirs[i])
 						bestIdx = i
@@ -2356,14 +2352,119 @@ func Lint(ctx context.Context, opts LintOptions) (*Report, error) {
 		}
 	}
 
-	report, patchedByHost, displayByHost, err := runLintPass(ctx, world, opts)
-	if err != nil || !opts.Fix || len(patchedByHost) == 0 {
+	if !opts.Fix {
+		report, _, _, _, _, err := runLintPass(ctx, world, opts)
 		return report, err
 	}
 
-	identityHostMap := make(map[string]string, len(patchedByHost))
+	// Converge quick-fixes iteratively in memory (`maxFixPasses` passes) before writing anything to disk
+	// (`REQ-rule-params-and-fixes`), failing closed on oscillation, non-convergence, or broken syntax/schemas.
+	origByHost := make(map[string][]byte)
+	dirtyByHost := make(map[string][]byte)
+	displayByHost := make(map[string]string)
+	seenStates := map[[32]byte]bool{hashFixState(nil): true}
+	allAppliedRules := make(map[string]bool)
+
+	var finalReport *Report
+	curWorld := world
+	iterOpts := opts
+	iterOpts.WorkingDir = world.WorkingDir
+
+	for pass := 1; pass <= maxFixPasses; pass++ {
+		rep, patchedPass, passOrig, passDisplay, applied, err := runLintPass(ctx, curWorld, iterOpts)
+		if err != nil {
+			if pass > 1 && len(allAppliedRules) > 0 {
+				return nil, fmt.Errorf("--fix failed after pass %d (%s); no files were modified: %w",
+					pass-1, strings.Join(slices.Sorted(maps.Keys(allAppliedRules)), ", "), err)
+			}
+			return nil, err
+		}
+		if len(patchedPass) == 0 {
+			finalReport = rep
+			break
+		}
+		for _, r := range applied {
+			allAppliedRules[r] = true
+		}
+		for hp, lbl := range passDisplay {
+			if _, exists := displayByHost[hp]; !exists {
+				displayByHost[hp] = lbl
+			}
+		}
+		for hp, newBytes := range patchedPass {
+			if _, recorded := origByHost[hp]; !recorded {
+				origByHost[hp] = passOrig[hp]
+			}
+			if bytes.Equal(newBytes, origByHost[hp]) {
+				delete(dirtyByHost, hp)
+			} else {
+				dirtyByHost[hp] = newBytes
+			}
+		}
+		stateHash := hashFixState(dirtyByHost)
+		if seenStates[stateHash] {
+			return nil, fmt.Errorf("%w: quick-fix oscillated/cycled on pass %d (%s); no files were modified",
+				ErrFixConflict, pass, strings.Join(slices.Sorted(maps.Keys(allAppliedRules)), ", "))
+		}
+		seenStates[stateHash] = true
+
+		ov := schema.NewOverlay()
+		for _, hp := range slices.Sorted(maps.Keys(dirtyByHost)) {
+			var ovErr error
+			ov, ovErr = ov.WithFile(hp, dirtyByHost[hp])
+			if ovErr != nil {
+				return nil, ovErr
+			}
+		}
+		iterOpts.World = nil
+		iterOpts.PrecompiledSet = nil
+		iterOpts.Overlay = ov
+		iterOpts.UpdateLock = false
+		nextWorld, lErr := schema.LoadWorld(ctx, schema.WorldOptions{
+			WorkingDir:     iterOpts.WorkingDir,
+			IncludeDirs:    iterOpts.IncludeDirs,
+			ConfigOverride: iterOpts.ConfigOverride,
+			ConfigDir:      iterOpts.ConfigDir,
+			Targets:        iterOpts.Targets,
+			Overlay:        ov,
+			Cache:          iterOpts.Cache,
+			Client:         iterOpts.Client,
+			ClientOptions:  iterOpts.ClientOptions,
+			TrustedRoot:    iterOpts.TrustedRoot,
+			Locked:         iterOpts.Locked,
+			OfflineOnly:    iterOpts.OfflineOnly,
+			Getenv:         iterOpts.Getenv,
+		})
+		if lErr != nil {
+			return nil, fmt.Errorf("--fix failed reloading workspace after pass %d (%s); no files were modified: %w",
+				pass, strings.Join(slices.Sorted(maps.Keys(allAppliedRules)), ", "), lErr)
+		}
+		curWorld = nextWorld
+
+		if pass == maxFixPasses {
+			checkRep, remPatched, _, _, remRules, cErr := runLintPass(ctx, curWorld, iterOpts)
+			if cErr != nil {
+				return nil, fmt.Errorf("--fix failed after pass %d (%s); no files were modified: %w",
+					pass, strings.Join(slices.Sorted(maps.Keys(allAppliedRules)), ", "), cErr)
+			}
+			if len(remPatched) > 0 {
+				for _, r := range remRules {
+					allAppliedRules[r] = true
+				}
+				return nil, fmt.Errorf("%w: quick-fix did not converge within %d passes (%s); no files were modified",
+					ErrFixConflict, maxFixPasses, strings.Join(slices.Sorted(maps.Keys(allAppliedRules)), ", "))
+			}
+			finalReport = checkRep
+		}
+	}
+
+	if len(dirtyByHost) == 0 {
+		return finalReport, nil
+	}
+
+	identityHostMap := make(map[string]string, len(dirtyByHost))
 	var fixedLabels []string
-	for hp := range patchedByHost {
+	for hp := range dirtyByHost {
 		identityHostMap[hp] = hp
 		if lbl := displayByHost[hp]; lbl != "" {
 			fixedLabels = append(fixedLabels, lbl)
@@ -2373,31 +2474,19 @@ func Lint(ctx context.Context, opts LintOptions) (*Report, error) {
 	}
 	sort.Strings(fixedLabels)
 
-	modifiedHost, err := ApplyFixesToDisk(patchedByHost, identityHostMap)
+	modifiedHost, err := ApplyFixesToDisk(dirtyByHost, identityHostMap)
 	if err != nil {
 		return nil, err
 	}
-
-	// Re-load and re-evaluate after writing fixes so remaining unfixable findings have exact post-fix locations
-	// and fixed findings are cleared (`REQ-rule-params-and-fixes`, `REQ-rule-selection-and-inputs`).
-	reloadOpts := opts
-	reloadOpts.World = nil
-	reloadOpts.PrecompiledSet = nil
-	reloadOpts.Fix = false
-	reloadOpts.WorkingDir = world.WorkingDir
-	postReport, err := Lint(ctx, reloadOpts)
-	if err != nil {
-		return nil, err
-	}
-	postReport.FixedFiles = slices.Compact(fixedLabels)
-	postReport.ModifiedHost = modifiedHost
-	return postReport, nil
+	finalReport.FixedFiles = slices.Compact(fixedLabels)
+	finalReport.ModifiedHost = modifiedHost
+	return finalReport, nil
 }
 
-func runLintPass(ctx context.Context, world *schema.World, opts LintOptions) (*Report, map[string][]byte, map[string]string, error) {
+func runLintPass(ctx context.Context, world *schema.World, opts LintOptions) (*Report, map[string][]byte, map[string][]byte, map[string]string, []string, error) {
 	units, err := resolveCheckUnits(world, opts.ConfigOverride, opts.ConfigDir, opts.Targets)
 	if err != nil {
-		return nil, nil, nil, err
+		return nil, nil, nil, nil, nil, err
 	}
 
 	var allFindings []Finding
@@ -2419,12 +2508,12 @@ func runLintPass(ctx context.Context, world *schema.World, opts LintOptions) (*R
 		}
 		pop, pErr := resolveInputPopulationScoped(ctx, world, u.baseDir, opts.Overlay, lintCfg.Inputs, u.targets, u.ownedRelDir, u.hasOwnedRelDir, precompiled)
 		if pErr != nil {
-			return nil, nil, nil, pErr
+			return nil, nil, nil, nil, nil, pErr
 		}
 
 		trustOv, repOv, oErr := overridesFromManifest(opts.ConfigOverride, cmp.Or(opts.ConfigDir, u.baseDir))
 		if oErr != nil {
-			return nil, nil, nil, oErr
+			return nil, nil, nil, nil, nil, oErr
 		}
 		rulesets, _, rErr := LoadRulesets(ctx, RulesetLoadOptions{
 			World:                world,
@@ -2442,7 +2531,7 @@ func runLintPass(ctx context.Context, world *schema.World, opts LintOptions) (*R
 			Getenv:               opts.Getenv,
 		}, u.manifest.RulesetImports())
 		if rErr != nil {
-			return nil, nil, nil, rErr
+			return nil, nil, nil, nil, nil, rErr
 		}
 
 		selected, sErr := SelectRules(KindLint, rulesets, SelectionConfig{
@@ -2453,64 +2542,104 @@ func runLintPass(ctx context.Context, world *schema.World, opts LintOptions) (*R
 			Params:    lintCfg.Params,
 		})
 		if sErr != nil {
-			return nil, nil, nil, sErr
+			return nil, nil, nil, nil, nil, sErr
 		}
 		totalRules += len(selected)
+		supCfg := SuppressionConfig{
+			Ignore:                 lintCfg.Ignore,
+			DisallowCommentIgnores: lintCfg.DisallowCommentIgnores,
+		}
 		if len(selected) == 0 {
+			// Validate `lint.ignore` globs and rule selectors even when 0 rules are enabled (`REQ-rule-suppressions`).
+			if _, supErr := compileSuppressor(KindLint, rulesets, selected, supCfg); supErr != nil {
+				return nil, nil, nil, nil, nil, supErr
+			}
 			continue
 		}
 
 		env, eErr := NewEnv(pop.Set, nil)
 		if eErr != nil {
-			return nil, nil, nil, eErr
+			return nil, nil, nil, nil, nil, eErr
 		}
 
-		rep, evalErr := EvaluateLint(env, pop.CheckedPaths, pop.SrcLookup, rulesets, selected, SuppressionConfig{
-			Ignore:                 lintCfg.Ignore,
-			DisallowCommentIgnores: lintCfg.DisallowCommentIgnores,
-		})
+		rep, evalErr := EvaluateLint(env, pop.CheckedPaths, pop.SrcLookup, rulesets, selected, supCfg)
 		if evalErr != nil {
-			return nil, nil, nil, evalErr
+			return nil, nil, nil, nil, nil, evalErr
 		}
 		allFindings = append(allFindings, rep.Findings...)
 
 		if opts.Fix {
 			for _, f := range rep.Findings {
-				if f.Fix == nil || f.Path == "" {
+				rawFixes := f.AllFixes()
+				if len(rawFixes) == 0 {
 					continue
 				}
-				hp := pop.HostByImport[f.Path]
-				if hp == "" {
-					continue
-				}
-				if _, ok := hostSrcBytes[hp]; !ok {
-					raw, sErr := pop.SrcLookup(f.Path)
-					if sErr != nil {
-						return nil, nil, nil, sErr
+				mapped := make([]TextEdit, 0, len(rawFixes))
+				mappedImports := make([]string, 0, len(rawFixes))
+				allMapped := true
+				for _, ed := range rawFixes {
+					p := cmp.Or(ed.Path, f.Path)
+					if p == "" {
+						allMapped = false
+						break
 					}
-					hostSrcBytes[hp] = raw
+					hp := pop.HostByImport[p]
+					if hp == "" {
+						allMapped = false
+						break
+					}
+					edCopy := ed
+					edCopy.Path = hp
+					mapped = append(mapped, edCopy)
+					mappedImports = append(mappedImports, p)
 				}
-				if _, ok := displayByHost[hp]; !ok {
-					displayByHost[hp] = f.Path
+				if !allMapped {
+					continue
 				}
-				hf := f
-				hf.Path = hp
+				for i, ed := range mapped {
+					hp := ed.Path
+					p := mappedImports[i]
+					if _, ok := hostSrcBytes[hp]; !ok {
+						raw, sErr := pop.SrcLookup(p)
+						if sErr != nil {
+							return nil, nil, nil, nil, nil, sErr
+						}
+						hostSrcBytes[hp] = raw
+					}
+					if _, ok := displayByHost[hp]; !ok {
+						displayByHost[hp] = p
+					}
+				}
+				first := mapped[0]
+				hf := Finding{
+					Rule:     f.Rule,
+					Severity: f.Severity,
+					Message:  f.Message,
+					Path:     first.Path,
+					Line:     f.Line,
+					Column:   f.Column,
+					Fix:      &first,
+				}
+				if len(mapped) > 1 {
+					hf.AdditionalFixes = mapped[1:]
+				}
 				hostFixFindings = append(hostFixFindings, hf)
 			}
 		}
 	}
 
 	var patchedByHost map[string][]byte
+	var appliedRules []string
 	if opts.Fix && len(hostFixFindings) > 0 {
 		var fErr error
-		patchedByHost, fErr = ComputeFixedFiles(hostFixFindings, func(hp string) ([]byte, error) {
+		patchedByHost, appliedRules, fErr = applyFixPass(hostFixFindings, func(hp string) ([]byte, error) {
 			if raw, ok := hostSrcBytes[hp]; ok {
 				return raw, nil
 			}
 			return nil, fs.ErrNotExist
-		})
+		}, true)
 		if fErr != nil {
-			return nil, nil, nil, fErr
+			return nil, nil, nil, nil, nil, fErr
 		}
 	}
 
@@ -2518,7 +2647,7 @@ func runLintPass(ctx context.Context, world *schema.World, opts LintOptions) (*R
 	return &Report{
 		Findings: allFindings,
 		Rules:    totalRules,
-	}, patchedByHost, displayByHost, nil
+	}, patchedByHost, hostSrcBytes, displayByHost, appliedRules, nil
 }
 
 // Breaking executes `pb breaking [--against <ref>]` (`REQ-rule-breaking-alignment`, `REQ-rule-selection-and-inputs`).
@@ -2677,7 +2806,15 @@ func runBreakingUnit(
 	if sErr != nil {
 		return nil, sErr
 	}
+	supCfg := SuppressionConfig{
+		Ignore:                 brkCfg.Ignore,
+		DisallowCommentIgnores: brkCfg.DisallowCommentIgnores,
+	}
 	if len(selected) == 0 {
+		// Validate `breaking.ignore` globs and rule selectors even when 0 rules are enabled (`REQ-rule-suppressions`).
+		if _, supErr := compileSuppressor(KindBreaking, rulesets, selected, supCfg); supErr != nil {
+			return nil, supErr
+		}
 		return &Report{Rules: 0}, nil
 	}
 
@@ -2686,10 +2823,7 @@ func runBreakingUnit(
 		return nil, eErr
 	}
 
-	return EvaluateBreaking(env, oldPop.CheckedPaths, newPop.CheckedPaths, newPop.SrcLookup, oldPop.SrcLookup, rulesets, selected, SuppressionConfig{
-		Ignore:                 brkCfg.Ignore,
-		DisallowCommentIgnores: brkCfg.DisallowCommentIgnores,
-	})
+	return EvaluateBreaking(env, oldPop.CheckedPaths, newPop.CheckedPaths, newPop.SrcLookup, oldPop.SrcLookup, rulesets, selected, supCfg)
 }
 
 // Check executes `pb check [--against <ref>]` (`REQ-rule-selection-and-inputs`):

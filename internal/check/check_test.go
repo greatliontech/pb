@@ -4580,11 +4580,14 @@ rules:
 	}
 	for i := range freshRep.Findings {
 		a, b := freshRep.Findings[i], preRep.Findings[i]
-		if (a.Fix == nil) != (b.Fix == nil) || (a.Fix != nil && *a.Fix != *b.Fix) {
-			t.Fatalf("finding[%d] Fix mismatch: fresh=%+v pre=%+v", i, a.Fix, b.Fix)
+		if !slices.Equal(a.AllFixes(), b.AllFixes()) {
+			t.Fatalf("finding[%d] Fixes mismatch: fresh=%+v pre=%+v", i, a.AllFixes(), b.AllFixes())
 		}
 		a.Fix, b.Fix = nil, nil
-		if a != b {
+		a.AdditionalFixes, b.AdditionalFixes = nil, nil
+		if a.Rule != b.Rule || a.Severity != b.Severity || a.Message != b.Message ||
+			a.Path != b.Path || a.Line != b.Line || a.Column != b.Column ||
+			a.EndLine != b.EndLine || a.EndColumn != b.EndColumn || a.Base != b.Base {
 			t.Fatalf("finding[%d] mismatch: fresh=%+v pre=%+v", i, a, b)
 		}
 	}
@@ -5891,5 +5894,1340 @@ rules:
 		}); err == nil || !strings.Contains(err.Error(), "must not be empty") {
 			t.Fatalf("RunTests(preloaded World, target=%q) = %v, want empty target error", emptyT, err)
 		}
+	}
+}
+
+func TestCELEnv1UniformFilesPackageFilesOptionImportsAndCommentStripping(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. Uniform `files` across every lint target + `packageFiles` distinct from `files` on `target: package`.
+	protoFiles := map[string][]byte{
+		"acme/a/v1/a.proto": []byte(`syntax = "proto3";
+package acme.a.v1;
+import "google/protobuf/descriptor.proto";
+extend google.protobuf.MessageOptions {
+  string ext_tag = 50001;
+}
+enum Kind {
+  KIND_UNSPECIFIED = 0;
+}
+message Item {
+  oneof pick {
+    string name = 1;
+  }
+}
+service Svc {
+  rpc Get(Item) returns (Item);
+}
+`),
+		"acme/b/v1/b.proto": []byte(`syntax = "proto3";
+package acme.b.v1;
+message Other { string v = 1; }
+`),
+	}
+	checked := []string{"acme/a/v1/a.proto", "acme/b/v1/b.proto"}
+	linked, err := compileProtoByteMap(ctx, protoFiles, checked)
+	if err != nil {
+		t.Fatalf("compile lint fixtures: %v", err)
+	}
+	env, err := NewEnv(NewSet(linked), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	rsLint, err := BuildRulesetFromFiles("u", "u", map[string][]byte{"u.rules.yaml": []byte(`celEnv: 1
+rules:
+  - id: T_FILE
+    kind: lint
+    target: file
+    severity: error
+    cel: files.size() == 2 && file.name in files.map(f, f.name)
+    message: file files binding failed
+  - id: T_PKG
+    kind: lint
+    target: package
+    severity: error
+    cel: files.size() == 2 && packageFiles.size() == 1 && packageFiles[0].package == pkg
+    message: packageFiles vs files binding failed
+  - id: T_MSG
+    kind: lint
+    target: message
+    severity: error
+    cel: files.size() == 2
+    message: msg files binding failed
+  - id: T_FIELD
+    kind: lint
+    target: field
+    severity: error
+    cel: files.size() == 2
+    message: field files binding failed
+  - id: T_ONEOF
+    kind: lint
+    target: oneof
+    severity: error
+    cel: files.size() == 2
+    message: oneof files binding failed
+  - id: T_ENUM
+    kind: lint
+    target: enum
+    severity: error
+    cel: files.size() == 2
+    message: enum files binding failed
+  - id: T_EV
+    kind: lint
+    target: enum-value
+    severity: error
+    cel: files.size() == 2
+    message: enum-value files binding failed
+  - id: T_SVC
+    kind: lint
+    target: service
+    severity: error
+    cel: files.size() == 2
+    message: service files binding failed
+  - id: T_MTD
+    kind: lint
+    target: method
+    severity: error
+    cel: files.size() == 2
+    message: method files binding failed
+  - id: T_EXT
+    kind: lint
+    target: extension
+    severity: error
+    cel: files.size() == 2
+    message: extension files binding failed
+  - id: T_SET
+    kind: lint
+    target: set
+    severity: error
+    cel: files.size() == 2
+    message: set files binding failed
+`)}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	impLint := []*ImportedRuleset{{Alias: "u", Ruleset: rsLint}}
+	selLint, err := SelectRules(KindLint, impLint, SelectionConfig{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rep, err := EvaluateLint(env, checked, func(p string) ([]byte, error) { return protoFiles[p], nil }, impLint, selLint, SuppressionConfig{})
+	if err != nil || len(rep.Findings) != 0 {
+		t.Fatalf("uniform files lint check = (%+v, %v), want 0 findings", rep, err)
+	}
+
+	// Reserved binding names (`packageFiles`, `oldPackageFiles`, `newPackageFiles`) rejected as import aliases.
+	for _, reserved := range []string{"packageFiles", "oldPackageFiles", "newPackageFiles"} {
+		_, bErr := BuildRulesetFromFiles("bad", "bad", map[string][]byte{"b.rules.yaml": []byte(fmt.Sprintf(`celEnv: 1
+imports:
+  - alias: %s
+    path: ./other
+rules:
+  - id: R
+    kind: lint
+    target: file
+    severity: error
+    cel: "true"
+    message: ok
+`, reserved))}, func(config.RulesetImport, string) (*RulesetScope, error) {
+			return &RulesetScope{Label: "other"}, nil
+		})
+		if !errors.Is(bErr, ErrRuleset) {
+			t.Fatalf("expected ErrRuleset for reserved alias %q, got %v", reserved, bErr)
+		}
+	}
+
+	// 2. Edition 2024 `optionImports(file)` on both `lint` and `breaking` (old vs new side isolation)
+	//    + uniform `oldFiles`/`newFiles` & `oldPackageFiles`/`newPackageFiles`.
+	oldOptFiles := map[string][]byte{
+		"acme/opts/v1/opts.proto": []byte(`edition = "2024";
+package acme.opts.old;
+import "google/protobuf/descriptor.proto";
+extend google.protobuf.MessageOptions {
+  string label = 51001;
+}
+`),
+		"acme/v1/use.proto": []byte(`edition = "2024";
+package acme.v1;
+import option "google/protobuf/go_features.proto";
+import option "acme/opts/v1/opts.proto";
+option features.(pb.go).api_level = API_OPAQUE;
+message Use {
+  option (acme.opts.old.label) = "v1";
+  string id = 1;
+}
+`),
+	}
+	newOptFiles := map[string][]byte{
+		"acme/opts/v1/opts.proto": []byte(`edition = "2024";
+package acme.opts.newpkg;
+import "google/protobuf/descriptor.proto";
+extend google.protobuf.MessageOptions {
+  string label = 51001;
+}
+`),
+		"acme/v1/use.proto": []byte(`edition = "2024";
+package acme.v1;
+import option "google/protobuf/go_features.proto";
+import option "acme/opts/v1/opts.proto";
+option features.(pb.go).api_level = API_OPAQUE;
+message Use {
+  option (acme.opts.newpkg.label) = "v2";
+  string id = 1;
+}
+`),
+		"acme/v2/extra.proto": []byte(`edition = "2024";
+package acme.v2;
+message Extra { string x = 1; }
+`),
+	}
+	oldOptLinked, err := compileProtoByteMap(ctx, oldOptFiles, []string{"acme/v1/use.proto"})
+	if err != nil {
+		t.Fatalf("compile old optionImports: %v", err)
+	}
+	newOptLinked, err := compileProtoByteMap(ctx, newOptFiles, []string{"acme/v1/use.proto", "acme/v2/extra.proto"})
+	if err != nil {
+		t.Fatalf("compile new optionImports: %v", err)
+	}
+	brkEnv, err := NewEnv(NewSet(newOptLinked), NewSet(oldOptLinked))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rsOpt, err := BuildRulesetFromFiles("opt", "opt", map[string][]byte{"opt.rules.yaml": []byte(`celEnv: 1
+rules:
+  - id: CHECK_OPT_IMPORTS
+    kind: lint
+    target: file
+    severity: error
+    cel: file.name != 'acme/v1/use.proto' || (imports(file).size() == 0 && optionImports(file).map(i, i.name) == ['google/protobuf/go_features.proto', 'acme/opts/v1/opts.proto'] && optionImports(file)[1].package == 'acme.opts.newpkg')
+    message: optionImports lint mismatch
+  - id: BRK_OPT_SIDE_AND_UNIFORM_FILES
+    kind: breaking
+    target: file
+    severity: error
+    cel: old == null || new == null || (oldFiles.size() == 1 && newFiles.size() == 2 && optionImports(old).map(i, i.package) == ['pb', 'acme.opts.old'] && optionImports(new).map(i, i.package) == ['pb', 'acme.opts.newpkg'])
+    message: breaking optionImports side isolation failed
+  - id: BRK_PKG_FILES
+    kind: breaking
+    target: package
+    severity: error
+    cel: (oldPackage == 'acme.v1' && oldPackageFiles.size() == 1 && newPackageFiles.size() == 1 && oldFiles.size() == 1 && newFiles.size() == 2) || (oldPackage == null && oldPackageFiles == null && newPackage == 'acme.v2' && newPackageFiles.size() == 1 && oldFiles.size() == 1 && newFiles.size() == 2)
+    message: breaking packageFiles mismatch
+  - id: BRK_MSG_UNIFORM_FILES
+    kind: breaking
+    target: message
+    severity: error
+    cel: oldFiles.size() == 1 && newFiles.size() == 2
+    message: breaking message oldFiles/newFiles mismatch
+`)}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	impOpt := []*ImportedRuleset{{Alias: "opt", Ruleset: rsOpt}}
+	selOptLint, _ := SelectRules(KindLint, impOpt, SelectionConfig{})
+	if r, err := EvaluateLint(brkEnv, []string{"acme/v1/use.proto", "acme/v2/extra.proto"}, func(p string) ([]byte, error) { return newOptFiles[p], nil }, impOpt, selOptLint, SuppressionConfig{}); err != nil || len(r.Findings) != 0 {
+		t.Fatalf("optionImports lint = (%+v, %v), want 0 findings", r, err)
+	}
+	selOptBrk, _ := SelectRules(KindBreaking, impOpt, SelectionConfig{})
+	if r, err := EvaluateBreaking(brkEnv, []string{"acme/v1/use.proto"}, []string{"acme/v1/use.proto", "acme/v2/extra.proto"},
+		func(p string) ([]byte, error) { return newOptFiles[p], nil },
+		func(p string) ([]byte, error) { return oldOptFiles[p], nil },
+		impOpt, selOptBrk, SuppressionConfig{}); err != nil || len(r.Findings) != 0 {
+		t.Fatalf("optionImports breaking = (%+v, %v), want 0 findings", r, err)
+	}
+
+	// 3. `comments(desc)` strips `// pb:ignore` lines so they never satisfy doc-comment rules,
+	//    while preserving real doc lines and prose mentioning `pb:ignore`.
+	docProto := map[string][]byte{
+		"acme/v1/doc.proto": []byte(`syntax = "proto3";
+package acme.v1;
+
+// pb:ignore OTHER_RULE
+message OnlyIgnore {}
+
+// Real doc line.
+// pb:ignore OTHER_RULE
+message DocPlusIgnore {}
+
+// Mention pb:ignore in prose.
+message ProseMention {}
+
+// pb:ignore NEED_DOC
+message ExplicitlyWaived {}
+`),
+	}
+	docLinked, err := compileProtoByteMap(ctx, docProto, []string{"acme/v1/doc.proto"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	docEnv, err := NewEnv(NewSet(docLinked), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rsDoc, err := BuildRulesetFromFiles("d", "d", map[string][]byte{"d.rules.yaml": []byte(`celEnv: 1
+rules:
+  - id: NEED_DOC
+    kind: lint
+    target: message
+    severity: error
+    cel: comments(message).leading.trim() != ''
+    message:
+      cel: "'missing doc on ' + message.name"
+`)}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	impDoc := []*ImportedRuleset{{Alias: "d", Ruleset: rsDoc}}
+	selDoc, _ := SelectRules(KindLint, impDoc, SelectionConfig{})
+	docRep, err := EvaluateLint(docEnv, []string{"acme/v1/doc.proto"}, func(p string) ([]byte, error) { return docProto[p], nil }, impDoc, selDoc, SuppressionConfig{})
+	if err != nil {
+		t.Fatalf("EvaluateLint(comments stripping): %v", err)
+	}
+	if len(docRep.Findings) != 1 || docRep.Findings[0].Message != "missing doc on OnlyIgnore" {
+		t.Fatalf("comments stripping findings = %+v, want only [missing doc on OnlyIgnore]", docRep.Findings)
+	}
+}
+
+func TestSuppressionsPerRulePreFilterPackageAnchoringBareTagAndMultiLineSpan(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. Per-rule `lint.ignore` pre-filtering on `target: set` and `target: package`.
+	setFiles := map[string][]byte{
+		"dir/a.proto": []byte("syntax = \"proto3\";\npackage acme.v1;\noption go_package = \"ex/a\";\n"),
+		"dir/b.proto": []byte("syntax = \"proto3\";\npackage acme.other;\noption go_package = \"ex/b\";\n"),
+	}
+	setLinked, err := compileProtoByteMap(ctx, setFiles, []string{"dir/a.proto", "dir/b.proto"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	setEnv, err := NewEnv(NewSet(setLinked), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rsSet, err := BuildRulesetFromFiles("s", "s", map[string][]byte{"s.rules.yaml": []byte(`celEnv: 1
+rules:
+  - id: DIR_SAME_PKG
+    kind: lint
+    target: set
+    severity: error
+    cel: unique(files.map(f, dir(f))).size() == unique(files.map(f, dir(f) + '\n' + f.package)).size()
+    message: dir mismatch
+  - id: DIR_SAME_PKG_2
+    kind: lint
+    target: set
+    severity: error
+    cel: unique(files.map(f, dir(f))).size() == unique(files.map(f, dir(f) + '\n' + f.package)).size()
+    message: dir mismatch 2
+`)}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	impSet := []*ImportedRuleset{{Alias: "s", Ruleset: rsSet}}
+	selSet, _ := SelectRules(KindLint, impSet, SelectionConfig{})
+	setRep, err := EvaluateLint(setEnv, []string{"dir/a.proto", "dir/b.proto"}, func(p string) ([]byte, error) { return setFiles[p], nil }, impSet, selSet, SuppressionConfig{
+		Ignore: []config.IgnoreEntry{{Paths: []string{"dir/b.proto"}, Rules: []string{"s:DIR_SAME_PKG"}}},
+	})
+	if err != nil {
+		t.Fatalf("EvaluateLint(per-rule set ignore): %v", err)
+	}
+	if len(setRep.Findings) != 1 || setRep.Findings[0].Rule != "s:DIR_SAME_PKG_2" {
+		t.Fatalf("per-rule set ignore findings = %+v, want only [s:DIR_SAME_PKG_2]", setRep.Findings)
+	}
+
+	// 2. `target: package` anchored to `package` line, `// pb:ignore` on `package` waives only waived file,
+	//    and `--fix` edits ALL unsuppressed files in `packageFiles`.
+	pkgDir := t.TempDir()
+	pbtest.WriteFilesIn(t, pkgDir, map[string]string{
+		"pb.yaml": "module: github.com/acme/pkgfix\nrulesets:\n  p: ./rules\n",
+		"rules/p.rules.yaml": `celEnv: 1
+rules:
+  - id: PKG_LOWER
+    kind: lint
+    target: package
+    severity: error
+    cel: pkg == 'acme.v1'
+    message: package must be acme.v1
+    fix:
+      replacement_cel: "'acme.v1'"
+`,
+		"acme/v1/a.proto": "syntax = \"proto3\";\n// pb:ignore p:PKG_LOWER\npackage Acme.V1;\nmessage A {}\n",
+		"acme/v1/b.proto": "syntax = \"proto3\";\n\npackage Acme.V1;\nmessage B {}\n",
+		"acme/v1/c.proto": "syntax = \"proto3\";\npackage Acme.V1;\nmessage C {}\n",
+	})
+	pkgRep, err := Lint(ctx, LintOptions{WorkingDir: pkgDir})
+	if err != nil {
+		t.Fatalf("Lint(target: package anchor): %v", err)
+	}
+	if len(pkgRep.Findings) != 1 || pkgRep.Findings[0].Path != "acme/v1/b.proto" || pkgRep.Findings[0].Line != 3 {
+		t.Fatalf("package finding = %+v, want acme/v1/b.proto:3", pkgRep.Findings)
+	}
+	if len(pkgRep.Findings[0].AllFixes()) != 2 {
+		t.Fatalf("expected 2 package quick-fix edits (b.proto & c.proto, excluding waived a.proto), got %+v", pkgRep.Findings[0].AllFixes())
+	}
+	fixRep, err := Lint(ctx, LintOptions{WorkingDir: pkgDir, Fix: true})
+	if err != nil || len(fixRep.Findings) != 0 {
+		t.Fatalf("Lint(--fix multi-file package) = (%+v, %v), want 0 findings", fixRep, err)
+	}
+	gotA, _ := os.ReadFile(filepath.Join(pkgDir, "acme/v1/a.proto"))
+	gotB, _ := os.ReadFile(filepath.Join(pkgDir, "acme/v1/b.proto"))
+	gotC, _ := os.ReadFile(filepath.Join(pkgDir, "acme/v1/c.proto"))
+	if !strings.Contains(string(gotA), "package Acme.V1;") {
+		t.Fatalf("waived a.proto was modified:\n%s", gotA)
+	}
+	if !strings.Contains(string(gotB), "package acme.v1;") || !strings.Contains(string(gotC), "package acme.v1;") {
+		t.Fatalf("unsuppressed package files were not both fixed:\nb:\n%s\nc:\n%s", gotB, gotC)
+	}
+
+	// 2b. Inline `// pb:ignore` on package A MUST NOT mutate the uniform `files` binding seen by unrelated package B!
+	isoPkgFiles := map[string][]byte{
+		"acme/a/v1/a.proto": []byte("syntax = \"proto3\";\n// pb:ignore u:PKG_FILES_INTACT\npackage acme.a.v1;\nmessage A {}\n"),
+		"acme/b/v1/b.proto": []byte("syntax = \"proto3\";\npackage acme.b.v1;\nmessage B {}\n"),
+	}
+	isoLinked, err := compileProtoByteMap(ctx, isoPkgFiles, []string{"acme/a/v1/a.proto", "acme/b/v1/b.proto"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	isoEnv, _ := NewEnv(NewSet(isoLinked), nil)
+	rsIsoPkg, _ := BuildRulesetFromFiles("u", "u", map[string][]byte{"u.rules.yaml": []byte(`celEnv: 1
+rules:
+  - id: PKG_FILES_INTACT
+    kind: lint
+    target: package
+    severity: error
+    cel: files.size() == 2 && packageFiles.size() == 1
+    message: uniform files binding was mutated by another package's inline pb:ignore
+`)}, nil)
+	impIsoPkg := []*ImportedRuleset{{Alias: "u", Ruleset: rsIsoPkg}}
+	selIsoPkg, _ := SelectRules(KindLint, impIsoPkg, SelectionConfig{})
+	isoRep, err := EvaluateLint(isoEnv, []string{"acme/a/v1/a.proto", "acme/b/v1/b.proto"}, func(p string) ([]byte, error) { return isoPkgFiles[p], nil }, impIsoPkg, selIsoPkg, SuppressionConfig{})
+	if err != nil || len(isoRep.Findings) != 0 {
+		t.Fatalf("package // pb:ignore mutated unrelated package files binding: (%+v, %v)", isoRep, err)
+	}
+
+	// 3. Breaking `target: package` `// pb:ignore` suppresses breaking rule WITHOUT falsely triggering PACKAGE_NO_DELETE.
+	brkOld := map[string][]byte{
+		"acme/v1/a.proto": []byte("syntax = \"proto3\";\npackage acme.v1;\noption go_package = \"ex/old\";\n"),
+	}
+	brkNew := map[string][]byte{
+		"acme/v1/a.proto": []byte("syntax = \"proto3\";\n// pb:ignore b:PKG_SAME_GO\npackage acme.v1;\noption go_package = \"ex/new\";\n"),
+	}
+	brkOldL, _ := compileProtoByteMap(ctx, brkOld, []string{"acme/v1/a.proto"})
+	brkNewL, _ := compileProtoByteMap(ctx, brkNew, []string{"acme/v1/a.proto"})
+	brkPkgEnv, _ := NewEnv(NewSet(brkNewL), NewSet(brkOldL))
+	rsBrkPkg, _ := BuildRulesetFromFiles("b", "b", map[string][]byte{"b.rules.yaml": []byte(`celEnv: 1
+rules:
+  - id: PKG_NO_DEL
+    kind: breaking
+    target: package
+    severity: error
+    cel: newPackage != null
+    message: package deleted
+  - id: PKG_SAME_GO
+    kind: breaking
+    target: package
+    severity: error
+    cel: oldPackageFiles == null || newPackageFiles == null || options(oldPackageFiles[0])['go_package'] == options(newPackageFiles[0])['go_package']
+    message: go_package changed
+`)}, nil)
+	impBrkPkg := []*ImportedRuleset{{Alias: "b", Ruleset: rsBrkPkg}}
+	selBrkPkg, _ := SelectRules(KindBreaking, impBrkPkg, SelectionConfig{})
+	brkPkgRep, err := EvaluateBreaking(brkPkgEnv, []string{"acme/v1/a.proto"}, []string{"acme/v1/a.proto"},
+		func(p string) ([]byte, error) { return brkNew[p], nil },
+		func(p string) ([]byte, error) { return brkOld[p], nil },
+		impBrkPkg, selBrkPkg, SuppressionConfig{})
+	if err != nil || len(brkPkgRep.Findings) != 0 {
+		t.Fatalf("breaking package // pb:ignore = (%+v, %v), want 0 findings (no false PKG_NO_DEL)", brkPkgRep, err)
+	}
+	// Paired negative control: disallow_comment_ignores: true surfaces b:PKG_SAME_GO at line 3.
+	brkPkgNeg, err := EvaluateBreaking(brkPkgEnv, []string{"acme/v1/a.proto"}, []string{"acme/v1/a.proto"},
+		func(p string) ([]byte, error) { return brkNew[p], nil },
+		func(p string) ([]byte, error) { return brkOld[p], nil },
+		impBrkPkg, selBrkPkg, SuppressionConfig{DisallowCommentIgnores: true})
+	if err != nil || len(brkPkgNeg.Findings) != 1 || brkPkgNeg.Findings[0].Rule != "b:PKG_SAME_GO" || brkPkgNeg.Findings[0].Line != 3 {
+		t.Fatalf("breaking package disallow_comment_ignores = (%+v, %v), want [b:PKG_SAME_GO at line 3]", brkPkgNeg, err)
+	}
+
+	// 4. Bare `<TAG>` matching >1 enabled rules inside ONE ruleset is UNAMBIGUOUS (`// pb:ignore STYLE`),
+	//    while multi-line formatted leaf `// pb:ignore` works and child `// pb:ignore` never leaks to container.
+	rsTag, err := BuildRulesetFromFiles("st", "st", map[string][]byte{"st.rules.yaml": []byte(`celEnv: 1
+rules:
+  - id: F1
+    kind: lint
+    target: field
+    severity: error
+    tags: [STYLE]
+    cel: case(field.name, 'snake') == field.name
+    message: field must be snake_case
+  - id: F2
+    kind: lint
+    target: field
+    severity: error
+    tags: [STYLE]
+    cel: field.name.size() >= 3
+    message: field too short
+  - id: M1
+    kind: lint
+    target: message
+    severity: error
+    cel: case(message.name, 'pascal') == message.name
+    message: message must be PascalCase
+`)}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	impTag := []*ImportedRuleset{{Alias: "st", Ruleset: rsTag}}
+	selTag, _ := SelectRules(KindLint, impTag, SelectionConfig{})
+	spanProto := map[string][]byte{
+		"acme/v1/span.proto": []byte(`syntax = "proto3";
+package acme.v1;
+
+message bad_container {
+  string X = 1 [
+    deprecated = true,
+    json_name = "x"
+  ]; // pb:ignore STYLE
+  string ok_field = 2; // pb:ignore M1
+}
+`),
+	}
+	spanLinked, err := compileProtoByteMap(ctx, spanProto, []string{"acme/v1/span.proto"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	spanEnv, _ := NewEnv(NewSet(spanLinked), nil)
+	spanRep, err := EvaluateLint(spanEnv, []string{"acme/v1/span.proto"}, func(p string) ([]byte, error) { return spanProto[p], nil }, impTag, selTag, SuppressionConfig{})
+	if err != nil {
+		t.Fatalf("EvaluateLint(bare tag + multi-line field): %v", err)
+	}
+	// `X` violated BOTH `st:F1` and `st:F2` and was suppressed via bare `STYLE` on its closing `];` line,
+	// while `bad_container` STILL fails `st:M1` because child `// pb:ignore M1` must NOT leak to container!
+	if len(spanRep.Findings) != 1 || spanRep.Findings[0].Rule != "st:M1" {
+		t.Fatalf("bare tag + multi-line span findings = %+v, want only [st:M1]", spanRep.Findings)
+	}
+
+	// 4b. Proto2 `group` field is a braced container: inner child `// pb:ignore` MUST NOT leak upward to suppress the group!
+	rsGrp, _ := BuildRulesetFromFiles("g", "g", map[string][]byte{"g.rules.yaml": []byte(`celEnv: 1
+rules:
+  - id: NO_GROUPS
+    kind: lint
+    target: field
+    severity: error
+    cel: field.type != 10
+    message: proto2 groups are disallowed
+`)}, nil)
+	impGrp := []*ImportedRuleset{{Alias: "g", Ruleset: rsGrp}}
+	selGrp, _ := SelectRules(KindLint, impGrp, SelectionConfig{})
+	groupProto := map[string][]byte{
+		"acme/v1/grp.proto": []byte(`syntax = "proto2";
+package acme.v1;
+message Holder {
+  optional group BadGroup = 1 {
+    optional string ok_inner = 2; // pb:ignore g:NO_GROUPS
+  }
+}
+`),
+	}
+	grpLinked, err := compileProtoByteMap(ctx, groupProto, []string{"acme/v1/grp.proto"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	grpEnv, _ := NewEnv(NewSet(grpLinked), nil)
+	grpRep, err := EvaluateLint(grpEnv, []string{"acme/v1/grp.proto"}, func(p string) ([]byte, error) { return groupProto[p], nil }, impGrp, selGrp, SuppressionConfig{})
+	if err != nil || len(grpRep.Findings) != 1 || grpRep.Findings[0].Rule != "g:NO_GROUPS" {
+		t.Fatalf("proto2 group inner child pb:ignore leaked to group container: (%+v, %v)", grpRep, err)
+	}
+
+	// Positive control: Protobuf Editions `features.message_encoding = DELIMITED` fields and extensions
+	// have `Kind() == GroupKind` with `Syntax() == Editions`, NOT braced proto2 group syntax, so
+	// trailing `// pb:ignore` on the closing `];` of a multi-line option block MUST suppress them!
+	rsDelim, _ := BuildRulesetFromFiles("g", "g", map[string][]byte{"g.rules.yaml": []byte(`celEnv: 1
+rules:
+  - id: NO_DELIMITED_FIELD
+    kind: lint
+    target: field
+    severity: error
+    cel: features(field).message_encoding != 2
+    message: delimited field disallowed
+  - id: NO_DELIMITED_EXT
+    kind: lint
+    target: extension
+    severity: error
+    cel: features(extension).message_encoding != 2
+    message: delimited extension disallowed
+`)}, nil)
+	impDelim := []*ImportedRuleset{{Alias: "g", Ruleset: rsDelim}}
+	selDelim, _ := SelectRules(KindLint, impDelim, SelectionConfig{})
+	delimProto := map[string][]byte{
+		"acme/v1/delim.proto": []byte(`edition = "2023";
+package acme.v1;
+message Payload {}
+message Holder {
+  extensions 100 to 199;
+  Payload item = 1 [
+    features.message_encoding = DELIMITED
+  ]; // pb:ignore g:NO_DELIMITED_FIELD legacy wire encoding
+}
+extend Holder {
+  Payload ext_item = 100 [
+    features.message_encoding = DELIMITED
+  ]; // pb:ignore g:NO_DELIMITED_EXT legacy wire extension
+}
+`),
+	}
+	delimLinked, err := compileProtoByteMap(ctx, delimProto, []string{"acme/v1/delim.proto"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	delimEnv, _ := NewEnv(NewSet(delimLinked), nil)
+	delimRep, err := EvaluateLint(delimEnv, []string{"acme/v1/delim.proto"}, func(p string) ([]byte, error) { return delimProto[p], nil }, impDelim, selDelim, SuppressionConfig{})
+	if err != nil || len(delimRep.Findings) != 0 {
+		t.Fatalf("Editions DELIMITED field/extension trailing ]; pb:ignore did not suppress: (%+v, %v)", delimRep, err)
+	}
+	// Negative control: without `// pb:ignore`, both rules fire on the DELIMITED field & extension.
+	delimNoIg := map[string][]byte{
+		"acme/v1/delim.proto": []byte(strings.ReplaceAll(string(delimProto["acme/v1/delim.proto"]), "pb:ignore", "note:")),
+	}
+	delimNoIgLinked, err := compileProtoByteMap(ctx, delimNoIg, []string{"acme/v1/delim.proto"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	delimNoIgEnv, _ := NewEnv(NewSet(delimNoIgLinked), nil)
+	delimNoIgRep, err := EvaluateLint(delimNoIgEnv, []string{"acme/v1/delim.proto"}, func(p string) ([]byte, error) { return delimNoIg[p], nil }, impDelim, selDelim, SuppressionConfig{})
+	if err != nil || len(delimNoIgRep.Findings) != 2 {
+		t.Fatalf("Editions DELIMITED without pb:ignore = (%+v, %v), want 2 findings", delimNoIgRep, err)
+	}
+
+	// 5. Malformed `// pb:ignore` directives fail closed with `ErrSuppression` symmetrically on BOTH
+	//    failing AND passing declarations (in both lint and breaking)!
+	for _, badLine := range []string{
+		"// pb:ignore: F1",
+		"// pb:ignore",
+		"// pb:ignore F1, F2",
+		"// pb:ignore :F1",
+		"// pb:ignore st:",
+	} {
+		// Passing declaration: `good_name` satisfies `st:F1` and `st:F2`, yet malformed directive still fails closed!
+		badSrc := fmt.Sprintf("syntax = \"proto3\";\npackage acme.v1;\nmessage Good {\n  %s\n  string good_name = 1;\n}\n", badLine)
+		badMap := map[string][]byte{"acme/v1/bad.proto": []byte(badSrc)}
+		badL, err := compileProtoByteMap(ctx, badMap, []string{"acme/v1/bad.proto"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		badEnv, _ := NewEnv(NewSet(badL), NewSet(badL))
+		if _, err := EvaluateLint(badEnv, []string{"acme/v1/bad.proto"}, func(p string) ([]byte, error) { return badMap[p], nil }, impTag, selTag, SuppressionConfig{}); !errors.Is(err, ErrSuppression) {
+			t.Fatalf("lint malformed directive on passing decl %q = %v, want ErrSuppression", badLine, err)
+		}
+		if _, err := EvaluateBreaking(badEnv, []string{"acme/v1/bad.proto"}, []string{"acme/v1/bad.proto"},
+			func(p string) ([]byte, error) { return badMap[p], nil },
+			func(p string) ([]byte, error) { return badMap[p], nil },
+			impBrkPkg, selBrkPkg, SuppressionConfig{}); !errors.Is(err, ErrSuppression) {
+			t.Fatalf("breaking malformed directive on passing decl %q = %v, want ErrSuppression", badLine, err)
+		}
+	}
+
+	// 6. `lint.ignore` and `breaking.ignore` are validated even when 0 rules are enabled.
+	zeroDir := t.TempDir()
+	pbtest.WriteFilesIn(t, zeroDir, map[string]string{
+		"pb.yaml": "module: github.com/acme/zero\nlint:\n  enable: []\n  ignore:\n    - paths: [\"a.proto\"]\n      rules: [UNKNOWN_LINT_RULE]\nbreaking:\n  enable: []\n  ignore:\n    - paths: [\"a.proto\"]\n      rules: [UNKNOWN_BRK_RULE]\n",
+		"a.proto": "syntax = \"proto3\";\npackage acme.v1;\nmessage A {}\n",
+	})
+	if _, err := Lint(ctx, LintOptions{WorkingDir: zeroDir}); !errors.Is(err, ErrConfig) {
+		t.Fatalf("Lint with 0 rules and unknown lint.ignore rule = %v, want ErrConfig", err)
+	}
+	if _, err := Breaking(ctx, BreakingOptions{WorkingDir: zeroDir, Against: zeroDir}); !errors.Is(err, ErrConfig) {
+		t.Fatalf("Breaking with 0 rules and unknown breaking.ignore rule = %v, want ErrConfig", err)
+	}
+	if _, err := EvaluateLint(spanEnv, []string{"acme/v1/span.proto"}, nil, impTag, nil, SuppressionConfig{
+		Ignore: []config.IgnoreEntry{{Paths: []string{"[bad"}}},
+	}); !errors.Is(err, ErrConfig) {
+		t.Fatalf("EvaluateLint(0 rules, invalid ignore) = %v, want ErrConfig", err)
+	}
+	if _, err := EvaluateBreaking(brkPkgEnv, []string{"acme/v1/a.proto"}, []string{"acme/v1/a.proto"}, nil, nil, impBrkPkg, nil, SuppressionConfig{
+		Ignore: []config.IgnoreEntry{{Paths: []string{"a.proto"}, Rules: []string{"NO_SUCH"}}},
+	}); !errors.Is(err, ErrConfig) {
+		t.Fatalf("EvaluateBreaking(0 rules, invalid ignore) = %v, want ErrConfig", err)
+	}
+}
+
+func TestIterativeFixConvergenceCycleNonConvergenceRuleIDsAndTestHasLine(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. Overlapping 3-rule STYLE stack (`ENUM_VALUE_PREFIX` + `ENUM_VALUE_UPPER_SNAKE_CASE` + `ENUM_ZERO_VALUE_SUFFIX`)
+	//    converges cleanly in 3 passes in BOTH `Lint(--fix)` AND `pb test` (`want_fixed` + `.golden`).
+	styleRules := `celEnv: 1
+rules:
+  - id: ENUM_VALUE_PREFIX
+    kind: lint
+    target: enum-value
+    severity: error
+    cel: enumValue.name.startsWith(case(parent(enumValue).name, 'upper-snake') + '_')
+    message: missing enum prefix
+    fix:
+      replacement_cel: "case(parent(enumValue).name, 'upper-snake') + '_' + enumValue.name"
+  - id: ENUM_VALUE_UPPER_SNAKE_CASE
+    kind: lint
+    target: enum-value
+    severity: error
+    cel: case(enumValue.name, 'upper-snake') == enumValue.name
+    message: must be UPPER_SNAKE_CASE
+    fix:
+      replacement_cel: "case(enumValue.name, 'upper-snake')"
+  - id: ENUM_ZERO_VALUE_SUFFIX
+    kind: lint
+    target: enum-value
+    severity: error
+    cel: enumValue.number != 0 || enumValue.name.endsWith('_UNSPECIFIED')
+    message: zero value must end in _UNSPECIFIED
+    fix:
+      replacement_cel: "enumValue.name + '_UNSPECIFIED'"
+`
+	convDir := t.TempDir()
+	pbtest.WriteFilesIn(t, convDir, map[string]string{
+		"pb.yaml":                 "module: github.com/acme/conv\nroot: proto\nrulesets:\n  s: ./rules\n",
+		"rules/s.rules.yaml":      styleRules,
+		"proto/acme/v1/status.proto": "syntax = \"proto3\";\npackage acme.v1;\nenum Status {\n  bad = 0;\n}\n",
+		// `*.test.yaml` testing iterative `want_fixed`, omitted `line:` (`HasLine == false`) wildcard,
+		// and wildcard-before-specific ordering without stealing.
+		"rules/s.test.yaml": `cases:
+  - name: iterative_style_and_hasline_wildcard
+    rules: [ENUM_VALUE_PREFIX, ENUM_VALUE_UPPER_SNAKE_CASE, ENUM_ZERO_VALUE_SUFFIX]
+    files:
+      acme/v1/s.proto: |
+        syntax = "proto3";
+        package acme.v1;
+        enum Status {
+          bad = 0;
+        }
+    want:
+      - rule: ENUM_VALUE_PREFIX
+        path: acme/v1/s.proto
+        message: missing enum prefix
+      - rule: ENUM_VALUE_UPPER_SNAKE_CASE
+        path: acme/v1/s.proto
+        line: 4
+        message: must be UPPER_SNAKE_CASE
+      - rule: ENUM_ZERO_VALUE_SUFFIX
+        path: acme/v1/s.proto
+        message: zero value must end in _UNSPECIFIED
+    want_fixed:
+      acme/v1/s.proto: |
+        syntax = "proto3";
+        package acme.v1;
+        enum Status {
+          STATUS_BAD_UNSPECIFIED = 0;
+        }
+`,
+		// `*_test.proto` with `pb fmt`-style multi-line option field trailing `// want` AND `.golden`.
+		"rules/s_test.proto": `// pb:test rules: ENUM_VALUE_PREFIX, ENUM_VALUE_UPPER_SNAKE_CASE, ENUM_ZERO_VALUE_SUFFIX
+syntax = "proto3";
+package acme.v1;
+enum Status {
+  // want ENUM_VALUE_UPPER_SNAKE_CASE
+  // want ENUM_ZERO_VALUE_SUFFIX
+  bad = 0 [
+    deprecated = true
+  ]; // want ENUM_VALUE_PREFIX
+}
+`,
+		"rules/s_test.proto.golden": `// pb:test rules: ENUM_VALUE_PREFIX, ENUM_VALUE_UPPER_SNAKE_CASE, ENUM_ZERO_VALUE_SUFFIX
+syntax = "proto3";
+package acme.v1;
+enum Status {
+  // want ENUM_VALUE_UPPER_SNAKE_CASE
+  // want ENUM_ZERO_VALUE_SUFFIX
+  STATUS_BAD_UNSPECIFIED = 0 [
+    deprecated = true
+  ]; // want ENUM_VALUE_PREFIX
+}
+`,
+	})
+
+	convRep, err := Lint(ctx, LintOptions{WorkingDir: convDir, Fix: true})
+	if err != nil || len(convRep.Findings) != 0 {
+		t.Fatalf("Lint(--fix iterative STYLE) = (%+v, %v), want 0 findings", convRep, err)
+	}
+	fixedStatus, _ := os.ReadFile(filepath.Join(convDir, "proto/acme/v1/status.proto"))
+	if !strings.Contains(string(fixedStatus), "STATUS_BAD_UNSPECIFIED = 0;") {
+		t.Fatalf("unexpected converged status.proto:\n%s", fixedStatus)
+	}
+	sum, err := RunTests(ctx, TestOptions{WorkingDir: convDir, Targets: []string{"./rules"}})
+	if err != nil || sum.Passed != 2 || sum.Failed != 0 {
+		t.Fatalf("RunTests(iterative want_fixed + multi-line want + HasLine) = (%+v, %v)", sum, err)
+	}
+
+	// Paired negative control for `HasLine`: explicit wrong `line:` MUST fail, and wildcard-before-specific
+	// with 2 findings at lines 3 & 5 matches cleanly.
+	hasLineDir := t.TempDir()
+	pbtest.WriteFilesIn(t, hasLineDir, map[string]string{
+		"pb.yaml": "module: github.com/acme/hl\n",
+		"r.rules.yaml": `celEnv: 1
+rules:
+  - id: BAD_MSG
+    kind: lint
+    target: message
+    severity: error
+    cel: "false"
+    message: bad msg
+`,
+		"r.test.yaml": `cases:
+  - name: wildcard_before_specific_passes
+    files:
+      a.proto: |
+        syntax = "proto3";
+        package acme.v1;
+        message First {}
+        message Second {}
+    want:
+      - rule: BAD_MSG
+        path: a.proto
+        message: bad msg
+      - rule: BAD_MSG
+        path: a.proto
+        line: 4
+        message: bad msg
+  - name: wrong_explicit_line_fails
+    files:
+      a.proto: |
+        syntax = "proto3";
+        package acme.v1;
+        message First {}
+    want:
+      - rule: BAD_MSG
+        path: a.proto
+        line: 99
+        message: bad msg
+`,
+	})
+	hlSum, hlErr := RunTests(ctx, TestOptions{WorkingDir: hasLineDir})
+	if !errors.Is(hlErr, ErrTestFailure) || hlSum.Passed != 1 || hlSum.Failed != 1 {
+		t.Fatalf("HasLine positive+negative = (passed=%d failed=%d err=%v), want passed=1 failed=1 ErrTestFailure", hlSum.Passed, hlSum.Failed, hlErr)
+	}
+
+	// 2. Oscillation / cycle fails closed with `ErrFixConflict` naming BOTH rules and zero disk writes!
+	cycDir := t.TempDir()
+	origCycProto := "syntax = \"proto3\";\npackage acme.v1;\nmessage Foo {}\n"
+	pbtest.WriteFilesIn(t, cycDir, map[string]string{
+		"pb.yaml": "module: github.com/acme/cyc\nrulesets:\n  c: ./rules\n",
+		"rules/c.rules.yaml": `celEnv: 1
+rules:
+  - id: FLIP_TO_BAR
+    kind: lint
+    target: message
+    severity: error
+    cel: message.name != 'Foo'
+    message: rename Foo to Bar
+    fix:
+      replacement_cel: "'Bar'"
+  - id: FLIP_TO_FOO
+    kind: lint
+    target: message
+    severity: error
+    cel: message.name != 'Bar'
+    message: rename Bar to Foo
+    fix:
+      replacement_cel: "'Foo'"
+`,
+		"a.proto": origCycProto,
+	})
+	_, cycErr := Lint(ctx, LintOptions{WorkingDir: cycDir, Fix: true})
+	if !errors.Is(cycErr, ErrFixConflict) || !strings.Contains(cycErr.Error(), "oscillated") || !strings.Contains(cycErr.Error(), "c:FLIP_TO_BAR") || !strings.Contains(cycErr.Error(), "c:FLIP_TO_FOO") {
+		t.Fatalf("oscillating --fix = %v, want immediate oscillation ErrFixConflict naming both rules", cycErr)
+	}
+	if afterCyc, _ := os.ReadFile(filepath.Join(cycDir, "a.proto")); string(afterCyc) != origCycProto {
+		t.Fatalf("oscillating --fix modified disk:\n%s", afterCyc)
+	}
+
+	// 3. Non-convergence past 8 passes fails closed with `ErrFixConflict` naming offending rule and zero disk writes!
+	growDir := t.TempDir()
+	origGrowProto := "syntax = \"proto3\";\npackage acme.v1;\nmessage M {}\n"
+	pbtest.WriteFilesIn(t, growDir, map[string]string{
+		"pb.yaml": "module: github.com/acme/grow\nrulesets:\n  g: ./rules\n",
+		"rules/g.rules.yaml": `celEnv: 1
+rules:
+  - id: GROW_FOREVER
+    kind: lint
+    target: message
+    severity: error
+    cel: "false"
+    message: keep growing
+    fix:
+      replacement_cel: "message.name + 'X'"
+`,
+		"a.proto": origGrowProto,
+	})
+	_, growErr := Lint(ctx, LintOptions{WorkingDir: growDir, Fix: true})
+	if !errors.Is(growErr, ErrFixConflict) || !strings.Contains(growErr.Error(), "g:GROW_FOREVER") {
+		t.Fatalf("non-converging --fix = %v, want ErrFixConflict naming g:GROW_FOREVER", growErr)
+	}
+	if afterGrow, _ := os.ReadFile(filepath.Join(growDir, "a.proto")); string(afterGrow) != origGrowProto {
+		t.Fatalf("non-converging --fix modified disk:\n%s", afterGrow)
+	}
+
+	// Exact boundary: an 8-pass chain (`M` -> `MXXXXXXXX`) converges cleanly on pass 8.
+	eightDir := t.TempDir()
+	pbtest.WriteFilesIn(t, eightDir, map[string]string{
+		"pb.yaml": "module: github.com/acme/eight\nrulesets:\n  e: ./rules\n",
+		"rules/e.rules.yaml": `celEnv: 1
+rules:
+  - id: GROW_TO_NINE
+    kind: lint
+    target: message
+    severity: error
+    cel: message.name.size() >= 9
+    message: must have length >= 9
+    fix:
+      replacement_cel: "message.name + 'X'"
+`,
+		"a.proto": "syntax = \"proto3\";\npackage acme.v1;\nmessage M {}\n",
+	})
+	eightRep, err := Lint(ctx, LintOptions{WorkingDir: eightDir, Fix: true})
+	if err != nil || len(eightRep.Findings) != 0 {
+		t.Fatalf("8-pass boundary --fix = (%+v, %v), want 0 findings", eightRep, err)
+	}
+	if gotEight, _ := os.ReadFile(filepath.Join(eightDir, "a.proto")); !strings.Contains(string(gotEight), "message MXXXXXXXX {}") {
+		t.Fatalf("8-pass boundary fixed content = %q", gotEight)
+	}
+
+	// 4. Direct `ComputeFixedFiles` includes offending rule IDs in conflict, out-of-bounds, and invalid-syntax errors.
+	raw := []byte("syntax = \"proto3\";\nmessage Foo {}\n")
+	lookup := func(string) ([]byte, error) { return raw, nil }
+	_, confErr := ComputeFixedFiles([]Finding{
+		{Rule: "r:FIRST", Path: "a.proto", Fix: &TextEdit{Path: "a.proto", StartLine: 2, StartCol: 9, StartByte: 27, EndByte: 30, NewText: "Bar"}},
+		{Rule: "r:SECOND", Path: "a.proto", Fix: &TextEdit{Path: "a.proto", StartLine: 2, StartCol: 9, StartByte: 27, EndByte: 30, NewText: "Baz"}},
+	}, lookup)
+	if !errors.Is(confErr, ErrFixConflict) || !strings.Contains(confErr.Error(), "r:FIRST") || !strings.Contains(confErr.Error(), "r:SECOND") {
+		t.Fatalf("ComputeFixedFiles conflict err = %v, want both rule IDs", confErr)
+	}
+	_, oobErr := ComputeFixedFiles([]Finding{
+		{Rule: "r:OOB_RULE", Path: "a.proto", Fix: &TextEdit{Path: "a.proto", StartByte: 0, EndByte: 999, NewText: "X"}},
+	}, lookup)
+	if !errors.Is(oobErr, ErrFixConflict) || !strings.Contains(oobErr.Error(), "r:OOB_RULE") {
+		t.Fatalf("ComputeFixedFiles oob err = %v, want r:OOB_RULE", oobErr)
+	}
+	_, synErr := ComputeFixedFiles([]Finding{
+		{Rule: "r:BAD_SYNTAX", Path: "a.proto", Fix: &TextEdit{Path: "a.proto", StartByte: 27, EndByte: 30, NewText: "123???"}},
+	}, lookup)
+	if !errors.Is(synErr, ErrEval) || !strings.Contains(synErr.Error(), "r:BAD_SYNTAX") {
+		t.Fatalf("ComputeFixedFiles syntax err = %v, want r:BAD_SYNTAX", synErr)
+	}
+
+	// 5. Overlapping zero-length insertions at the same offset (and `[k..k)` overlapping `[k..m)`) fail closed
+	//    with `ErrFixConflict` instead of silently concatenating.
+	for _, tc := range []struct {
+		name  string
+		edits []Finding
+	}{
+		{
+			name: "two_insertions_same_offset",
+			edits: []Finding{
+				{Rule: "r:INS1", Path: "a.proto", Fix: &TextEdit{Path: "a.proto", StartLine: 1, StartCol: 1, StartByte: 0, EndByte: 0, NewText: "// A\n"}},
+				{Rule: "r:INS2", Path: "a.proto", Fix: &TextEdit{Path: "a.proto", StartLine: 1, StartCol: 1, StartByte: 0, EndByte: 0, NewText: "// B\n"}},
+			},
+		},
+		{
+			name: "insertion_overlaps_replacement_start",
+			edits: []Finding{
+				{Rule: "r:INS1", Path: "a.proto", Fix: &TextEdit{Path: "a.proto", StartLine: 1, StartCol: 1, StartByte: 0, EndByte: 0, NewText: "// A\n"}},
+				{Rule: "r:REP1", Path: "a.proto", Fix: &TextEdit{Path: "a.proto", StartLine: 1, StartCol: 1, StartByte: 0, EndByte: 6, NewText: "syntax"}},
+			},
+		},
+	} {
+		// Make `REP1` non-no-op (`"edition"` instead of `"syntax"`).
+		if tc.name == "insertion_overlaps_replacement_start" {
+			tc.edits[1].Fix.NewText = "edition"
+		}
+		if _, err := ComputeFixedFiles(tc.edits, lookup); !errors.Is(err, ErrFixConflict) {
+			t.Fatalf("ComputeFixedFiles(%s) = %v, want ErrFixConflict", tc.name, err)
+		}
+	}
+
+	// 6. Semantic link error on pass 2 (`message foo` renamed to duplicate `message Foo`) reports `--fix`,
+	//    offending rule ID, and leaves disk untouched.
+	dupDir := t.TempDir()
+	origDupProto := "syntax = \"proto3\";\npackage acme.v1;\nmessage foo {}\nmessage Foo {}\n"
+	pbtest.WriteFilesIn(t, dupDir, map[string]string{
+		"pb.yaml": "module: github.com/acme/dupfix\nrulesets:\n  d: ./rules\n",
+		"rules/d.rules.yaml": `celEnv: 1
+rules:
+  - id: MSG_PASCAL
+    kind: lint
+    target: message
+    severity: error
+    cel: case(message.name, 'pascal') == message.name
+    message: message must be PascalCase
+    fix:
+      replacement_cel: "case(message.name, 'pascal')"
+`,
+		"a.proto": origDupProto,
+	})
+	_, dupErr := Lint(ctx, LintOptions{WorkingDir: dupDir, Fix: true})
+	if dupErr == nil || !strings.Contains(dupErr.Error(), "d:MSG_PASCAL") || !strings.Contains(dupErr.Error(), "no files were modified") {
+		t.Fatalf("semantic pass-2 --fix error = %v, want rule ID + no-files-modified context", dupErr)
+	}
+	if afterDup, _ := os.ReadFile(filepath.Join(dupDir, "a.proto")); string(afterDup) != origDupProto {
+		t.Fatalf("semantic pass-2 --fix modified disk:\n%s", afterDup)
+	}
+
+	// 7. Exact bipartite matching in `compareExpectedFindings` handles incomparable constraint pairs
+	//    (`{line: 3}` alongside `{column: 1}` matched against `3:1` and `3:5`).
+	incompGot := []Finding{
+		{Rule: "R", Severity: SeverityError, Path: "a.proto", Line: 3, Column: 1, Message: "m"},
+		{Rule: "R", Severity: SeverityError, Path: "a.proto", Line: 3, Column: 5, Message: "m"},
+	}
+	incompWant := []expectedDiag{
+		{Rule: "R", Severity: SeverityError, Path: "a.proto", HasLine: true, Line: 3, HasMessage: true, Message: "m"},
+		{Rule: "R", Severity: SeverityError, Path: "a.proto", HasColumn: true, Column: 1, HasMessage: true, Message: "m"},
+	}
+	if fails := compareExpectedFindings(incompGot, incompWant); len(fails) != 0 {
+		t.Fatalf("bipartite compareExpectedFindings(incomparable constraints) failed: %v", fails)
+	}
+}
+
+func TestPackageQuickFixAtomicity(t *testing.T) {
+	ctx := context.Background()
+	pkgRule := `celEnv: 1
+rules:
+  - id: PKG_LOWER
+    kind: lint
+    target: package
+    severity: error
+    cel: pkg == 'acme.v1'
+    message: package must be acme.v1
+    fix:
+      replacement_cel: "'acme.v1'"
+`
+
+	// 1. Owned + local `replace` dependency sharing one package: `pb lint --fix` must refuse
+	//    to split the package (zero files modified, neither owned nor dep touched).
+	repRoot := t.TempDir()
+	origA := "syntax = \"proto3\";\npackage Acme.V1;\nmessage A {}\n"
+	origB := "syntax = \"proto3\";\npackage Acme.V1;\nmessage B {}\n"
+	pbtest.WriteFilesIn(t, repRoot, map[string]string{
+		"dep/pb.yaml":         "module: github.com/acme/dep\n",
+		"dep/acme/v1/b.proto": origB,
+		"app/pb.yaml": `module: github.com/acme/app
+deps:
+  github.com/acme/dep: v0.1.0
+replace:
+  github.com/acme/dep: ../dep
+rulesets:
+  p: ./rules
+lint:
+  inputs:
+    - module: github.com/acme/app
+    - module: github.com/acme/dep
+`,
+		"app/rules/p.rules.yaml": pkgRule,
+		"app/acme/v1/a.proto":    origA,
+	})
+	repDep, err := Lint(ctx, LintOptions{WorkingDir: filepath.Join(repRoot, "app"), Fix: true})
+	if err != nil {
+		t.Fatalf("Lint(--fix, owned+replace dep): %v", err)
+	}
+	if len(repDep.Findings) != 1 || repDep.Findings[0].Rule != "p:PKG_LOWER" {
+		t.Fatalf("expected 1 p:PKG_LOWER finding, got %+v", repDep.Findings)
+	}
+	if len(repDep.FixedFiles) != 0 || len(repDep.ModifiedHost) != 0 {
+		t.Fatalf("expected zero modified files for split owned+dep package, got FixedFiles=%v ModifiedHost=%v", repDep.FixedFiles, repDep.ModifiedHost)
+	}
+	if gotA, _ := os.ReadFile(filepath.Join(repRoot, "app/acme/v1/a.proto")); string(gotA) != origA {
+		t.Fatalf("owned a.proto was partially rewritten:\n%s", gotA)
+	}
+	if gotB, _ := os.ReadFile(filepath.Join(repRoot, "dep/acme/v1/b.proto")); string(gotB) != origB {
+		t.Fatalf("dep b.proto was modified:\n%s", gotB)
+	}
+
+	// 2. Owned + `.binpb` descriptor set sharing one package: `locateFinding` must omit partial
+	//    `Fix` when any package file lacks source bytes, and `--fix` must leave owned file untouched.
+	binRoot := t.TempDir()
+	fds := &descriptorpb.FileDescriptorSet{
+		File: []*descriptorpb.FileDescriptorProto{
+			{
+				Name:    proto.String("acme/v1/b.proto"),
+				Package: proto.String("Acme.V1"),
+				Syntax:  proto.String("proto3"),
+				MessageType: []*descriptorpb.DescriptorProto{
+					{Name: proto.String("B")},
+				},
+			},
+		},
+	}
+	rawBinPB, err := proto.Marshal(fds)
+	if err != nil {
+		t.Fatalf("marshal binpb: %v", err)
+	}
+	pbtest.WriteFilesIn(t, binRoot, map[string]string{
+		"pb.yaml": `module: github.com/acme/binpkg
+rulesets:
+  p: ./rules
+lint:
+  inputs:
+    - module: github.com/acme/binpkg
+    - descriptor_set: ext.binpb
+`,
+		"rules/p.rules.yaml": pkgRule,
+		"acme/v1/a.proto":    origA,
+	})
+	if err := os.WriteFile(filepath.Join(binRoot, "ext.binpb"), rawBinPB, 0o644); err != nil {
+		t.Fatalf("write ext.binpb: %v", err)
+	}
+	repBin, err := Lint(ctx, LintOptions{WorkingDir: binRoot, Fix: true})
+	if err != nil {
+		t.Fatalf("Lint(--fix, owned+binpb): %v", err)
+	}
+	if len(repBin.Findings) != 1 || repBin.Findings[0].Rule != "p:PKG_LOWER" {
+		t.Fatalf("expected 1 p:PKG_LOWER finding for owned+binpb, got %+v", repBin.Findings)
+	}
+	if repBin.Findings[0].Fix != nil || len(repBin.Findings[0].AdditionalFixes) != 0 {
+		t.Fatalf("expected nil Fix when package includes .binpb file, got Fix=%+v Additional=%+v", repBin.Findings[0].Fix, repBin.Findings[0].AdditionalFixes)
+	}
+	if len(repBin.FixedFiles) != 0 {
+		t.Fatalf("expected zero FixedFiles for owned+binpb, got %v", repBin.FixedFiles)
+	}
+	if gotA, _ := os.ReadFile(filepath.Join(binRoot, "acme/v1/a.proto")); string(gotA) != origA {
+		t.Fatalf("owned a.proto was rewritten despite .binpb sibling:\n%s", gotA)
+	}
+
+	// 3. Direct `applyFixPass(..., deferOverlaps=true)` atomicity:
+	//    (a) When `FILE_HEADER` overlaps `a.proto` of a 2-file `PKG_LOWER` group `[a.proto, b.proto]`,
+	//        Pass 1 applies ONLY `FILE_HEADER` and leaves `b.proto` completely untouched.
+	//    (b) When Group 1 overlaps ONLY the second file (`b.proto`) of Group 2 `[a.proto, b.proto]`,
+	//        Group 2's edit on `a.proto` is discarded atomically as well.
+	srcMap := map[string][]byte{
+		"a.proto": []byte(origA),
+		"b.proto": []byte(origB),
+	}
+	lookup := func(p string) ([]byte, error) {
+		if b, ok := srcMap[p]; ok {
+			return b, nil
+		}
+		return nil, os.ErrNotExist
+	}
+	aPkgStart := strings.Index(origA, "Acme.V1")
+	bPkgStart := strings.Index(origB, "Acme.V1")
+
+	patched1, rules1, err := applyFixPass([]Finding{
+		{
+			Rule: "r:FILE_HEADER",
+			Path: "a.proto",
+			Fix: &TextEdit{
+				Path:      "a.proto",
+				StartByte: 0,
+				EndByte:   len(origA),
+				NewText:   "// header\n" + origA,
+			},
+		},
+		{
+			Rule: "r:PKG_LOWER",
+			Path: "a.proto",
+			Fix: &TextEdit{
+				Path:      "a.proto",
+				StartByte: aPkgStart,
+				EndByte:   aPkgStart + len("Acme.V1"),
+				NewText:   "acme.v1",
+			},
+			AdditionalFixes: []TextEdit{
+				{
+					Path:      "b.proto",
+					StartByte: bPkgStart,
+					EndByte:   bPkgStart + len("Acme.V1"),
+					NewText:   "acme.v1",
+				},
+			},
+		},
+	}, lookup, true)
+	if err != nil {
+		t.Fatalf("applyFixPass(a-overlap): %v", err)
+	}
+	if _, bTouched := patched1["b.proto"]; bTouched {
+		t.Fatalf("expected b.proto to be deferred atomically with a.proto, got patched b.proto:\n%s", patched1["b.proto"])
+	}
+	if string(patched1["a.proto"]) != "// header\n"+origA || !slices.Equal(rules1, []string{"r:FILE_HEADER"}) {
+		t.Fatalf("pass 1 got patched=%q rules=%v", patched1["a.proto"], rules1)
+	}
+
+	patched2, rules2, err := applyFixPass([]Finding{
+		{
+			Rule: "r:FIRST_BOTH",
+			Path: "a.proto",
+			Fix: &TextEdit{
+				Path:      "a.proto",
+				StartByte: 0,
+				EndByte:   0,
+				NewText:   "// a-hdr\n",
+			},
+			AdditionalFixes: []TextEdit{
+				{
+					Path:      "b.proto",
+					StartByte: 0,
+					EndByte:   len(origB),
+					NewText:   "// b-hdr\n" + origB,
+				},
+			},
+		},
+		{
+			Rule: "r:PKG_LOWER",
+			Path: "a.proto",
+			Fix: &TextEdit{
+				Path:      "a.proto",
+				StartByte: aPkgStart,
+				EndByte:   aPkgStart + len("Acme.V1"),
+				NewText:   "acme.v1",
+			},
+			AdditionalFixes: []TextEdit{
+				{
+					Path:      "b.proto",
+					StartByte: bPkgStart,
+					EndByte:   bPkgStart + len("Acme.V1"),
+					NewText:   "acme.v1",
+				},
+			},
+		},
+	}, lookup, true)
+	if err != nil {
+		t.Fatalf("applyFixPass(b-overlap): %v", err)
+	}
+	if strings.Contains(string(patched2["a.proto"]), "acme.v1") || !slices.Equal(rules2, []string{"r:FIRST_BOTH"}) {
+		t.Fatalf("expected r:PKG_LOWER to be deferred atomically when only b.proto conflicted; a.proto=%q rules=%v", patched2["a.proto"], rules2)
+	}
+
+	// 4. End-to-end iterative `Lint(--fix)`: `FILE_HEADER` (`target: file` `[0..len)` on `a.proto`)
+	//    plus 2-file `PKG_LOWER` (`target: package`) converges cleanly across 2 passes without splitting the package.
+	iterDir := t.TempDir()
+	pbtest.WriteFilesIn(t, iterDir, map[string]string{
+		"pb.yaml": "module: github.com/acme/iterpkg\nrulesets:\n  p: ./rules\n",
+		"rules/p.rules.yaml": `celEnv: 1
+rules:
+  - id: FILE_EDITION
+    kind: lint
+    target: file
+    severity: error
+    cel: file.name != 'acme/v1/a.proto' || syntax(file) == 'editions'
+    message: a.proto must use edition 2023
+    fix:
+      replacement_cel: |
+        "edition = \"2023\";\npackage " + file.package + ";\nmessage A {}\n"
+  - id: PKG_LOWER
+    kind: lint
+    target: package
+    severity: error
+    cel: pkg == 'acme.v1'
+    message: package must be acme.v1
+    fix:
+      replacement_cel: "'acme.v1'"
+`,
+		"acme/v1/a.proto": origA,
+		"acme/v1/b.proto": origB,
+	})
+	iterRep, err := Lint(ctx, LintOptions{WorkingDir: iterDir, Fix: true})
+	if err != nil {
+		t.Fatalf("Lint(--fix, iterative file+package overlap): %v", err)
+	}
+	if len(iterRep.Findings) != 0 {
+		t.Fatalf("expected 0 findings after iterative convergence, got %+v", iterRep.Findings)
+	}
+	gotIterA, _ := os.ReadFile(filepath.Join(iterDir, "acme/v1/a.proto"))
+	gotIterB, _ := os.ReadFile(filepath.Join(iterDir, "acme/v1/b.proto"))
+	if !strings.Contains(string(gotIterA), `edition = "2023";`) || !strings.Contains(string(gotIterA), "package acme.v1;") {
+		t.Fatalf("converged a.proto unexpected:\n%s", gotIterA)
+	}
+	if !strings.Contains(string(gotIterB), "package acme.v1;") {
+		t.Fatalf("converged b.proto unexpected:\n%s", gotIterB)
+	}
+
+	// 5. Intra-finding no-op + overlapping edit symmetry in `ComputeFixedFiles`:
+	//    both `[no-op earlier, real later]` and `[real earlier, no-op later]` succeed identically.
+	symSrc := "syntax = \"proto3\";\npackage acme.v1;\nmessage Foo {}\n"
+	symLookup := func(string) ([]byte, error) { return []byte(symSrc), nil }
+	msgStart := strings.Index(symSrc, "message Foo")
+	fooStart := strings.Index(symSrc, "Foo")
+	for _, tc := range []struct {
+		name string
+		f    Finding
+	}{
+		{
+			name: "noop_before_real",
+			f: Finding{
+				Rule: "r:SYM",
+				Path: "a.proto",
+				Fix: &TextEdit{
+					Path:      "a.proto",
+					StartByte: msgStart,
+					EndByte:   fooStart + 3,
+					NewText:   "message Foo", // no-op
+				},
+				AdditionalFixes: []TextEdit{
+					{
+						Path:      "a.proto",
+						StartByte: fooStart,
+						EndByte:   fooStart + 3,
+						NewText:   "Bar",
+					},
+				},
+			},
+		},
+		{
+			name: "real_before_noop",
+			f: Finding{
+				Rule: "r:SYM",
+				Path: "a.proto",
+				Fix: &TextEdit{
+					Path:      "a.proto",
+					StartByte: msgStart,
+					EndByte:   fooStart + 3,
+					NewText:   "message Bar",
+				},
+				AdditionalFixes: []TextEdit{
+					{
+						Path:      "a.proto",
+						StartByte: fooStart,
+						EndByte:   fooStart + 3,
+						NewText:   "Foo", // no-op inside earlier real edit
+					},
+				},
+			},
+		},
+	} {
+		out, err := ComputeFixedFiles([]Finding{tc.f}, symLookup)
+		if err != nil {
+			t.Fatalf("ComputeFixedFiles(%s): %v", tc.name, err)
+		}
+		if !strings.Contains(string(out["a.proto"]), "message Bar {}") {
+			t.Fatalf("ComputeFixedFiles(%s) got %q", tc.name, out["a.proto"])
+		}
+	}
+
+	// 6. Standalone `// want` comment line inside a multi-line leaf option block remaps
+	//    to the leaf declaration's start line (matching `// pb:ignore` behavior).
+	wantDir := t.TempDir()
+	pbtest.WriteFilesIn(t, wantDir, map[string]string{
+		"pb.yaml": "module: github.com/acme/wantml\n",
+		"f.rules.yaml": `celEnv: 1
+rules:
+  - id: FIELD_SNAKE
+    kind: lint
+    target: field
+    severity: error
+    cel: field.name == case(field.name, 'snake')
+    message: field must be snake_case
+`,
+		"f_test.proto": `// pb:test rules: FIELD_SNAKE
+syntax = "proto3";
+package acme.v1;
+message M {
+  string badName = 1 [
+    // want FIELD_SNAKE
+    deprecated = true
+  ];
+}
+`,
+	})
+	wantSum, err := RunTests(ctx, TestOptions{WorkingDir: wantDir})
+	if err != nil {
+		t.Fatalf("RunTests(standalone // want in multi-line option): %v", err)
+	}
+	if wantSum.Passed != 1 || wantSum.Failed != 0 {
+		t.Fatalf("RunTests(standalone // want in multi-line option) = %+v, want 1 passed 0 failed", wantSum)
 	}
 }

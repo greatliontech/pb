@@ -49,18 +49,21 @@ func computeCostLimit(totalDecls int) uint64 {
 
 var reservedBindingNames = func() map[string]bool {
 	m := map[string]bool{
-		BindFile:     true,
-		BindFiles:    true,
-		BindPackage:  true,
-		BindOld:      true,
-		BindNew:      true,
-		BindOldFile:  true,
-		BindNewFile:  true,
-		BindOldFiles: true,
-		BindNewFiles: true,
-		BindOldPkg:   true,
-		BindNewPkg:   true,
-		BindParams:   true,
+		BindFile:            true,
+		BindFiles:           true,
+		BindPackage:         true,
+		BindPackageFiles:    true,
+		BindOld:             true,
+		BindNew:             true,
+		BindOldFile:         true,
+		BindNewFile:         true,
+		BindOldFiles:        true,
+		BindNewFiles:        true,
+		BindOldPkg:          true,
+		BindNewPkg:          true,
+		BindOldPackageFiles: true,
+		BindNewPackageFiles: true,
+		BindParams:          true,
 	}
 	for _, t := range Targets() {
 		m[entityBinding(t)] = true
@@ -441,7 +444,8 @@ func wrapCELEvalError(where string, err error) error {
 }
 
 // CompiledFileExpr is a cost-bounded `celEnv: 1` expression compiled over `target: file`
-// (`file` bound as `google.protobuf.FileDescriptorProto`), used by `generate.overrides` (`REQ-codegen-overrides`).
+// (`file` bound as `google.protobuf.FileDescriptorProto` and `files` bound as
+// `list(google.protobuf.FileDescriptorProto)`), used by `generate.overrides` (`REQ-codegen-overrides`).
 type CompiledFileExpr struct {
 	env        *Env
 	prg        cel.Program
@@ -596,31 +600,49 @@ func targetBindingOptions(kind Kind, target Target) ([]cel.EnvOption, error) {
 		case TargetSet:
 			return []cel.EnvOption{cel.Variable(BindFiles, filesCELTyp)}, nil
 		case TargetPackage:
-			return []cel.EnvOption{cel.Variable(BindPackage, cel.StringType), cel.Variable(BindFiles, filesCELTyp)}, nil
+			return []cel.EnvOption{
+				cel.Variable(BindPackage, cel.StringType),
+				cel.Variable(BindPackageFiles, filesCELTyp),
+				cel.Variable(BindFiles, filesCELTyp),
+			}, nil
 		case TargetFile:
-			return []cel.EnvOption{cel.Variable(BindFile, fileCELType)}, nil
+			return []cel.EnvOption{
+				cel.Variable(BindFile, fileCELType),
+				cel.Variable(BindFiles, filesCELTyp),
+			}, nil
 		default:
 			et := entityCELType(target)
 			if et == nil {
 				return nil, fmt.Errorf("unknown target %q", target)
 			}
-			return []cel.EnvOption{cel.Variable(entityBinding(target), et), cel.Variable(BindFile, fileCELType)}, nil
+			return []cel.EnvOption{
+				cel.Variable(entityBinding(target), et),
+				cel.Variable(BindFile, fileCELType),
+				cel.Variable(BindFiles, filesCELTyp),
+			}, nil
 		}
 	case KindBreaking:
 		switch target {
 		case TargetSet:
-			return []cel.EnvOption{cel.Variable(BindOldFiles, filesCELTyp), cel.Variable(BindNewFiles, filesCELTyp)}, nil
+			return []cel.EnvOption{
+				cel.Variable(BindOldFiles, filesCELTyp),
+				cel.Variable(BindNewFiles, filesCELTyp),
+			}, nil
 		case TargetPackage:
 			return []cel.EnvOption{
 				cel.Variable(BindOldPkg, nullable(cel.StringType)),
 				cel.Variable(BindNewPkg, nullable(cel.StringType)),
-				cel.Variable(BindOldFiles, nullable(filesCELTyp)),
-				cel.Variable(BindNewFiles, nullable(filesCELTyp)),
+				cel.Variable(BindOldPackageFiles, nullable(filesCELTyp)),
+				cel.Variable(BindNewPackageFiles, nullable(filesCELTyp)),
+				cel.Variable(BindOldFiles, filesCELTyp),
+				cel.Variable(BindNewFiles, filesCELTyp),
 			}, nil
 		case TargetFile:
 			return []cel.EnvOption{
 				cel.Variable(BindOld, nullable(fileCELType)),
 				cel.Variable(BindNew, nullable(fileCELType)),
+				cel.Variable(BindOldFiles, filesCELTyp),
+				cel.Variable(BindNewFiles, filesCELTyp),
 			}, nil
 		default:
 			et := entityCELType(target)
@@ -632,6 +654,8 @@ func targetBindingOptions(kind Kind, target Target) ([]cel.EnvOption, error) {
 				cel.Variable(BindNew, nullable(et)),
 				cel.Variable(BindOldFile, nullable(fileCELType)),
 				cel.Variable(BindNewFile, nullable(fileCELType)),
+				cel.Variable(BindOldFiles, filesCELTyp),
+				cel.Variable(BindNewFiles, filesCELTyp),
 			}, nil
 		}
 	default:
@@ -958,7 +982,7 @@ func (c costTracker) CallCost(function, overloadID string, args []ref.Val, resul
 		for _, a := range args {
 			cost += valExtent(a)
 		}
-	case "packageCycles", "messages", "enums", "extensions", "services", "references", "imports", "visible":
+	case "packageCycles", "messages", "enums", "extensions", "services", "references", "imports", "optionImports", "visible":
 		for _, a := range args {
 			cost += c.walkedCost(a)
 		}
@@ -1015,7 +1039,7 @@ func (c costTracker) walkedCost(v ref.Val) uint64 {
 		return 0
 	}
 	if en.isFile() {
-		return uint64(en.file.decls + en.file.fd.Imports().Len())
+		return uint64(en.file.decls + en.file.fd.Imports().Len() + len(en.file.proto.GetOptionDependency()))
 	}
 	return uint64(en.decls)
 }
@@ -1122,6 +1146,9 @@ func (e *Env) libraryFunctions() []libFunction {
 		}),
 		entityFn("imports", fileOnly, filesCELTyp, func(en *declEntry) ref.Val {
 			return e.fileProtoList(en.file.directImports())
+		}),
+		entityFn("optionImports", fileOnly, filesCELTyp, func(en *declEntry) ref.Val {
+			return e.fileProtoList(en.file.directOptionImports())
 		}),
 		entityFn("visible", fileOnly, filesCELTyp, func(en *declEntry) ref.Val {
 			return e.fileProtoList(en.file.visibleImports())
@@ -1300,14 +1327,10 @@ func (e *Env) fileProtoList(fs []*fileEntry) ref.Val {
 
 func (e *Env) evalComments(en *declEntry) ref.Val {
 	loc := en.file.fd.SourceLocations().ByDescriptor(en.desc)
-	detached := loc.LeadingDetachedComments
-	if detached == nil {
-		detached = []string{}
-	}
 	return e.adapter.NativeToValue(map[string]any{
-		"leading":  loc.LeadingComments,
-		"trailing": loc.TrailingComments,
-		"detached": detached,
+		"leading":  StripPbIgnoreCommentText(loc.LeadingComments),
+		"trailing": StripPbIgnoreCommentText(loc.TrailingComments),
+		"detached": StripPbIgnoreDetached(loc.LeadingDetachedComments),
 	})
 }
 
@@ -1316,6 +1339,17 @@ func (f *fileEntry) directImports() []*fileEntry {
 	out := make([]*fileEntry, 0, imps.Len())
 	for i := 0; i < imps.Len(); i++ {
 		if dep := f.side.byPath[imps.Get(i).Path()]; dep != nil {
+			out = append(out, dep)
+		}
+	}
+	return out
+}
+
+func (f *fileEntry) directOptionImports() []*fileEntry {
+	optDeps := f.proto.GetOptionDependency()
+	out := make([]*fileEntry, 0, len(optDeps))
+	for _, optPath := range optDeps {
+		if dep := f.side.byPath[optPath]; dep != nil {
 			out = append(out, dep)
 		}
 	}

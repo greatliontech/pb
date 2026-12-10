@@ -64,42 +64,44 @@ Every rule in `*.rules.yaml` declares `kind` (`lint` or `breaking`) and `target`
 
 ### `kind: lint` Bound Variables
 
+Every `kind: lint` target uniformly binds **`files`** (`list(FileDescriptorProto)` across all active checked files for that rule, pre-filtered by rule-scoped `lint.ignore`) alongside its target entity bindings:
+
 | `target` | Bound Variables | Finding Location |
 | :--- | :--- | :--- |
-| `file` | `file` (`FileDescriptorProto`) | File (`line: 1, col: 1` or syntax/package span) |
-| `package` | `pkg` (`string`), `files` (`list(FileDescriptorProto)` in that package) | First file in `files` (`line: 0` unless located on `package` statement) |
-| `message` | `message` (`DescriptorProto`), `file` (`FileDescriptorProto`) | Message declaration span |
-| `field` | `field` (`FieldDescriptorProto`), `file` (`FileDescriptorProto`) | Regular/map field declaration span (excludes extensions) |
-| `extension` | `extension` (`FieldDescriptorProto`), `file` (`FileDescriptorProto`) | `extend` field declaration span |
-| `oneof` | `oneof` (`OneofDescriptorProto`), `file` (`FileDescriptorProto`) | Non-synthetic `oneof` declaration span |
-| `enum` | `enum` (`EnumDescriptorProto`), `file` (`FileDescriptorProto`) | Enum declaration span |
-| `enum-value` | `enumValue` (`EnumValueDescriptorProto`), `file` (`FileDescriptorProto`) | Enum value declaration span |
-| `service` | `service` (`ServiceDescriptorProto`), `file` (`FileDescriptorProto`) | Service declaration span |
-| `method` | `method` (`MethodDescriptorProto`), `file` (`FileDescriptorProto`) | RPC method declaration span |
-| `set` | `files` (`list(FileDescriptorProto)` across all checked files) | Unlocated (`path: ""`, `line: 0`) |
+| `file` | `file` (`FileDescriptorProto`), `files` | File (`line: 1, col: 1` or syntax/package span) |
+| `package` | `pkg` (`string`), `packageFiles` (`list(FileDescriptorProto)` in that package), `files` | `package` statement in first unsuppressed file of `packageFiles` |
+| `message` | `message` (`DescriptorProto`), `file` (`FileDescriptorProto`), `files` | Message declaration span |
+| `field` | `field` (`FieldDescriptorProto`), `file` (`FileDescriptorProto`), `files` | Regular/map field declaration span (excludes extensions) |
+| `extension` | `extension` (`FieldDescriptorProto`), `file` (`FileDescriptorProto`), `files` | `extend` field declaration span |
+| `oneof` | `oneof` (`OneofDescriptorProto`), `file` (`FileDescriptorProto`), `files` | Non-synthetic `oneof` declaration span |
+| `enum` | `enum` (`EnumDescriptorProto`), `file` (`FileDescriptorProto`), `files` | Enum declaration span |
+| `enum-value` | `enumValue` (`EnumValueDescriptorProto`), `file` (`FileDescriptorProto`), `files` | Enum value declaration span |
+| `service` | `service` (`ServiceDescriptorProto`), `file` (`FileDescriptorProto`), `files` | Service declaration span |
+| `method` | `method` (`MethodDescriptorProto`), `file` (`FileDescriptorProto`), `files` | RPC method declaration span |
+| `set` | `files` (`list(FileDescriptorProto)` across all active checked files) | Unlocated (`path: ""`, `line: 0`) |
 
 ### `kind: breaking` Bound Variables & Semantic Alignment
 
-`pb breaking` aligns baseline (`old`) and candidate (`new`) declarations semantically before evaluating rules. On added entities, `old` (and `oldFile` / `oldPackage` / `oldFiles`) is `null`. On deleted entities, `new` (and `newFile` / `newPackage` / `newFiles`) is `null`, and any resulting finding is anchored to the baseline declaration and tagged `[base]` (`"base": true` in JSON).
+`pb breaking` aligns baseline (`old`) and candidate (`new`) declarations semantically before evaluating rules. Every `kind: breaking` target uniformly binds **`oldFiles`** and **`newFiles`** (non-null `list(FileDescriptorProto)` across all active checked files on each side, pre-filtered by rule-scoped `breaking.ignore`). On added entities, `old` (and `oldFile` / `oldPackage` / `oldPackageFiles`) is `null`. On deleted entities, `new` (and `newFile` / `newPackage` / `newPackageFiles`) is `null`, and any resulting finding is anchored to the baseline declaration and tagged `[base]` (`"base": true` in JSON).
 
 | `target` | Semantic Alignment Key | Bound Variables (nullable when absent on that side) |
 | :--- | :--- | :--- |
-| `file` | Canonical `.proto` import path | `old` (`FileDescriptorProto?`), `new` (`FileDescriptorProto?`) |
-| `package` | Protobuf package name | `oldPackage` (`string?`), `newPackage` (`string?`), `oldFiles` (`list(FileDescriptorProto)?`), `newFiles` (`list(FileDescriptorProto)?`) |
-| `message` | Fully qualified name (`acme.v1.Order`) | `old`, `new` (`DescriptorProto?`), `oldFile`, `newFile` (`FileDescriptorProto?`) |
-| `field` | `(parent message FQN, field number)` | `old`, `new` (`FieldDescriptorProto?`), `oldFile`, `newFile` (`FileDescriptorProto?`) |
-| `extension` | Fully qualified extension name | `old`, `new` (`FieldDescriptorProto?`), `oldFile`, `newFile` (`FileDescriptorProto?`) |
-| `oneof` | `(parent message FQN, oneof name)` | `old`, `new` (`OneofDescriptorProto?`), `oldFile`, `newFile` (`FileDescriptorProto?`) |
-| `enum` | Fully qualified name | `old`, `new` (`EnumDescriptorProto?`), `oldFile`, `newFile` (`FileDescriptorProto?`) |
-| `enum-value` | `(parent enum FQN, number)` (ties broken by name for `allow_alias = true`) | `old`, `new` (`EnumValueDescriptorProto?`), `oldFile`, `newFile` (`FileDescriptorProto?`) |
-| `service` | Fully qualified name | `old`, `new` (`ServiceDescriptorProto?`), `oldFile`, `newFile` (`FileDescriptorProto?`) |
-| `method` | `(parent service FQN, method name)` | `old`, `new` (`MethodDescriptorProto?`), `oldFile`, `newFile` (`FileDescriptorProto?`) |
+| `file` | Canonical `.proto` import path | `old` (`FileDescriptorProto?`), `new` (`FileDescriptorProto?`), `oldFiles`, `newFiles` |
+| `package` | Protobuf package name | `oldPackage` (`string?`), `newPackage` (`string?`), `oldPackageFiles` (`list(FileDescriptorProto)?`), `newPackageFiles` (`list(FileDescriptorProto)?`), `oldFiles`, `newFiles` |
+| `message` | Fully qualified name (`acme.v1.Order`) | `old`, `new` (`DescriptorProto?`), `oldFile`, `newFile` (`FileDescriptorProto?`), `oldFiles`, `newFiles` |
+| `field` | `(parent message FQN, field number)` | `old`, `new` (`FieldDescriptorProto?`), `oldFile`, `newFile` (`FileDescriptorProto?`), `oldFiles`, `newFiles` |
+| `extension` | Fully qualified extension name | `old`, `new` (`FieldDescriptorProto?`), `oldFile`, `newFile` (`FileDescriptorProto?`), `oldFiles`, `newFiles` |
+| `oneof` | `(parent message FQN, oneof name)` | `old`, `new` (`OneofDescriptorProto?`), `oldFile`, `newFile` (`FileDescriptorProto?`), `oldFiles`, `newFiles` |
+| `enum` | Fully qualified name | `old`, `new` (`EnumDescriptorProto?`), `oldFile`, `newFile` (`FileDescriptorProto?`), `oldFiles`, `newFiles` |
+| `enum-value` | `(parent enum FQN, number)` (ties broken by name for `allow_alias = true`) | `old`, `new` (`EnumValueDescriptorProto?`), `oldFile`, `newFile` (`FileDescriptorProto?`), `oldFiles`, `newFiles` |
+| `service` | Fully qualified name | `old`, `new` (`ServiceDescriptorProto?`), `oldFile`, `newFile` (`FileDescriptorProto?`), `oldFiles`, `newFiles` |
+| `method` | `(parent service FQN, method name)` | `old`, `new` (`MethodDescriptorProto?`), `oldFile`, `newFile` (`FileDescriptorProto?`), `oldFiles`, `newFiles` |
 | `set` | Evaluated once across both whole sets | `oldFiles` (`list(FileDescriptorProto)`), `newFiles` (`list(FileDescriptorProto)`) |
 
 ### `generate.overrides[].cel` Bound Variables
 
 In `pb.yaml` `generate.overrides[].cel`:
-- Bound variable: **`file`** (`google.protobuf.FileDescriptorProto`, reflecting the file's **pre-override** authored descriptor).
+- Bound variables: **`file`** (`google.protobuf.FileDescriptorProto`, reflecting the file's **pre-override** authored descriptor) and **`files`** (`list(FileDescriptorProto)` across the generation job's non-WKT closure).
 - Allowed return types: scalar compatible with the target `FileOptions` field (`string`, `bool`, `int`, `uint`, `double`, `bytes`, or enum name/number) **or** `optional_type(<scalar>)`.
 - Returning `optional.none()` leaves the file's option untouched, whereas returning bare `null` is a runtime evaluation error.
 
@@ -120,7 +122,7 @@ generate:
 ### Reserved Binding Names
 
 Ruleset `alias` names (in `pb.yaml` `rulesets` and `*.rules.yaml` `imports`) cannot shadow any reserved `celEnv: 1` variable or target name:
-`file`, `files`, `pkg`, `package`, `message`, `field`, `oneof`, `enum`, `enumValue`, `service`, `method`, `extension`, `set`, `old`, `new`, `oldFile`, `newFile`, `oldFiles`, `newFiles`, `oldPackage`, `newPackage`, `params`.
+`file`, `files`, `pkg`, `package`, `packageFiles`, `message`, `field`, `oneof`, `enum`, `enumValue`, `service`, `method`, `extension`, `set`, `old`, `new`, `oldFile`, `newFile`, `oldFiles`, `newFiles`, `oldPackage`, `newPackage`, `oldPackageFiles`, `newPackageFiles`, `params`.
 
 ---
 
@@ -130,7 +132,7 @@ All descriptor-taking helpers propagate `null` cleanly (`fn(null) == null`), mak
 
 | Function | Signature | Description |
 | :--- | :--- | :--- |
-| `comments` | `comments(desc) -> map(string, dyn)` | Returns source comments attached to `desc`: `{"leading": string, "trailing": string, "detached": list(string)}`. |
+| `comments` | `comments(desc) -> map(string, dyn)` | Returns source comments attached to `desc`: `{"leading": string, "trailing": string, "detached": list(string)}`, with `// pb:ignore` directive lines stripped so suppressions never satisfy doc-comment checks. |
 | `parent` | `parent(desc) -> dyn` | Returns the enclosing `DescriptorProto`, `EnumDescriptorProto`, `ServiceDescriptorProto`, or `FileDescriptorProto` of `desc`, or `null` when `desc` is a `FileDescriptorProto`. |
 | `file` | `file(desc) -> FileDescriptorProto` | Returns the declaring `FileDescriptorProto` of any descriptor `desc`. |
 | `fullName` | `fullName(desc) -> string` | Returns the fully qualified Protobuf name of `desc` (without leading `.`), or the canonical import path when `desc` is a `FileDescriptorProto`. |
@@ -141,10 +143,11 @@ All descriptor-taking helpers propagate `null` cleanly (`fn(null) == null`), mak
 | `resolve` | `resolve(fqn: string) -> dyn` | Looks up a non-synthetic declaration in the candidate (`new`) schema by fully qualified name (accepting optional leading `.`), returning its `*DescriptorProto` or `null` if absent. |
 | `fileByName` | `fileByName(path: string) -> dyn` | Looks up a `FileDescriptorProto` in the candidate (`new`) schema by canonical forward-slash import path, or `null` if absent. |
 | `imports` | `imports(file: FileDescriptorProto) -> list(FileDescriptorProto)` | Returns the direct `import` `FileDescriptorProto`s of `file` in declaration order. |
+| `optionImports` | `optionImports(file: FileDescriptorProto) -> list(FileDescriptorProto)` | Returns the direct Edition 2024+ `import option` `FileDescriptorProto`s of `file` in declaration order (resolving on `old` or `new` side in breaking rules). |
 | `visible` | `visible(file: FileDescriptorProto) -> list(FileDescriptorProto)` | Returns `[file]` followed by `file`'s direct imports and all transitively reachable `import public` `FileDescriptorProto`s. |
 | `references` | `references(file: FileDescriptorProto) -> list(string)` | Returns deduplicated fully qualified names referenced by `file` across field/map types, RPC request/response types, `extend` targets, and custom options. |
 | `features` | `features(desc) -> google.protobuf.FeatureSet` | Returns the fully inherited and resolved Editions `FeatureSet` for `desc` across `proto2`, `proto3`, and Editions `2023`..`2026` (including custom feature extensions). |
-| `syntax` | `syntax(file: FileDescriptorProto) -> string` | Returns the file's declared syntax mode: `"editions"` for all Editions files (specific edition numbers live on `file.edition`), `"proto3"`, `"proto2"` (when `syntax = "proto2";` is explicitly written), or `""` when `syntax` is omitted in implicit proto2. |
+| `syntax` | `syntax(file: FileDescriptorProto) -> string` | Returns the file's declared syntax mode: `"editions"` for all Editions files (specific edition numbers live on `file.edition`), `"proto3"`, `"proto2"` (when `syntax = "proto2"` is explicitly written), or `""` when `syntax` is omitted in implicit proto2. |
 | `dir` | `dir(file: FileDescriptorProto) -> string` | Returns the slash-separated directory of `file.name` (`""` for root-level files without `/`). |
 | `unique` | `unique(list(dyn)) -> list(dyn)` | Returns elements in original order with structural duplicates removed. |
 | `options` | `options(desc) -> map(string, dyn)` | Decodes all explicitly set standard options and custom extensions on `desc` into a CEL map keyed by standard field name (`"deprecated"`) and parenthesized extension FQN (`"(acme.v1.my_opt)"`). |
@@ -169,17 +172,17 @@ Rulesets can factor shared predicates and transformations into `functions`:
 
 `message` accepts either a static single-line string or `{cel: <expr>}` where `<expr>` has static return type `string`, is evaluated in the exact same variable/parameter scope only when `cel` returns `false`, and must yield a non-empty single-line string.
 
-### Deterministic Quick-Fixes (`fix.replacement_cel`)
+### Deterministic Quick-Fixes (`fix.replacement_cel` & `fix.span`)
 
-`kind: lint` rules (on any target other than `set`) may declare `fix: {replacement_cel: <expr>}` where `<expr>` has static return type `string`. When `pb lint --fix` runs (or when an editor invokes `pb lsp` Quick Fix code actions), `pb` replaces a deterministic target span:
+`kind: lint` rules (on any target other than `set`) may declare `fix: {replacement_cel: <expr>, span?: <mode>}` where `<expr>` has static return type `string`. When `pb lint --fix` runs (or when an editor invokes `pb lsp` Quick Fix code actions), `pb` replaces the configured target span:
 
-| Rule `target` | Replaced Source Span |
-| :--- | :--- |
-| `file` | Entire `.proto` file byte range `[0, len(file))` |
-| `package` | Full `package ...;` statement span when the replacement begins with `package `, otherwise the package identifier span (`acme.v1`) |
-| `message`, `field`, `extension`, `oneof`, `enum`, `enum-value`, `service`, `method` | The declaration's identifier name span (`SourceCodeInfo` tag `1`, falling back to the full declaration span if unnamed) |
+| Rule `target` | Default `fix.span` | Allowed `fix.span` Values & Behavior |
+| :--- | :--- | :--- |
+| `file` | `file` | `file` (entire file byte range `[0, len(file))`) or `package` (package identifier span `acme.v1`) |
+| `package` | `package` | `package` (package identifier span) or `declaration` (full `package ...` statement), applied atomically across every unsuppressed file in `packageFiles` only when every target file has writable source |
+| `message`, `field`, `extension`, `oneof`, `enum`, `enum-value`, `service`, `method` | `name` | `name` (declaration identifier span, `SourceCodeInfo` tag `1`, falling back to full declaration if unnamed) or `declaration` (full declaration span) |
 
-If two findings produce overlapping byte edits in the same file, or if a patched file fails `.proto` syntax re-verification, `pb lint --fix` aborts without mutating any file on disk.
+`pb lint --fix` converges iteratively in memory for up to **8 passes**, selecting maximal non-overlapping atomic finding edit groups per pass sorted deterministically by each group's earliest `(Path, StartByte, EndByte, RuleID)` so composed naming rules (such as enum prefix + uppercase + zero-value suffix) converge cleanly without manual retries and multi-file `target: package` fixes never split a package across files. If edits oscillate/cycle, fail to converge within 8 passes, go out of bounds, or produce invalid `.proto` syntax or compilation errors, `pb lint --fix` aborts with the offending rule IDs and writes zero files to disk.
 
 ```yaml title="naming.rules.yaml"
 celEnv: 1

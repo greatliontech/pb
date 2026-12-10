@@ -174,7 +174,7 @@ Evaluate configured top-level `rulesets` (local directories or external modules)
 
 | Flag | Short | Type | Default | Description |
 | :--- | :--- | :--- | :--- | :--- |
-| `--fix` | — | `bool` | `false` | Apply non-overlapping deterministic rule `fix` edits atomically in place and re-verify `.proto` syntax. |
+| `--fix` | — | `bool` | `false` | Converge deterministic rule `fix` edits iteratively in memory (up to 8 passes), re-verify `.proto` syntax and compilation, and write modified files atomically in place. |
 | `--format <fmt>` | — | `string` | `"text"` | Diagnostic output format: `text` (`stderr`) or `json` (NDJSON on `stdout`). |
 | `--include <dir>` | `-I` | `string[]` | `[]` | Manifest-free include root directory (repeatable). |
 | `--config <path>` | — | `string` | `""` | Explicit `pb.yaml` configuration file. |

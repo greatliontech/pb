@@ -5788,3 +5788,389 @@ rules:
 		}
 	}
 }
+
+func TestMultiFilePackageQuickFixWorkspaceEdit(t *testing.T) {
+	tmp := t.TempDir()
+	pbtest.WriteFilesIn(t, tmp, map[string]string{
+		"pb.yaml": "module: github.com/acme/pkgqf\nrulesets:\n  p: ./rules\n",
+		"rules/p.rules.yaml": `celEnv: 1
+rules:
+  - id: PKG_LOWER
+    kind: lint
+    target: package
+    severity: error
+    cel: pkg == 'acme.v1'
+    message: package must be acme.v1
+    fix:
+      replacement_cel: "'acme.v1'"
+`,
+		"acme/v1/a.proto": "syntax = \"proto3\";\npackage Acme.V1;\nmessage A {}\n",
+		"acme/v1/b.proto": "syntax = \"proto3\";\npackage Acme.V1;\nmessage B {}\n",
+	})
+
+	sess := startSession(t, lsp.Options{Getenv: func(string) string { return "" }})
+	if _, err := sess.peer.Initialize(sess.ctx, &protocol.InitializeParams{
+		WorkspaceFoldersInitializeParams: protocol.WorkspaceFoldersInitializeParams{
+			WorkspaceFolders: protocol.NewNullable([]protocol.WorkspaceFolder{{URI: fileURI(tmp), Name: "pkgqf"}}),
+		},
+		Capabilities: protocol.ClientCapabilities{
+			General: &protocol.GeneralClientCapabilities{
+				PositionEncodings: []protocol.PositionEncodingKind{protocol.PositionEncodingKindUTF8},
+			},
+		},
+	}); err != nil {
+		t.Fatalf("Initialize: %v", err)
+	}
+	_ = sess.peer.Initialized(sess.ctx, &protocol.InitializedParams{})
+	sess.waitEval(t)
+
+	aURI := fileURI(filepath.Join(tmp, "acme/v1/a.proto"))
+	bURI := fileURI(filepath.Join(tmp, "acme/v1/b.proto"))
+	aDiags := sess.client.diagsFor(aURI)
+	if len(aDiags) != 1 || fmt.Sprint(aDiags[0].Code) != "p:PKG_LOWER" {
+		t.Fatalf("expected p:PKG_LOWER diagnostic on a.proto, got %+v", aDiags)
+	}
+	acts, err := sess.peer.CodeAction(sess.ctx, &protocol.CodeActionParams{
+		TextDocument: protocol.TextDocumentIdentifier{URI: aURI},
+		Range:        aDiags[0].Range,
+		Context:      protocol.CodeActionContext{Diagnostics: aDiags},
+	})
+	if err != nil {
+		t.Fatalf("CodeAction: %v", err)
+	}
+	var foundMulti bool
+	for _, item := range acts {
+		ca, ok := item.(*protocol.CodeAction)
+		if !ok || ca.Title != "Fix p:PKG_LOWER" || ca.Edit == nil {
+			continue
+		}
+		if len(ca.Edit.Changes[aURI]) == 1 && len(ca.Edit.Changes[bURI]) == 1 &&
+			ca.Edit.Changes[aURI][0].NewText == "acme.v1" && ca.Edit.Changes[bURI][0].NewText == "acme.v1" {
+			foundMulti = true
+		}
+	}
+	if !foundMulti {
+		t.Fatalf("expected multi-file WorkspaceEdit updating both a.proto and b.proto, got %+v", acts)
+	}
+
+	// Verify symlinked workspace folder preserves client symlink URIs in `WorkspaceEdit.Changes`
+	// (matching macOS `/var/folders` -> `/private/var/folders` behavior).
+	linkBase := t.TempDir()
+	linkDir := filepath.Join(linkBase, "ws-link")
+	if err := os.Symlink(tmp, linkDir); err == nil {
+		symSess := startSession(t, lsp.Options{Getenv: func(string) string { return "" }})
+		if _, err := symSess.peer.Initialize(symSess.ctx, &protocol.InitializeParams{
+			WorkspaceFoldersInitializeParams: protocol.WorkspaceFoldersInitializeParams{
+				WorkspaceFolders: protocol.NewNullable([]protocol.WorkspaceFolder{{URI: fileURI(linkDir), Name: "pkgqf-link"}}),
+			},
+			Capabilities: protocol.ClientCapabilities{
+				General: &protocol.GeneralClientCapabilities{
+					PositionEncodings: []protocol.PositionEncodingKind{protocol.PositionEncodingKindUTF8},
+				},
+			},
+		}); err != nil {
+			t.Fatalf("Initialize(symlink): %v", err)
+		}
+		_ = symSess.peer.Initialized(symSess.ctx, &protocol.InitializedParams{})
+		symSess.waitEval(t)
+
+		symAURI := fileURI(filepath.Join(linkDir, "acme/v1/a.proto"))
+		symBURI := fileURI(filepath.Join(linkDir, "acme/v1/b.proto"))
+		symDiags := symSess.client.diagsFor(symAURI)
+		if len(symDiags) != 1 || fmt.Sprint(symDiags[0].Code) != "p:PKG_LOWER" {
+			t.Fatalf("symlink workspace diags for %s = %+v, want [p:PKG_LOWER]", symAURI, symDiags)
+		}
+		symActs, err := symSess.peer.CodeAction(symSess.ctx, &protocol.CodeActionParams{
+			TextDocument: protocol.TextDocumentIdentifier{URI: symAURI},
+			Range:        symDiags[0].Range,
+			Context:      protocol.CodeActionContext{Diagnostics: symDiags},
+		})
+		if err != nil {
+			t.Fatalf("CodeAction(symlink): %v", err)
+		}
+		var foundSymMulti bool
+		for _, item := range symActs {
+			ca, ok := item.(*protocol.CodeAction)
+			if !ok || ca.Title != "Fix p:PKG_LOWER" || ca.Edit == nil {
+				continue
+			}
+			if len(ca.Edit.Changes[symAURI]) == 1 && len(ca.Edit.Changes[symBURI]) == 1 &&
+				ca.Edit.Changes[symAURI][0].NewText == "acme.v1" && ca.Edit.Changes[symBURI][0].NewText == "acme.v1" {
+				foundSymMulti = true
+			}
+		}
+		if !foundSymMulti {
+			t.Fatalf("expected symlink-URI WorkspaceEdit updating %s and %s, got %+v", symAURI, symBURI, symActs)
+		}
+	}
+}
+
+func TestLSPQuickFixOwnershipGateAndChunk4Completions(t *testing.T) {
+	hasFixAction := func(acts []protocol.CommandOrCodeAction, rule string) bool {
+		want := "Fix " + rule
+		for _, item := range acts {
+			ca, ok := item.(*protocol.CodeAction)
+			if ok && ca.Title == want && ca.Edit != nil {
+				return true
+			}
+		}
+		return false
+	}
+
+	// 1. Local `replace` dependency in `lint.inputs: [{module: ...}]` must NOT get quick-fix
+	//    WorkspaceEdits (single-file OR multi-file `target: package` spanning owned + dep).
+	repRoot := t.TempDir()
+	pbtest.WriteFilesIn(t, repRoot, map[string]string{
+		"dep/pb.yaml":         "module: github.com/acme/dep\n",
+		"dep/acme/v1/b.proto": "syntax = \"proto3\";\npackage Acme.V1;\nmessage bad_dep {}\n",
+		"app/pb.yaml": `module: github.com/acme/app
+deps:
+  github.com/acme/dep: v0.1.0
+replace:
+  github.com/acme/dep: ../dep
+rulesets:
+  p: ./rules
+lint:
+  inputs:
+    - module: github.com/acme/app
+    - module: github.com/acme/dep
+`,
+		"app/rules/p.rules.yaml": `celEnv: 1
+rules:
+  - id: MSG_PASCAL
+    kind: lint
+    target: message
+    severity: error
+    cel: message.name == case(message.name, 'pascal')
+    message: pascal required
+    fix:
+      replacement_cel: "case(message.name, 'pascal')"
+  - id: PKG_LOWER
+    kind: lint
+    target: package
+    severity: error
+    cel: pkg == 'acme.v1'
+    message: package must be acme.v1
+    fix:
+      replacement_cel: "'acme.v1'"
+`,
+		"app/acme/v1/a.proto": "syntax = \"proto3\";\npackage Acme.V1;\nmessage Good {}\n",
+	})
+	sess1 := startSession(t, lsp.Options{Getenv: func(string) string { return "" }})
+	if _, err := sess1.peer.Initialize(sess1.ctx, &protocol.InitializeParams{
+		WorkspaceFoldersInitializeParams: protocol.WorkspaceFoldersInitializeParams{
+			WorkspaceFolders: protocol.NewNullable([]protocol.WorkspaceFolder{{URI: fileURI(filepath.Join(repRoot, "app")), Name: "app"}}),
+		},
+		Capabilities: protocol.ClientCapabilities{
+			General: &protocol.GeneralClientCapabilities{
+				PositionEncodings: []protocol.PositionEncodingKind{protocol.PositionEncodingKindUTF8},
+			},
+		},
+	}); err != nil {
+		t.Fatalf("Initialize(replace dep): %v", err)
+	}
+	_ = sess1.peer.Initialized(sess1.ctx, &protocol.InitializedParams{})
+	sess1.waitEval(t)
+
+	depBURI := fileURI(filepath.Join(repRoot, "dep/acme/v1/b.proto"))
+	depDiags := sess1.client.diagsFor(depBURI)
+	var depMsgDiags []protocol.Diagnostic
+	for _, d := range depDiags {
+		if fmt.Sprint(d.Code) == "p:MSG_PASCAL" {
+			depMsgDiags = append(depMsgDiags, d)
+		}
+	}
+	if len(depMsgDiags) != 1 {
+		t.Fatalf("expected 1 p:MSG_PASCAL diagnostic on unowned local replace dep %s, got %+v", depBURI, depDiags)
+	}
+	depActs, err := sess1.peer.CodeAction(sess1.ctx, &protocol.CodeActionParams{
+		TextDocument: protocol.TextDocumentIdentifier{URI: depBURI},
+		Range:        depMsgDiags[0].Range,
+		Context:      protocol.CodeActionContext{Diagnostics: depMsgDiags},
+	})
+	if err != nil {
+		t.Fatalf("CodeAction(replace dep): %v", err)
+	}
+	if hasFixAction(depActs, "p:MSG_PASCAL") {
+		t.Fatalf("unexpected Fix quick-fix offered for unowned local replace dep: %+v", depActs)
+	}
+
+	appAURI := fileURI(filepath.Join(repRoot, "app/acme/v1/a.proto"))
+	appDiags := sess1.client.diagsFor(appAURI)
+	var appPkgDiags []protocol.Diagnostic
+	for _, d := range appDiags {
+		if fmt.Sprint(d.Code) == "p:PKG_LOWER" {
+			appPkgDiags = append(appPkgDiags, d)
+		}
+	}
+	if len(appPkgDiags) != 1 {
+		t.Fatalf("expected 1 p:PKG_LOWER diagnostic on app/acme/v1/a.proto, got %+v", appDiags)
+	}
+	pkgActs, err := sess1.peer.CodeAction(sess1.ctx, &protocol.CodeActionParams{
+		TextDocument: protocol.TextDocumentIdentifier{URI: appAURI},
+		Range:        appPkgDiags[0].Range,
+		Context:      protocol.CodeActionContext{Diagnostics: appPkgDiags},
+	})
+	if err != nil {
+		t.Fatalf("CodeAction(split owned+dep pkg): %v", err)
+	}
+	if hasFixAction(pkgActs, "p:PKG_LOWER") {
+		t.Fatalf("unexpected partial Fix quick-fix offered for package spanning owned+dep: %+v", pkgActs)
+	}
+
+	// 2. Explicit `lint.inputs: [{path: extra}]` outside `root: proto` must NOT attach a quick-fix edit
+	//    targeting an unrelated owned file when the finding's path is absent from `providers`.
+	extRoot := t.TempDir()
+	pbtest.WriteFilesIn(t, extRoot, map[string]string{
+		"mod/extra/ext.proto": "syntax = \"proto3\";\npackage ext.v1;\nmessage bad_ext {}\n",
+		"mod/pb.yaml": `module: github.com/acme/mod
+root: proto
+rulesets:
+  p: ./rules
+lint:
+  inputs:
+    - path: extra
+`,
+		"mod/rules/p.rules.yaml": `celEnv: 1
+rules:
+  - id: MSG_PASCAL
+    kind: lint
+    target: message
+    severity: error
+    cel: message.name == case(message.name, 'pascal')
+    message: pascal required
+    fix:
+      replacement_cel: "case(message.name, 'pascal')"
+`,
+		"mod/proto/acme/v1/owned.proto": "syntax = \"proto3\";\npackage acme.v1;\nmessage Owned {}\n",
+	})
+	sess2 := startSession(t, lsp.Options{Getenv: func(string) string { return "" }})
+	if _, err := sess2.peer.Initialize(sess2.ctx, &protocol.InitializeParams{
+		WorkspaceFoldersInitializeParams: protocol.WorkspaceFoldersInitializeParams{
+			WorkspaceFolders: protocol.NewNullable([]protocol.WorkspaceFolder{{URI: fileURI(filepath.Join(extRoot, "mod")), Name: "mod"}}),
+		},
+		Capabilities: protocol.ClientCapabilities{
+			General: &protocol.GeneralClientCapabilities{
+				PositionEncodings: []protocol.PositionEncodingKind{protocol.PositionEncodingKindUTF8},
+			},
+		},
+	}); err != nil {
+		t.Fatalf("Initialize(ext path): %v", err)
+	}
+	_ = sess2.peer.Initialized(sess2.ctx, &protocol.InitializedParams{})
+	sess2.waitEval(t)
+
+	ownedURI := fileURI(filepath.Join(extRoot, "mod/proto/acme/v1/owned.proto"))
+	ownedDiags := sess2.client.diagsFor(ownedURI)
+	var ownedExtDiags []protocol.Diagnostic
+	for _, d := range ownedDiags {
+		if fmt.Sprint(d.Code) == "p:MSG_PASCAL" {
+			ownedExtDiags = append(ownedExtDiags, d)
+		}
+	}
+	if len(ownedExtDiags) != 1 {
+		t.Fatalf("expected 1 fallback p:MSG_PASCAL diagnostic on %s for out-of-module path input, got %+v", ownedURI, ownedDiags)
+	}
+	extActs, err := sess2.peer.CodeAction(sess2.ctx, &protocol.CodeActionParams{
+		TextDocument: protocol.TextDocumentIdentifier{URI: ownedURI},
+		Range:        ownedExtDiags[0].Range,
+		Context:      protocol.CodeActionContext{Diagnostics: ownedExtDiags},
+	})
+	if err != nil {
+		t.Fatalf("CodeAction(ext path): %v", err)
+	}
+	if hasFixAction(extActs, "p:MSG_PASCAL") {
+		t.Fatalf("unexpected Fix quick-fix attached to owned.proto for out-of-module path input: %+v", extActs)
+	}
+
+	// 3. Chunk 4 YAML & CEL completion synchronization checks (`breaking.disallow_comment_ignores`,
+	//    `breaking.against` `<module>@<version>`, `generate` CEL `files` + `optionImports`,
+	//    `*.rules.yaml` CEL `optionImports`/`packageFiles`/`oldPackageFiles`/`newPackageFiles`, and `fix.span`).
+	compDir := t.TempDir()
+	pbYAML := "module: github.com/acme/comp4\nbreaking:\n  \ngenerate:\n  overrides:\n    - files: ['*']\n      option: go_package\n      cel: |\n        \n"
+	rulesYAML := "celEnv: 1\nrules:\n  - id: SAMPLE\n    kind: lint\n    target: package\n    severity: error\n    cel: |\n      \n    fix:\n      \n"
+	pbtest.WriteFilesIn(t, compDir, map[string]string{
+		"pb.yaml":      pbYAML,
+		"a.rules.yaml": rulesYAML,
+	})
+	sess3 := startSession(t, lsp.Options{Getenv: func(string) string { return "" }})
+	if _, err := sess3.peer.Initialize(sess3.ctx, &protocol.InitializeParams{
+		WorkspaceFoldersInitializeParams: protocol.WorkspaceFoldersInitializeParams{
+			WorkspaceFolders: protocol.NewNullable([]protocol.WorkspaceFolder{{URI: fileURI(compDir), Name: "comp4"}}),
+		},
+		Capabilities: protocol.ClientCapabilities{
+			General: &protocol.GeneralClientCapabilities{
+				PositionEncodings: []protocol.PositionEncodingKind{protocol.PositionEncodingKindUTF8},
+			},
+		},
+	}); err != nil {
+		t.Fatalf("Initialize(comp4): %v", err)
+	}
+	_ = sess3.peer.Initialized(sess3.ctx, &protocol.InitializedParams{})
+	sess3.waitEval(t)
+
+	pbURI := fileURI(filepath.Join(compDir, "pb.yaml"))
+	rulesURI := fileURI(filepath.Join(compDir, "a.rules.yaml"))
+	_ = sess3.peer.DidOpen(sess3.ctx, &protocol.DidOpenTextDocumentParams{
+		TextDocument: protocol.TextDocumentItem{URI: pbURI, LanguageID: "yaml", Version: 1, Text: pbYAML},
+	})
+	_ = sess3.peer.DidOpen(sess3.ctx, &protocol.DidOpenTextDocumentParams{
+		TextDocument: protocol.TextDocumentItem{URI: rulesURI, LanguageID: "yaml", Version: 1, Text: rulesYAML},
+	})
+
+	brkPos := protocol.ByteOffsetToPosition([]byte(pbYAML), strings.Index(pbYAML, "breaking:\n  ")+len("breaking:\n  "), protocol.PositionEncodingKindUTF8)
+	brkComp, err := sess3.peer.Completion(sess3.ctx, &protocol.CompletionParams{
+		TextDocumentPositionParams: protocol.TextDocumentPositionParams{TextDocument: protocol.TextDocumentIdentifier{URI: pbURI}, Position: brkPos},
+	})
+	if err != nil {
+		t.Fatalf("Completion(breaking keys): %v", err)
+	}
+	brkItems := brkComp.(protocol.CompletionItemSlice)
+	if _, ok := findCompletionItemByLabel(brkItems, "disallow_comment_ignores"); !ok {
+		t.Fatalf("missing breaking.disallow_comment_ignores completion: %+v", brkItems)
+	}
+	if agItem, ok := findCompletionItemByLabel(brkItems, "against"); !ok {
+		t.Fatalf("missing breaking.against completion: %+v", brkItems)
+	} else if det, _ := agItem.Detail.Get(); !strings.Contains(det, "<module>@<version>") {
+		t.Fatalf("breaking.against detail missing <module>@<version>: %q", det)
+	}
+
+	genCELPos := protocol.ByteOffsetToPosition([]byte(pbYAML), strings.Index(pbYAML, "cel: |\n        ")+len("cel: |\n        "), protocol.PositionEncodingKindUTF8)
+	genComp, err := sess3.peer.Completion(sess3.ctx, &protocol.CompletionParams{
+		TextDocumentPositionParams: protocol.TextDocumentPositionParams{TextDocument: protocol.TextDocumentIdentifier{URI: pbURI}, Position: genCELPos},
+	})
+	if err != nil {
+		t.Fatalf("Completion(generate CEL): %v", err)
+	}
+	genItems := genComp.(protocol.CompletionItemSlice)
+	for _, want := range []string{"file", "files", "optionImports"} {
+		if _, ok := findCompletionItemByLabel(genItems, want); !ok {
+			t.Fatalf("missing %q in generate CEL completions: %+v", want, genItems)
+		}
+	}
+
+	ruleCELPos := protocol.ByteOffsetToPosition([]byte(rulesYAML), strings.Index(rulesYAML, "cel: |\n      ")+len("cel: |\n      "), protocol.PositionEncodingKindUTF8)
+	ruleCELComp, err := sess3.peer.Completion(sess3.ctx, &protocol.CompletionParams{
+		TextDocumentPositionParams: protocol.TextDocumentPositionParams{TextDocument: protocol.TextDocumentIdentifier{URI: rulesURI}, Position: ruleCELPos},
+	})
+	if err != nil {
+		t.Fatalf("Completion(rules CEL): %v", err)
+	}
+	ruleCELItems := ruleCELComp.(protocol.CompletionItemSlice)
+	for _, want := range []string{"optionImports", "packageFiles", "oldPackageFiles", "newPackageFiles", "files"} {
+		if _, ok := findCompletionItemByLabel(ruleCELItems, want); !ok {
+			t.Fatalf("missing %q in rules CEL completions: %+v", want, ruleCELItems)
+		}
+	}
+
+	ruleKeyPos := protocol.ByteOffsetToPosition([]byte(rulesYAML), strings.Index(rulesYAML, "fix:\n      ")+len("fix:\n      "), protocol.PositionEncodingKindUTF8)
+	ruleKeyComp, err := sess3.peer.Completion(sess3.ctx, &protocol.CompletionParams{
+		TextDocumentPositionParams: protocol.TextDocumentPositionParams{TextDocument: protocol.TextDocumentIdentifier{URI: rulesURI}, Position: ruleKeyPos},
+	})
+	if err != nil {
+		t.Fatalf("Completion(rules keys): %v", err)
+	}
+	if _, ok := findCompletionItemByLabel(ruleKeyComp.(protocol.CompletionItemSlice), "span"); !ok {
+		t.Fatalf("missing `span` key in rules YAML completions: %+v", ruleKeyComp)
+	}
+}

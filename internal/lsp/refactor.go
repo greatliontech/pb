@@ -507,21 +507,54 @@ func (s *Server) CodeAction(ctx context.Context, params *protocol.CodeActionPara
 			continue
 		}
 
-		// (1) Deterministic rule `fix` edit.
-		if pd.fix != nil && allowsKind(qfKind) &&
-			pd.fix.StartByte >= 0 && pd.fix.EndByte >= pd.fix.StartByte && pd.fix.EndByte <= len(raw) {
-			fixRng := mapper.OffsetRange(pd.fix.StartByte, pd.fix.EndByte)
-			actions = append(actions, &protocol.CodeAction{
-				Title:       fmt.Sprintf("Fix %s", pd.rule),
-				Kind:        &qfKind,
-				IsPreferred: boolPtr(true),
-				Diagnostics: []protocol.Diagnostic{pd.diag},
-				Edit: &protocol.WorkspaceEdit{
-					Changes: map[uri.URI][]protocol.TextEdit{
-						cu: {{Range: fixRng, NewText: pd.fix.NewText}},
+		// (1) Deterministic rule `fix` edit(s), including multi-file `target: package` quick-fixes.
+		if len(pd.fixes) > 0 && allowsKind(qfKind) {
+			changes := make(map[uri.URI][]protocol.TextEdit, len(pd.fixes))
+			validAll := true
+			absC, okC := uriToFilePath(cu)
+			for _, pfe := range pd.fixes {
+				eu := uri.Canonicalize(string(pfe.uri))
+				if absE, okE := uriToFilePath(eu); okE {
+					if okC && absE == absC {
+						eu = cu
+					} else {
+						eu = snap.fileURI(absE)
+					}
+				}
+				if eu == "" || s.isReadOnlyURI(eu) {
+					validAll = false
+					break
+				}
+				eRaw, eMapper := raw, mapper
+				if eu != cu {
+					var okRaw bool
+					eRaw, okRaw = s.currentBytesForURI(snap, eu)
+					if !okRaw {
+						validAll = false
+						break
+					}
+					eMapper = protocol.NewMapper(eRaw, snap.enc)
+				}
+				if pfe.edit.StartByte < 0 || pfe.edit.EndByte < pfe.edit.StartByte || pfe.edit.EndByte > len(eRaw) {
+					validAll = false
+					break
+				}
+				changes[eu] = append(changes[eu], protocol.TextEdit{
+					Range:   eMapper.OffsetRange(pfe.edit.StartByte, pfe.edit.EndByte),
+					NewText: pfe.edit.NewText,
+				})
+			}
+			if validAll && len(changes) > 0 {
+				actions = append(actions, &protocol.CodeAction{
+					Title:       fmt.Sprintf("Fix %s", pd.rule),
+					Kind:        &qfKind,
+					IsPreferred: boolPtr(true),
+					Diagnostics: []protocol.Diagnostic{pd.diag},
+					Edit: &protocol.WorkspaceEdit{
+						Changes: changes,
 					},
-				},
-			})
+				})
+			}
 		}
 
 		// (2) `// pb:ignore <RULE>` insertion (unless `disallow_comment_ignores: true`).

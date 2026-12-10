@@ -41,7 +41,7 @@ rules:
       - MINIMAL
       - BASIC
       - STANDARD
-    cel: "files.all(f,\n  dir(f)\n    == dir(files[0]))"
+    cel: "packageFiles.all(f,\n  dir(f)\n    == dir(packageFiles[0]))"
     message: a package's files live in one directory
   - id: PACKAGE_DIRECTORY_MATCH
     kind: lint
@@ -84,7 +84,7 @@ rules:
     tags:
       - BASIC
       - STANDARD
-    cel: core.packageSameOption(files, 'csharp_namespace')
+    cel: core.packageSameOption(packageFiles, 'csharp_namespace')
     message: a package's files agree on csharp_namespace
   - id: PACKAGE_SAME_GO_PACKAGE
     kind: lint
@@ -93,7 +93,7 @@ rules:
     tags:
       - BASIC
       - STANDARD
-    cel: core.packageSameOption(files, 'go_package')
+    cel: core.packageSameOption(packageFiles, 'go_package')
     message: a package's files agree on go_package
   - id: PACKAGE_SAME_JAVA_MULTIPLE_FILES
     kind: lint
@@ -102,7 +102,7 @@ rules:
     tags:
       - BASIC
       - STANDARD
-    cel: core.packageSameOption(files, 'java_multiple_files')
+    cel: core.packageSameOption(packageFiles, 'java_multiple_files')
     message: a package's files agree on java_multiple_files
   - id: PACKAGE_SAME_JAVA_PACKAGE
     kind: lint
@@ -111,7 +111,7 @@ rules:
     tags:
       - BASIC
       - STANDARD
-    cel: core.packageSameOption(files, 'java_package')
+    cel: core.packageSameOption(packageFiles, 'java_package')
     message: a package's files agree on java_package
   - id: PACKAGE_SAME_PHP_NAMESPACE
     kind: lint
@@ -120,7 +120,7 @@ rules:
     tags:
       - BASIC
       - STANDARD
-    cel: core.packageSameOption(files, 'php_namespace')
+    cel: core.packageSameOption(packageFiles, 'php_namespace')
     message: a package's files agree on php_namespace
   - id: PACKAGE_SAME_RUBY_PACKAGE
     kind: lint
@@ -129,7 +129,7 @@ rules:
     tags:
       - BASIC
       - STANDARD
-    cel: core.packageSameOption(files, 'ruby_package')
+    cel: core.packageSameOption(packageFiles, 'ruby_package')
     message: a package's files agree on ruby_package
   - id: PACKAGE_SAME_SWIFT_PREFIX
     kind: lint
@@ -138,5 +138,5 @@ rules:
     tags:
       - BASIC
       - STANDARD
-    cel: core.packageSameOption(files, 'swift_prefix')
+    cel: core.packageSameOption(packageFiles, 'swift_prefix')
     message: a package's files agree on swift_prefix

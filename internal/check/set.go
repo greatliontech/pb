@@ -1337,10 +1337,11 @@ func (s *indexedSide) population(t Target, checked []string) ([]EntityActivation
 		}
 		return out
 	}
+	allFiles := protoSlice(files)
 
 	switch t {
 	case TargetSet:
-		return []EntityActivation{{Vars: map[string]any{BindFiles: protoSlice(files)}}}, nil
+		return []EntityActivation{{Vars: map[string]any{BindFiles: allFiles}}}, nil
 	case TargetPackage:
 		byPkg := make(map[string][]*fileEntry)
 		var order []string
@@ -1362,9 +1363,14 @@ func (s *indexedSide) population(t Target, checked []string) ([]EntityActivation
 				paths[j] = f.fd.Path()
 			}
 			out[i] = EntityActivation{
-				Vars:  map[string]any{BindPackage: pkg, BindFiles: protoSlice(fs)},
+				Vars: map[string]any{
+					BindPackage:      pkg,
+					BindPackageFiles: protoSlice(fs),
+					BindFiles:        allFiles,
+				},
 				Path:  fs[0].fd.Path(),
 				Paths: paths,
+				New:   fs[0].fd,
 			}
 		}
 		return out, nil
@@ -1372,7 +1378,7 @@ func (s *indexedSide) population(t Target, checked []string) ([]EntityActivation
 		out := make([]EntityActivation, len(files))
 		for i, f := range files {
 			out[i] = EntityActivation{
-				Vars: map[string]any{BindFile: f.msg},
+				Vars: map[string]any{BindFile: f.msg, BindFiles: allFiles},
 				Path: f.fd.Path(),
 				New:  f.fd,
 			}
@@ -1385,7 +1391,7 @@ func (s *indexedSide) population(t Target, checked []string) ([]EntityActivation
 	for _, f := range files {
 		emit := func(d protoreflect.Descriptor) {
 			out = append(out, EntityActivation{
-				Vars: map[string]any{bindVar: s.entryOf(d).msg, BindFile: f.msg},
+				Vars: map[string]any{bindVar: s.entryOf(d).msg, BindFile: f.msg, BindFiles: allFiles},
 				Path: f.fd.Path(),
 				New:  d,
 			})
@@ -1479,19 +1485,21 @@ func (s *indexedSide) population(t Target, checked []string) ([]EntityActivation
 // fields and enum values by tag number within their paired parent (disambiguating enum aliases by name);
 // oneofs by name within their paired message; `set` once across both sides.
 func alignPairs(t Target, oldSide, newSide *indexedSide, oldChecked, newChecked []string) ([]EntityActivation, error) {
+	oldSetPop, err := oldSide.population(TargetSet, oldChecked)
+	if err != nil {
+		return nil, err
+	}
+	newSetPop, err := newSide.population(TargetSet, newChecked)
+	if err != nil {
+		return nil, err
+	}
+	allOldFiles := oldSetPop[0].Vars[BindFiles]
+	allNewFiles := newSetPop[0].Vars[BindFiles]
 	if t == TargetSet {
-		oldPop, err := oldSide.population(TargetSet, oldChecked)
-		if err != nil {
-			return nil, err
-		}
-		newPop, err := newSide.population(TargetSet, newChecked)
-		if err != nil {
-			return nil, err
-		}
 		return []EntityActivation{{
 			Vars: map[string]any{
-				BindOldFiles: oldPop[0].Vars[BindFiles],
-				BindNewFiles: newPop[0].Vars[BindFiles],
+				BindOldFiles: allOldFiles,
+				BindNewFiles: allNewFiles,
 			},
 		}}, nil
 	}
@@ -1553,15 +1561,19 @@ func alignPairs(t Target, oldSide, newSide *indexedSide, oldChecked, newChecked 
 		switch t {
 		case TargetPackage:
 			vars = map[string]any{
-				BindOldPkg:   fromVar(sl.old, BindPackage),
-				BindNewPkg:   fromVar(sl.new, BindPackage),
-				BindOldFiles: fromVar(sl.old, BindFiles),
-				BindNewFiles: fromVar(sl.new, BindFiles),
+				BindOldPkg:          fromVar(sl.old, BindPackage),
+				BindNewPkg:          fromVar(sl.new, BindPackage),
+				BindOldPackageFiles: fromVar(sl.old, BindPackageFiles),
+				BindNewPackageFiles: fromVar(sl.new, BindPackageFiles),
+				BindOldFiles:        allOldFiles,
+				BindNewFiles:        allNewFiles,
 			}
 		case TargetFile:
 			vars = map[string]any{
-				BindOld: fromVar(sl.old, BindFile),
-				BindNew: fromVar(sl.new, BindFile),
+				BindOld:      fromVar(sl.old, BindFile),
+				BindNew:      fromVar(sl.new, BindFile),
+				BindOldFiles: allOldFiles,
+				BindNewFiles: allNewFiles,
 			}
 		default:
 			oldF := fromVar(sl.old, BindFile)
@@ -1577,10 +1589,12 @@ func alignPairs(t Target, oldSide, newSide *indexedSide, oldChecked, newChecked 
 				}
 			}
 			vars = map[string]any{
-				BindOld:     fromVar(sl.old, bindVar),
-				BindNew:     fromVar(sl.new, bindVar),
-				BindOldFile: oldF,
-				BindNewFile: newF,
+				BindOld:      fromVar(sl.old, bindVar),
+				BindNew:      fromVar(sl.new, bindVar),
+				BindOldFile:  oldF,
+				BindNewFile:  newF,
+				BindOldFiles: allOldFiles,
+				BindNewFiles: allNewFiles,
 			}
 		}
 		if sl.new != nil {

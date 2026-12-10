@@ -177,7 +177,7 @@ generate:
 
 #### Inline Source Suppressions (`// pb:ignore`)
 
-Unless `disallow_comment_ignores: true` is set in the active `lint` or `breaking` section, a line comment `// pb:ignore <RULE> [reason]` on the flagged declaration's line or in its contiguous leading `//` comment block suppresses matching `lint` and non-`[base]` `breaking` findings (`<alias>:<ID>`, `<alias>:<TAG>`, or unambiguous bare `<ID>` / `<TAG>`). Suppress multiple rules on one declaration by stacking multiple `// pb:ignore <RULE>` comment lines. Directives inside `/* ... */` block comments or string literals are ignored, and ambiguous bare `<RULE>` selectors fail closed.
+Unless `disallow_comment_ignores: true` is set in the active `lint` or `breaking` section, a line comment `// pb:ignore <RULE> [reason]` on the flagged declaration's line or span (including multi-line leaf declarations like fields, enum values, extensions, and methods, as well as `package` statements for `target: package` rules) or in its contiguous leading `//` comment block suppresses matching `lint` and non-`[base]` `breaking` findings (`<alias>:<ID>`, `<alias>:<TAG>`, or unambiguous bare `<ID>` / `<TAG>`). Suppress multiple rules on one declaration by stacking multiple `// pb:ignore <RULE>` comment lines. Directives inside `/* ... */` block comments or string literals are ignored, and malformed `// pb:ignore` directives or ambiguous bare `<RULE>` selectors fail closed.
 
 ```protobuf title="legacy.proto"
 syntax = "proto3";
@@ -264,7 +264,7 @@ Overrides mutate `google.protobuf.FileOptions` strictly **in memory during `pb g
 | `option` | `string` | Yes | Standard `FileOptions` scalar/enum field, dotted message subfield chain (`features.field_presence`), custom `FileOptions` extension (`(<full.extension.name>)` / `(<full.extension.name>).<subfield>`), or nested extension path (`features.(pb.go).api_level`). |
 | `preserve` | `true` | 1 of 3 | Restore the `.proto`-authored option value over narrower paths after a broader override earlier in the list. |
 | `value` | `string \| bool \| number` | 1 of 3 | Exact literal scalar or enum assignment. |
-| `cel` | `string` | 1 of 3 | Bounded-cost `celEnv: 1` expression evaluated over `file` (`FileDescriptorProto`), returning a compatible scalar or `optional_type(<T>)` where `optional.none()` leaves the file's option untouched. |
+| `cel` | `string` | 1 of 3 | Bounded-cost `celEnv: 1` expression evaluated over `file` (`FileDescriptorProto`) and `files` (`list(FileDescriptorProto)`), returning a compatible scalar or `optional_type(<T>)` where `optional.none()` leaves the file's option untouched. |
 
 ```yaml title="overrides/pb.yaml"
 module: github.com/acme/orders

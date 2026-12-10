@@ -113,18 +113,21 @@ func entityBinding(t Target) string {
 
 // CEL binding variable names (`REQ-rule-env1-vocabulary`).
 const (
-	BindFile     = "file"
-	BindFiles    = "files"
-	BindPackage  = "pkg"
-	BindOld      = "old"
-	BindNew      = "new"
-	BindOldFile  = "oldFile"
-	BindNewFile  = "newFile"
-	BindOldFiles = "oldFiles"
-	BindNewFiles = "newFiles"
-	BindOldPkg   = "oldPackage"
-	BindNewPkg   = "newPackage"
-	BindParams   = "params"
+	BindFile            = "file"
+	BindFiles           = "files"
+	BindPackage         = "pkg"
+	BindPackageFiles    = "packageFiles"
+	BindOld             = "old"
+	BindNew             = "new"
+	BindOldFile         = "oldFile"
+	BindNewFile         = "newFile"
+	BindOldFiles        = "oldFiles"
+	BindNewFiles        = "newFiles"
+	BindOldPkg          = "oldPackage"
+	BindNewPkg          = "newPackage"
+	BindOldPackageFiles = "oldPackageFiles"
+	BindNewPackageFiles = "newPackageFiles"
+	BindParams          = "params"
 )
 
 // TextEdit describes a deterministic replacement span in an owned `.proto` file (`REQ-rule-params-and-fixes`).
@@ -141,16 +144,30 @@ type TextEdit struct {
 
 // Finding represents one unsuppressed false rule verdict (`REQ-rule-selection-and-inputs`).
 type Finding struct {
-	Rule      string
-	Severity  Severity
-	Message   string
-	Path      string // forward-slash import path; empty for `target: set`
-	Line      int    // 1-based; 0 for `target: package` and `target: set`
-	Column    int    // 1-based Unicode code-point column; 0 when Line == 0
-	EndLine   int    // 1-based end line when located
-	EndColumn int    // 1-based exclusive end column when located
-	Base      bool   // true when deleted from `new` and located in `old` (`[base]`)
-	Fix       *TextEdit
+	Rule            string
+	Severity        Severity
+	Message         string
+	Path            string     // forward-slash import path; empty for `target: set`
+	Line            int        // 1-based for located targets (including `target: package`); 0 for `target: set`
+	Column          int        // 1-based Unicode code-point column; 0 when Line == 0
+	EndLine         int        // 1-based end line when located
+	EndColumn       int        // 1-based exclusive end column when located
+	Base            bool       // true when deleted from `new` and located in `old` (`[base]`)
+	Fix             *TextEdit  // primary quick-fix edit
+	AdditionalFixes []TextEdit // secondary quick-fix edits (for multi-file `target: package` rules)
+}
+
+// AllFixes returns all deterministic quick-fix edits attached to `f` (`Fix` followed by `AdditionalFixes`).
+func (f Finding) AllFixes() []TextEdit {
+	if f.Fix == nil && len(f.AdditionalFixes) == 0 {
+		return nil
+	}
+	out := make([]TextEdit, 0, 1+len(f.AdditionalFixes))
+	if f.Fix != nil {
+		out = append(out, *f.Fix)
+	}
+	out = append(out, f.AdditionalFixes...)
+	return out
 }
 
 // String formats a finding in canonical single-line CLI form (`path:line:col: severity rule: message [base]`).
@@ -710,4 +727,89 @@ func ScanProtoLines(src []byte) []ProtoLine {
 		lines[i].Blank = !lines[i].Code && !lines[i].HasAnyComment()
 	}
 	return lines
+}
+
+// parsePbIgnoreDirective parses a single comment line body (text after `//` or a line from
+// `SourceCodeInfo`) for a `pb:ignore` suppression directive (`REQ-rule-suppressions`).
+// Returns `(selector, true, nil)` for a valid directive, `("", true, err)` for a malformed
+// `pb:ignore` directive (such as `pb:ignore:`, missing selector, comma-separated selectors, or
+// invalid qualified syntax), and `("", false, nil)` for ordinary prose comments.
+func parsePbIgnoreDirective(commentBody string) (selector string, isDirective bool, err error) {
+	trimmed := strings.TrimSpace(commentBody)
+	if trimmed == "" {
+		return "", false, nil
+	}
+	fields := strings.Fields(trimmed)
+	head := fields[0]
+	if head != "pb:ignore" {
+		if rest, ok := strings.CutPrefix(head, "pb:ignore"); ok && len(rest) > 0 {
+			c := rest[0]
+			isIdent := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-'
+			if !isIdent {
+				return "", true, fmt.Errorf("malformed directive %q (expected 'pb:ignore <RULE> [reason]')", head)
+			}
+		}
+		return "", false, nil
+	}
+	if len(fields) < 2 {
+		return "", true, errors.New("missing rule or tag selector after 'pb:ignore'")
+	}
+	sel := fields[1]
+	if strings.Contains(sel, ",") {
+		return "", true, fmt.Errorf("invalid selector %q (list one rule or tag per '// pb:ignore <RULE>' line)", sel)
+	}
+	if strings.Contains(sel, ":") {
+		alias, target, _ := strings.Cut(sel, ":")
+		if alias == "" || target == "" || strings.Contains(target, ":") {
+			return "", true, fmt.Errorf("invalid qualified selector %q (expected '<alias>:<ID>' or '<alias>:<TAG>')", sel)
+		}
+	}
+	return sel, true, nil
+}
+
+// StripPbIgnoreCommentText removes `pb:ignore` directive lines from a `SourceCodeInfo`
+// leading or trailing comment string while leaving untouched comments verbatim.
+func StripPbIgnoreCommentText(s string) string {
+	if s == "" || !strings.Contains(s, "pb:ignore") {
+		return s
+	}
+	hasTrailingNL := strings.HasSuffix(s, "\n")
+	body := strings.TrimSuffix(s, "\n")
+	rawLines := strings.Split(body, "\n")
+	kept := make([]string, 0, len(rawLines))
+	removed := false
+	for _, line := range rawLines {
+		if _, isDir, _ := parsePbIgnoreDirective(line); isDir {
+			removed = true
+			continue
+		}
+		kept = append(kept, line)
+	}
+	if !removed {
+		return s
+	}
+	joined := strings.Join(kept, "\n")
+	if strings.TrimSpace(joined) == "" {
+		return ""
+	}
+	if hasTrailingNL {
+		return joined + "\n"
+	}
+	return joined
+}
+
+// StripPbIgnoreDetached removes `pb:ignore` directive lines from each detached comment block,
+// dropping blocks that become empty.
+func StripPbIgnoreDetached(detached []string) []string {
+	if len(detached) == 0 {
+		return []string{}
+	}
+	out := make([]string, 0, len(detached))
+	for _, block := range detached {
+		cleaned := StripPbIgnoreCommentText(block)
+		if strings.TrimSpace(cleaned) != "" {
+			out = append(out, cleaned)
+		}
+	}
+	return out
 }

@@ -195,9 +195,9 @@ lint:
     - pb:STYLE
 ```
 
-### `pb lint --fix` fails with `overlapping quick-fix edits`
+### `pb lint --fix` fails with `quick-fix oscillated/cycled` or `did not converge`
 
-When two enabled auto-fixing rules propose overlapping edits on the same declaration span (for example fixing both casing and prefix/suffix on the same enum value), `pb lint --fix` refuses atomically instead of corrupting the file. Fix one rule first or pass a single rule temporarily via `enable:` / manual edit, then re-run `pb lint --fix`.
+`pb lint --fix` converges composed quick-fixes iteratively in memory (up to 8 passes, applying maximal non-overlapping atomic finding edit groups per pass). If two enabled rules undo each other's rewrites (oscillation/cycle) or keep mutating past 8 passes, `pb lint --fix` aborts with the offending rule IDs and writes zero files to disk. Inspect the cited rules for contradictory rewrites (or exclude one rule in `lint.exclude`), then re-run `pb lint --fix`.
 
 ### `pb breaking` fails in a shallow CI clone (`fetch-depth: 1`)
 

@@ -43,8 +43,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-codegen-overrides"
-  content_hash: "5fa250728ce6aeb8e0dcf74c8a3d27860c52a398994d57426390682f4e1c290f"
-  source_hash: "c99666955de908ca2d009620078e0cc9d66fa39c14eedbadd05ae126d346c68d"
+  content_hash: "7760aac83f4ddbaa55bf3ceba5239ea0873c8efec668afd401ed107b6ff2588a"
+  source_hash: "db90c4bae88635aecfd8bd452f94efb38c7341d41bdd8f50891c34ed5412de03"
   backend: "go"
   symbol: "github.com/greatliontech/pb/internal/gen.ApplyOverrides"
   role: BINDING_ROLE_IMPLEMENTS
@@ -53,8 +53,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-codegen-overrides"
-  content_hash: "5fa250728ce6aeb8e0dcf74c8a3d27860c52a398994d57426390682f4e1c290f"
-  source_hash: "c99666955de908ca2d009620078e0cc9d66fa39c14eedbadd05ae126d346c68d"
+  content_hash: "7760aac83f4ddbaa55bf3ceba5239ea0873c8efec668afd401ed107b6ff2588a"
+  source_hash: "db90c4bae88635aecfd8bd452f94efb38c7341d41bdd8f50891c34ed5412de03"
   backend: "go"
   symbol: "github.com/greatliontech/pb/internal/gen.TestDeclarativeAndDerivedFileOptionOverridesAndRequestWire"
   role: BINDING_ROLE_TESTS
@@ -63,8 +63,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-codegen-overrides"
-  content_hash: "5fa250728ce6aeb8e0dcf74c8a3d27860c52a398994d57426390682f4e1c290f"
-  source_hash: "c99666955de908ca2d009620078e0cc9d66fa39c14eedbadd05ae126d346c68d"
+  content_hash: "7760aac83f4ddbaa55bf3ceba5239ea0873c8efec668afd401ed107b6ff2588a"
+  source_hash: "db90c4bae88635aecfd8bd452f94efb38c7341d41bdd8f50891c34ed5412de03"
   backend: "go"
   symbol: "github.com/greatliontech/pb/internal/gen.TestMixedProtoDescriptorInputsPHPReservedAndWorkspaceGuards"
   role: BINDING_ROLE_TESTS
@@ -383,8 +383,8 @@ bindings {
 
 bindings {
   requirement_id: "REQ-codegen-overrides"
-  content_hash: "5fa250728ce6aeb8e0dcf74c8a3d27860c52a398994d57426390682f4e1c290f"
-  source_hash: "c99666955de908ca2d009620078e0cc9d66fa39c14eedbadd05ae126d346c68d"
+  content_hash: "7760aac83f4ddbaa55bf3ceba5239ea0873c8efec668afd401ed107b6ff2588a"
+  source_hash: "db90c4bae88635aecfd8bd452f94efb38c7341d41bdd8f50891c34ed5412de03"
   backend: "go"
   symbol: "github.com/greatliontech/pb/internal/check.Env.CompileFileExpr"
   role: BINDING_ROLE_IMPLEMENTS

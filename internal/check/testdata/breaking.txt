@@ -1,5 +1,5 @@
-acme/gone/v1/whole.proto: error buf:PACKAGE_NO_DELETE: a package was deleted [base]
 acme/gone/v1/whole.proto:1:1: error buf:FILE_NO_DELETE: a file was deleted [base]
+acme/gone/v1/whole.proto:3:1: error buf:PACKAGE_NO_DELETE: a package was deleted [base]
 acme/gone/v1/whole.proto:5:1: error buf:MESSAGE_NO_DELETE: a message was deleted from, or moved out of, its file [base]
 acme/gone/v1/whole.proto:5:1: error buf:PACKAGE_MESSAGE_NO_DELETE: a message was deleted from its package [base]
 acme/v1/editions.proto:5:1: error buf:ENUM_SAME_JSON_FORMAT: an enum's JSON format changed

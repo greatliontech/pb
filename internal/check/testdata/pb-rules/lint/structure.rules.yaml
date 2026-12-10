@@ -107,7 +107,7 @@ rules:
     severity: error
     tags:
       - STRUCTURE
-    cel: files.all(f, dir(f) == dir(files[0]))
+    cel: packageFiles.all(f, dir(f) == dir(packageFiles[0]))
     message:
       cel: "'all files in package ' + (pkg == '' ? '(unnamed)' : pkg) + ' must live in one directory'"
   - id: PACKAGE_NO_IMPORT_CYCLE

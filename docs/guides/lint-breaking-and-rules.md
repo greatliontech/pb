@@ -62,7 +62,7 @@ pb check --format json   # machine-readable NDJSON findings on stdout
 ```
 
 > [!NOTE]
-> If two rules produce overlapping quick-fix byte edits on the same file (for example two naming fixes rewriting the same identifier), `pb lint --fix` fails atomically with an overlapping quick-fix conflict error without modifying any file on disk. Identifier quick-fixes update declaration sites only, so re-run `pb lint --fix` after resolving conflicts or updating references.
+> `pb lint --fix` converges iteratively in memory for up to 8 passes, selecting maximal non-overlapping atomic finding edit groups per pass sorted deterministically so composed rules (such as enum value prefix + uppercase + zero-value suffix) converge automatically and multi-file `target: package` fixes apply atomically across all unsuppressed package files only when every target file is writable. If edits oscillate, fail to converge within 8 passes, or produce invalid syntax or compilation errors, `pb lint --fix` aborts with the offending rule IDs without modifying any file on disk. Identifier quick-fixes update declaration sites only, so update references separately when renaming referenced symbols.
 
 ### `pb-rules` Categories & Parameters Reference
 
@@ -111,7 +111,7 @@ Because `buf-rules@v0.3.0` imports `github.com/greatliontech/pb-rules@v0.1.1` fo
 
 ## 2. Suppressing Findings (`ignore` & `// pb:ignore`)
 
-`lint.ignore` and `breaking.ignore` accept **either bare scalar glob shorthand** (`- acme/legacy/**`, which `pb fmt` canonicalizes to `- paths: [acme/legacy/**]`) **or a `{paths, rules?}` object** (scoping the waiver to specific rules). Set `lint.disallow_comment_ignores: true` when policy requires all waivers to be reviewed centrally in `pb.yaml`:
+`lint.ignore` and `breaking.ignore` accept **either bare scalar glob shorthand** (`- acme/legacy/**`, which `pb fmt` canonicalizes to `- paths: [acme/legacy/**]`) **or a `{paths, rules?}` object** (scoping the waiver to specific rules and pre-filtering each rule's checked file set across all targets, including `set` and `package`). Set `disallow_comment_ignores: true` under `lint` or `breaking` when policy requires all waivers to be reviewed centrally in `pb.yaml`:
 
 ```yaml title="ignore/pb.yaml"
 module: github.com/acme/orders
@@ -249,7 +249,7 @@ rules:
       cel: "'enum value ' + old.name + ' (=' + string(old.number) + ') was deleted'"
 ```
 
-See the [`celEnv: 1` Reference](../reference/cel-env-1.md) for all 11 targets, bound variables, and 21 `pb` built-in helper functions and `matches`.
+See the [`celEnv: 1` Reference](../reference/cel-env-1.md) for all 11 targets, bound variables, and 22 `pb` built-in helper functions and `matches`.
 
 ---
 

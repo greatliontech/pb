@@ -32,7 +32,7 @@ Offline supply-chain provenance (Git Merkle-bound Sigstore/OpenSSH/OpenPGP signa
 - **[Supply-Chain Provenance & Trust Policy](guides/provenance-and-trust.md)**: Offline verification architecture, signing Git tags/commits (`gitsign` offline Rekor mode / `semrel-action@v0` / SSH / OpenPGP) and OCI plugins (`cosign` keyless or PKIX `--key`), `trust:` policy & `min_tier`, `PBTRUSTEDROOT`, `pb.lock` no-downgrade transitions, and the threat model.
 - **[Private Origins, Proxies & OCI Registries](guides/private-origins-and-registries.md)**: Private Git over HTTPS (`.netrc`, Git `credential.helper`, `~/.git-credentials`) and SSH (`PBSSH` host/user/port routing + merged Unix/Windows SSH agent & key auth), corporate proxies (`PBPROXY`, `PBNOPROXY`, stateless proxy wire protocol), `PBPLUGINPULL` / `--plugin-pull`, air-gapped CI, and private OCI registries.
 - **[Editor Integration (`pb lsp`) & CI Pipelines](guides/editors-and-ci.md)**: Full `pb lsp` feature inventory, VS Code (`vscode-pb`), Neovim (`pb.nvim`), JetBrains (`intellij-pb`), Helix, Emacs (`eglot`), and Zed setup, JSON Schemas, shell completions, local `pre-commit` hooks, GitHub Actions (`pb-action@v0`), scheduled `pb dep update` PRs, and GitLab CI pipelines.
-- **[Troubleshooting](guides/troubleshooting.md)**: Practical diagnoses and fixes for AppArmor `unprivileged_userns`, `pb.lock` downgrade refusals, duplicate import providers, unreferenced `pb.work` siblings, `clean: true` overlaps, `pb migrate` re-runs, overlapping quick-fix edits, `gitsign` offline Rekor proofs, shallow clones, SSH custom ports, and LSP quick-fixes.
+- **[Troubleshooting](guides/troubleshooting.md)**: Practical diagnoses and fixes for AppArmor `unprivileged_userns`, `pb.lock` downgrade refusals, duplicate import providers, unreferenced `pb.work` siblings, `clean: true` overlaps, `pb migrate` re-runs, oscillating or non-converging quick-fix edits, `gitsign` offline Rekor proofs, shallow clones, SSH custom ports, and LSP quick-fixes.
 
 ---
 
@@ -42,7 +42,7 @@ Exhaustive command-line, configuration, and CEL manuals continuously verified ag
 
 - **[CLI Reference](reference/cli.md)**: Every `pb` command, subcommand, flag, default target rule, stream contract, exit code, machine-setting layer, and environment variable.
 - **[Configuration & File Formats](reference/configuration.md)**: Strict YAML grammar and field-by-field schemas for `pb.yaml`, `pb.work`, `pb.lock`, `*.rules.yaml`, `*.test.yaml` / `*_test.proto`, and host `pb/config.yaml`.
-- **[`celEnv: 1` Rule & Override Reference](reference/cel-env-1.md)**: All 11 rule targets, `lint` / `breaking` / `generate.overrides` variable bindings, all 21 `pb` built-in helper functions and `matches`, closed parameter types, quick-fix spans, and runtime cost bounds.
+- **[`celEnv: 1` Rule & Override Reference](reference/cel-env-1.md)**: All 11 rule targets, `lint` / `breaking` / `generate.overrides` variable bindings, all 22 `pb` built-in helper functions and `matches`, closed parameter types, quick-fix spans, and runtime cost bounds.
 
 ---
 

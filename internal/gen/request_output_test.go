@@ -745,6 +745,16 @@ message Payload {
 			Option: "php_namespace",
 			CEL:    `file.options.go_package == "authored.example/keepme;keepme" ? "Acme\\Billing\\V2beta1" : "WRONG"`,
 		},
+		{
+			// Verify `files` binds the full non-WKT pre-override build closure (excluding WKTs) (`REQ-codegen-overrides`).
+			Files:  []string{"legacy/**"},
+			Option: "swift_prefix",
+			CEL: `size(files) == 6` +
+				` && files.all(f, !f.name.startsWith("google/protobuf/"))` +
+				` && files.exists(f, f.name == "dep/v1/ext.proto")` +
+				` && files.exists(f, f.name == "billing_service/namespace/v2beta1/invoice-api.proto" && f.options.go_package == "authored.example/keepme;keepme")` +
+				` ? "FILES_OK" : "FILES_BAD"`,
+		},
 		{Files: []string{"google/**"}, Option: "optimize_for", CEL: "google.protobuf.FileOptions.OptimizeMode.SPEED"},
 		{Files: []string{"billing_service/**"}, Option: "optimize_for", CEL: "'CODE_SIZE'"},
 		{Files: []string{"**"}, Option: "cc_enable_arenas", CEL: "syntax(file) == 'editions'"},
@@ -797,6 +807,9 @@ message Payload {
 	}
 	if got, want := msgSetOpts.GetJavaOuterClassname(), "Msgset"; got != want {
 		t.Errorf("msgset.proto java_outer_classname = %q, want %q", got, want)
+	}
+	if got, want := msgSetOpts.GetSwiftPrefix(), "FILES_OK"; got != want {
+		t.Errorf("msgset.proto swift_prefix (files closure check) = %q, want %q", got, want)
 	}
 
 	// Verify CEL-computed options on `billing_service/namespace/v2beta1/invoice-api.proto`:

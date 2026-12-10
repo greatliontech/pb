@@ -15,6 +15,9 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/greatliontech/protoc-go/cst"
+	"github.com/greatliontech/protoc-go/span"
+	"github.com/greatliontech/protoc-go/syntax"
 	"github.com/greatliontech/provenance"
 
 	"github.com/greatliontech/pb/internal/config"
@@ -61,6 +64,7 @@ type expectedDiag struct {
 	Rule         string
 	Severity     Severity // empty until defaulted to rule's effective severity
 	Path         string
+	HasLine      bool
 	Line         int
 	HasColumn    bool
 	Column       int
@@ -78,6 +82,7 @@ func toExpectedDiag(d config.ExpectedDiag) expectedDiag {
 		Rule:         d.Rule,
 		Severity:     Severity(d.Severity),
 		Path:         d.Path,
+		HasLine:      d.HasLine,
 		Line:         d.Line,
 		HasColumn:    d.HasColumn,
 		Column:       d.Column,
@@ -729,14 +734,15 @@ func runProtoFixtureCase(
 				wants[i].Message = r.Message.Text
 			}
 		}
-		// Unlocated `set` rules emit empty `Path`; `package` rules emit `Path == relPath` and `Line == 0`.
+		// Unlocated `set` rules emit empty `Path` and `Line == 0`; `package` rules emit `Path == relPath`
+		// anchored to the `package` statement line.
 		if r := resolvedByID[wants[i].Rule]; r != nil {
 			if r.Target == TargetSet {
 				wants[i].Path = ""
+				wants[i].HasLine = true
 				wants[i].Line = 0
 			} else if r.Target == TargetPackage {
 				wants[i].Path = relPath
-				wants[i].Line = 0
 			}
 		}
 	}
@@ -746,7 +752,7 @@ func runProtoFixtureCase(
 	// Optional `<name>_test.proto.golden` `--fix` golden output check (`REQ-rule-test-runner`).
 	goldenRel := relPath + ".golden"
 	if goldenFile, hasGolden := root.allFiles[goldenRel]; hasGolden {
-		patched, fErr := ComputeFixedFiles(rep.Findings, srcLookup)
+		patched, fErr := convergeTestFixes(ctx, rep.Findings, sourceMap, []string{relPath}, imported, selected)
 		if fErr != nil {
 			failures = append(failures, fmt.Sprintf("--fix failed: %v", fErr))
 		} else {
@@ -776,6 +782,8 @@ func parseProtoTestAnnotations(relPath string, src []byte) ([]string, []expected
 	var headerRules []string
 	var wants []expectedDiag
 	seenCode := false
+
+	var leafStartByLine map[int]int
 
 	for idx, ln := range lines {
 		if ln.Code {
@@ -809,8 +817,10 @@ func parseProtoTestAnnotations(relPath string, src []byte) ([]string, []expected
 			return nil, nil, fmt.Errorf("%w: %s:%d: empty `// want` annotation", ErrTestFailure, relPath, idx+1)
 		}
 
-		// Determine target line: same-line trailing comment attaches to `idx+1`; standalone `// want`
-		// attaches to the next non-blank code line (or `idx+1` if none follows).
+		// Determine target line: same-line trailing comment attaches to `idx+1`,
+		// standalone `// want` attaches to the next non-blank code line (or `idx+1` if none follows),
+		// and any continuation line inside a multi-line leaf declaration (such as an option block)
+		// remaps to the leaf declaration's start line.
 		targetLine := idx + 1
 		if !ln.Code {
 			for next := idx + 1; next < len(lines); next++ {
@@ -823,6 +833,12 @@ func parseProtoTestAnnotations(relPath string, src []byte) ([]string, []expected
 				}
 			}
 		}
+		if leafStartByLine == nil {
+			leafStartByLine = buildLeafDeclStartLines(src, relPath)
+		}
+		if startLine, ok := leafStartByLine[targetLine]; ok {
+			targetLine = startLine
+		}
 
 		parsed, err := parseInlineWantSpec(spec, relPath, targetLine, idx+1)
 		if err != nil {
@@ -831,6 +847,41 @@ func parseProtoTestAnnotations(relPath string, src []byte) ([]string, []expected
 		wants = append(wants, parsed)
 	}
 	return headerRules, wants, nil
+}
+
+func buildLeafDeclStartLines(src []byte, relPath string) map[int]int {
+	out := make(map[int]int)
+	tr := syntax.Parse(src, syntax.Options{File: relPath})
+	li := span.NewLineIndex(src)
+	lineForOff := func(off int) int {
+		pos, ok := li.OffsetToPos(off)
+		if !ok {
+			return 0
+		}
+		return pos.Line + 1
+	}
+	var walk func(n cst.Node)
+	walk = func(n cst.Node) {
+		switch n.Kind() {
+		case cst.KindPackageDecl, cst.KindFieldDecl, cst.KindEnumValueDecl, cst.KindMethodDecl:
+			sp := n.Span()
+			if sp.End > sp.Start {
+				sLine := lineForOff(sp.Start)
+				eLine := lineForOff(sp.End - 1)
+				if sLine > 0 && eLine > sLine {
+					for l := sLine + 1; l <= eLine; l++ {
+						out[l] = sLine
+					}
+				}
+			}
+			return
+		}
+		for ch := range n.ChildNodes() {
+			walk(ch)
+		}
+	}
+	walk(tr.Root())
+	return out
 }
 
 func parseInlineWantSpec(spec, relPath string, targetLine, commentLine int) (expectedDiag, error) {
@@ -898,6 +949,7 @@ func parseInlineWantSpec(spec, relPath string, targetLine, commentLine int) (exp
 		Rule:         ruleID,
 		Severity:     sev,
 		Path:         relPath,
+		HasLine:      true,
 		Line:         line,
 		HasColumn:    hasCol,
 		Column:       col,
@@ -1095,10 +1147,14 @@ func runYAMLSuiteCases(
 
 		var rep *Report
 		var newSrcLookup SourceLookup
+		var lintSrcMap map[string][]byte
+		var lintChecked []string
 		var err error
 
 		if kind == KindLint {
 			srcMap, checked := buildCaseByteMap(tc.Files, tc.DepsFiles)
+			lintSrcMap = srcMap
+			lintChecked = checked
 			linked, cErr := compileProtoByteMap(ctx, srcMap, checked)
 			if cErr != nil {
 				out = append(out, TestCaseResult{
@@ -1210,7 +1266,7 @@ func runYAMLSuiteCases(
 			if kind != KindLint {
 				failures = append(failures, "want_fixed is supported only on lint test cases")
 			} else {
-				patched, fErr := ComputeFixedFiles(rep.Findings, newSrcLookup)
+				patched, fErr := convergeTestFixes(ctx, rep.Findings, lintSrcMap, lintChecked, imported, selected)
 				if fErr != nil {
 					failures = append(failures, fmt.Sprintf("--fix failed: %v", fErr))
 				} else {
@@ -1266,11 +1322,98 @@ func buildCaseByteMap(checkedFiles, depsFiles map[string]string) (map[string][]b
 	return srcMap, checked
 }
 
+// convergeTestFixes runs the same iterative fix-point convergence loop (`maxFixPasses` passes)
+// as `pb lint --fix` over an in-memory test case byte map, returning only modified files.
+func convergeTestFixes(
+	ctx context.Context,
+	initialFindings []Finding,
+	origSrcMap map[string][]byte,
+	checked []string,
+	imported []*ImportedRuleset,
+	selected []*ResolvedRule,
+) (map[string][]byte, error) {
+	curMap := maps.Clone(origSrcMap)
+	dirtyMap := make(map[string][]byte)
+	seenStates := map[[32]byte]bool{hashFixState(nil): true}
+	allAppliedRules := make(map[string]bool)
+
+	curLookup := func(p string) ([]byte, error) {
+		if b, ok := curMap[p]; ok {
+			return b, nil
+		}
+		return nil, fs.ErrNotExist
+	}
+
+	curFindings := initialFindings
+	for pass := 1; pass <= maxFixPasses; pass++ {
+		patchedPass, applied, err := applyFixPass(curFindings, curLookup, true)
+		if err != nil {
+			return nil, err
+		}
+		if len(patchedPass) == 0 {
+			return dirtyMap, nil
+		}
+		for _, r := range applied {
+			allAppliedRules[r] = true
+		}
+		for p, newBytes := range patchedPass {
+			curMap[p] = newBytes
+			if bytes.Equal(newBytes, origSrcMap[p]) {
+				delete(dirtyMap, p)
+			} else {
+				dirtyMap[p] = newBytes
+			}
+		}
+		stateHash := hashFixState(dirtyMap)
+		if seenStates[stateHash] {
+			return nil, fmt.Errorf("%w: quick-fix oscillated/cycled on pass %d (%s)",
+				ErrFixConflict, pass, strings.Join(slices.Sorted(maps.Keys(allAppliedRules)), ", "))
+		}
+		seenStates[stateHash] = true
+
+		rulesLabel := strings.Join(slices.Sorted(maps.Keys(allAppliedRules)), ", ")
+		linked, cErr := compileProtoByteMap(ctx, curMap, checked)
+		if cErr != nil {
+			return nil, fmt.Errorf("recompiling after --fix pass %d (%s): %w", pass, rulesLabel, cErr)
+		}
+		env, eErr := NewEnv(NewSet(linked), nil)
+		if eErr != nil {
+			return nil, fmt.Errorf("building env after --fix pass %d (%s): %w", pass, rulesLabel, eErr)
+		}
+		nextRep, evalErr := EvaluateLint(env, checked, curLookup, imported, selected, SuppressionConfig{})
+		if evalErr != nil {
+			return nil, fmt.Errorf("re-evaluating after --fix pass %d (%s): %w", pass, rulesLabel, evalErr)
+		}
+		curFindings = nextRep.Findings
+
+		if pass == maxFixPasses {
+			remPatched, remRules, remErr := applyFixPass(curFindings, curLookup, true)
+			if remErr != nil {
+				return nil, fmt.Errorf("verifying --fix convergence after pass %d (%s): %w", pass, rulesLabel, remErr)
+			}
+			if len(remPatched) > 0 {
+				for _, r := range remRules {
+					allAppliedRules[r] = true
+				}
+				return nil, fmt.Errorf("%w: quick-fix did not converge within %d passes (%s)",
+					ErrFixConflict, maxFixPasses, strings.Join(slices.Sorted(maps.Keys(allAppliedRules)), ", "))
+			}
+		}
+	}
+	return dirtyMap, nil
+}
+
 func compareExpectedFindings(got []Finding, want []expectedDiag) []string {
 	gotSorted := slices.Clone(got)
 	Sort(gotSorted)
 
 	wantSorted := slices.Clone(want)
+	boolDesc := func(b bool) int {
+		if b {
+			return 0
+		}
+		return 1
+	}
 	slices.SortStableFunc(wantSorted, func(a, b expectedDiag) int {
 		unloc := func(p string) int {
 			if p == "" {
@@ -1281,18 +1424,23 @@ func compareExpectedFindings(got []Finding, want []expectedDiag) []string {
 		return cmp.Or(
 			cmp.Compare(unloc(a.Path), unloc(b.Path)),
 			strings.Compare(a.Path, b.Path),
+			cmp.Compare(boolDesc(a.HasLine), boolDesc(b.HasLine)),
 			cmp.Compare(a.Line, b.Line),
+			cmp.Compare(boolDesc(a.HasColumn), boolDesc(b.HasColumn)),
 			cmp.Compare(a.Column, b.Column),
+			cmp.Compare(boolDesc(a.HasEndLine), boolDesc(b.HasEndLine)),
+			cmp.Compare(boolDesc(a.HasEndColumn), boolDesc(b.HasEndColumn)),
+			cmp.Compare(boolDesc(a.HasMessage), boolDesc(b.HasMessage)),
 			strings.Compare(a.Rule, b.Rule),
 			strings.Compare(a.Message, b.Message),
 		)
 	})
 
-	usedGot := make([]bool, len(gotSorted))
-	usedWant := make([]bool, len(wantSorted))
-
 	matches := func(f Finding, w expectedDiag) bool {
-		if f.Rule != w.Rule || f.Path != w.Path || f.Line != w.Line || f.Base != w.Base {
+		if f.Rule != w.Rule || f.Path != w.Path || f.Base != w.Base {
+			return false
+		}
+		if w.HasLine && f.Line != w.Line {
 			return false
 		}
 		if w.Severity != "" && f.Severity != w.Severity {
@@ -1313,13 +1461,39 @@ func compareExpectedFindings(got []Finding, want []expectedDiag) []string {
 		return true
 	}
 
-	for wi, w := range wantSorted {
+	// Exact maximum bipartite matching (Kuhn's augmenting-path algorithm) guarantees finding a
+	// valid 1-to-1 assignment even when sibling `want` entries carry incomparable constraints
+	// (for example `{line: 3}` alongside `{column: 1}`).
+	matchOfGot := make([]int, len(gotSorted))
+	for i := range matchOfGot {
+		matchOfGot[i] = -1
+	}
+	usedWant := make([]bool, len(wantSorted))
+	var augment func(wi int, visited []bool) bool
+	augment = func(wi int, visited []bool) bool {
+		w := wantSorted[wi]
 		for gi, f := range gotSorted {
-			if !usedGot[gi] && matches(f, w) {
-				usedWant[wi] = true
-				usedGot[gi] = true
-				break
+			if visited[gi] || !matches(f, w) {
+				continue
 			}
+			visited[gi] = true
+			if matchOfGot[gi] == -1 || augment(matchOfGot[gi], visited) {
+				matchOfGot[gi] = wi
+				return true
+			}
+		}
+		return false
+	}
+	for wi := range wantSorted {
+		visited := make([]bool, len(gotSorted))
+		if augment(wi, visited) {
+			usedWant[wi] = true
+		}
+	}
+	usedGot := make([]bool, len(gotSorted))
+	for gi, wi := range matchOfGot {
+		if wi >= 0 {
+			usedGot[gi] = true
 		}
 	}
 
@@ -1341,7 +1515,7 @@ func formatExpectedDiag(w expectedDiag) string {
 	var b strings.Builder
 	if w.Path != "" {
 		b.WriteString(w.Path)
-		if w.Line > 0 {
+		if w.HasLine && w.Line > 0 {
 			b.WriteString(":" + strconv.Itoa(w.Line))
 			if w.HasColumn {
 				b.WriteString(":" + strconv.Itoa(w.Column))

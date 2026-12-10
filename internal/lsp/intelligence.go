@@ -1193,12 +1193,13 @@ func (s *Server) completeManifestYAML(
 			})
 		}
 		return makeYAMLKeyItems([]yamlKeyDoc{
-			{"against", "Default baseline (`pinned`, `<rev>`, `<dir>`, `*.binpb`, `<repo>.git#<ref>`)"},
+			{"against", "Default baseline (`pinned`, `<module>@<version>`, `<rev>`, `<dir>`, `*.binpb`, `<repo>.git#<ref>`)"},
 			{"enable", "Enabled breaking rule IDs or tags"},
 			{"exclude", "Excluded breaking rule IDs or tags"},
 			{"severity", "Per-rule or per-tag severity overrides (`error` | `warning`)"},
 			{"params", "Typed parameter overrides for rules"},
 			{"ignore", "Path/rule suppression entries"},
+			{"disallow_comment_ignores", "Reject inline `// pb:ignore` comments when `true`"},
 			{"inputs", "Explicit checked input population"},
 		})
 
@@ -1209,6 +1210,11 @@ func (s *Server) completeManifestYAML(
 					Label:  "file",
 					Kind:   protocol.CompletionItemKindVariable,
 					Detail: protocol.NewOptional("Current FileDescriptorProto (`target: file` override)"),
+				},
+				{
+					Label:  "files",
+					Kind:   protocol.CompletionItemKindVariable,
+					Detail: protocol.NewOptional("All non-WKT FileDescriptorProtos in the generation closure (`list(FileDescriptorProto)`)"),
 				},
 				{
 					Label:  "optional",
@@ -1251,7 +1257,7 @@ func (s *Server) completeManifestYAML(
 			{"option", "Target `FileOptions` field or custom extension"},
 			{"preserve", "Restore `.proto`-authored option (`preserve: true`)"},
 			{"value", "Exact literal option value"},
-			{"cel", "Bounded-cost `celEnv: 1` expression over `file` (`optional.none()` skips)"},
+			{"cel", "Bounded-cost `celEnv: 1` expression over `file` and `files` (`optional.none()` skips)"},
 		})
 
 	case "trust":
@@ -1293,7 +1299,7 @@ var celEnv1BuiltinFunctions = []struct {
 	name string
 	sig  string
 }{
-	{"comments", "comments(desc) -> map<string, dyn> — leading/trailing/detached source comments"},
+	{"comments", "comments(desc) -> map<string, dyn> — leading/trailing/detached source comments (excluding // pb:ignore)"},
 	{"parent", "parent(desc) -> dyn? — enclosing parent descriptor"},
 	{"file", "file(desc) -> FileDescriptorProto — declaring file descriptor"},
 	{"fullName", "fullName(desc) -> string — fully qualified Protobuf name"},
@@ -1304,6 +1310,7 @@ var celEnv1BuiltinFunctions = []struct {
 	{"resolve", "resolve(fqn: string) -> dyn? — look up descriptor by fully qualified name"},
 	{"fileByName", "fileByName(path: string) -> FileDescriptorProto? — look up file by import path"},
 	{"imports", "imports(file) -> list<FileDescriptorProto> — direct imported file descriptors"},
+	{"optionImports", "optionImports(file) -> list<FileDescriptorProto> — direct Edition 2024+ import option file descriptors"},
 	{"visible", "visible(file) -> list<FileDescriptorProto> — file + direct + public transitive imports"},
 	{"references", "references(file) -> list<string> — referenced fully qualified names"},
 	{"features", "features(desc) -> google.protobuf.FeatureSet — resolved Editions FeatureSet"},
@@ -1322,8 +1329,9 @@ var celEnv1Variables = []struct {
 	doc  string
 }{
 	{"file", "Current FileDescriptorProto (`lint` rules)"},
-	{"files", "Checked list<FileDescriptorProto> (`target: package` / `target: set`)"},
+	{"files", "All checked FileDescriptorProtos (`lint` rules, uniform across all targets)"},
 	{"pkg", "Current package name string (`lint`, `target: package`)"},
+	{"packageFiles", "Package-grouped FileDescriptorProtos (`lint`, `target: package`)"},
 	{"message", "Current DescriptorProto (`lint`, `target: message`)"},
 	{"field", "Current FieldDescriptorProto (`lint`, `target: field`)"},
 	{"oneof", "Current OneofDescriptorProto (`lint`, `target: oneof`)"},
@@ -1337,10 +1345,12 @@ var celEnv1Variables = []struct {
 	{"new", "Candidate entity descriptor (`breaking` rules; nullable when deleted)"},
 	{"oldFile", "Baseline FileDescriptorProto (`breaking` entity rules)"},
 	{"newFile", "Candidate FileDescriptorProto (`breaking` entity rules)"},
-	{"oldFiles", "Baseline list<FileDescriptorProto> (`breaking`, `target: package` / `set`)"},
-	{"newFiles", "Candidate list<FileDescriptorProto> (`breaking`, `target: package` / `set`)"},
+	{"oldFiles", "All baseline FileDescriptorProtos (`breaking` rules, uniform across all targets)"},
+	{"newFiles", "All candidate FileDescriptorProtos (`breaking` rules, uniform across all targets)"},
 	{"oldPackage", "Baseline package name (`breaking`, `target: package`)"},
 	{"newPackage", "Candidate package name (`breaking`, `target: package`)"},
+	{"oldPackageFiles", "Baseline package-grouped FileDescriptorProtos (`breaking`, `target: package`)"},
+	{"newPackageFiles", "Candidate package-grouped FileDescriptorProtos (`breaking`, `target: package`)"},
 }
 
 func completeRulesYAML(raw []byte, offset int, linePrefix string) []protocol.CompletionItem {
@@ -1392,8 +1402,9 @@ func completeRulesYAML(raw []byte, offset int, linePrefix string) []protocol.Com
 		{"params", "Typed rule parameters (`name`, `type`, `default`)"},
 		{"cel", "Boolean `celEnv: 1` invariant (`true` = pass, `false` = finding)"},
 		{"message", "Static string or `{ cel: <string-expr> }` finding message"},
-		{"fix", "Deterministic quick-fix `{ replacement_cel: <string-expr> }`"},
+		{"fix", "Deterministic quick-fix `{ replacement_cel: <string-expr>, span?: <mode> }`"},
 		{"replacement_cel", "CEL expression yielding replacement source text"},
+		{"span", "Quick-fix replacement span (`name`, `declaration`, `file`, `package`)"},
 		{"name", "Function or parameter name"},
 		{"type", "Closed `celEnv: 1` parameter type (`bool`, `int`, `uint`, `double`, `string`, `list<T>`, `map<K,V>`)"},
 		{"default", "Default parameter literal"},
