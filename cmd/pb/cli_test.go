@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
@@ -22,6 +23,7 @@ import (
 
 	"github.com/greatliontech/pb/internal/config"
 	"github.com/greatliontech/pb/internal/fetch"
+	"github.com/greatliontech/pb/internal/gen"
 	"github.com/greatliontech/pb/internal/pbtest"
 )
 
@@ -1548,7 +1550,100 @@ generate:
 		t.Fatalf("pb generate --check --diff: code=%d stderr=%q stdout=%q", resChkDiff.code, resChkDiff.stderr, resChkDiff.stdout)
 	}
 
-	// 4. `pb generate` writes files cleanly; subsequent `--check`, `-d`, and `--check -d` all exit 0 with empty stdout/stderr!
+	// 3b. `--format` validation: reject unknown/empty format and `--format json` without `--check` or `-d`.
+	if resBadFmt := execCLI(t, sb.WorkDir, envMap, "", nil, nil, "generate", "--check", "--format", "xml"); resBadFmt.code == 0 || !strings.Contains(resBadFmt.stderr, "invalid --format") {
+		t.Fatalf("expected invalid --format error, got %+v", resBadFmt)
+	}
+	if resEmptyFmtChk := execCLI(t, sb.WorkDir, envMap, "", nil, nil, "generate", "--check", "--format", ""); resEmptyFmtChk.code == 0 || !strings.Contains(resEmptyFmtChk.stderr, "invalid --format") {
+		t.Fatalf("expected invalid --format error for --check --format \"\", got %+v", resEmptyFmtChk)
+	}
+	if resEmptyFmt := execCLI(t, sb.WorkDir, envMap, "", nil, nil, "generate", "--format", ""); resEmptyFmt.code == 0 || !strings.Contains(resEmptyFmt.stderr, "invalid --format") {
+		t.Fatalf("expected invalid --format error for --format \"\", got %+v", resEmptyFmt)
+	}
+	if resJsonNoFlag := execCLI(t, sb.WorkDir, envMap, "", nil, nil, "generate", "--format", "json"); resJsonNoFlag.code == 0 || !strings.Contains(resJsonNoFlag.stderr, "--format json requires --check or --diff") {
+		t.Fatalf("expected --format json requires --check or --diff error, got %+v", resJsonNoFlag)
+	}
+	if _, err := os.Stat(filepath.Join(sb.WorkDir, "gen/bin.dat")); err == nil {
+		t.Fatalf("rejected --format json created gen/bin.dat")
+	}
+
+	// 3c. `--format json` with `--check`, `-d`, and `--check -d` (also from nested subdir verifying canonical abs_path).
+	canonWorkDir, err := filepath.EvalSymlinks(sb.WorkDir)
+	if err != nil {
+		canonWorkDir = sb.WorkDir
+	}
+	parseDriftNDJSON := func(t *testing.T, raw string) []gen.DriftJSONRecord {
+		t.Helper()
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
+			return nil
+		}
+		lines := strings.Split(trimmed, "\n")
+		out := make([]gen.DriftJSONRecord, 0, len(lines))
+		for _, ln := range lines {
+			var rec gen.DriftJSONRecord
+			if err := json.Unmarshal([]byte(ln), &rec); err != nil {
+				t.Fatalf("invalid NDJSON line %q: %v", ln, err)
+			}
+			out = append(out, rec)
+		}
+		return out
+	}
+
+	resJsonChk := execCLI(t, sb.WorkDir, envMap, "", nil, nil, "generate", "--check", "--format", "json")
+	if resJsonChk.code != 1 || resJsonChk.stderr != "" {
+		t.Fatalf("pb generate --check --format json: code=%d stderr=%q stdout=%q", resJsonChk.code, resJsonChk.stderr, resJsonChk.stdout)
+	}
+	recsNoDiff := parseDriftNDJSON(t, resJsonChk.stdout)
+	if len(recsNoDiff) != 5 {
+		t.Fatalf("expected 5 NDJSON records, got %d: %+v", len(recsNoDiff), recsNoDiff)
+	}
+	wantMeta := []gen.DriftJSONRecord{
+		{Path: "gen/a.txt", AbsPath: filepath.ToSlash(filepath.Join(canonWorkDir, "gen/a.txt")), Kind: gen.DriftModified, Binary: false, Line: 1},
+		{Path: "gen/bin.dat", AbsPath: filepath.ToSlash(filepath.Join(canonWorkDir, "gen/bin.dat")), Kind: gen.DriftMissing, Binary: true, Line: 0},
+		{Path: "gen/dead/.gitkeep", AbsPath: filepath.ToSlash(filepath.Join(canonWorkDir, "gen/dead/.gitkeep")), Kind: gen.DriftExtra, Binary: false, Line: 0},
+		{Path: "gen/empty.txt", AbsPath: filepath.ToSlash(filepath.Join(canonWorkDir, "gen/empty.txt")), Kind: gen.DriftMissing, Binary: false, Line: 0},
+		{Path: "gen/extra.txt", AbsPath: filepath.ToSlash(filepath.Join(canonWorkDir, "gen/extra.txt")), Kind: gen.DriftExtra, Binary: false, Line: 1},
+	}
+	for i, want := range wantMeta {
+		got := recsNoDiff[i]
+		if got != want {
+			t.Fatalf("record[%d] (--check --format json):\ngot:  %+v\nwant: %+v", i, got, want)
+		}
+	}
+
+	resJsonDiff := execCLI(t, sb.WorkDir, envMap, "", nil, nil, "generate", "-d", "--format", "json")
+	if resJsonDiff.code != 0 || resJsonDiff.stderr != "" {
+		t.Fatalf("pb generate -d --format json: code=%d stderr=%q stdout=%q", resJsonDiff.code, resJsonDiff.stderr, resJsonDiff.stdout)
+	}
+	resJsonChkDiff := execCLI(t, sb.WorkDir, envMap, "", nil, nil, "generate", "--check", "-d", "--format", "json")
+	if resJsonChkDiff.code != 1 || resJsonChkDiff.stderr != "" || resJsonChkDiff.stdout != resJsonDiff.stdout {
+		t.Fatalf("pb generate --check -d --format json: code=%d stderr=%q stdout=%q", resJsonChkDiff.code, resJsonChkDiff.stderr, resJsonChkDiff.stdout)
+	}
+	recsWithDiff := parseDriftNDJSON(t, resJsonChkDiff.stdout)
+	if len(recsWithDiff) != 5 {
+		t.Fatalf("expected 5 NDJSON diff records, got %d", len(recsWithDiff))
+	}
+	if !strings.Contains(recsWithDiff[0].Diff, "--- gen/a.txt\n+++ gen/a.txt\n@@ -1,2 +1,2 @@\n hello\n-stale\n+world\n") {
+		t.Fatalf("unexpected diff on gen/a.txt: %q", recsWithDiff[0].Diff)
+	}
+	if recsWithDiff[1].Diff != "" || !recsWithDiff[1].Binary {
+		t.Fatalf("binary record should omit diff: %+v", recsWithDiff[1])
+	}
+	if recsWithDiff[2].Diff != "--- gen/dead/.gitkeep\n+++ /dev/null\n" || recsWithDiff[3].Diff != "--- /dev/null\n+++ gen/empty.txt\n" {
+		t.Fatalf("empty file JSON diffs mismatch: extra=%q missing=%q", recsWithDiff[2].Diff, recsWithDiff[3].Diff)
+	}
+	// Running from nested subdirectory `acme/v1` still reports exact canonical `abs_path`.
+	resSubJson := execCLI(t, filepath.Join(sb.WorkDir, "acme/v1"), envMap, "", nil, nil, "generate", "--check", "--format", "json")
+	if resSubJson.code != 1 || resSubJson.stderr != "" {
+		t.Fatalf("subdir pb generate --check --format json failed: %+v", resSubJson)
+	}
+	subRecs := parseDriftNDJSON(t, resSubJson.stdout)
+	if len(subRecs) != 5 || subRecs[0].AbsPath != wantMeta[0].AbsPath {
+		t.Fatalf("subdir abs_path mismatch: got=%+v want=%q", subRecs, wantMeta[0].AbsPath)
+	}
+
+	// 4. `pb generate` writes files cleanly; subsequent `--check`, `-d`, `--check -d`, and `--format json` all exit 0 with empty stdout/stderr!
 	resGen := execCLI(t, sb.WorkDir, envMap, "", nil, nil, "generate")
 	if resGen.code != 0 || resGen.stderr != "" {
 		t.Fatalf("pb generate write mode failed: %+v", resGen)
@@ -1557,6 +1652,9 @@ generate:
 		{"generate", "--check"},
 		{"generate", "-d"},
 		{"generate", "--check", "-d"},
+		{"generate", "--check", "--format", "json"},
+		{"generate", "-d", "--format", "json"},
+		{"generate", "--check", "-d", "--format", "json"},
 	} {
 		res := execCLI(t, sb.WorkDir, envMap, "", nil, nil, args...)
 		if res.code != 0 || res.stdout != "" || res.stderr != "" {

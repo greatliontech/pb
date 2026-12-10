@@ -147,6 +147,8 @@ func TestCompletionStaticEnumsFileFiltersAndNoArgs(t *testing.T) {
 		{"lint format prefix", []string{"lint", "--format", "j"}, []string{"json"}},
 		{"breaking format", []string{"breaking", "--format", ""}, []string{"text", "json"}},
 		{"check format", []string{"check", "--format", "t"}, []string{"text"}},
+		{"generate format all", []string{"generate", "--format", ""}, []string{"text", "json"}},
+		{"generate format prefix", []string{"generate", "--format", "j"}, []string{"json"}},
 		{"convert from", []string{"convert", "--from", ""}, []string{"bin", "json", "textproto"}},
 		{"convert to prefix", []string{"convert", "--to", "te"}, []string{"textproto"}},
 		{"generate runner", []string{"generate", "--runner", ""}, []string{"auto", "native", "docker", "podman"}},
@@ -168,6 +170,11 @@ func TestCompletionStaticEnumsFileFiltersAndNoArgs(t *testing.T) {
 				t.Fatalf("values = %v, want %v", got.values, tc.want)
 			}
 		})
+	}
+	genFmtComp := runComplete(t, tmp, nil, nil, nil, "generate", "--format", "")
+	if genFmtComp.descs["text"] != "drift summary or unified diffs on stdout" ||
+		genFmtComp.descs["json"] != "NDJSON drift records on stdout" {
+		t.Fatalf("generate --format descriptions = %v, want stdout drift descriptions", genFmtComp.descs)
 	}
 
 	// 2. Typed file and directory filter flags/args.

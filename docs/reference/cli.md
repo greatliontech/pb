@@ -37,7 +37,7 @@ When explicit `[targets...]` are supplied, each target may be a `.proto` file pa
 
 ### Standard Streams and Exit Codes
 
-- **`stdout`**: Primary command artifacts only (`FileDescriptorSet` bytes from `pb build -o -`, transcoded payloads from `pb convert -o -`, formatted source from `pb fmt`, drift summaries and unified diffs from `pb generate --check` / `-d`, NDJSON findings from `--format json`, file listings from `pb ls-files`, graph/chain output from `pb dep graph` / `pb dep why`, digests from `pb plugin build` / `pb plugin push`, migration summaries from `pb migrate`, and JSON-RPC frames from `pb lsp`).
+- **`stdout`**: Primary command artifacts only (`FileDescriptorSet` bytes from `pb build -o -`, transcoded payloads from `pb convert -o -`, formatted source from `pb fmt`, drift summaries, unified diffs, and NDJSON drift records from `pb generate --check` / `-d`, NDJSON findings from `--format json`, file listings from `pb ls-files`, graph/chain output from `pb dep graph` / `pb dep why`, digests from `pb plugin build` / `pb plugin push`, migration summaries from `pb migrate`, and JSON-RPC frames from `pb lsp`).
 - **`stderr`**: Human-readable lint/breaking findings (`--format text`), rule test failures, and `pb: <error>` failure messages.
 - **Exit `0`**: Command succeeded (`pb lint`, `pb breaking`, and `pb check` exit `0` when zero `error`-severity findings remain after suppressions, even if `warning` findings are emitted; `pb migrate` exits `0` only when zero unmapped `!!` facts remain).
 - **Exit `1`**: Compilation error, configuration/schema error, lockfile drift under `--locked`, provenance or digest verification failure, unsuppressed `error`-severity finding, failed `pb test` assertion, unformatted file under `pb fmt --check` / `--exit-code`, generated output drift under `pb generate --check`, or unmapped `!!` fact during `pb migrate`.
@@ -142,8 +142,9 @@ Compile `generate.inputs` (or repeatable `--job <name>` under `generate.jobs.<na
 | :--- | :--- | :--- | :--- | :--- |
 | `--job <name>` | — | `string[]` | `[]` | Execute named generation job `generate.jobs.<name>` in flag order instead of top-level `generate` (repeatable; mutually exclusive with `--all-jobs`; rejects empty, duplicate, or undefined names). |
 | `--all-jobs` | — | `bool` | `false` | Run top-level `generate` (when `plugins` is non-empty) followed by all `generate.jobs.*` in lexical order (mutually exclusive with `--job`). |
-| `--check` | — | `bool` | `false` | Verify generated files match disk without writing output files or modifying `pb.lock` (prints `<kind>\t<path>` drift lines to `stdout` unless `-d` is also passed, and exits `1` on drift). |
-| `--diff` | `-d` | `bool` | `false` | Print unified diffs of generated output changes to `stdout` without writing output files or modifying `pb.lock` (exits `0` unless `--check` is also set). |
+| `--check` | — | `bool` | `false` | Verify generated files match disk without writing output files or modifying `pb.lock` (prints `<kind>\t<path>` drift lines to `stdout` under `--format text` unless `-d` is also passed, or NDJSON under `--format json`, and exits `1` on drift). |
+| `--diff` | `-d` | `bool` | `false` | Print unified diffs of generated output changes to `stdout` (or include `diff` in `--format json` records) without writing output files or modifying `pb.lock` (exits `0` unless `--check` is also set). |
+| `--format <fmt>` | — | `string` | `"text"` | Drift output format when `--check` or `-d`/`--diff` is set: `text` (default) or `json` (NDJSON records `{path, abs_path, kind, binary, line, diff}` on `stdout`; rejected without `--check` or `-d`). |
 | `--plugin-override <ref>=<target>` | — | `string[]` | `[]` | Substitute local executable or OCI Image Layout directory for `<ref>` in this invocation without modifying `pb.lock` (repeatable). |
 | `--runner <mode>` | — | `string` | `""` | Execution backend override: `auto`, `native`, `docker`, or `podman` (overrides `PBRUNNER` and `pb/config.yaml` `runner`). |
 | `--plugin-pull <policy>` | — | `string` | `""` | OCI image pull policy override: `if-not-present`, `always`, or `never` (overrides `PBPLUGINPULL` and `pb/config.yaml` `plugin_pull`). |
@@ -154,6 +155,7 @@ Compile `generate.inputs` (or repeatable `--job <name>` under `generate.jobs.<na
 ```sh
 pb generate
 pb generate --check -d --locked
+pb generate --check -d --format json --locked
 pb generate --job go --job ts --locked --plugin-pull never
 pb generate --all-jobs --locked
 pb generate --plugin-override ghcr.io/acme/protoc-gen-go:v1.0.0=./bin/protoc-gen-go

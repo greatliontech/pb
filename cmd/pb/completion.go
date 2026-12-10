@@ -44,6 +44,11 @@ var (
 		cobra.CompletionWithDesc("json", "NDJSON diagnostics on stdout"),
 	}
 
+	generateFormatCompletions = []cobra.Completion{
+		cobra.CompletionWithDesc("text", "drift summary or unified diffs on stdout"),
+		cobra.CompletionWithDesc("json", "NDJSON drift records on stdout"),
+	}
+
 	payloadEncodingCompletions = []cobra.Completion{
 		cobra.CompletionWithDesc("bin", "Protobuf binary wire format"),
 		cobra.CompletionWithDesc("json", "canonical ProtoJSON"),

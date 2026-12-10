@@ -4,6 +4,7 @@ import (
 	"archive/tar"
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -4418,16 +4419,63 @@ func TestPropertyCheckDiskMatchesCommitBijection(t *testing.T) {
 			}
 		}
 
-		// Formatting helpers MUST produce non-empty output iff len(drifts) > 0.
-		var sumBuf, diffBuf bytes.Buffer
+		// Formatting helpers MUST produce non-empty output iff len(drifts) > 0, and
+		// FormatDriftJSON (with and without diff) MUST agree exactly on path, abs_path,
+		// kind, binary, and first hunk line.
+		var sumBuf, diffBuf, jsonNoDiffBuf, jsonDiffBuf bytes.Buffer
 		if err := FormatDriftSummary(&sumBuf, drifts); err != nil {
 			rt.Fatalf("FormatDriftSummary: %v", err)
 		}
 		if err := FormatDriftDiff(&diffBuf, drifts); err != nil {
 			rt.Fatalf("FormatDriftDiff: %v", err)
 		}
-		if (len(drifts) > 0) != (sumBuf.Len() > 0) || (len(drifts) > 0) != (diffBuf.Len() > 0) {
-			rt.Fatalf("formatter emptiness mismatch: drifts=%d sum=%q diff=%q", len(drifts), sumBuf.String(), diffBuf.String())
+		if err := FormatDriftJSON(&jsonNoDiffBuf, drifts, false); err != nil {
+			rt.Fatalf("FormatDriftJSON(includeDiff=false): %v", err)
+		}
+		if err := FormatDriftJSON(&jsonDiffBuf, drifts, true); err != nil {
+			rt.Fatalf("FormatDriftJSON(includeDiff=true): %v", err)
+		}
+		if (len(drifts) > 0) != (sumBuf.Len() > 0) ||
+			(len(drifts) > 0) != (diffBuf.Len() > 0) ||
+			(len(drifts) > 0) != (jsonNoDiffBuf.Len() > 0) ||
+			(len(drifts) > 0) != (jsonDiffBuf.Len() > 0) {
+			rt.Fatalf("formatter emptiness mismatch: drifts=%d sum=%d diff=%d json=%d jsonDiff=%d",
+				len(drifts), sumBuf.Len(), diffBuf.Len(), jsonNoDiffBuf.Len(), jsonDiffBuf.Len())
+		}
+		if len(drifts) > 0 {
+			noDiffLines := strings.Split(strings.TrimSuffix(jsonNoDiffBuf.String(), "\n"), "\n")
+			withDiffLines := strings.Split(strings.TrimSuffix(jsonDiffBuf.String(), "\n"), "\n")
+			if len(noDiffLines) != len(drifts) || len(withDiffLines) != len(drifts) {
+				rt.Fatalf("NDJSON line count mismatch: drifts=%d noDiff=%d withDiff=%d", len(drifts), len(noDiffLines), len(withDiffLines))
+			}
+			for i, d := range drifts {
+				var rNoDiff, rWithDiff DriftJSONRecord
+				if err := json.Unmarshal([]byte(noDiffLines[i]), &rNoDiff); err != nil {
+					rt.Fatalf("unmarshal noDiff[%d]: %v", i, err)
+				}
+				if err := json.Unmarshal([]byte(withDiffLines[i]), &rWithDiff); err != nil {
+					rt.Fatalf("unmarshal withDiff[%d]: %v", i, err)
+				}
+				if rNoDiff.Path != d.Path || rWithDiff.Path != d.Path ||
+					rNoDiff.AbsPath != d.AbsPath || rWithDiff.AbsPath != d.AbsPath ||
+					rNoDiff.Kind != d.Kind || rWithDiff.Kind != d.Kind ||
+					rNoDiff.Binary != d.isBinary() || rWithDiff.Binary != d.isBinary() {
+					rt.Fatalf("NDJSON metadata mismatch[%d]: noDiff=%+v withDiff=%+v drift=%+v", i, rNoDiff, rWithDiff, d)
+				}
+				if rNoDiff.Line != rWithDiff.Line {
+					rt.Fatalf("NDJSON line mismatch[%d]: noDiff=%d withDiff=%d drift=%+v", i, rNoDiff.Line, rWithDiff.Line, d)
+				}
+				if rNoDiff.Diff != "" {
+					rt.Fatalf("NDJSON includeDiff=false emitted diff[%d]: %q", i, rNoDiff.Diff)
+				}
+				if d.isBinary() {
+					if rWithDiff.Line != 0 || rWithDiff.Diff != "" {
+						rt.Fatalf("binary NDJSON record[%d] carried line=%d or diff=%q", i, rWithDiff.Line, rWithDiff.Diff)
+					}
+				} else if rWithDiff.Diff == "" {
+					rt.Fatalf("text NDJSON includeDiff=true[%d] omitted diff for %+v", i, d)
+				}
+			}
 		}
 
 		// Invariant (b): Commit and verify CheckDisk == exact symmetric difference `before Δ after`.
@@ -4478,8 +4526,9 @@ func TestPropertyCheckDiskMatchesCommitBijection(t *testing.T) {
 		}
 		for i := range want {
 			g, w := drifts[i], want[i]
-			if g.Path != w.Path || g.Kind != w.Kind || g.Binary != w.Binary || !bytes.Equal(g.OldBytes, w.OldBytes) || !bytes.Equal(g.NewBytes, w.NewBytes) {
-				rt.Fatalf("drift[%d] mismatch:\ngot:  %#v\nwant: %#v", i, g, w)
+			wantAbs := filepath.ToSlash(filepath.Join(st.baseDir, filepath.FromSlash(w.Path)))
+			if g.Path != w.Path || g.AbsPath != wantAbs || g.Kind != w.Kind || g.Binary != w.Binary || !bytes.Equal(g.OldBytes, w.OldBytes) || !bytes.Equal(g.NewBytes, w.NewBytes) {
+				rt.Fatalf("drift[%d] mismatch:\ngot:  %#v\nwant: %#v (abs=%q)", i, g, w, wantAbs)
 			}
 		}
 
@@ -5334,6 +5383,143 @@ generate:
 		}
 		if postNC, err := stNC.CheckDisk(); err != nil || len(postNC) != 0 {
 			t.Fatalf("nested clean stale-case post-Commit CheckDisk: err=%v drifts=%#v", err, postNC)
+		}
+	}
+}
+
+type failDriftWriter struct {
+	err error
+}
+
+func (f failDriftWriter) Write([]byte) (int, error) {
+	return 0, f.err
+}
+
+func TestFormatDriftJSONMatrix(t *testing.T) {
+	t.Parallel()
+
+	tenOld := []byte("l1\nl2\nl3\nl4\nl5\nl6\nl7\n<old & stale>\nl9\nl10\n")
+	tenNew := []byte("l1\nl2\nl3\nl4\nl5\nl6\nl7\n<new & fresh>\nl9\nl10\n")
+
+	drifts := []OutputDrift{
+		{Path: "gen/offset.go", AbsPath: "/ws/gen/offset.go", Kind: DriftModified, OldBytes: tenOld, NewBytes: tenNew},
+		{Path: "gen/was_empty.txt", AbsPath: "/ws/gen/was_empty.txt", Kind: DriftModified, OldBytes: []byte{}, NewBytes: []byte("filled\n")},
+		{Path: "gen/now_empty.txt", AbsPath: "/ws/gen/now_empty.txt", Kind: DriftModified, OldBytes: []byte("gone\n"), NewBytes: []byte{}},
+		{Path: "gen/missing.txt", AbsPath: "/ws/gen/missing.txt", Kind: DriftMissing, NewBytes: []byte("created\n")},
+		{Path: "gen/missing_empty.txt", AbsPath: "/ws/gen/missing_empty.txt", Kind: DriftMissing, NewBytes: []byte{}},
+		{Path: "gen/extra.txt", AbsPath: "/ws/gen/extra.txt", Kind: DriftExtra, OldBytes: []byte("stale\n")},
+		{Path: "gen/extra_empty.txt", AbsPath: "/ws/gen/extra_empty.txt", Kind: DriftExtra, OldBytes: []byte{}},
+		{Path: "gen/bin_missing.dat", AbsPath: "/ws/gen/bin_missing.dat", Kind: DriftMissing, NewBytes: []byte{0x00, 0x01}},
+		{Path: "gen/bin_mod.dat", AbsPath: "/ws/gen/bin_mod.dat", Kind: DriftModified, OldBytes: []byte("a"), NewBytes: []byte{0x00}},
+		{Path: "gen/nonreg_link", AbsPath: "/ws/gen/nonreg_link", Kind: DriftExtra, Binary: true},
+	}
+
+	var emptyBuf bytes.Buffer
+	if err := FormatDriftJSON(&emptyBuf, nil, true); err != nil || emptyBuf.Len() != 0 {
+		t.Fatalf("empty drifts FormatDriftJSON: err=%v out=%q", err, emptyBuf.String())
+	}
+
+	// Verify writer error propagation.
+	sentinel := errors.New("disk full")
+	if err := FormatDriftJSON(failDriftWriter{err: sentinel}, drifts[:1], true); !errors.Is(err, sentinel) {
+		t.Fatalf("FormatDriftJSON writer error = %v, want %v", err, sentinel)
+	}
+
+	var noDiffBuf, withDiffBuf bytes.Buffer
+	if err := FormatDriftJSON(&noDiffBuf, drifts, false); err != nil {
+		t.Fatalf("FormatDriftJSON(includeDiff=false): %v", err)
+	}
+	if err := FormatDriftJSON(&withDiffBuf, drifts, true); err != nil {
+		t.Fatalf("FormatDriftJSON(includeDiff=true): %v", err)
+	}
+
+	// HTML metacharacters (<, >, &) in unified diffs MUST NOT be escaped as \u003c/\u003e/\u0026.
+	if strings.Contains(withDiffBuf.String(), `\u003c`) || strings.Contains(withDiffBuf.String(), `\u0026`) {
+		t.Fatalf("FormatDriftJSON unexpectedly HTML-escaped diff:\n%s", withDiffBuf.String())
+	}
+	if !strings.Contains(withDiffBuf.String(), "<new & fresh>") {
+		t.Fatalf("FormatDriftJSON missing unescaped diff text:\n%s", withDiffBuf.String())
+	}
+
+	noDiffLines := strings.Split(strings.TrimSuffix(noDiffBuf.String(), "\n"), "\n")
+	withDiffLines := strings.Split(strings.TrimSuffix(withDiffBuf.String(), "\n"), "\n")
+	if len(noDiffLines) != len(drifts) || len(withDiffLines) != len(drifts) {
+		t.Fatalf("line counts: noDiff=%d withDiff=%d want=%d", len(noDiffLines), len(withDiffLines), len(drifts))
+	}
+
+	wantLines := []int{5, 0, 1, 0, 0, 1, 0, 0, 0, 0}
+	wantBins := []bool{false, false, false, false, false, false, false, true, true, true}
+	for i, d := range drifts {
+		var rNo, rYes DriftJSONRecord
+		if err := json.Unmarshal([]byte(noDiffLines[i]), &rNo); err != nil {
+			t.Fatalf("unmarshal noDiff[%d]: %v", i, err)
+		}
+		if err := json.Unmarshal([]byte(withDiffLines[i]), &rYes); err != nil {
+			t.Fatalf("unmarshal withDiff[%d]: %v", i, err)
+		}
+		if rNo.Path != d.Path || rNo.AbsPath != d.AbsPath || rNo.Kind != d.Kind || rNo.Binary != wantBins[i] || rNo.Line != wantLines[i] || rNo.Diff != "" {
+			t.Fatalf("noDiff[%d] = %+v, want path=%q abs=%q kind=%q bin=%v line=%d diff=\"\"",
+				i, rNo, d.Path, d.AbsPath, d.Kind, wantBins[i], wantLines[i])
+		}
+		if rYes.Path != d.Path || rYes.AbsPath != d.AbsPath || rYes.Kind != d.Kind || rYes.Binary != wantBins[i] || rYes.Line != wantLines[i] {
+			t.Fatalf("withDiff[%d] = %+v, want path=%q abs=%q kind=%q bin=%v line=%d",
+				i, rYes, d.Path, d.AbsPath, d.Kind, wantBins[i], wantLines[i])
+		}
+		// Verify `"binary"` is always present on the wire (even when false), while `line` and `diff`
+		// are strictly omitted when zero/empty (not emitted as `0` or `""`).
+		var rawNo map[string]any
+		if err := json.Unmarshal([]byte(noDiffLines[i]), &rawNo); err != nil {
+			t.Fatal(err)
+		}
+		if rawBin, hasBin := rawNo["binary"]; !hasBin || rawBin != wantBins[i] {
+			t.Fatalf("noDiff[%d] wire binary key = (%v, %v), want (%v, true): %s", i, rawBin, hasBin, wantBins[i], noDiffLines[i])
+		}
+		if _, hasDiff := rawNo["diff"]; hasDiff {
+			t.Fatalf("noDiff[%d] should omit diff key: %s", i, noDiffLines[i])
+		}
+		if wantLines[i] == 0 {
+			if _, hasLine := rawNo["line"]; hasLine {
+				t.Fatalf("noDiff[%d] should omit line=0 key: %s", i, noDiffLines[i])
+			}
+		}
+		if wantBins[i] {
+			if rYes.Diff != "" {
+				t.Fatalf("binary withDiff[%d] must omit diff: %q", i, rYes.Diff)
+			}
+		} else if rYes.Diff == "" {
+			t.Fatalf("text withDiff[%d] must include diff", i)
+		}
+	}
+
+	// Verify CheckDisk canonicalizes symlinked parent directories in AbsPath.
+	if runtime.GOOS != "windows" {
+		parent := t.TempDir()
+		realBase := filepath.Join(parent, "real")
+		linkBase := filepath.Join(parent, "link")
+		if err := os.MkdirAll(filepath.Join(realBase, "gen"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(realBase, linkBase); err != nil {
+			t.Fatal(err)
+		}
+		st, err := newOutputStaging(outputSafetyGuards{BaseDir: linkBase, ResolutionRoots: []string{linkBase}}, true, []config.PluginSpec{{Ref: "ghcr.io/a/p:v1", Out: "gen", Clean: true}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := st.RecordPluginResponse(0, "p", nil, marshalFiles(t, map[string]string{"ok.go": "package gen\n"})); err != nil {
+			t.Fatal(err)
+		}
+		linkDrifts, err := st.CheckDisk()
+		if err != nil {
+			t.Fatalf("CheckDisk via symlinked base: %v", err)
+		}
+		canonReal, err := filepath.EvalSymlinks(realBase)
+		if err != nil {
+			t.Fatal(err)
+		}
+		wantAbs := filepath.ToSlash(filepath.Join(canonReal, "gen", "ok.go"))
+		if len(linkDrifts) != 1 || linkDrifts[0].Path != "gen/ok.go" || linkDrifts[0].AbsPath != wantAbs || linkDrifts[0].Kind != DriftMissing {
+			t.Fatalf("symlinked base drift = %+v, want path=gen/ok.go abs=%q kind=missing", linkDrifts, wantAbs)
 		}
 	}
 }

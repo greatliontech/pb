@@ -515,12 +515,18 @@ func Generate(ctx context.Context, opts GenerateOptions) (*GenerateReport, error
 		var allDrifts []OutputDrift
 		for pi, drifts := range driftsPerUnit {
 			for _, d := range drifts {
+				if d.AbsPath == "" {
+					d.AbsPath = filepath.ToSlash(filepath.Join(plans[pi].staging.baseDir, filepath.FromSlash(d.Path)))
+				}
 				d.Path = displayDriftPath(displayBase, plans[pi].staging.baseDir, d.Path)
 				allDrifts = append(allDrifts, d)
 			}
 		}
 		slices.SortFunc(allDrifts, func(a, b OutputDrift) int {
-			return strings.Compare(a.Path, b.Path)
+			if c := strings.Compare(a.Path, b.Path); c != 0 {
+				return c
+			}
+			return strings.Compare(a.AbsPath, b.AbsPath)
 		})
 		rep := &GenerateReport{
 			Drifts:     allDrifts,

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/rand"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -42,10 +43,37 @@ const (
 // drift checking (`REQ-codegen-atomic-output`).
 type OutputDrift struct {
 	Path     string    // slash-normalized display path
+	AbsPath  string    // slash-normalized absolute host path under the canonicalized unit base directory
 	Kind     DriftKind // missing, modified, or extra
 	OldBytes []byte    // on-disk bytes (nil when missing or non-regular)
 	NewBytes []byte    // staged bytes (nil when extra)
 	Binary   bool      // true when old/new contains NUL bytes or on-disk entry is non-regular
+}
+
+// DriftJSONRecord is the newline-delimited JSON encoding of one `OutputDrift`
+// written by `FormatDriftJSON` (`REQ-codegen-atomic-output`).
+type DriftJSONRecord struct {
+	Path    string    `json:"path"`           // slash-normalized display path
+	AbsPath string    `json:"abs_path"`       // slash-normalized absolute host path under the canonicalized unit base directory
+	Kind    DriftKind `json:"kind"`           // missing, modified, or extra
+	Binary  bool      `json:"binary"`         // true when either side is binary or on-disk entry is non-regular
+	Line    int       `json:"line,omitempty"` // 1-based starting old line of the first 3-line-context unified diff hunk (omitted when 0)
+	Diff    string    `json:"diff,omitempty"` // 3-line-context unified diff when -d/--diff is set and !Binary
+}
+
+func (d OutputDrift) isBinary() bool {
+	return d.Binary || isBinaryBytes(d.OldBytes) || isBinaryBytes(d.NewBytes)
+}
+
+func (d OutputDrift) diffNames() (oldName, newName string) {
+	oldName, newName = d.Path, d.Path
+	switch d.Kind {
+	case DriftMissing:
+		oldName = "/dev/null"
+	case DriftExtra:
+		newName = "/dev/null"
+	}
+	return oldName, newName
 }
 
 // FormatDriftSummary writes deterministic `<kind>\t<path>` lines for `drifts`.
@@ -62,14 +90,8 @@ func FormatDriftSummary(w io.Writer, drifts []OutputDrift) error {
 // diff notices when either side contains NUL bytes or is non-regular) for `drifts`.
 func FormatDriftDiff(w io.Writer, drifts []OutputDrift) error {
 	for _, d := range drifts {
-		oldName, newName := d.Path, d.Path
-		switch d.Kind {
-		case DriftMissing:
-			oldName = "/dev/null"
-		case DriftExtra:
-			newName = "/dev/null"
-		}
-		if d.Binary || isBinaryBytes(d.OldBytes) || isBinaryBytes(d.NewBytes) {
+		oldName, newName := d.diffNames()
+		if d.isBinary() {
 			if _, err := fmt.Fprintf(w, "Binary files %s and %s differ\n", oldName, newName); err != nil {
 				return err
 			}
@@ -79,6 +101,37 @@ func FormatDriftDiff(w io.Writer, drifts []OutputDrift) error {
 			if _, err := w.Write(diff); err != nil {
 				return err
 			}
+		}
+	}
+	return nil
+}
+
+// FormatDriftJSON writes deterministic newline-delimited JSON (`DriftJSONRecord`)
+// entries for `drifts`. When `includeDiff` is true, non-binary entries include
+// their 3-line-context unified diff in `diff`.
+func FormatDriftJSON(w io.Writer, drifts []OutputDrift, includeDiff bool) error {
+	enc := json.NewEncoder(w)
+	enc.SetEscapeHTML(false)
+	for _, d := range drifts {
+		bin := d.isBinary()
+		rec := DriftJSONRecord{
+			Path:    d.Path,
+			AbsPath: d.AbsPath,
+			Kind:    d.Kind,
+			Binary:  bin,
+		}
+		if !bin {
+			if includeDiff {
+				oldName, newName := d.diffNames()
+				diff, firstLine := format.UnifiedNamesWithFirstLine(oldName, newName, d.OldBytes, d.NewBytes)
+				rec.Line = firstLine
+				rec.Diff = string(diff)
+			} else {
+				rec.Line = format.FirstDiffOldLine(d.OldBytes, d.NewBytes)
+			}
+		}
+		if err := enc.Encode(rec); err != nil {
+			return err
 		}
 	}
 	return nil
@@ -646,8 +699,14 @@ func (s *outputStaging) CheckDisk() ([]OutputDrift, error) {
 		}
 	}
 
+	for i := range drifts {
+		drifts[i].AbsPath = filepath.ToSlash(filepath.Join(s.baseDir, filepath.FromSlash(drifts[i].Path)))
+	}
 	slices.SortFunc(drifts, func(a, b OutputDrift) int {
-		return strings.Compare(a.Path, b.Path)
+		if c := strings.Compare(a.Path, b.Path); c != 0 {
+			return c
+		}
+		return strings.Compare(a.AbsPath, b.AbsPath)
 	})
 	return drifts, nil
 }

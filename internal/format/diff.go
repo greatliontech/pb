@@ -21,19 +21,28 @@ func Unified(path string, old, new []byte) []byte {
 // header labels (for example `/dev/null` and `<path>` when a file is created or
 // deleted). Returns nil only when both labels and bytes are equal.
 func UnifiedNames(oldName, newName string, old, new []byte) []byte {
+	diff, _ := UnifiedNamesWithFirstLine(oldName, newName, old, new)
+	return diff
+}
+
+// UnifiedNamesWithFirstLine formats a 3-line-context unified diff with explicit
+// old/new header labels and returns the 1-based starting old line number of the
+// first hunk (0 when the diff has no hunks or the first hunk starts at old line 0,
+// such as newly created or previously 0-byte files).
+func UnifiedNamesWithFirstLine(oldName, newName string, old, new []byte) ([]byte, int) {
 	if bytes.Equal(old, new) {
 		if oldName == newName {
-			return nil
+			return nil, 0
 		}
-		return []byte("--- " + oldName + "\n+++ " + newName + "\n")
+		return []byte("--- " + oldName + "\n+++ " + newName + "\n"), 0
 	}
-	res, err := gitlines.CompareBytes(context.Background(), old, new, gitlines.Options{
-		Algorithm:         gitlines.Minimal(),
-		ContextLines:      gitlines.DefaultContextLines,
-		MaxComparisonSize: math.MaxInt64,
-	})
-	if err != nil || len(res.Hunks) == 0 {
-		return nil
+	res, ok := compareUnified(old, new)
+	if !ok {
+		return nil, 0
+	}
+	firstOldLine, _ := res.Hunks[0].OldHeaderRange()
+	if firstOldLine < 0 {
+		firstOldLine = 0
 	}
 	var out bytes.Buffer
 	out.WriteString("--- " + oldName + "\n+++ " + newName + "\n")
@@ -57,7 +66,37 @@ func UnifiedNames(oldName, newName string, old, new []byte) []byte {
 			}
 		}
 	}
-	return out.Bytes()
+	return out.Bytes(), firstOldLine
+}
+
+// FirstDiffOldLine returns the 1-based starting old line number of the first
+// unified diff hunk between `old` and `new`, or 0 when `old` is empty or the
+// inputs are equal.
+func FirstDiffOldLine(old, new []byte) int {
+	if len(old) == 0 || bytes.Equal(old, new) {
+		return 0
+	}
+	res, ok := compareUnified(old, new)
+	if !ok {
+		return 0
+	}
+	firstOldLine, _ := res.Hunks[0].OldHeaderRange()
+	if firstOldLine < 0 {
+		return 0
+	}
+	return firstOldLine
+}
+
+func compareUnified(old, new []byte) (gitlines.Result, bool) {
+	res, err := gitlines.CompareBytes(context.Background(), old, new, gitlines.Options{
+		Algorithm:         gitlines.Minimal(),
+		ContextLines:      gitlines.DefaultContextLines,
+		MaxComparisonSize: math.MaxInt64,
+	})
+	if err != nil || len(res.Hunks) == 0 {
+		return gitlines.Result{}, false
+	}
+	return res, true
 }
 
 // hunkRange formats a hunk header side from its OldHeaderRange/NewHeaderRange

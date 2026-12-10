@@ -26,6 +26,13 @@ type jsonFinding struct {
 	Base      bool   `json:"base,omitempty"`
 }
 
+func validateOutputFormat(outFormat string) error {
+	if outFormat != "text" && outFormat != "json" {
+		return fmt.Errorf("invalid --format %q (expected text or json)", outFormat)
+	}
+	return nil
+}
+
 func emitCheckReport(rep *check.Report, outFormat string, stdout, stderr io.Writer) error {
 	if rep == nil {
 		return nil
@@ -80,8 +87,8 @@ deterministic rule quick-fixes atomically in place.`,
   pb lint --locked --format json`,
 		ValidArgsFunction: completeWorkspaceTargets(env, []string{"proto"}),
 		RunE: func(c *cobra.Command, args []string) error {
-			if outFormat != "" && outFormat != "text" && outFormat != "json" {
-				return fmt.Errorf("invalid --format %q (expected text or json)", outFormat)
+			if err := validateOutputFormat(outFormat); err != nil {
+				return err
 			}
 			mc, err := env.loadMachineContext()
 			if err != nil {
@@ -142,8 +149,8 @@ version recorded in pb.lock).`,
   pb breaking --locked --against https://github.com/acme/orders.git#v1.2.0`,
 		ValidArgsFunction: completeWorkspaceTargets(env, []string{"proto"}),
 		RunE: func(c *cobra.Command, args []string) error {
-			if outFormat != "" && outFormat != "text" && outFormat != "json" {
-				return fmt.Errorf("invalid --format %q (expected text or json)", outFormat)
+			if err := validateOutputFormat(outFormat); err != nil {
+				return err
 			}
 			mc, err := env.loadMachineContext()
 			if err != nil {
@@ -201,8 +208,8 @@ configured — breaking-change checks in a single unified pass.`,
   pb check --locked --against origin/main`,
 		ValidArgsFunction: completeWorkspaceTargets(env, []string{"proto"}),
 		RunE: func(c *cobra.Command, args []string) error {
-			if outFormat != "" && outFormat != "text" && outFormat != "json" {
-				return fmt.Errorf("invalid --format %q (expected text or json)", outFormat)
+			if err := validateOutputFormat(outFormat); err != nil {
+				return err
 			}
 			mc, err := env.loadMachineContext()
 			if err != nil {
@@ -303,7 +310,7 @@ local *.rules.yaml files.`,
 }
 
 func generateCmd(env *cliEnv) *cobra.Command {
-	var runnerFlag, pullFlag, configPath string
+	var outFormat, runnerFlag, pullFlag, configPath string
 	var jobs, overrides, includeDirs []string
 	var allJobs, checkFlag, diffFlag, locked bool
 
@@ -318,12 +325,16 @@ Pass --job <name> (repeatable) to run specific generate.jobs.<name> recipes in
 flag order, or --all-jobs (mutually exclusive with --job) to run the default
 generate recipe (when plugins is non-empty) followed by all generate.jobs.* in
 lexical order. Pass --check or -d/--diff to compare staged outputs against disk
-without writing output files or modifying pb.lock.`,
+without writing output files or modifying pb.lock (optionally with --format json
+for machine-readable NDJSON drift records).`,
 		Example: `  # Run the default generate recipe in pb.yaml
   pb generate
 
   # Verify committed generated files match disk and print unified diffs in CI
   pb generate --check -d --locked
+
+  # Emit machine-readable NDJSON drift records with unified diffs in CI
+  pb generate --check -d --format json --locked
 
   # Run one or more named jobs under strict CI lockfile and offline cache enforcement
   pb generate --job go --job ts --locked --plugin-pull never
@@ -335,6 +346,12 @@ without writing output files or modifying pb.lock.`,
   pb generate --plugin-override ghcr.io/acme/protoc-gen-go:v1.0.0=./bin/protoc-gen-go`,
 		ValidArgsFunction: completeWorkspaceTargets(env, []string{"proto"}),
 		RunE: func(c *cobra.Command, args []string) error {
+			if err := validateOutputFormat(outFormat); err != nil {
+				return err
+			}
+			if outFormat == "json" && !checkFlag && !diffFlag {
+				return fmt.Errorf("--format json requires --check or --diff")
+			}
 			mc, err := env.loadMachineContext()
 			if err != nil {
 				return err
@@ -386,7 +403,11 @@ without writing output files or modifying pb.lock.`,
 				return err
 			}
 			if rep != nil && len(rep.Drifts) > 0 {
-				if diffFlag {
+				if outFormat == "json" {
+					if wErr := gen.FormatDriftJSON(c.OutOrStdout(), rep.Drifts, diffFlag); wErr != nil {
+						return wErr
+					}
+				} else if diffFlag {
 					if wErr := gen.FormatDriftDiff(c.OutOrStdout(), rep.Drifts); wErr != nil {
 						return wErr
 					}
@@ -403,6 +424,7 @@ without writing output files or modifying pb.lock.`,
 	cmd.Flags().BoolVar(&allJobs, "all-jobs", false, "run default generate (when plugins non-empty) and all generate.jobs.* in lexical order (mutually exclusive with --job)")
 	cmd.Flags().BoolVar(&checkFlag, "check", false, "verify generated files match disk without writing (exit 1 on drift)")
 	cmd.Flags().BoolVarP(&diffFlag, "diff", "d", false, "print unified diffs of generated output changes without writing")
+	cmd.Flags().StringVar(&outFormat, "format", "text", "drift output format (with --check or -d/--diff): text | json")
 	cmd.Flags().StringArrayVar(&overrides, "plugin-override", nil, "<ref>=<executable-or-oci-layout> development override (repeatable)")
 	cmd.Flags().StringVar(&runnerFlag, "runner", "", "execution runner: auto | native | docker | podman")
 	cmd.Flags().StringVar(&pullFlag, "plugin-pull", "", "OCI plugin pull policy: if-not-present | always | never")
@@ -413,6 +435,7 @@ without writing output files or modifying pb.lock.`,
 	_ = cmd.RegisterFlagCompletionFunc("plugin-override", completeGeneratePluginOverride(env))
 	_ = cmd.RegisterFlagCompletionFunc("runner", staticCompletionFunc(runnerCompletions))
 	_ = cmd.RegisterFlagCompletionFunc("plugin-pull", staticCompletionFunc(pluginPullCompletions))
+	_ = cmd.RegisterFlagCompletionFunc("format", staticCompletionFunc(generateFormatCompletions))
 	registerWorldFlagCompletions(cmd)
 	return cmd
 }

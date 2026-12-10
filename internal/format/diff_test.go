@@ -60,9 +60,28 @@ func TestUnified(t *testing.T) {
 		}
 		old := join(gen.Draw(rt, "old"), rapid.Bool().Draw(rt, "old newline"))
 		new := join(gen.Draw(rt, "new"), rapid.Bool().Draw(rt, "new newline"))
-		d := Unified("p", []byte(old), []byte(new))
+		d, firstLine := UnifiedNamesWithFirstLine("p", "p", []byte(old), []byte(new))
+		if !bytes.Equal(d, Unified("p", []byte(old), []byte(new))) {
+			rt.Fatalf("UnifiedNamesWithFirstLine != Unified")
+		}
+		if gotFirst := FirstDiffOldLine([]byte(old), []byte(new)); gotFirst != firstLine {
+			rt.Fatalf("FirstDiffOldLine=%d != UnifiedNamesWithFirstLine=%d for %q -> %q", gotFirst, firstLine, old, new)
+		}
 		if (len(d) == 0) != (old == new) {
 			rt.Fatalf("%q -> %q: diff %q", old, new, d)
+		}
+		if len(d) > 0 {
+			diffLines := strings.Split(string(d), "\n")
+			if len(diffLines) < 3 || !strings.HasPrefix(diffLines[2], "@@ -") {
+				rt.Fatalf("missing first hunk header in %q", d)
+			}
+			fields := strings.Fields(diffLines[2])
+			wantStart, _ := sideRange(rt, fields[1][1:])
+			if firstLine != wantStart {
+				rt.Fatalf("firstLine=%d != first hunk oldStart=%d in:\n%s", firstLine, wantStart, d)
+			}
+		} else if firstLine != 0 {
+			rt.Fatalf("equal inputs returned firstLine=%d, want 0", firstLine)
 		}
 		if got := apply(rt, old, d); got != new {
 			rt.Fatalf("%q -> %q: the diff applied gives %q:\n%s", old, new, got, d)
@@ -212,5 +231,41 @@ func TestUnifiedNames(t *testing.T) {
 	}
 	if got := string(UnifiedNames("gen/old.go", "/dev/null", []byte("package old\n"), nil)); got != "--- gen/old.go\n+++ /dev/null\n@@ -1 +0,0 @@\n-package old\n" {
 		t.Fatalf("non-empty delete: got %q", got)
+	}
+
+	// Verify UnifiedNamesWithFirstLine and FirstDiffOldLine agree across every boundary cell.
+	tenLinesOld := "l1\nl2\nl3\nl4\nl5\nl6\nl7\nl8\nl9\nl10\n"
+	tenLinesNew := "l1\nl2\nl3\nl4\nl5\nl6\nl7\nCHANGED\nl9\nl10\n"
+	cases := []struct {
+		name     string
+		oldName  string
+		newName  string
+		oldBytes []byte
+		newBytes []byte
+		wantLine int
+		wantDiff bool
+	}{
+		{"equal", "a.go", "a.go", []byte("x\n"), []byte("x\n"), 0, false},
+		{"empty-create", "/dev/null", "e.go", nil, []byte{}, 0, true},
+		{"empty-delete", "e.go", "/dev/null", []byte{}, nil, 0, true},
+		{"create-nonempty", "/dev/null", "n.go", nil, []byte("a\nb\n"), 0, true},
+		{"delete-nonempty", "o.go", "/dev/null", []byte("a\nb\n"), nil, 1, true},
+		{"zero-to-nonempty", "m.go", "m.go", []byte{}, []byte("a\n"), 0, true},
+		{"nonempty-to-zero", "m.go", "m.go", []byte("a\n"), []byte{}, 1, true},
+		{"offset-hunk", "m.go", "m.go", []byte(tenLinesOld), []byte(tenLinesNew), 5, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			diff, line := UnifiedNamesWithFirstLine(tc.oldName, tc.newName, tc.oldBytes, tc.newBytes)
+			if (len(diff) > 0) != tc.wantDiff {
+				t.Fatalf("len(diff)=%d wantDiff=%v diff=%q", len(diff), tc.wantDiff, diff)
+			}
+			if line != tc.wantLine {
+				t.Fatalf("UnifiedNamesWithFirstLine line = %d, want %d (diff=%q)", line, tc.wantLine, diff)
+			}
+			if got := FirstDiffOldLine(tc.oldBytes, tc.newBytes); got != tc.wantLine {
+				t.Fatalf("FirstDiffOldLine = %d, want %d", got, tc.wantLine)
+			}
+		})
 	}
 }
