@@ -11,7 +11,6 @@ import (
 	"path/filepath"
 	"pgregory.net/rapid"
 	"regexp"
-	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -2315,7 +2314,7 @@ plugins:
 		_ = acq.Close()
 		t.Fatalf("ResolvePlugin(warmCache): %v", err)
 	}
-	imgWarm, err := acq.MaterializeOCIPlugin(ctx, resWarm, runtime.GOOS, runtime.GOARCH, false)
+	imgWarm, err := acq.MaterializeOCIPlugin(ctx, resWarm, "linux", "amd64", false)
 	if err != nil {
 		_ = acq.Close()
 		t.Fatalf("MaterializeOCIPlugin(warmCache): %v", err)
