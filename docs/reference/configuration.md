@@ -200,7 +200,7 @@ enum OrderStatus {
 | Key | Type | Description |
 | :--- | :--- | :--- |
 | `inputs` | `InputSpec[]` | Input population for the generation run (defaults to enclosing module when `module` is set; required when `module` is omitted). |
-| `clean` | `bool` | Delete existing contents of every plugin `out` directory before writing new outputs (refuses overlapping module roots, source/rule/test files, symlinks, or uncleaned sibling `out` trees). |
+| `clean` | `bool` | Delete existing contents of every plugin `out` directory before writing new outputs, automatically preserving regular `.gitattributes`, `.gitignore`, and `.gitkeep` files at cleaned `out` roots and surviving subdirectories (refuses overlapping module roots, `.git` VCS entries, source/rule/test files, symlinks, or uncleaned sibling `out` trees). |
 | `plugins` | `PluginSpec[]` | Non-empty ordered list of OCI or `local` plugin invocations. |
 | `overrides` | `OverrideSpec[]` | Declaration-ordered declarative and `celEnv: 1` `FileOptions` overrides applied to non-WKT descriptors before building `CodeGeneratorRequest`s. |
 | `jobs` | `map<name, GenerateJob>` | Named generation recipes (`^[A-Za-z0-9_-]+$`), each accepting `{inputs, clean, plugins, overrides}`. |
@@ -218,7 +218,7 @@ Each plugin entry specifies **exactly one** of `ref` or `local`, plus required `
 | `files` | `string[]` | No | Non-empty list of path globs restricting `file_to_generate` for this plugin. |
 | `include_imports` | `bool` | No | Include transitive non-WKT imports in `file_to_generate`. |
 | `include_wkt` | `bool` | No | Include Google Well-Known Types in `file_to_generate` (requires `include_imports: true`). |
-| `clean` | `bool` | No | Additive per-plugin `out` directory clean toggle (`effectiveClean = job.clean || plugin.clean`; setting `false` does not disable a job-level `clean: true`). |
+| `clean` | `bool` | No | Additive per-plugin `out` directory clean toggle (`effectiveClean = job.clean || plugin.clean`; setting `false` does not disable a job-level `clean: true`). Preserves regular `.gitattributes`, `.gitignore`, and `.gitkeep` files at cleaned `out` roots and surviving subdirectories, and rejects `.git` VCS entries. |
 
 ```yaml title="plugins/pb.yaml"
 module: github.com/acme/orders

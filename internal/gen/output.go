@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path"
@@ -95,7 +96,11 @@ func newOutputStaging(guards outputSafetyGuards, jobClean bool, plugins []config
 	if strings.TrimSpace(guards.BaseDir) == "" {
 		return nil, fmt.Errorf("%w: empty output base directory", ErrOutput)
 	}
-	baseDir, err := config.EvalExistingPath(guards.BaseDir)
+	absBase, err := filepath.Abs(guards.BaseDir)
+	if err != nil {
+		return nil, fmt.Errorf("%w: resolving base directory %s: %v", ErrOutput, guards.BaseDir, err)
+	}
+	baseDir, err := config.EvalExistingPath(absBase)
 	if err != nil {
 		return nil, fmt.Errorf("%w: resolving base directory %s: %v", ErrOutput, guards.BaseDir, err)
 	}
@@ -123,6 +128,11 @@ func newOutputStaging(guards outputSafetyGuards, jobClean bool, plugins []config
 		if vErr != nil {
 			return nil, fmt.Errorf("%w: plugins[%d].out %q: %v", ErrOutput, i, p.Out, vErr)
 		}
+		if outRel != "." {
+			if err := mod.ValidatePathEntry(outRel); err != nil {
+				return nil, fmt.Errorf("%w: plugins[%d].out %q: %v", ErrOutput, i, p.Out, err)
+			}
+		}
 		if err := verifyNoSymlinkComponentsInRoot(baseRoot, outRel, true); err != nil {
 			return nil, fmt.Errorf("%w: plugins[%d].out %q: %v", ErrOutput, i, p.Out, err)
 		}
@@ -143,6 +153,9 @@ func newOutputStaging(guards outputSafetyGuards, jobClean bool, plugins []config
 		}
 		if o.outRel == "." {
 			return nil, fmt.Errorf("%w: plugins[%d]: refusing to clean '.' (overlaps project/module root %s)", ErrOutput, i, baseDir)
+		}
+		if hasDotGitSegment(o.outRel) || hasDotGitSegment(filepath.ToSlash(o.absOut)) {
+			return nil, fmt.Errorf("%w: plugins[%d]: refusing to clean protected VCS path %q", ErrOutput, i, o.outRel)
 		}
 		for _, rr := range canonRoots {
 			if isHostInsideOrEq(rr, o.absOut) {
@@ -167,9 +180,19 @@ func newOutputStaging(guards outputSafetyGuards, jobClean bool, plugins []config
 				return nil, fmt.Errorf("%w: plugins[%d]: clean directory %q overlaps uncleaned sibling plugins[%d] output %q", ErrOutput, i, o.outRel, j, sib.outRel)
 			}
 		}
-		if err := inspectExistingCleanTreeInRoot(baseRoot, o.outRel); err != nil {
+		if _, err := inspectExistingCleanTreeInRoot(baseRoot, o.outRel, false); err != nil {
 			return nil, fmt.Errorf("%w: plugins[%d]: clean directory %q: %v", ErrOutput, i, o.outRel, err)
 		}
+	}
+
+	var allNonDotOutRels []string
+	for _, o := range outs {
+		if o.outRel != "." {
+			allNonDotOutRels = append(allNonDotOutRels, o.outRel)
+		}
+	}
+	if _, err := validateDeclaredDirsCaseFold(".", allNonDotOutRels); err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrOutput, err)
 	}
 
 	cleanRoots := computeMaximalCleanRoots(outs)
@@ -296,7 +319,7 @@ func (s *outputStaging) recordPluginResponseWithFiles(
 }
 
 // validateCrossUnitStaging verifies before plugin execution that no workspace
-// unit's `clean` directory overlaps (`hostPathsOverlap`) any other unit's
+// unit's `clean` directory overlaps (`foldedHostPathsOverlap`) any other unit's
 // output directory (`REQ-codegen-atomic-output`).
 func validateCrossUnitStaging(stagings []*outputStaging) error {
 	for i := range stagings {
@@ -309,7 +332,7 @@ func validateCrossUnitStaging(stagings []*outputStaging) error {
 					continue
 				}
 				for _, oj := range stagings[j].pluginOuts {
-					if hostPathsOverlap(oi.absOut, oj.absOut) {
+					if foldedHostPathsOverlap(oi.absOut, oj.absOut) {
 						return fmt.Errorf("%w: generation unit %s clean directory %q overlaps generation unit %s output directory %q",
 							ErrOutput, stagings[i].displayLabel(), oi.outRel, stagings[j].displayLabel(), oj.outRel)
 					}
@@ -492,11 +515,22 @@ func (s *outputStaging) prepareAndSwap() ([]string, func(), func(), error) {
 
 	// Phase 1A: Stage every `clean` root completely inside a sibling temp directory in its destination parent.
 	for _, cr := range s.cleanRoots {
+		if hasDotGitSegment(cr) || hasDotGitSegment(filepath.ToSlash(filepath.Join(s.baseDir, filepath.FromSlash(cr)))) {
+			abortPhase1()
+			return nil, nil, nil, fmt.Errorf("%w: clean target %q: refusing to clean protected VCS path", ErrOutput, cr)
+		}
 		if err := verifyNoSymlinkComponentsInRoot(baseRoot, cr, true); err != nil {
 			abortPhase1()
 			return nil, nil, nil, fmt.Errorf("%w: clean target %q: %v", ErrOutput, cr, err)
 		}
-		if err := inspectExistingCleanTreeInRoot(baseRoot, cr); err != nil {
+		existingPreserved, err := inspectExistingCleanTreeInRoot(baseRoot, cr, true)
+		if err != nil {
+			abortPhase1()
+			return nil, nil, nil, fmt.Errorf("%w: clean target %q: %v", ErrOutput, cr, err)
+		}
+		nestedCleanOuts := s.declaredCleanOutDirsUnder(cr)
+		keptPreserved, err := selectPreservedCleanFiles(cr, nestedCleanOuts, cleanFiles[cr], existingPreserved)
+		if err != nil {
 			abortPhase1()
 			return nil, nil, nil, fmt.Errorf("%w: clean target %q: %v", ErrOutput, cr, err)
 		}
@@ -527,6 +561,17 @@ func (s *outputStaging) prepareAndSwap() ([]string, func(), func(), error) {
 			osStage:  stageName,
 		})
 
+		for _, nc := range nestedCleanOuts {
+			if nc == cr {
+				continue
+			}
+			subSlash := strings.TrimPrefix(nc, cr+"/")
+			stageSub := filepath.FromSlash(path.Join(filepath.ToSlash(stageName), subSlash))
+			if err := baseRoot.MkdirAll(stageSub, 0o755); err != nil {
+				abortPhase1()
+				return nil, nil, nil, fmt.Errorf("%w: creating nested clean dir %q: %v", ErrOutput, nc, err)
+			}
+		}
 		for _, fullRel := range cleanFiles[cr] {
 			subSlash := strings.TrimPrefix(fullRel, cr+"/")
 			stageFileSlash := path.Join(filepath.ToSlash(stageName), subSlash)
@@ -539,6 +584,14 @@ func (s *outputStaging) prepareAndSwap() ([]string, func(), func(), error) {
 			if err := writeExclFileInRoot(baseRoot, filepath.FromSlash(stageFileSlash), s.stagedBytes(fullRel)); err != nil {
 				abortPhase1()
 				return nil, nil, nil, fmt.Errorf("%w: staging %q: %v", ErrOutput, fullRel, err)
+			}
+		}
+		for _, pf := range keptPreserved {
+			subSlash := strings.TrimPrefix(pf.relSlash, cr+"/")
+			stageFileSlash := path.Join(filepath.ToSlash(stageName), subSlash)
+			if err := writeExclFileWithPermInRoot(baseRoot, filepath.FromSlash(stageFileSlash), pf.data, pf.perm); err != nil {
+				abortPhase1()
+				return nil, nil, nil, fmt.Errorf("%w: preserving %q: %v", ErrOutput, pf.relSlash, err)
 			}
 		}
 	}
@@ -823,45 +876,200 @@ func mkdirAllNoSymlinksInRoot(root *os.Root, dirSlash string, created *[]string)
 	return nil
 }
 
-func inspectExistingCleanTreeInRoot(root *os.Root, dirSlash string) error {
+// preservedCleanFile captures a pre-existing regular Git metadata file
+// (`.gitattributes`, `.gitignore`, `.gitkeep`) discovered inside a `clean: true`
+// output tree (`REQ-codegen-atomic-output`).
+type preservedCleanFile struct {
+	relSlash string
+	data     []byte
+	perm     fs.FileMode
+}
+
+var foldedDotGit = mod.SimpleCaseFold(".git")
+
+func isProtectedGitVCSName(leaf string) bool {
+	return mod.SimpleCaseFold(leaf) == foldedDotGit
+}
+
+func hasDotGitSegment(relSlash string) bool {
+	for seg := range strings.SplitSeq(relSlash, "/") {
+		if isProtectedGitVCSName(seg) {
+			return true
+		}
+	}
+	return false
+}
+
+func isPreservedCleanGitMetadataName(leaf string) bool {
+	switch leaf {
+	case ".gitattributes", ".gitignore", ".gitkeep":
+		return true
+	default:
+		return false
+	}
+}
+
+func (s *outputStaging) declaredCleanOutDirsUnder(cr string) []string {
+	var out []string
+	for _, o := range s.pluginOuts {
+		if o.clean && (o.outRel == cr || strings.HasPrefix(o.outRel, cr+"/")) && !slices.Contains(out, o.outRel) {
+			out = append(out, o.outRel)
+		}
+	}
+	slices.Sort(out)
+	return out
+}
+
+func survivingCleanDirs(cleanRoot string, declaredCleanOuts []string, stagedUnderCR []string) map[string]bool {
+	dirs := map[string]bool{cleanRoot: true}
+	addAncestors := func(startDir string) {
+		for d := startDir; d != cleanRoot && d != "." && d != "/"; d = path.Dir(d) {
+			if dirs[d] {
+				break
+			}
+			dirs[d] = true
+		}
+	}
+	for _, nc := range declaredCleanOuts {
+		if nc == cleanRoot {
+			continue
+		}
+		addAncestors(nc)
+	}
+	for _, rel := range stagedUnderCR {
+		addAncestors(path.Dir(rel))
+	}
+	return dirs
+}
+
+// selectPreservedCleanFiles filters pre-existing Git metadata files under `cleanRoot`
+// to those inside declared clean `out` roots or directories surviving in `stagedUnderCR`,
+// lets explicit plugin outputs at the exact same path take precedence, and rejects
+// archive path or Unicode simple-case-folding collisions against staged outputs or
+// nested declared clean directories (`REQ-codegen-atomic-output`).
+func selectPreservedCleanFiles(cleanRoot string, declaredCleanOuts []string, stagedUnderCR []string, existing []preservedCleanFile) ([]preservedCleanFile, error) {
+	surviving := survivingCleanDirs(cleanRoot, declaredCleanOuts, stagedUnderCR)
+	stagedSet := make(map[string]bool, len(stagedUnderCR))
+	for _, rel := range stagedUnderCR {
+		stagedSet[rel] = true
+	}
+	var kept []preservedCleanFile
+	for _, pf := range existing {
+		if !surviving[path.Dir(pf.relSlash)] {
+			continue
+		}
+		if stagedSet[pf.relSlash] {
+			continue
+		}
+		kept = append(kept, pf)
+	}
+
+	combined := make([]string, 0, len(stagedUnderCR)+len(kept))
+	combined = append(combined, stagedUnderCR...)
+	for _, pf := range kept {
+		combined = append(combined, pf.relSlash)
+	}
+
+	// Reject exact or Unicode simple-case-folding collisions involving any nested
+	// declared clean `out` directory (file-vs-dir or dir-vs-dir) before checking
+	// general path collisions so diagnostics name the declared clean directory directly.
+	declaredDirsByFold, err := validateDeclaredDirsCaseFold(cleanRoot, declaredCleanOuts)
+	if err != nil {
+		return nil, err
+	}
+	if len(declaredDirsByFold) > 0 {
+		for _, rel := range combined {
+			if d, clash := declaredDirsByFold[mod.SimpleCaseFold(rel)]; clash {
+				return nil, fmt.Errorf("output file %q collides with declared clean directory %q", rel, d)
+			}
+			for ad := path.Dir(rel); ad != cleanRoot && ad != "." && ad != "/"; ad = path.Dir(ad) {
+				if d, clash := declaredDirsByFold[mod.SimpleCaseFold(ad)]; clash && d != ad {
+					return nil, fmt.Errorf("output directory %q collides with declared clean directory %q under Unicode case folding", ad, d)
+				}
+			}
+		}
+	}
+	if len(combined) > 0 {
+		if err := mod.ValidatePaths(combined); err != nil {
+			if errors.Is(err, mod.ErrArchiveCollision) {
+				return nil, fmt.Errorf("preserved Git metadata collides with generated output: %v", err)
+			}
+			return nil, fmt.Errorf("invalid preserved Git metadata path: %v", err)
+		}
+	}
+	return kept, nil
+}
+
+func validateDeclaredDirsCaseFold(stopRoot string, dirs []string) (map[string]string, error) {
+	byFold := make(map[string]string)
+	for _, dir := range dirs {
+		for d := dir; d != stopRoot && d != "." && d != "/"; d = path.Dir(d) {
+			folded := mod.SimpleCaseFold(d)
+			if prev, exists := byFold[folded]; exists && prev != d {
+				return nil, fmt.Errorf("declared output directories %q and %q collide under Unicode case folding", prev, d)
+			}
+			byFold[folded] = d
+		}
+	}
+	return byFold, nil
+}
+
+func inspectExistingCleanTreeInRoot(root *os.Root, dirSlash string, readPreserved bool) ([]preservedCleanFile, error) {
 	osDir := filepath.FromSlash(dirSlash)
 	st, err := root.Lstat(osDir)
 	if errors.Is(err, fs.ErrNotExist) {
-		return nil
+		return nil, nil
 	}
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if st.Mode()&fs.ModeSymlink != 0 {
-		return errors.New("is a symbolic link")
+		return nil, errors.New("is a symbolic link")
 	}
 	if !st.IsDir() {
-		return errors.New("exists and is not a directory")
+		return nil, errors.New("exists and is not a directory")
 	}
 
-	var walk func(curSlash string) error
-	walk = func(curSlash string) error {
+	var preserved []preservedCleanFile
+	var walk func(curSlash string, expectedInfo fs.FileInfo) error
+	walk = func(curSlash string, expectedInfo fs.FileInfo) error {
 		f, err := root.Open(filepath.FromSlash(curSlash))
 		if err != nil {
 			return err
+		}
+		openDirInfo, sErr := f.Stat()
+		if sErr != nil {
+			_ = f.Close()
+			return sErr
+		}
+		if !openDirInfo.IsDir() || !os.SameFile(expectedInfo, openDirInfo) {
+			_ = f.Close()
+			return fmt.Errorf("directory %q changed concurrently during clean inspection", curSlash)
 		}
 		entries, rErr := f.ReadDir(-1)
 		_ = f.Close()
 		if rErr != nil {
 			return rErr
 		}
+		slices.SortFunc(entries, func(a, b fs.DirEntry) int {
+			return strings.Compare(a.Name(), b.Name())
+		})
 		for _, e := range entries {
 			name := e.Name()
 			childSlash := curSlash + "/" + name
-			childInfo, lErr := root.Lstat(filepath.FromSlash(childSlash))
+			childOS := filepath.FromSlash(childSlash)
+			childInfo, lErr := root.Lstat(childOS)
 			if lErr != nil {
 				return lErr
 			}
 			if childInfo.Mode()&fs.ModeSymlink != 0 {
 				return fmt.Errorf("contains symbolic link %q", childSlash)
 			}
+			if isProtectedGitVCSName(name) {
+				return fmt.Errorf("contains protected VCS entry %q", childSlash)
+			}
 			if childInfo.IsDir() {
-				if err := walk(childSlash); err != nil {
+				if err := walk(childSlash, childInfo); err != nil {
 					return err
 				}
 				continue
@@ -869,10 +1077,44 @@ func inspectExistingCleanTreeInRoot(root *os.Root, dirSlash string) error {
 			if isProtectedFilename(name) {
 				return fmt.Errorf("contains protected source/rule/test/config file %q", childSlash)
 			}
+			if isPreservedCleanGitMetadataName(name) {
+				if !childInfo.Mode().IsRegular() {
+					return fmt.Errorf("contains non-regular Git metadata entry %q", childSlash)
+				}
+				if !readPreserved {
+					continue
+				}
+				pf, oErr := root.Open(childOS)
+				if oErr != nil {
+					return oErr
+				}
+				openInfo, sErr := pf.Stat()
+				if sErr != nil {
+					_ = pf.Close()
+					return sErr
+				}
+				if !openInfo.Mode().IsRegular() || !os.SameFile(childInfo, openInfo) {
+					_ = pf.Close()
+					return fmt.Errorf("Git metadata entry %q changed concurrently during clean inspection", childSlash)
+				}
+				data, rdErr := io.ReadAll(pf)
+				cErr := pf.Close()
+				if err := errors.Join(rdErr, cErr); err != nil {
+					return err
+				}
+				preserved = append(preserved, preservedCleanFile{
+					relSlash: childSlash,
+					data:     data,
+					perm:     openInfo.Mode().Perm(),
+				})
+			}
 		}
 		return nil
 	}
-	return walk(dirSlash)
+	if err := walk(dirSlash, st); err != nil {
+		return nil, err
+	}
+	return preserved, nil
 }
 
 func isProtectedFilename(leaf string) bool {
@@ -919,6 +1161,19 @@ func writeExclFileInRoot(root *os.Root, osRel string, data []byte) error {
 	return errors.Join(wErr, cErr)
 }
 
+func writeExclFileWithPermInRoot(root *os.Root, osRel string, data []byte, perm fs.FileMode) error {
+	f, err := root.OpenFile(osRel, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err != nil {
+		return err
+	}
+	_, wErr := f.Write(data)
+	cErr := f.Close()
+	if err := errors.Join(wErr, cErr); err != nil {
+		return err
+	}
+	return root.Chmod(osRel, perm.Perm())
+}
+
 func randomSiblingName(parentSlash, prefix string) (string, error) {
 	var b [8]byte
 	if _, err := rand.Read(b[:]); err != nil {
@@ -939,6 +1194,9 @@ func canonicalizeHostList(paths []string) []string {
 			continue
 		}
 		c := filepath.Clean(p)
+		if abs, err := filepath.Abs(c); err == nil {
+			c = abs
+		}
 		if eval, err := config.EvalExistingPath(c); err == nil {
 			c = eval
 		}
@@ -956,4 +1214,13 @@ func isHostInsideOrEq(child, parent string) bool {
 
 func hostPathsOverlap(a, b string) bool {
 	return isHostInsideOrEq(a, b) || isHostInsideOrEq(b, a)
+}
+
+func foldedHostPathsOverlap(a, b string) bool {
+	if hostPathsOverlap(a, b) {
+		return true
+	}
+	fa := strings.TrimRight(mod.SimpleCaseFold(filepath.ToSlash(filepath.Clean(a))), "/")
+	fb := strings.TrimRight(mod.SimpleCaseFold(filepath.ToSlash(filepath.Clean(b))), "/")
+	return fa != "" && fb != "" && (fa == fb || strings.HasPrefix(fa, fb+"/") || strings.HasPrefix(fb, fa+"/"))
 }

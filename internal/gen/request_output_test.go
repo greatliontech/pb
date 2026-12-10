@@ -9,9 +9,11 @@ import (
 	"io"
 	"io/fs"
 	"log"
+	"maps"
 	"net/http"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -3120,4 +3122,1084 @@ generate:
 	if raw, rErr := os.ReadFile(filepath.Join(protSB.WorkDir, "vendor", "sub", "keep.txt")); rErr != nil || string(raw) != "keep-sub" {
 		t.Fatalf("vendor/sub/keep.txt must remain intact: raw=%q err=%v", raw, rErr)
 	}
+}
+
+func TestCleanGitMetadataPreservationAndDotGitGuards(t *testing.T) {
+	t.Parallel()
+
+	marshalFiles := func(t *testing.T, files map[string]string) []byte {
+		t.Helper()
+		resp := &pluginpb.CodeGeneratorResponse{}
+		for _, name := range slices.Sorted(maps.Keys(files)) {
+			resp.File = append(resp.File, &pluginpb.CodeGeneratorResponse_File{
+				Name:    proto.String(name),
+				Content: proto.String(files[name]),
+			})
+		}
+		raw, err := proto.Marshal(resp)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return raw
+	}
+
+	// 1. `.git` VCS root/file guards (exact + case-folded, root + nested, directory + worktree file,
+	//    and `out:` path segments containing `.git`), plus symlinked Git metadata files MUST fail closed
+	//    with `ErrOutput` BEFORE modifying disk.
+	dotGitCases := []struct {
+		name    string
+		out     string
+		wantSub string
+		setup   func(t *testing.T, base string)
+	}{
+		{
+			name:    "dotgit-dir-at-clean-root",
+			out:     "gen",
+			wantSub: "contains protected VCS entry",
+			setup: func(t *testing.T, base string) {
+				pbtest.WriteFilesIn(t, base, map[string]string{"gen/.git/HEAD": "ref: refs/heads/main\n"})
+			},
+		},
+		{
+			name:    "dotgit-regular-file-worktree-at-clean-root",
+			out:     "gen",
+			wantSub: "contains protected VCS entry",
+			setup: func(t *testing.T, base string) {
+				pbtest.WriteFilesIn(t, base, map[string]string{"gen/.git": "gitdir: ../.git/modules/gen\n"})
+			},
+		},
+		{
+			name:    "dotgit-nested-dir",
+			out:     "gen",
+			wantSub: "contains protected VCS entry",
+			setup: func(t *testing.T, base string) {
+				pbtest.WriteFilesIn(t, base, map[string]string{"gen/sub/deep/.git/config": "[core]\n"})
+			},
+		},
+		{
+			name:    "dotgit-nested-file-casefold",
+			out:     "gen",
+			wantSub: "contains protected VCS entry",
+			setup: func(t *testing.T, base string) {
+				pbtest.WriteFilesIn(t, base, map[string]string{"gen/sub/.GIT": "gitdir: ../foo\n"})
+			},
+		},
+		{
+			name:    "out-path-is-dotgit",
+			out:     ".git",
+			wantSub: "refusing to clean protected VCS path",
+			setup:   func(*testing.T, string) {},
+		},
+		{
+			name:    "out-path-nested-dotgit-casefold",
+			out:     "sub/.Git/gen",
+			wantSub: "refusing to clean protected VCS path",
+			setup:   func(*testing.T, string) {},
+		},
+		{
+			name:    "out-path-dotgit-trailing-dot",
+			out:     ".git.",
+			wantSub: "ending in dot or space",
+			setup:   func(*testing.T, string) {},
+		},
+		{
+			name:    "out-path-dotgit-trailing-space",
+			out:     ".git ",
+			wantSub: "ending in dot or space",
+			setup:   func(*testing.T, string) {},
+		},
+		{
+			name:    "out-path-windows-reserved-name",
+			out:     "gen/CON",
+			wantSub: "Windows reserved device segment",
+			setup:   func(*testing.T, string) {},
+		},
+		{
+			name:    "out-path-sub-trailing-dot",
+			out:     "gen/sub.",
+			wantSub: "ending in dot or space",
+			setup:   func(*testing.T, string) {},
+		},
+		{
+			name:    "symlinked-gitignore",
+			out:     "gen",
+			wantSub: "contains symbolic link",
+			setup: func(t *testing.T, base string) {
+				pbtest.WriteFilesIn(t, base, map[string]string{"secret.txt": "secret\n", "gen/stale.go": "package gen\n"})
+				if err := os.Symlink(filepath.Join(base, "secret.txt"), filepath.Join(base, "gen", ".gitignore")); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+		{
+			name:    "symlinked-gitattributes",
+			out:     "gen",
+			wantSub: "contains symbolic link",
+			setup: func(t *testing.T, base string) {
+				pbtest.WriteFilesIn(t, base, map[string]string{"secret.txt": "secret\n", "gen/sub/stale.go": "package sub\n"})
+				if err := os.Symlink(filepath.Join(base, "secret.txt"), filepath.Join(base, "gen", "sub", ".gitattributes")); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+		{
+			name:    "symlinked-gitkeep",
+			out:     "gen",
+			wantSub: "contains symbolic link",
+			setup: func(t *testing.T, base string) {
+				pbtest.WriteFilesIn(t, base, map[string]string{"secret.txt": "secret\n", "gen/stale.go": "package gen\n"})
+				if err := os.Symlink(filepath.Join(base, "secret.txt"), filepath.Join(base, "gen", ".gitkeep")); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+		{
+			name:    "dir-named-gitignore-containing-proto",
+			out:     "gen",
+			wantSub: "contains protected source/rule/test/config file",
+			setup: func(t *testing.T, base string) {
+				pbtest.WriteFilesIn(t, base, map[string]string{"gen/.gitignore/keep.proto": "syntax = \"proto3\";\n"})
+			},
+		},
+	}
+	for _, tc := range dotGitCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			base := t.TempDir()
+			tc.setup(t, base)
+			guards := outputSafetyGuards{BaseDir: base, ResolutionRoots: []string{base}}
+			_, err := newOutputStaging(guards, true, []config.PluginSpec{{Ref: "ghcr.io/a/b:v1", Out: tc.out, Clean: true}})
+			if !errors.Is(err, ErrOutput) || !strings.Contains(err.Error(), tc.wantSub) {
+				t.Fatalf("%s: got %v, want ErrOutput containing %q", tc.name, err, tc.wantSub)
+			}
+		})
+	}
+
+	// 1b. Paired negative control: `clean: false` succeeds when `.git` exists at `out: "."` or inside `out: "gen"`.
+	for _, outRel := range []string{".", "gen"} {
+		base := t.TempDir()
+		pbtest.WriteFilesIn(t, base, map[string]string{
+			".git/HEAD":     "ref: refs/heads/main\n",
+			"gen/.git/HEAD": "ref: refs/heads/main\n",
+		})
+		st, err := newOutputStaging(outputSafetyGuards{BaseDir: base, ResolutionRoots: []string{base}}, false, []config.PluginSpec{{Ref: "ghcr.io/a/b:v1", Out: outRel, Clean: false}})
+		if err != nil {
+			t.Fatalf("clean=false out=%q with .git present should succeed, got %v", outRel, err)
+		}
+		if err := st.RecordPluginResponse(0, "p", nil, marshalFiles(t, map[string]string{"ok.go": "package ok\n"})); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := st.Commit(); err != nil {
+			t.Fatalf("clean=false out=%q Commit failed: %v", outRel, err)
+		}
+		if raw, err := os.ReadFile(filepath.Join(base, filepath.FromSlash(outRel), ".git", "HEAD")); err != nil || string(raw) != "ref: refs/heads/main\n" {
+			t.Fatalf("clean=false out=%q altered .git/HEAD: raw=%q err=%v", outRel, raw, err)
+		}
+	}
+
+	// 1c. `baseDir` nested inside `.git` (e.g. `<repo>/.git/sub` with `out: gen, clean: true`)
+	//     MUST also fail closed so `clean: true` can never delete inside a `.git` VCS tree.
+	{
+		root := t.TempDir()
+		baseInsideDotGit := filepath.Join(root, ".git", "sub")
+		pbtest.WriteFilesIn(t, baseInsideDotGit, map[string]string{"gen/stale.txt": "keep\n"})
+		if _, err := newOutputStaging(
+			outputSafetyGuards{BaseDir: baseInsideDotGit, ResolutionRoots: []string{baseInsideDotGit}},
+			true,
+			[]config.PluginSpec{{Ref: "ghcr.io/a/b:v1", Out: "gen", Clean: true}},
+		); !errors.Is(err, ErrOutput) || !strings.Contains(err.Error(), "refusing to clean protected VCS path") {
+			t.Fatalf("baseDir inside .git: got %v, want ErrOutput citing protected VCS path", err)
+		}
+		// Positive control: a bare-repo-style `repo.git` ancestor MUST NOT false-positive!
+		bareStyleBase := filepath.Join(root, "repo.git", "sub")
+		if err := os.MkdirAll(bareStyleBase, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := newOutputStaging(
+			outputSafetyGuards{BaseDir: bareStyleBase, ResolutionRoots: []string{bareStyleBase}},
+			true,
+			[]config.PluginSpec{{Ref: "ghcr.io/a/b:v1", Out: "gen", Clean: true}},
+		); err != nil {
+			t.Fatalf("baseDir under repo.git should not trigger .git guard, got %v", err)
+		}
+	}
+
+	// 2. Late TOCTOU `.git` creation between `newOutputStaging` and `Commit()` MUST fail closed leaving disk untouched.
+	{
+		base := t.TempDir()
+		pbtest.WriteFilesIn(t, base, map[string]string{"gen/stale.txt": "keep-on-abort\n"})
+		st, err := newOutputStaging(outputSafetyGuards{BaseDir: base, ResolutionRoots: []string{base}}, true, []config.PluginSpec{{Ref: "ghcr.io/a/b:v1", Out: "gen", Clean: true}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := st.RecordPluginResponse(0, "p", nil, marshalFiles(t, map[string]string{"new.go": "package gen\n"})); err != nil {
+			t.Fatal(err)
+		}
+		pbtest.WriteFilesIn(t, base, map[string]string{"gen/late/.git": "gitdir: ../../.git/modules/late\n"})
+		if _, err := st.Commit(); !errors.Is(err, ErrOutput) || !strings.Contains(err.Error(), "contains protected VCS entry") {
+			t.Fatalf("expected Commit() to fail closed with protected VCS error on late .git entry, got %v", err)
+		}
+		if raw, err := os.ReadFile(filepath.Join(base, "gen", "stale.txt")); err != nil || string(raw) != "keep-on-abort\n" {
+			t.Fatalf("gen/stale.txt must stay intact after TOCTOU refusal: raw=%q err=%v", raw, err)
+		}
+	}
+
+	// 3. Exact bytes & file mode preservation across root + surviving subdirs, dead-subdir pruning (no zombies!),
+	//    directory named `.gitignore/` cleaned cleanly, explicit plugin precedence, and `written` excluding preserved files!
+	{
+		base := t.TempDir()
+		binBytes := []byte{0x00, 0x01, 0xff, '\r', '\n', '*', ' ', 'l', 'i', 'n', 'g', 'u', 'i', 's', 't', '-', 'g', 'e', 'n', 'e', 'r', 'a', 't', 'e', 'd', '\n'}
+		pbtest.WriteFilesIn(t, base, map[string]string{
+			"out/go/.gitattributes":            string(binBytes),
+			"out/go/.gitignore":                "# root ignore\n*.tmp\n",
+			"out/go/.gitkeep":                  "",
+			"out/go/stale.go":                  "package stale\n",
+			"out/go/alive/.gitignore":          "# alive parent\n",
+			"out/go/alive/deep/.gitattributes": "*.pb.go linguist-generated=true\n",
+			"out/go/alive/deep/.gitkeep":       "keep\n",
+			"out/go/alive/deep/old.pb.go":      "package deep\n",
+			"out/go/dead/.gitkeep":             "must-not-create-zombie-dir\n",
+			"out/go/dead/nested/.gitignore":    "must-also-be-removed\n",
+			"out/go/dead/old.pb.go":            "package dead\n",
+			"out/go/dir_named/.gitignore/x.go": "package dirnamed\n", // `.gitignore` is a directory, not a regular file!
+		})
+		if runtime.GOOS != "windows" {
+			if err := os.Chmod(filepath.Join(base, "out/go/.gitattributes"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chmod(filepath.Join(base, "out/go/alive/.gitignore"), 0o664); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := os.Chmod(filepath.Join(base, "out/go/alive/deep/.gitattributes"), 0o444); err != nil {
+			t.Fatal(err)
+		}
+
+		st, err := newOutputStaging(
+			outputSafetyGuards{BaseDir: base, ResolutionRoots: []string{base}},
+			false,
+			[]config.PluginSpec{
+				{Ref: "ghcr.io/a/p0:v1", Out: "out/go", Clean: true},
+				{Ref: "ghcr.io/a/p1:v1", Out: "out/go", Clean: true},
+			},
+		)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Plugin 0 generates `alive/deep/a.pb.go` and explicitly overwrites root `.gitignore`!
+		if err := st.RecordPluginResponse(0, "p0", nil, marshalFiles(t, map[string]string{
+			"alive/deep/a.pb.go": "package deep\n// new\n",
+			".gitignore":         "# plugin-generated override\n",
+		})); err != nil {
+			t.Fatal(err)
+		}
+		// Plugin 1 generates `dir_named/new.go` (so `dir_named` survives, while non-regular dir `.gitignore/` is cleaned!).
+		if err := st.RecordPluginResponse(1, "p1", nil, marshalFiles(t, map[string]string{
+			"dir_named/new.go": "package dirnamed\n",
+		})); err != nil {
+			t.Fatal(err)
+		}
+		written, err := st.Commit()
+		if err != nil {
+			t.Fatalf("Commit failed: %v", err)
+		}
+
+		// `written` MUST report ONLY plugin outputs (never preserved Git metadata files).
+		wantWritten := []string{"out/go/.gitignore", "out/go/alive/deep/a.pb.go", "out/go/dir_named/new.go"}
+		if !slices.Equal(written, wantWritten) {
+			t.Fatalf("Commit written = %v, want %v", written, wantWritten)
+		}
+
+		// Verify exact file contents:
+		wantContents := map[string][]byte{
+			"out/go/.gitattributes":            binBytes,
+			"out/go/.gitignore":                []byte("# plugin-generated override\n"),
+			"out/go/.gitkeep":                  {},
+			"out/go/alive/.gitignore":          []byte("# alive parent\n"),
+			"out/go/alive/deep/.gitattributes": []byte("*.pb.go linguist-generated=true\n"),
+			"out/go/alive/deep/.gitkeep":       []byte("keep\n"),
+			"out/go/alive/deep/a.pb.go":        []byte("package deep\n// new\n"),
+			"out/go/dir_named/new.go":          []byte("package dirnamed\n"),
+		}
+		for rel, want := range wantContents {
+			got, rErr := os.ReadFile(filepath.Join(base, filepath.FromSlash(rel)))
+			if rErr != nil {
+				t.Fatalf("expected %s to exist: %v", rel, rErr)
+			}
+			if !bytes.Equal(got, want) {
+				t.Fatalf("%s bytes = %q, want %q", rel, got, want)
+			}
+		}
+		// Verify exact mode preservation on Unix (including group-write `0o664` bypassing `umask`, `0o600`, `0o444`),
+		// read-only bit preservation on Windows, and zero leaked `.pb-*` staging/backup entries in parent dir `out/`.
+		checkModesAndLeaks := func(label string) {
+			t.Helper()
+			if runtime.GOOS != "windows" {
+				wantModes := map[string]fs.FileMode{
+					"out/go/.gitattributes":            0o600,
+					"out/go/alive/.gitignore":          0o664,
+					"out/go/alive/deep/.gitattributes": 0o444,
+				}
+				for rel, wantPerm := range wantModes {
+					info, sErr := os.Lstat(filepath.Join(base, filepath.FromSlash(rel)))
+					if sErr != nil {
+						t.Fatalf("%s: Lstat(%s): %v", label, rel, sErr)
+					}
+					if gotPerm := info.Mode().Perm(); gotPerm != wantPerm {
+						t.Fatalf("%s: %s mode = %04o, want %04o", label, rel, gotPerm, wantPerm)
+					}
+				}
+			} else {
+				info, sErr := os.Lstat(filepath.Join(base, "out", "go", "alive", "deep", ".gitattributes"))
+				if sErr != nil {
+					t.Fatalf("%s: Lstat(0o444 .gitattributes): %v", label, sErr)
+				}
+				if info.Mode().Perm()&0o200 != 0 {
+					t.Fatalf("%s: expected read-only mode on Windows, got %04o", label, info.Mode().Perm())
+				}
+			}
+			entries, rdErr := os.ReadDir(filepath.Join(base, "out"))
+			if rdErr != nil {
+				t.Fatalf("%s: ReadDir(out): %v", label, rdErr)
+			}
+			for _, e := range entries {
+				if strings.HasPrefix(e.Name(), ".pb-") {
+					t.Fatalf("%s: leaked temp entry %q in out/", label, e.Name())
+				}
+			}
+		}
+		checkModesAndLeaks("first Commit")
+		// Verify dead subdirectories, stale files, and non-regular `.gitignore/` dir are completely gone (no zombies!).
+		for _, gone := range []string{
+			"out/go/stale.go",
+			"out/go/alive/deep/old.pb.go",
+			"out/go/dead",
+			"out/go/dir_named/.gitignore",
+		} {
+			if _, sErr := os.Lstat(filepath.Join(base, filepath.FromSlash(gone))); !errors.Is(sErr, fs.ErrNotExist) {
+				t.Fatalf("expected %s to be deleted, lstat err=%v", gone, sErr)
+			}
+		}
+
+		// Second consecutive Commit() MUST be idempotent, preserving bytes AND exact modes (0o600, 0o664, 0o444) again!
+		stAgain, err := newOutputStaging(
+			outputSafetyGuards{BaseDir: base, ResolutionRoots: []string{base}},
+			false,
+			[]config.PluginSpec{
+				{Ref: "ghcr.io/a/p0:v1", Out: "out/go", Clean: true},
+				{Ref: "ghcr.io/a/p1:v1", Out: "out/go", Clean: true},
+			},
+		)
+		if err != nil {
+			t.Fatalf("second Commit newOutputStaging: %v", err)
+		}
+		if err := stAgain.RecordPluginResponse(0, "p0", nil, marshalFiles(t, map[string]string{
+			"alive/deep/a.pb.go": "package deep\n// new\n",
+			".gitignore":         "# plugin-generated override\n",
+		})); err != nil {
+			t.Fatal(err)
+		}
+		if err := stAgain.RecordPluginResponse(1, "p1", nil, marshalFiles(t, map[string]string{
+			"dir_named/new.go": "package dirnamed\n",
+		})); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := stAgain.Commit(); err != nil {
+			t.Fatalf("second Commit failed: %v", err)
+		}
+		for rel, want := range wantContents {
+			got, rErr := os.ReadFile(filepath.Join(base, filepath.FromSlash(rel)))
+			if rErr != nil || !bytes.Equal(got, want) {
+				t.Fatalf("second Commit %s mismatch: got=%q want=%q err=%v", rel, got, want, rErr)
+			}
+		}
+		checkModesAndLeaks("second Commit")
+	}
+
+	// 3b. Nested declared `clean: true` plugin roots (`out: gen` + `out: gen/a/b`) MUST preserve
+	//     Git metadata at BOTH `gen/`, intermediate `gen/a/`, and nested `gen/a/b/` even on a 0-file
+	//     child run, and MUST fail closed if a file or case-folded dir collides with `gen/a/b`!
+	{
+		base := t.TempDir()
+		pbtest.WriteFilesIn(t, base, map[string]string{
+			"gen/.gitkeep":         "root-keep\n",
+			"gen/a/.gitignore":     "mid-ignore\n",
+			"gen/a/b/.gitkeep":     "nested-keep\n",
+			"gen/a/b/.gitignore":   "nested-ignore\n",
+			"gen/a/b/stale.go":     "package b\n",
+			"gen/dead/.gitkeep":    "dead-keep\n",
+			"gen/dead/stale.go":    "package dead\n",
+		})
+		st, err := newOutputStaging(
+			outputSafetyGuards{BaseDir: base, ResolutionRoots: []string{base}},
+			true,
+			[]config.PluginSpec{
+				{Ref: "ghcr.io/a/p0:v1", Out: "gen", Clean: true},
+				{Ref: "ghcr.io/a/p1:v1", Out: "gen/a/b", Clean: true},
+			},
+		)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := st.RecordPluginResponse(0, "p0", nil, marshalFiles(t, map[string]string{"root.go": "package gen\n"})); err != nil {
+			t.Fatal(err)
+		}
+		if err := st.RecordPluginResponse(1, "p1", nil, marshalFiles(t, nil)); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := st.Commit(); err != nil {
+			t.Fatalf("nested clean Commit (0-file child) failed: %v", err)
+		}
+		for rel, want := range map[string]string{
+			"gen/.gitkeep":       "root-keep\n",
+			"gen/a/.gitignore":   "mid-ignore\n",
+			"gen/a/b/.gitkeep":   "nested-keep\n",
+			"gen/a/b/.gitignore": "nested-ignore\n",
+			"gen/root.go":        "package gen\n",
+		} {
+			got, rErr := os.ReadFile(filepath.Join(base, filepath.FromSlash(rel)))
+			if rErr != nil || string(got) != want {
+				t.Fatalf("nested clean %s = %q (err=%v), want %q", rel, got, rErr, want)
+			}
+		}
+		for _, gone := range []string{"gen/a/b/stale.go", "gen/dead"} {
+			if _, sErr := os.Lstat(filepath.Join(base, filepath.FromSlash(gone))); !errors.Is(sErr, fs.ErrNotExist) {
+				t.Fatalf("nested clean expected %s removed, err=%v", gone, sErr)
+			}
+		}
+
+		// File-vs-nested-clean-dir and case-folded dir collisions MUST fail closed with `ErrOutput`
+		// BOTH when preserved Git metadata exists AND on a fresh directory with zero preserved files!
+		for _, freshBase := range []bool{false, true} {
+			for _, tc := range []struct {
+				name string
+				out  map[string]string
+			}{
+				{"file-collides-with-nested-clean-dir", map[string]string{"a/b": "not-a-dir\n"}},
+				{"casefold-file-collides-with-nested-clean-dir", map[string]string{"a/B": "not-a-dir\n"}},
+				{"casefold-dir-collides-with-nested-clean-dir", map[string]string{"A/b/x.go": "package x\n"}},
+			} {
+				clashBase := base
+				if freshBase {
+					clashBase = t.TempDir()
+				}
+				stClash, err := newOutputStaging(
+					outputSafetyGuards{BaseDir: clashBase, ResolutionRoots: []string{clashBase}},
+					true,
+					[]config.PluginSpec{
+						{Ref: "ghcr.io/a/p0:v1", Out: "gen", Clean: true},
+						{Ref: "ghcr.io/a/p1:v1", Out: "gen/a/b", Clean: true},
+					},
+				)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := stClash.RecordPluginResponse(0, "p0", nil, marshalFiles(t, tc.out)); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := stClash.Commit(); !errors.Is(err, ErrOutput) || !strings.Contains(err.Error(), "declared clean directory") {
+					t.Fatalf("%s (fresh=%v): got %v, want ErrOutput citing declared clean directory", tc.name, freshBase, err)
+				}
+			}
+		}
+
+		// Case-colliding declared output directories (clean-vs-clean AND clean-vs-unclean siblings/ancestors)
+		// MUST fail closed up front in `newOutputStaging` before any plugin executes!
+		for _, dc := range []struct {
+			name     string
+			jobClean bool
+			plugins  []config.PluginSpec
+		}{
+			{
+				name:     "sibling-clean-dirs-casefold",
+				jobClean: true,
+				plugins: []config.PluginSpec{
+					{Ref: "ghcr.io/a/p0:v1", Out: "gen", Clean: true},
+					{Ref: "ghcr.io/a/p1:v1", Out: "Gen", Clean: true},
+				},
+			},
+			{
+				name:     "nested-clean-dirs-casefold",
+				jobClean: true,
+				plugins: []config.PluginSpec{
+					{Ref: "ghcr.io/a/p0:v1", Out: "gen", Clean: true},
+					{Ref: "ghcr.io/a/p1:v1", Out: "gen/a/b", Clean: true},
+					{Ref: "ghcr.io/a/p2:v1", Out: "gen/A/c", Clean: true},
+				},
+			},
+			{
+				name:     "clean-vs-unclean-sibling-casefold",
+				jobClean: false,
+				plugins: []config.PluginSpec{
+					{Ref: "ghcr.io/a/p0:v1", Out: "gen", Clean: true},
+					{Ref: "ghcr.io/a/p1:v1", Out: "Gen", Clean: false},
+				},
+			},
+			{
+				name:     "clean-vs-unclean-nested-casefold",
+				jobClean: false,
+				plugins: []config.PluginSpec{
+					{Ref: "ghcr.io/a/p0:v1", Out: "gen", Clean: true},
+					{Ref: "ghcr.io/a/p1:v1", Out: "Gen/sub", Clean: false},
+				},
+			},
+			{
+				name:     "clean-vs-unclean-child-casefold",
+				jobClean: false,
+				plugins: []config.PluginSpec{
+					{Ref: "ghcr.io/a/p0:v1", Out: "gen/a", Clean: true},
+					{Ref: "ghcr.io/a/p1:v1", Out: "gen/A", Clean: false},
+				},
+			},
+			{
+				name:     "clean-vs-unclean-ancestor-casefold",
+				jobClean: false,
+				plugins: []config.PluginSpec{
+					{Ref: "ghcr.io/a/p0:v1", Out: "a/gen", Clean: true},
+					{Ref: "ghcr.io/a/p1:v1", Out: "A/docs", Clean: false},
+				},
+			},
+		} {
+			fresh := t.TempDir()
+			if _, err := newOutputStaging(
+				outputSafetyGuards{BaseDir: fresh, ResolutionRoots: []string{fresh}},
+				dc.jobClean,
+				dc.plugins,
+			); !errors.Is(err, ErrOutput) || !strings.Contains(err.Error(), "collide under Unicode case folding") {
+				t.Fatalf("%s: got %v, want ErrOutput citing Unicode case folding", dc.name, err)
+			}
+		}
+
+		// Positive control: clean + unclean siblings sharing exact-case parent (`gen/go` clean + `gen/docs` unclean) MUST succeed!
+		{
+			fresh := t.TempDir()
+			stOK, err := newOutputStaging(
+				outputSafetyGuards{BaseDir: fresh, ResolutionRoots: []string{fresh}},
+				false,
+				[]config.PluginSpec{
+					{Ref: "ghcr.io/a/p0:v1", Out: "gen/go", Clean: true},
+					{Ref: "ghcr.io/a/p1:v1", Out: "gen/docs", Clean: false},
+				},
+			)
+			if err != nil {
+				t.Fatalf("same-case clean+unclean siblings should succeed, got %v", err)
+			}
+			if err := stOK.RecordPluginResponse(0, "p0", nil, marshalFiles(t, map[string]string{"a.go": "package a\n"})); err != nil {
+				t.Fatal(err)
+			}
+			if err := stOK.RecordPluginResponse(1, "p1", nil, marshalFiles(t, map[string]string{"readme.md": "# docs\n"})); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := stOK.Commit(); err != nil {
+				t.Fatalf("same-case clean+unclean Commit failed: %v", err)
+			}
+		}
+
+		// Cross-unit clean-vs-unclean case-folding overlap (`gen` clean in unit 0 vs `Gen` unclean in unit 1)
+		// MUST fail closed in `validateCrossUnitStaging` before plugins execute!
+		{
+			fresh := t.TempDir()
+			u0, err := newOutputStaging(
+				outputSafetyGuards{BaseDir: fresh, ResolutionRoots: []string{fresh}},
+				false,
+				[]config.PluginSpec{{Ref: "ghcr.io/a/p0:v1", Out: "gen", Clean: true}},
+			)
+			if err != nil {
+				t.Fatal(err)
+			}
+			u1, err := newOutputStaging(
+				outputSafetyGuards{BaseDir: fresh, ResolutionRoots: []string{fresh}},
+				false,
+				[]config.PluginSpec{{Ref: "ghcr.io/a/p1:v1", Out: "Gen", Clean: false}},
+			)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := validateCrossUnitStaging([]*outputStaging{u0, u1}); !errors.Is(err, ErrOutput) || !strings.Contains(err.Error(), "overlaps") {
+				t.Fatalf("cross-unit clean vs case-folded unclean overlap: got %v, want ErrOutput citing overlaps", err)
+			}
+		}
+	}
+
+	// 4. Zero-file plugin run MUST still preserve root `.gitkeep` / `.gitignore` / `.gitattributes`
+	//    while cleaning stale files AND dead subdirectories containing `.gitkeep`!
+	{
+		base := t.TempDir()
+		pbtest.WriteFilesIn(t, base, map[string]string{
+			"gen/.gitkeep":     "",
+			"gen/.gitignore":   "*\n!.gitkeep\n",
+			"gen/stale.pb.go":  "package gen\n",
+			"gen/sub/.gitkeep": "",
+			"gen/sub/stale.go": "package sub\n",
+		})
+		st, err := newOutputStaging(outputSafetyGuards{BaseDir: base, ResolutionRoots: []string{base}}, true, []config.PluginSpec{{Ref: "ghcr.io/a/b:v1", Out: "gen", Clean: true}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := st.RecordPluginResponse(0, "empty", nil, marshalFiles(t, nil)); err != nil {
+			t.Fatal(err)
+		}
+		written, err := st.Commit()
+		if err != nil {
+			t.Fatalf("zero-file Commit: %v", err)
+		}
+		if len(written) != 0 {
+			t.Fatalf("zero-file Commit written = %v, want empty", written)
+		}
+		for _, keep := range []string{"gen/.gitkeep", "gen/.gitignore"} {
+			if _, err := os.Stat(filepath.Join(base, filepath.FromSlash(keep))); err != nil {
+				t.Fatalf("expected root %s preserved on zero-file clean: %v", keep, err)
+			}
+		}
+		for _, gone := range []string{"gen/stale.pb.go", "gen/sub"} {
+			if _, err := os.Lstat(filepath.Join(base, filepath.FromSlash(gone))); !errors.Is(err, fs.ErrNotExist) {
+				t.Fatalf("expected %s removed on zero-file clean, err=%v", gone, err)
+			}
+		}
+	}
+
+	// 5. Unicode simple-case-folding collision (`.gitignore` on disk vs `.GITIGNORE` plugin output) AND
+	//    file-vs-directory collision (`.gitignore` on disk vs `.gitignore/foo.go` plugin output) MUST fail closed
+	//    with `ErrOutput` leaving the original directory intact and zero temp dirs leaked!
+	for _, tc := range []struct {
+		name      string
+		pluginOut map[string]string
+	}{
+		{"case-fold-collision", map[string]string{".GITIGNORE": "collision\n"}},
+		{"file-vs-dir-collision", map[string]string{".gitignore/foo.go": "package x\n"}},
+		{"case-fold-file-vs-dir-collision", map[string]string{".GITIGNORE/foo.go": "package x\n"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			base := t.TempDir()
+			pbtest.WriteFilesIn(t, base, map[string]string{
+				"gen/.gitignore": "original\n",
+				"gen/stale.txt":  "keep-original\n",
+			})
+			st, err := newOutputStaging(outputSafetyGuards{BaseDir: base, ResolutionRoots: []string{base}}, true, []config.PluginSpec{{Ref: "ghcr.io/a/b:v1", Out: "gen", Clean: true}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := st.RecordPluginResponse(0, "p", nil, marshalFiles(t, tc.pluginOut)); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := st.Commit(); !errors.Is(err, ErrOutput) {
+				t.Fatalf("%s: expected ErrOutput, got %v", tc.name, err)
+			}
+			if got, err := os.ReadFile(filepath.Join(base, "gen", ".gitignore")); err != nil || string(got) != "original\n" {
+				t.Fatalf("%s: gen/.gitignore altered after refused Commit: got=%q err=%v", tc.name, got, err)
+			}
+			if got, err := os.ReadFile(filepath.Join(base, "gen", "stale.txt")); err != nil || string(got) != "keep-original\n" {
+				t.Fatalf("%s: gen/stale.txt altered after refused Commit: got=%q err=%v", tc.name, got, err)
+			}
+			entries, _ := os.ReadDir(base)
+			for _, e := range entries {
+				if strings.HasPrefix(e.Name(), ".pb-") {
+					t.Fatalf("%s: leaked temp entry %q", tc.name, e.Name())
+				}
+			}
+		})
+	}
+
+	// 6. Phase 2 multi-unit rollback with preserved read-only (`0o444`) `.gitattributes` MUST restore original `gen/` cleanly!
+	{
+		u0 := t.TempDir()
+		pbtest.WriteFilesIn(t, u0, map[string]string{
+			"gen/.gitattributes": "* linguist-generated\n",
+			"gen/old.go":         "package old\n",
+		})
+		if err := os.Chmod(filepath.Join(u0, "gen", ".gitattributes"), 0o444); err != nil {
+			t.Fatal(err)
+		}
+		st0, err := newOutputStaging(outputSafetyGuards{BaseDir: u0, ResolutionRoots: []string{u0}}, true, []config.PluginSpec{{Ref: "ghcr.io/a/b:v1", Out: "gen", Clean: true}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := st0.RecordPluginResponse(0, "p0", nil, marshalFiles(t, map[string]string{"new.go": "package new\n"})); err != nil {
+			t.Fatal(err)
+		}
+
+		u1 := t.TempDir()
+		st1, err := newOutputStaging(outputSafetyGuards{BaseDir: u1, ResolutionRoots: []string{u1}}, false, []config.PluginSpec{{Ref: "ghcr.io/a/c:v1", Out: "gen", Clean: false}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := st1.RecordPluginResponse(0, "p1", nil, marshalFiles(t, map[string]string{"dir_clash": "fail\n"})); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Join(u1, "gen", "dir_clash"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		if _, err := commitAllStagings([]*outputStaging{st0, st1}); !errors.Is(err, ErrOutput) {
+			t.Fatalf("expected rollback ErrOutput, got %v", err)
+		}
+		if got, err := os.ReadFile(filepath.Join(u0, "gen", "old.go")); err != nil || string(got) != "package old\n" {
+			t.Fatalf("u0 gen/old.go not restored: got=%q err=%v", got, err)
+		}
+		if got, err := os.ReadFile(filepath.Join(u0, "gen", ".gitattributes")); err != nil || string(got) != "* linguist-generated\n" {
+			t.Fatalf("u0 gen/.gitattributes not restored: got=%q err=%v", got, err)
+		}
+		if info, sErr := os.Lstat(filepath.Join(u0, "gen", ".gitattributes")); sErr != nil {
+			t.Fatalf("Lstat restored .gitattributes: %v", sErr)
+		} else if runtime.GOOS != "windows" && info.Mode().Perm() != 0o444 {
+			t.Fatalf("restored .gitattributes mode = %04o, want 0444", info.Mode().Perm())
+		} else if runtime.GOOS == "windows" && info.Mode().Perm()&0o200 != 0 {
+			t.Fatalf("restored .gitattributes on Windows lost read-only bit: %04o", info.Mode().Perm())
+		}
+		if _, err := os.Lstat(filepath.Join(u0, "gen", "new.go")); !errors.Is(err, fs.ErrNotExist) {
+			t.Fatalf("u0 gen/new.go leaked after rollback: %v", err)
+		}
+		u0Entries, _ := os.ReadDir(u0)
+		for _, de := range u0Entries {
+			if strings.HasPrefix(de.Name(), ".pb-") {
+				t.Fatalf("u0 leaked temp/backup entry %q after rollback", de.Name())
+			}
+		}
+	}
+}
+
+func TestCleanRelativeBaseDirInsideDotGit(t *testing.T) {
+	// Not parallel: uses `t.Chdir` to test relative `BaseDir: "."` when CWD lies inside `.git/sub`.
+	root := t.TempDir()
+	baseInsideDotGit := filepath.Join(root, ".git", "sub")
+	pbtest.WriteFilesIn(t, baseInsideDotGit, map[string]string{"gen/stale.txt": "keep\n"})
+	t.Chdir(baseInsideDotGit)
+
+	if _, err := newOutputStaging(
+		outputSafetyGuards{BaseDir: ".", ResolutionRoots: []string{"."}},
+		true,
+		[]config.PluginSpec{{Ref: "ghcr.io/a/b:v1", Out: "gen", Clean: true}},
+	); !errors.Is(err, ErrOutput) || !strings.Contains(err.Error(), "refusing to clean protected VCS path") {
+		t.Fatalf("relative BaseDir '.' inside .git: got %v, want ErrOutput citing protected VCS path", err)
+	}
+}
+
+func TestPropertyCleanPreservesGitMetadataAndRejectsDotGit(t *testing.T) {
+	t.Parallel()
+
+	// Independent differential property oracle comparing `outputStaging.Commit()` on arbitrary
+	// pre-existing clean directory trees × multi-plugin outputs against a pure mathematical model
+	// (`REQ-codegen-atomic-output`).
+	metaNames := []string{".gitattributes", ".gitignore", ".gitkeep"}
+	dirPool := []string{"", "a", "a/b", "c", "c/d"}
+	permPool := []fs.FileMode{0o600, 0o644, 0o664, 0o444}
+
+	rapid.Check(t, func(rt *rapid.T) {
+		base := t.TempDir()
+		cleanRoot := rapid.SampledFrom([]string{"gen", "out/gen"}).Draw(rt, "cleanRoot")
+
+		type diskFile struct {
+			data []byte
+			perm fs.FileMode
+		}
+		initialFiles := make(map[string]diskFile)
+		initialExists := rapid.Bool().Draw(rt, "initialExists")
+
+		if initialExists {
+			if err := os.MkdirAll(filepath.Join(base, filepath.FromSlash(cleanRoot)), 0o755); err != nil {
+				rt.Fatal(err)
+			}
+			for _, sub := range dirPool {
+				dirRel := cleanRoot
+				if sub != "" {
+					dirRel = cleanRoot + "/" + sub
+				}
+				// Optional stale regular file in this subdir
+				if rapid.Bool().Draw(rt, "stale_"+sub) {
+					fRel := dirRel + "/stale.txt"
+					data := []byte("stale-" + sub + "\n")
+					initialFiles[fRel] = diskFile{data: data, perm: 0o644}
+					full := filepath.Join(base, filepath.FromSlash(fRel))
+					if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+						rt.Fatal(err)
+					}
+					if err := os.WriteFile(full, data, 0o644); err != nil {
+						rt.Fatal(err)
+					}
+				}
+				// Optional preserved Git metadata files in this subdir
+				for _, mName := range metaNames {
+					if rapid.Bool().Draw(rt, "meta_"+sub+"_"+mName) {
+						fRel := dirRel + "/" + mName
+						data := rapid.SliceOfN(rapid.Byte(), 0, 32).Draw(rt, "bytes_"+sub+"_"+mName)
+						perm := rapid.SampledFrom(permPool).Draw(rt, "perm_"+sub+"_"+mName)
+						initialFiles[fRel] = diskFile{data: data, perm: perm}
+						full := filepath.Join(base, filepath.FromSlash(fRel))
+						if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+							rt.Fatal(err)
+						}
+						if err := os.WriteFile(full, data, 0o600); err != nil {
+							rt.Fatal(err)
+						}
+						if runtime.GOOS != "windows" {
+							if err := os.Chmod(full, perm); err != nil {
+								rt.Fatal(err)
+							}
+						}
+					}
+				}
+			}
+		}
+
+		// Optional fault injection:
+		// 0 = valid, 1 = `.git` dir, 2 = `.git` file, 3 = symlinked `.gitignore`,
+		// 4 = case-folding `.GITIGNORE` output collision, 5 = `.gitignore/sub.go` file-vs-dir collision
+		fault := 0
+		if initialExists && rapid.IntRange(0, 4).Draw(rt, "injectFaultRoll") == 0 {
+			fault = rapid.IntRange(1, 5).Draw(rt, "faultKind")
+		}
+		faultDir := cleanRoot
+		if sub := rapid.SampledFrom(dirPool).Draw(rt, "faultSub"); sub != "" {
+			faultDir = cleanRoot + "/" + sub
+		}
+		switch fault {
+		case 1:
+			p := filepath.Join(base, filepath.FromSlash(faultDir), ".git", "HEAD")
+			if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+				rt.Fatal(err)
+			}
+			if err := os.WriteFile(p, []byte("ref: refs/heads/main\n"), 0o644); err != nil {
+				rt.Fatal(err)
+			}
+		case 2:
+			p := filepath.Join(base, filepath.FromSlash(faultDir), ".git")
+			if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+				rt.Fatal(err)
+			}
+			if err := os.WriteFile(p, []byte("gitdir: ../real\n"), 0o644); err != nil {
+				rt.Fatal(err)
+			}
+		case 3:
+			target := filepath.Join(base, "outside_target.txt")
+			if err := os.WriteFile(target, []byte("x"), 0o644); err != nil {
+				rt.Fatal(err)
+			}
+			symPath := filepath.Join(base, filepath.FromSlash(faultDir), ".gitignore")
+			if err := os.MkdirAll(filepath.Dir(symPath), 0o755); err != nil {
+				rt.Fatal(err)
+			}
+			_ = os.Remove(symPath)
+			delete(initialFiles, faultDir+"/.gitignore")
+			if err := os.Symlink(target, symPath); err != nil {
+				rt.Fatal(err)
+			}
+		}
+
+		// Generate staged plugin outputs (0..4 files, optionally overriding an exact `.gitignore` / `.gitkeep`).
+		genOut := make(map[string][]byte)
+		for _, sub := range dirPool {
+			if rapid.Bool().Draw(rt, "gen_"+sub) {
+				rel := "gen.pb.go"
+				if sub != "" {
+					rel = sub + "/gen.pb.go"
+				}
+				genOut[rel] = []byte("package gen // " + sub + "\n")
+			}
+			if rapid.Bool().Draw(rt, "override_ignore_"+sub) {
+				rel := ".gitignore"
+				if sub != "" {
+					rel = sub + "/.gitignore"
+				}
+				genOut[rel] = []byte("# plugin override " + sub + "\n")
+			}
+		}
+
+		// For faults 4 and 5, ensure the target `.gitignore` exists on disk AND is NOT exact-shadowed by plugin output,
+		// and ensure its parent dir survives!
+		if fault == 4 || fault == 5 {
+			metaRel := faultDir + "/.gitignore"
+			if _, ok := initialFiles[metaRel]; !ok {
+				full := filepath.Join(base, filepath.FromSlash(metaRel))
+				if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+					rt.Fatal(err)
+				}
+				if err := os.WriteFile(full, []byte("disk-ignore\n"), 0o644); err != nil {
+					rt.Fatal(err)
+				}
+				initialFiles[metaRel] = diskFile{data: []byte("disk-ignore\n"), perm: 0o644}
+			}
+			subPrefix := strings.TrimPrefix(faultDir, cleanRoot)
+			subPrefix = strings.TrimPrefix(subPrefix, "/")
+			exactOverrideKey := ".gitignore"
+			if subPrefix != "" {
+				exactOverrideKey = subPrefix + "/.gitignore"
+			}
+			delete(genOut, exactOverrideKey)
+			if fault == 4 {
+				clashKey := ".GITIGNORE"
+				if subPrefix != "" {
+					clashKey = subPrefix + "/.GITIGNORE"
+				}
+				genOut[clashKey] = []byte("clash\n")
+			} else {
+				clashKey := ".gitignore/nested.go"
+				if subPrefix != "" {
+					clashKey = subPrefix + "/.gitignore/nested.go"
+				}
+				genOut[clashKey] = []byte("package clash\n")
+			}
+		}
+
+		snapshotFiles := func() map[string][]byte {
+			snap := make(map[string][]byte)
+			rootPath := filepath.Join(base, filepath.FromSlash(cleanRoot))
+			if _, err := os.Lstat(rootPath); errors.Is(err, fs.ErrNotExist) {
+				return snap
+			}
+			_ = filepath.WalkDir(rootPath, func(p string, d fs.DirEntry, wErr error) error {
+				if wErr != nil || d.IsDir() || d.Type()&fs.ModeSymlink != 0 {
+					return nil
+				}
+				rel, _ := filepath.Rel(base, p)
+				b, _ := os.ReadFile(p)
+				snap[filepath.ToSlash(rel)] = b
+				return nil
+			})
+			return snap
+		}
+		beforeSnap := snapshotFiles()
+
+		// Optional nested declared clean plugin (`out: cleanRoot+"/a/b"`): verifies nested clean roots
+		// preserve metadata at `cleanRoot/a` and `cleanRoot/a/b` even on 0-file child runs!
+		hasNestedClean := rapid.Bool().Draw(rt, "hasNestedClean")
+		plugins := []config.PluginSpec{{Ref: "ghcr.io/a/prop:v1", Out: cleanRoot, Clean: true}}
+		if hasNestedClean {
+			plugins = append(plugins, config.PluginSpec{Ref: "ghcr.io/a/nested:v1", Out: cleanRoot + "/a/b", Clean: true})
+		}
+
+		// Execute staging + commit!
+		st, stageErr := newOutputStaging(
+			outputSafetyGuards{BaseDir: base, ResolutionRoots: []string{base}},
+			true,
+			plugins,
+		)
+		if fault >= 1 && fault <= 3 {
+			if !errors.Is(stageErr, ErrOutput) {
+				rt.Fatalf("fault=%d: expected newOutputStaging ErrOutput, got %v", fault, stageErr)
+			}
+			return
+		}
+		if stageErr != nil {
+			rt.Fatalf("unexpected newOutputStaging error (fault=%d): %v", fault, stageErr)
+		}
+
+		resp := &pluginpb.CodeGeneratorResponse{}
+		for _, rel := range slices.Sorted(maps.Keys(genOut)) {
+			resp.File = append(resp.File, &pluginpb.CodeGeneratorResponse_File{
+				Name:    proto.String(rel),
+				Content: proto.String(string(genOut[rel])),
+			})
+		}
+		rawResp, err := proto.Marshal(resp)
+		if err != nil {
+			rt.Fatal(err)
+		}
+		if err := st.RecordPluginResponse(0, "prop", nil, rawResp); err != nil {
+			rt.Fatalf("RecordPluginResponse: %v", err)
+		}
+		written, commitErr := st.Commit()
+		if fault == 4 || fault == 5 {
+			if !errors.Is(commitErr, ErrOutput) {
+				rt.Fatalf("fault=%d: expected Commit ErrOutput, got %v", fault, commitErr)
+			}
+			afterSnap := snapshotFiles()
+			if len(afterSnap) != len(beforeSnap) {
+				rt.Fatalf("fault=%d: disk file count changed after refused Commit: %d -> %d", fault, len(beforeSnap), len(afterSnap))
+			}
+			for k, want := range beforeSnap {
+				if !bytes.Equal(afterSnap[k], want) {
+					rt.Fatalf("fault=%d: disk file %s altered after refused Commit", fault, k)
+				}
+			}
+			return
+		}
+		if commitErr != nil {
+			rt.Fatalf("unexpected Commit error: %v", commitErr)
+		}
+
+		// Independent pure reference oracle for expected files, permissions, directories, and `written`:
+		wantFiles := make(map[string][]byte)
+		wantPerms := make(map[string]fs.FileMode)
+		wantDirs := map[string]bool{cleanRoot: true}
+		if hasNestedClean {
+			wantDirs[cleanRoot+"/a"] = true
+			wantDirs[cleanRoot+"/a/b"] = true
+		}
+		wantWritten := make([]string, 0, len(genOut))
+		for rel, data := range genOut {
+			fullRel := cleanRoot + "/" + rel
+			wantFiles[fullRel] = data
+			wantWritten = append(wantWritten, fullRel)
+			for d := path.Dir(fullRel); d != cleanRoot && d != "." && d != "/"; d = path.Dir(d) {
+				wantDirs[d] = true
+			}
+		}
+		slices.Sort(wantWritten)
+		if !slices.Equal(written, wantWritten) {
+			rt.Fatalf("written = %v, want %v", written, wantWritten)
+		}
+		for fRel, df := range initialFiles {
+			leaf := path.Base(fRel)
+			if leaf != ".gitattributes" && leaf != ".gitignore" && leaf != ".gitkeep" {
+				continue
+			}
+			if !wantDirs[path.Dir(fRel)] {
+				continue
+			}
+			if _, shadowed := wantFiles[fRel]; shadowed {
+				continue
+			}
+			wantFiles[fRel] = df.data
+			wantPerms[fRel] = df.perm
+		}
+
+		// Walk actual disk under `cleanRoot` and compare files, bytes, modes, and directories 1-to-1!
+		gotFiles := make(map[string][]byte)
+		gotDirs := make(map[string]bool)
+		rootPath := filepath.Join(base, filepath.FromSlash(cleanRoot))
+		if err := filepath.WalkDir(rootPath, func(p string, d fs.DirEntry, wErr error) error {
+			if wErr != nil {
+				return wErr
+			}
+			rel, _ := filepath.Rel(base, p)
+			relSlash := filepath.ToSlash(rel)
+			if d.IsDir() {
+				gotDirs[relSlash] = true
+				return nil
+			}
+			b, rErr := os.ReadFile(p)
+			if rErr != nil {
+				return rErr
+			}
+			gotFiles[relSlash] = b
+			if runtime.GOOS != "windows" {
+				if wantPerm, checkPerm := wantPerms[relSlash]; checkPerm {
+					info, sErr := os.Lstat(p)
+					if sErr != nil {
+						return sErr
+					}
+					if gotPerm := info.Mode().Perm(); gotPerm != wantPerm {
+						rt.Fatalf("%s perm = %04o, want %04o", relSlash, gotPerm, wantPerm)
+					}
+				}
+			}
+			return nil
+		}); err != nil {
+			rt.Fatalf("WalkDir(%s): %v", rootPath, err)
+		}
+
+		if !maps.Equal(gotDirs, wantDirs) {
+			rt.Fatalf("dirs mismatch:\ngot:  %v\nwant: %v", gotDirs, wantDirs)
+		}
+		if len(gotFiles) != len(wantFiles) {
+			rt.Fatalf("file count mismatch:\ngot:  %v\nwant: %v", slices.Sorted(maps.Keys(gotFiles)), slices.Sorted(maps.Keys(wantFiles)))
+		}
+		for k, want := range wantFiles {
+			got, ok := gotFiles[k]
+			if !ok || !bytes.Equal(got, want) {
+				rt.Fatalf("file %s mismatch: ok=%v got=%q want=%q", k, ok, got, want)
+			}
+		}
+	})
 }

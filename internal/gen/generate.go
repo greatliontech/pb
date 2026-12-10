@@ -740,6 +740,9 @@ func resolveGenerateUnits(
 			dir = world.WorkingDir
 		}
 		dirClean := filepath.Clean(dir)
+		if abs, aErr := filepath.Abs(dirClean); aErr == nil {
+			dirClean = abs
+		}
 		if eval, eErr := config.EvalExistingPath(dirClean); eErr == nil {
 			dirClean = eval
 		}

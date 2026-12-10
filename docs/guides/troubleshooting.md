@@ -148,7 +148,7 @@ pb generate --runner docker
 
 ### `clean: true` rejected or deleted hand-written files
 
-- **Refused overlap**: `pb` blocks `clean: true` if an `out:` directory is `.`, equals or overlaps a module/resolution root, overlaps an input `path:` subtree or contains a `descriptor_set:` `.binpb` file, traverses a symlink, or overlaps an uncleaned sibling plugin/job `out:` directory.
+- **Refused overlap**: `pb` blocks `clean: true` if an `out:` directory is `.`, equals or overlaps a module/resolution root, contains or traverses a `.git` VCS root/file, overlaps an input `path:` subtree or contains a `descriptor_set:` `.binpb` file, traverses a symlink, or overlaps an uncleaned sibling plugin/job `out:` directory. Regular `.gitattributes`, `.gitignore`, and `.gitkeep` files at each cleaned `out:` root and in surviving generated subdirectories are preserved automatically (unless overwritten by a plugin output).
 - **`plugins[].clean: false` does not disable job-level `clean: true`**: The effective flag is additive (`job.clean || plugin.clean`). Move `clean: true` onto individual plugin entries pointing at dedicated generated-only directories (never directories holding hand-written `doc.go`, `lib.rs`, or `index.ts`):
 
 ```yaml title="clean/pb.yaml"
