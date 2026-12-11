@@ -1,0 +1,111 @@
+- id: pb-fmt
+  name: pb fmt -w
+  description: Format .proto, pb.yaml, pb.work, *.rules.yaml, and *.test.yaml files canonically in place
+  entry: pb fmt -w
+  language: golang
+  files: '([^/]\.proto$|(^|/)pb\.(yaml|work)$|[^/]\.(rules|test)\.yaml$)'
+  pass_filenames: true
+
+- id: pb-fmt-system
+  name: pb fmt -w (system)
+  description: Format .proto, pb.yaml, pb.work, *.rules.yaml, and *.test.yaml files canonically in place using pb on PATH
+  entry: pb fmt -w
+  language: system
+  files: '([^/]\.proto$|(^|/)pb\.(yaml|work)$|[^/]\.(rules|test)\.yaml$)'
+  pass_filenames: true
+
+- id: pb-fmt-check
+  name: pb fmt --check
+  description: Check canonical formatting of .proto and pb YAML files with unified diffs
+  entry: pb fmt --check -d
+  language: golang
+  files: '([^/]\.proto$|(^|/)pb\.(yaml|work)$|[^/]\.(rules|test)\.yaml$)'
+  pass_filenames: true
+
+- id: pb-fmt-check-system
+  name: pb fmt --check (system)
+  description: Check canonical formatting of .proto and pb YAML files with unified diffs using pb on PATH
+  entry: pb fmt --check -d
+  language: system
+  files: '([^/]\.proto$|(^|/)pb\.(yaml|work)$|[^/]\.(rules|test)\.yaml$)'
+  pass_filenames: true
+
+- id: pb-lint
+  name: pb lint --locked
+  description: Run configured pb lint rules over the module or workspace graph
+  entry: pb lint --locked
+  language: golang
+  files: '([^/]\.proto$|(^|/)pb\.(yaml|work|lock)$|[^/]\.rules\.yaml$|[^/]\.binpb$)'
+  pass_filenames: false
+
+- id: pb-lint-system
+  name: pb lint --locked (system)
+  description: Run configured pb lint rules over the module or workspace graph using pb on PATH
+  entry: pb lint --locked
+  language: system
+  files: '([^/]\.proto$|(^|/)pb\.(yaml|work|lock)$|[^/]\.rules\.yaml$|[^/]\.binpb$)'
+  pass_filenames: false
+
+- id: pb-breaking
+  name: pb breaking --locked
+  description: Run pb breaking checks using breaking.against or user-supplied --against args
+  entry: pb breaking --locked
+  language: golang
+  files: '([^/]\.proto$|(^|/)pb\.(yaml|work|lock)$|[^/]\.rules\.yaml$|[^/]\.binpb$)'
+  pass_filenames: false
+
+- id: pb-breaking-system
+  name: pb breaking --locked (system)
+  description: Run pb breaking checks using breaking.against or user-supplied --against args using pb on PATH
+  entry: pb breaking --locked
+  language: system
+  files: '([^/]\.proto$|(^|/)pb\.(yaml|work|lock)$|[^/]\.rules\.yaml$|[^/]\.binpb$)'
+  pass_filenames: false
+
+- id: pb-dep-tidy
+  name: pb dep tidy --locked
+  description: Verify pb.yaml deps are minimal and pb.lock is synchronized
+  entry: pb dep tidy --locked
+  language: golang
+  files: '([^/]\.proto$|(^|/)pb\.(yaml|work|lock)$|[^/]\.rules\.yaml$|[^/]\.binpb$)'
+  pass_filenames: false
+
+- id: pb-dep-tidy-system
+  name: pb dep tidy --locked (system)
+  description: Verify pb.yaml deps are minimal and pb.lock is synchronized using pb on PATH
+  entry: pb dep tidy --locked
+  language: system
+  files: '([^/]\.proto$|(^|/)pb\.(yaml|work|lock)$|[^/]\.rules\.yaml$|[^/]\.binpb$)'
+  pass_filenames: false
+
+- id: pb-test
+  name: pb test --locked
+  description: Run declarative *.rules.yaml test suites (*_test.proto and *.test.yaml)
+  entry: pb test --locked
+  language: golang
+  files: '([^/]\.(rules|test)\.yaml$|[^/]_test\.proto(\.golden)?$|(^|/)pb\.(yaml|work|lock)$)'
+  pass_filenames: false
+
+- id: pb-test-system
+  name: pb test --locked (system)
+  description: Run declarative *.rules.yaml test suites (*_test.proto and *.test.yaml) using pb on PATH
+  entry: pb test --locked
+  language: system
+  files: '([^/]\.(rules|test)\.yaml$|[^/]_test\.proto(\.golden)?$|(^|/)pb\.(yaml|work|lock)$)'
+  pass_filenames: false
+
+- id: pb-generate-check
+  name: pb generate --check
+  description: Verify committed generated code matches pb.yaml without writing files
+  entry: pb generate --check -d --locked
+  language: golang
+  files: '([^/]\.proto$|(^|/)pb\.(yaml|work|lock)$|[^/]\.binpb$)'
+  pass_filenames: false
+
+- id: pb-generate-check-system
+  name: pb generate --check (system)
+  description: Verify committed generated code matches pb.yaml without writing files using pb on PATH
+  entry: pb generate --check -d --locked
+  language: system
+  files: '([^/]\.proto$|(^|/)pb\.(yaml|work|lock)$|[^/]\.binpb$)'
+  pass_filenames: false

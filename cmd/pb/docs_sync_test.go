@@ -1419,3 +1419,318 @@ rules:
 		}
 	}
 }
+
+func TestPreCommitHooksSync(t *testing.T) {
+	t.Parallel()
+	_, raw := readRepoDoc(t, ".pre-commit-hooks.yaml")
+	type preCommitHook struct {
+		ID            string `yaml:"id"`
+		Name          string `yaml:"name"`
+		Description   string `yaml:"description"`
+		Entry         string `yaml:"entry"`
+		Language      string `yaml:"language"`
+		Files         string `yaml:"files"`
+		PassFilenames *bool  `yaml:"pass_filenames"`
+	}
+	var hooks []preCommitHook
+	if err := yaml.UnmarshalWithOptions([]byte(raw), &hooks, yaml.DisallowUnknownField()); err != nil {
+		t.Fatalf("parse .pre-commit-hooks.yaml: %v", err)
+	}
+	if len(hooks) == 0 {
+		t.Fatalf(".pre-commit-hooks.yaml contains no hooks")
+	}
+
+	editorsPath, editorsDoc := readRepoDoc(t, "docs/guides/editors-and-ci.md")
+	seen := make(map[string]bool, len(hooks))
+	byID := make(map[string]preCommitHook, len(hooks))
+
+	alwaysRejected := []string{
+		"README.md",
+		"notpb.yaml",
+		"dir/notpb.yaml",
+		"buf.yaml",
+		"foo.yaml",
+		"foo.rules.yaml.bak",
+		"pb.yaml.bak",
+		"mypb.work",
+		"dir/mypb.work",
+		"mypb.lock",
+		"dir/mypb.lock",
+		"pb/config.yaml",
+		"a_test.proto.golden.bak",
+		"a.binpb.bak",
+		".proto",
+		"dir/.proto",
+		".rules.yaml",
+		"dir/.rules.yaml",
+		".test.yaml",
+		"dir/.test.yaml",
+		"_test.proto.golden",
+		"dir/_test.proto.golden",
+		".binpb",
+		"dir/.binpb",
+	}
+
+	for _, h := range hooks {
+		if h.ID == "" || h.Name == "" || h.Description == "" || h.Entry == "" || h.Files == "" || h.PassFilenames == nil {
+			t.Fatalf("hook %q missing required field: %+v", h.ID, h)
+		}
+		if seen[h.ID] {
+			t.Fatalf("duplicate hook id %q in .pre-commit-hooks.yaml", h.ID)
+		}
+		seen[h.ID] = true
+		byID[h.ID] = h
+		wantLang := "golang"
+		if strings.HasSuffix(h.ID, "-system") {
+			wantLang = "system"
+		}
+		if h.Language != wantLang {
+			t.Errorf("hook %q language = %q, want %q", h.ID, h.Language, wantLang)
+		}
+		if strings.Contains(h.Description, ";") {
+			t.Errorf("hook %q description contains semicolon: %q", h.ID, h.Description)
+		}
+
+		// Verify entry resolves to a runnable leaf cobra subcommand with valid flags,
+		// zero leftover positional args, required flags satisfied, and args policy
+		// compatible with `pass_filenames`.
+		fields := strings.Fields(h.Entry)
+		if len(fields) < 2 || fields[0] != "pb" {
+			t.Fatalf("hook %q entry %q must invoke `pb <subcommand>`", h.ID, h.Entry)
+		}
+		freshRoot := rootCmdWithEnv(nil)
+		freshCmd, flagArgs, err := freshRoot.Find(fields[1:])
+		if err != nil || freshCmd == nil || freshCmd == freshRoot {
+			t.Fatalf("hook %q entry %q did not match a pb subcommand: cmd=%v err=%v", h.ID, h.Entry, freshCmd, err)
+		}
+		if !freshCmd.Runnable() || freshCmd.HasSubCommands() {
+			t.Errorf("hook %q entry %q resolved to non-leaf/non-runnable command %q", h.ID, h.Entry, freshCmd.CommandPath())
+		}
+		if err := freshCmd.ParseFlags(flagArgs); err != nil {
+			t.Errorf("hook %q entry %q has invalid flags (%v): %v", h.ID, h.Entry, flagArgs, err)
+		} else {
+			if extra := freshCmd.Flags().Args(); len(extra) != 0 {
+				t.Errorf("hook %q entry %q left unparsed positional args %v (unknown subcommand?)", h.ID, h.Entry, extra)
+			}
+			if err := freshCmd.ValidateRequiredFlags(); err != nil {
+				t.Errorf("hook %q entry %q failed required flag validation: %v", h.ID, h.Entry, err)
+			}
+			var posArgs []string
+			if *h.PassFilenames {
+				posArgs = []string{"a.proto"}
+			}
+			if err := freshCmd.ValidateArgs(posArgs); err != nil {
+				t.Errorf("hook %q entry %q ValidateArgs(%v) failed for pass_filenames=%v: %v", h.ID, h.Entry, posArgs, *h.PassFilenames, err)
+			}
+		}
+
+		// Verify `files:` regex compiles and rejects unrelated files and stemless dotfiles.
+		re, err := regexp.Compile(h.Files)
+		if err != nil {
+			t.Fatalf("hook %q invalid files regex %q: %v", h.ID, h.Files, err)
+		}
+		for _, bad := range alwaysRejected {
+			if re.MatchString(bad) {
+				t.Errorf("hook %q files regex %q unexpectedly matched %q", h.ID, h.Files, bad)
+			}
+		}
+	}
+
+	// Parse Markdown table rows in docs/guides/editors-and-ci.md so each hook pair's
+	// documented IDs, command (`entry`), and `pass_filenames` are verified in its own row.
+	type docTableRow struct {
+		ids           string
+		command       string
+		passFilenames string
+	}
+	var docRows []docTableRow
+	for _, line := range strings.Split(strings.ReplaceAll(editorsDoc, "\r\n", "\n"), "\n") {
+		trim := strings.TrimSpace(line)
+		if !strings.HasPrefix(trim, "|") || !strings.HasSuffix(trim, "|") {
+			continue
+		}
+		parts := strings.Split(trim[1:len(trim)-1], "|")
+		if len(parts) < 4 {
+			continue
+		}
+		docRows = append(docRows, docTableRow{
+			ids:           strings.TrimSpace(parts[0]),
+			command:       strings.TrimSpace(parts[1]),
+			passFilenames: strings.TrimSpace(parts[2]),
+		})
+	}
+
+	// Verify exact 1:1 parity between every `<id>` (`golang`) and `<id>-system` (`system`) pair,
+	// plus positive and negative path matrices for all 7 hook families.
+	type hookMatrix struct {
+		passFilenames bool
+		isFmt         bool
+		match         []string
+		noMatch       []string
+	}
+	wantHooks := map[string]hookMatrix{
+		"pb-fmt": {
+			passFilenames: true,
+			isFmt:         true,
+			match:         []string{"a.proto", "proto/a/v1/a.proto", "pb.yaml", "svc/pb.yaml", "pb.work", "ws/pb.work", "a.rules.yaml", "rules/a.rules.yaml", "a.test.yaml", "rules/a.test.yaml"},
+			noMatch:       []string{"pb.lock", "svc/pb.lock", "api.binpb", "vendor/api.binpb", "a_test.proto.golden", "rules/a_test.proto.golden"},
+		},
+		"pb-fmt-check": {
+			passFilenames: true,
+			isFmt:         true,
+			match:         []string{"a.proto", "proto/a/v1/a.proto", "pb.yaml", "svc/pb.yaml", "pb.work", "ws/pb.work", "a.rules.yaml", "rules/a.rules.yaml", "a.test.yaml", "rules/a.test.yaml"},
+			noMatch:       []string{"pb.lock", "svc/pb.lock", "api.binpb", "vendor/api.binpb", "a_test.proto.golden", "rules/a_test.proto.golden"},
+		},
+		"pb-lint": {
+			passFilenames: false,
+			match:         []string{"a.proto", "proto/a/v1/a.proto", "pb.yaml", "svc/pb.yaml", "pb.work", "ws/pb.work", "pb.lock", "svc/pb.lock", "a.rules.yaml", "rules/a.rules.yaml", "api.binpb", "vendor/api.binpb"},
+			noMatch:       []string{"a.test.yaml", "rules/a.test.yaml", "a_test.proto.golden", "rules/a_test.proto.golden"},
+		},
+		"pb-breaking": {
+			passFilenames: false,
+			match:         []string{"a.proto", "proto/a/v1/a.proto", "pb.yaml", "svc/pb.yaml", "pb.work", "ws/pb.work", "pb.lock", "svc/pb.lock", "a.rules.yaml", "rules/a.rules.yaml", "api.binpb", "vendor/api.binpb"},
+			noMatch:       []string{"a.test.yaml", "rules/a.test.yaml", "a_test.proto.golden", "rules/a_test.proto.golden"},
+		},
+		"pb-dep-tidy": {
+			passFilenames: false,
+			match:         []string{"a.proto", "proto/a/v1/a.proto", "pb.yaml", "svc/pb.yaml", "pb.work", "ws/pb.work", "pb.lock", "svc/pb.lock", "a.rules.yaml", "rules/a.rules.yaml", "api.binpb", "vendor/api.binpb"},
+			noMatch:       []string{"a.test.yaml", "rules/a.test.yaml", "a_test.proto.golden", "rules/a_test.proto.golden"},
+		},
+		"pb-test": {
+			passFilenames: false,
+			match:         []string{"a.rules.yaml", "rules/a.rules.yaml", "a.test.yaml", "rules/a.test.yaml", "a_test.proto", "rules/a_test.proto", "a_test.proto.golden", "rules/a_test.proto.golden", "pb.yaml", "svc/pb.yaml", "pb.work", "ws/pb.work", "pb.lock", "svc/pb.lock"},
+			noMatch:       []string{"proto/order.proto", "_test.proto", "dir/_test.proto", "api.binpb", "vendor/api.binpb"},
+		},
+		"pb-generate-check": {
+			passFilenames: false,
+			match:         []string{"a.proto", "proto/a/v1/a.proto", "pb.yaml", "svc/pb.yaml", "pb.work", "ws/pb.work", "pb.lock", "svc/pb.lock", "api.binpb", "vendor/api.binpb"},
+			noMatch:       []string{"a.rules.yaml", "rules/a.rules.yaml", "a.test.yaml", "rules/a.test.yaml", "a_test.proto.golden", "rules/a_test.proto.golden"},
+		},
+	}
+	if len(byID) != 2*len(wantHooks) {
+		t.Fatalf("hook count = %d, want %d (%d golang + %d system)", len(byID), 2*len(wantHooks), len(wantHooks), len(wantHooks))
+	}
+	for id, spec := range wantHooks {
+		h, ok := byID[id]
+		if !ok {
+			t.Fatalf("missing expected hook %q", id)
+		}
+		if *h.PassFilenames != spec.passFilenames {
+			t.Errorf("hook %q pass_filenames = %v, want %v", id, *h.PassFilenames, spec.passFilenames)
+		}
+		sysID := id + "-system"
+		sh, ok := byID[sysID]
+		if !ok {
+			t.Fatalf("missing expected system hook %q", sysID)
+		}
+		if sh.Entry != h.Entry || sh.Files != h.Files || *sh.PassFilenames != *h.PassFilenames {
+			t.Errorf("hook %q drifted from %q: got (%q, %q, %v), want (%q, %q, %v)",
+				sysID, id, sh.Entry, sh.Files, *sh.PassFilenames, h.Entry, h.Files, *h.PassFilenames)
+		}
+		matchedRows := 0
+		wantCmdCell := "`" + h.Entry + "`"
+		wantPFCell := "`" + strconv.FormatBool(*h.PassFilenames) + "`"
+		for _, row := range docRows {
+			if strings.Contains(row.ids, "`"+id+"`") && strings.Contains(row.ids, "`"+sysID+"`") {
+				matchedRows++
+				if row.command != wantCmdCell {
+					t.Errorf("docs/guides/editors-and-ci.md row for %s/%s command = %q, want %q", id, sysID, row.command, wantCmdCell)
+				}
+				if row.passFilenames != wantPFCell {
+					t.Errorf("docs/guides/editors-and-ci.md row for %s/%s pass_filenames = %q, want %q", id, sysID, row.passFilenames, wantPFCell)
+				}
+			}
+		}
+		if matchedRows != 1 {
+			t.Errorf("docs/guides/editors-and-ci.md expected exactly 1 table row for %s/%s, found %d", id, sysID, matchedRows)
+		}
+		re := regexp.MustCompile(h.Files)
+		for _, p := range spec.match {
+			if !re.MatchString(p) {
+				t.Errorf("%s files regex missed %q", id, p)
+			}
+			if spec.isFmt {
+				if !format.IsSupportedFile(p) || !format.IsDirectoryWalkSupportedFile(p) {
+					t.Errorf("%s matched %q, which format does not support", id, p)
+				}
+			}
+		}
+		for _, p := range spec.noMatch {
+			if re.MatchString(p) {
+				t.Errorf("%s files regex unexpectedly matched %q", id, p)
+			}
+		}
+	}
+	// Sanity-check that stemless dotfiles rejected above are also rejected by format.IsSupportedFile,
+	// and that host `pb/config.yaml` is intentionally excluded from directory-walk formatting and hooks.
+	for _, dot := range []string{".proto", "dir/.proto", ".rules.yaml", "dir/.rules.yaml", ".test.yaml", "dir/.test.yaml"} {
+		if format.IsSupportedFile(dot) {
+			t.Errorf("format.IsSupportedFile(%q) = true, want false", dot)
+		}
+	}
+	if !format.IsSupportedFile("pb/config.yaml") || format.IsDirectoryWalkSupportedFile("pb/config.yaml") {
+		t.Errorf("expected format.IsSupportedFile(\"pb/config.yaml\")=true and IsDirectoryWalkSupportedFile=false")
+	}
+
+	// Validate the consumer `.pre-commit-config.yaml` example in docs/guides/editors-and-ci.md:
+	// forbid consumer-level overrides rejected by `pre-commit validate-config` (like `language`,
+	// `entry`, `pass_filenames`) and verify every referenced hook ID exists in `.pre-commit-hooks.yaml`.
+	type remoteHookRef struct {
+		ID           string   `yaml:"id"`
+		Name         string   `yaml:"name"`
+		Alias        string   `yaml:"alias"`
+		Args         []string `yaml:"args"`
+		Files        string   `yaml:"files"`
+		Exclude      string   `yaml:"exclude"`
+		Types        []string `yaml:"types"`
+		TypesOr      []string `yaml:"types_or"`
+		ExcludeTypes []string `yaml:"exclude_types"`
+		Stages       []string `yaml:"stages"`
+		Verbose      bool     `yaml:"verbose"`
+		AlwaysRun    bool     `yaml:"always_run"`
+		FailFast     bool     `yaml:"fail_fast"`
+		LogFile      string   `yaml:"log_file"`
+	}
+	type remoteRepoEntry struct {
+		Repo  string          `yaml:"repo"`
+		Rev   string          `yaml:"rev"`
+		Hooks []remoteHookRef `yaml:"hooks"`
+	}
+	type preCommitConfig struct {
+		Repos []remoteRepoEntry `yaml:"repos"`
+	}
+	snippets := extractFenceSnippets(t, editorsPath, editorsDoc, false)
+	foundCfg := false
+	for _, sn := range snippets {
+		if sn.title != ".pre-commit-config.yaml" {
+			continue
+		}
+		foundCfg = true
+		var cfg preCommitConfig
+		if err := yaml.UnmarshalWithOptions([]byte(sn.body), &cfg, yaml.DisallowUnknownField()); err != nil {
+			t.Fatalf("%s:%d: invalid .pre-commit-config.yaml snippet: %v", sn.file, sn.line, err)
+		}
+		if len(cfg.Repos) == 0 {
+			t.Fatalf("%s:%d: .pre-commit-config.yaml snippet has no repos", sn.file, sn.line)
+		}
+		for _, repo := range cfg.Repos {
+			if repo.Repo != "https://github.com/greatliontech/pb" {
+				t.Errorf("%s:%d: unexpected repo %q", sn.file, sn.line, repo.Repo)
+			}
+			if repo.Rev == "" {
+				t.Errorf("%s:%d: missing rev in .pre-commit-config.yaml snippet", sn.file, sn.line)
+			}
+			if len(repo.Hooks) == 0 {
+				t.Errorf("%s:%d: repo %q has no hooks", sn.file, sn.line, repo.Repo)
+			}
+			for _, href := range repo.Hooks {
+				if _, ok := byID[href.ID]; !ok {
+					t.Errorf("%s:%d: .pre-commit-config.yaml references unknown hook id %q", sn.file, sn.line, href.ID)
+				}
+			}
+		}
+	}
+	if !foundCfg {
+		t.Fatalf("docs/guides/editors-and-ci.md missing `title=\".pre-commit-config.yaml\"` example")
+	}
+}

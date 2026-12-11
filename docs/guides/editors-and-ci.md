@@ -79,7 +79,7 @@ Add `# yaml-language-server: $schema=https://greatliontech.github.io/pb/schemas/
 
 ---
 
-## 2. Shell Completions & Local `pre-commit` Hook
+## 2. Shell Completions & `pre-commit` Hooks
 
 ### Shell Completions
 
@@ -99,27 +99,42 @@ pb completion fish > ~/.config/fish/completions/pb.fish
 pb completion powershell | Out-String | Invoke-Expression
 ```
 
-### Local `pre-commit` Configuration
+### `pre-commit` Configuration
 
-With `pb` installed on `PATH`, add local repository hooks in `.pre-commit-config.yaml`:
+`pb` ships official [`pre-commit`](https://pre-commit.com) hooks in [`.pre-commit-hooks.yaml`](../../.pre-commit-hooks.yaml) in two variants:
+- **Default IDs (`language: golang`)**: `pre-commit` compiles and caches `pb` pinned to `rev:` automatically.
+- **`-system` IDs (`language: system`)**: Runs the `pb` already installed on `PATH` (for example via GitHub Releases, Homebrew, or `go install`) with zero Go build while reusing the same `entry` flags and `files` filters.
+
+Add the hooks you want in `.pre-commit-config.yaml`:
 
 ```yaml title=".pre-commit-config.yaml"
 repos:
-  - repo: local
+  - repo: https://github.com/greatliontech/pb
+    rev: v0.5.0
     hooks:
       - id: pb-fmt
-        name: pb fmt --check
-        entry: pb fmt --check -d
-        language: system
-        files: (\.proto$|(^|/)pb\.(yaml|work)$|\.(rules|test)\.yaml$)
-        pass_filenames: false
       - id: pb-lint
-        name: pb lint --locked
-        entry: pb lint --locked
-        language: system
-        files: (\.proto$|(^|/)pb\.(yaml|work|lock)$|\.rules\.yaml$)
-        pass_filenames: false
+      - id: pb-dep-tidy
+      # Use -system variants (pb-fmt-system, pb-lint-system, ...) if pb is already on PATH.
+      # Optional:
+      # - id: pb-fmt-check
+      # - id: pb-breaking
+      #   args: [--against, origin/main]
+      # - id: pb-test
+      # - id: pb-generate-check
 ```
+
+Available hook IDs (each also has a `-system` counterpart):
+
+| Hook ID (`golang` / `system`) | Command | `pass_filenames` | Purpose |
+| :--- | :--- | :--- | :--- |
+| `pb-fmt` / `pb-fmt-system` | `pb fmt -w` | `true` | Auto-formats staged `.proto`, `pb.yaml`, `pb.work`, `*.rules.yaml`, and `*.test.yaml` files in place |
+| `pb-fmt-check` / `pb-fmt-check-system` | `pb fmt --check -d` | `true` | Non-mutating format check with unified diffs |
+| `pb-lint` / `pb-lint-system` | `pb lint --locked` | `false` | Runs configured lint rules over the module or workspace graph |
+| `pb-breaking` / `pb-breaking-system` | `pb breaking --locked` | `false` | Runs breaking-change checks using `breaking.against` in `pb.yaml` (or `args: [--against, origin/main]`) |
+| `pb-dep-tidy` / `pb-dep-tidy-system` | `pb dep tidy --locked` | `false` | Verifies `pb.yaml` `deps` are minimal and `pb.lock` is synchronized |
+| `pb-test` / `pb-test-system` | `pb test --locked` | `false` | Runs local `*_test.proto` and `*.test.yaml` rule test suites |
+| `pb-generate-check` / `pb-generate-check-system` | `pb generate --check -d --locked` | `false` | Verifies committed generated code has zero drift without writing files |
 
 ---
 
