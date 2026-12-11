@@ -1,0 +1,166 @@
+# Updates bucket/pb.json in greatliontech/scoop-bucket after a successful
+# Create Release run (or manual workflow_dispatch). Release gating is shared
+# via ./.github/workflows/_resolve-release.yaml; use workflow_dispatch to push
+# template-only updates or republish an existing release tag.
+name: Update Scoop Manifest
+
+on:
+  workflow_run:
+    workflows: [Create Release]
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to publish to scoop-bucket (defaults to latest release)"
+        required: false
+        type: string
+
+permissions:
+  actions: read
+  contents: read
+
+jobs:
+  gate:
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.conclusion == 'success' &&
+       github.event.workflow_run.head_branch == 'main' &&
+       github.event.workflow_run.head_repository.full_name == github.repository)
+    uses: ./.github/workflows/_resolve-release.yaml
+    with:
+      event_name: ${{ github.event_name }}
+      head_sha: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.head_sha || '' }}
+      run_id: ${{ github.event_name == 'workflow_run' && format('{0}', github.event.workflow_run.id) || '' }}
+      input_tag: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || '' }}
+
+  scoop:
+    needs: gate
+    if: needs.gate.outputs.proceed == 'true'
+    concurrency:
+      group: scoop
+      cancel-in-progress: false
+      queue: max
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.head_sha || github.sha }}
+          persist-credentials: false
+
+      - uses: sigstore/cosign-installer@v4.1.4
+
+      - name: Verify checksums and render bucket/pb.json
+        id: render
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          TAG: ${{ needs.gate.outputs.tag }}
+          VERSION: ${{ needs.gate.outputs.version }}
+        run: |
+          set -euo pipefail
+          check_dir="$RUNNER_TEMP/scoop-check"
+          rm -rf "$check_dir"
+          mkdir -p "$check_dir"
+
+          gh release download "$TAG" --repo "$REPO" \
+            --pattern checksums.txt \
+            --pattern checksums.txt.sigstore.json \
+            --dir "$check_dir" --clobber
+
+          cosign verify-blob \
+            --bundle "$check_dir/checksums.txt.sigstore.json" \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+            --certificate-identity "https://github.com/${REPO}/.github/workflows/create-release.yaml@refs/heads/main" \
+            "$check_dir/checksums.txt"
+
+          extract_sha() {
+            asset="$1"
+            sha=$(awk -v a="$asset" '$2 == a || $2 == "*"a { print $1 }' "$check_dir/checksums.txt")
+            if [[ ! "$sha" =~ ^[0-9a-f]{64}$ ]]; then
+              echo "missing or invalid SHA-256 for ${asset} in checksums.txt" >&2
+              exit 1
+            fi
+            printf '%s' "$sha"
+          }
+
+          sha_windows_amd64=$(extract_sha pb-windows-amd64.exe)
+          sha_windows_arm64=$(extract_sha pb-windows-arm64.exe)
+
+          bucket_dir="$RUNNER_TEMP/scoop-bucket"
+          rm -rf "$bucket_dir"
+          git clone https://github.com/greatliontech/scoop-bucket.git "$bucket_dir"
+
+          mkdir -p "$bucket_dir/bucket"
+          jq \
+            --arg version "$VERSION" \
+            --arg tag "$TAG" \
+            --arg sha_amd64 "$sha_windows_amd64" \
+            --arg sha_arm64 "$sha_windows_arm64" \
+            '
+              .version = $version
+              | .architecture."64bit".url = "https://github.com/greatliontech/pb/releases/download/\($tag)/pb-windows-amd64.exe#/pb.exe"
+              | .architecture."64bit".hash = $sha_amd64
+              | .architecture.arm64.url = "https://github.com/greatliontech/pb/releases/download/\($tag)/pb-windows-arm64.exe#/pb.exe"
+              | .architecture.arm64.hash = $sha_arm64
+            ' packaging/scoop/pb.json > "$bucket_dir/bucket/pb.json"
+
+          jq empty "$bucket_dir/bucket/pb.json"
+          if grep -qE 'VERSION|CHECKSUM_' "$bucket_dir/bucket/pb.json"; then
+            echo "unreplaced placeholder left in bucket/pb.json" >&2
+            exit 1
+          fi
+
+          cd "$bucket_dir"
+          if git diff --quiet bucket/pb.json && git ls-files --error-unmatch bucket/pb.json >/dev/null 2>&1; then
+            echo "bucket/pb.json is already up to date for ${TAG}"
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          echo "changed=true" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/create-github-app-token@v3
+        id: bucket-token
+        if: steps.render.outputs.changed == 'true'
+        with:
+          app-id: ${{ vars.GLT_RELEASER_APP_ID }}
+          private-key: ${{ secrets.GLT_RELEASER_APP_KEY }}
+          owner: greatliontech
+          repositories: scoop-bucket
+          permission-contents: write
+
+      - name: Push bucket/pb.json to greatliontech/scoop-bucket
+        if: steps.render.outputs.changed == 'true'
+        env:
+          BUCKET_TOKEN: ${{ steps.bucket-token.outputs.token }}
+          TAG: ${{ needs.gate.outputs.tag }}
+        run: |
+          set -euo pipefail
+          if [ -z "$BUCKET_TOKEN" ]; then
+            echo "bucket-token output is empty" >&2
+            exit 1
+          fi
+          auth_b64=$(printf 'x-access-token:%s' "$BUCKET_TOKEN" | base64 -w0)
+          echo "::add-mask::${auth_b64}"
+          auth_header="AUTHORIZATION: basic ${auth_b64}"
+
+          cd "$RUNNER_TEMP/scoop-bucket"
+          branch=$(git symbolic-ref --short HEAD)
+          git config user.name "greatbot"
+          git config user.email "bot@greatlion.tech"
+          git add bucket/pb.json
+          git commit -m "Update pb to ${TAG}"
+
+          for attempt in 1 2 3; do
+            if git -c "http.https://github.com/.extraheader=${auth_header}" push origin "$branch"; then
+              exit 0
+            fi
+            if [ "$attempt" -eq 3 ]; then
+              echo "failed to push bucket/pb.json after 3 attempts" >&2
+              exit 1
+            fi
+            echo "push attempt ${attempt} failed; fetching and rebasing onto origin/${branch}"
+            git -c "http.https://github.com/.extraheader=${auth_header}" pull --rebase origin "$branch"
+          done

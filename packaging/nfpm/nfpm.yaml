@@ -1,0 +1,44 @@
+name: pb
+arch: "${GOARCH}"
+platform: linux
+version: "${VERSION}"
+section: devel
+priority: optional
+maintainer: "Great Lion Tech <bot@greatlion.tech>"
+description: "Pure-Go Protocol Buffers compiler, Git module manager, linter, and codegen"
+homepage: "https://github.com/greatliontech/pb"
+license: "Apache-2.0"
+
+contents:
+  - src: ./dist/pb
+    dst: /usr/bin/pb
+    file_info:
+      mode: 0755
+  - src: ./completions/pb.bash
+    dst: /usr/share/bash-completion/completions/pb
+    file_info:
+      mode: 0644
+  - src: ./completions/pb.zsh
+    dst: /usr/share/zsh/vendor-completions/_pb
+    packager: deb
+    file_info:
+      mode: 0644
+  - src: ./completions/pb.zsh
+    dst: /usr/share/zsh/site-functions/_pb
+    packager: rpm
+    file_info:
+      mode: 0644
+  - src: ./completions/pb.fish
+    dst: /usr/share/fish/vendor_completions.d/pb.fish
+    file_info:
+      mode: 0644
+  - src: ./LICENSE
+    dst: /usr/share/licenses/pb/LICENSE
+    file_info:
+      mode: 0644
+
+deb:
+  compression: xz
+
+rpm:
+  compression: xz

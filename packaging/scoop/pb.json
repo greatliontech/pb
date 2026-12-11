@@ -1,0 +1,34 @@
+{
+  "version": "VERSION",
+  "description": "Pure-Go Protocol Buffers compiler, Git module manager, linter, and codegen",
+  "homepage": "https://github.com/greatliontech/pb",
+  "license": "Apache-2.0",
+  "architecture": {
+    "64bit": {
+      "url": "https://github.com/greatliontech/pb/releases/download/vVERSION/pb-windows-amd64.exe#/pb.exe",
+      "hash": "CHECKSUM_WINDOWS_AMD64"
+    },
+    "arm64": {
+      "url": "https://github.com/greatliontech/pb/releases/download/vVERSION/pb-windows-arm64.exe#/pb.exe",
+      "hash": "CHECKSUM_WINDOWS_ARM64"
+    }
+  },
+  "bin": "pb.exe",
+  "checkver": {
+    "github": "https://github.com/greatliontech/pb"
+  },
+  "autoupdate": {
+    "architecture": {
+      "64bit": {
+        "url": "https://github.com/greatliontech/pb/releases/download/v$version/pb-windows-amd64.exe#/pb.exe"
+      },
+      "arm64": {
+        "url": "https://github.com/greatliontech/pb/releases/download/v$version/pb-windows-arm64.exe#/pb.exe"
+      }
+    },
+    "hash": {
+      "url": "$baseurl/checksums.txt",
+      "regex": "$sha256\\s+\\*?$basename"
+    }
+  }
+}

@@ -117,13 +117,58 @@ brew install greatliontech/tap/pb
 
 Installs the static binary and shell completions (`bash`, `zsh`, `fish`).
 
-### 3. Go Toolchain (`go install`)
+### 3. Scoop (Windows)
+
+```powershell
+scoop bucket add greatliontech https://github.com/greatliontech/scoop-bucket
+scoop install greatliontech/pb
+```
+
+### 4. APT & DNF / YUM (Debian, Ubuntu, Fedora, RHEL)
+
+Linux `.deb` and `.rpm` packages (`amd64` and `arm64`, including shell completions) are published via Gemfury:
+
+```sh
+# Debian / Ubuntu (APT)
+echo "deb [trusted=yes] https://apt.fury.io/greatliontech/ /" | sudo tee /etc/apt/sources.list.d/greatliontech.list
+sudo apt-get update && sudo apt-get install -y pb
+
+# Fedora / RHEL (DNF / YUM)
+cat <<'EOF' | sudo tee /etc/yum.repos.d/greatliontech.repo
+[greatliontech]
+name=Great Lion Tech
+baseurl=https://yum.fury.io/greatliontech/
+enabled=1
+gpgcheck=0
+EOF
+sudo dnf install -y pb
+```
+
+### 5. Nix (Flakes)
+
+```sh
+# Run directly
+nix run github:greatliontech/pb -- version
+
+# Install into your Nix profile (includes bash, zsh, and fish completions)
+nix profile install github:greatliontech/pb
+```
+
+The flake also exports `overlays.default` (`pkgs.pb`) and `devShells.default`.
+
+### 6. `mise`
+
+```sh
+mise use -g github:greatliontech/pb
+```
+
+### 7. Go Toolchain (`go install`)
 
 ```sh
 go install github.com/greatliontech/pb/cmd/pb@latest
 ```
 
-### 4. Per-Repository Go `tool` (`tools.mod`)
+### 8. Per-Repository Go `tool` (`tools.mod`)
 
 Pin `pb` per repository without adding its dependencies to `go.mod` (requires `Go 1.27.4+`, with `GOWORK=off` inside a `go.work` workspace) and commit `tools.mod` + `tools.sum`:
 
@@ -133,7 +178,7 @@ go get -modfile=tools.mod -tool github.com/greatliontech/pb/cmd/pb@latest
 go tool -modfile=tools.mod pb version
 ```
 
-### 5. Container Image (GHCR Distroless OCI)
+### 9. Container Image (GHCR Distroless OCI)
 
 Multi-arch (`linux/amd64`, `linux/arm64`) keyless-signed distroless `nonroot` (`65532`) image with entrypoint `/pb` and **no `/bin/sh`** (do not use as a shell-assuming CI job `image:`):
 

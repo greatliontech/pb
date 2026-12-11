@@ -1734,3 +1734,191 @@ func TestPreCommitHooksSync(t *testing.T) {
 		t.Fatalf("docs/guides/editors-and-ci.md missing `title=\".pre-commit-config.yaml\"` example")
 	}
 }
+
+func TestPackagingSync(t *testing.T) {
+	t.Parallel()
+
+	// 1. Validate Scoop manifest template JSON, placeholders, checkver, and autoupdate.
+	_, scoopRaw := readRepoDoc(t, "packaging/scoop/pb.json")
+	type scoopArch struct {
+		URL  string `json:"url"`
+		Hash string `json:"hash"`
+	}
+	type scoopAutoArch struct {
+		URL string `json:"url"`
+	}
+	var scoop struct {
+		Version      string               `json:"version"`
+		Description  string               `json:"description"`
+		Homepage     string               `json:"homepage"`
+		License      string               `json:"license"`
+		Bin          string               `json:"bin"`
+		Architecture map[string]scoopArch `json:"architecture"`
+		Checkver     struct {
+			Github string `json:"github"`
+		} `json:"checkver"`
+		Autoupdate struct {
+			Architecture map[string]scoopAutoArch `json:"architecture"`
+			Hash         struct {
+				URL   string `json:"url"`
+				Regex string `json:"regex"`
+			} `json:"hash"`
+		} `json:"autoupdate"`
+	}
+	if err := json.Unmarshal([]byte(scoopRaw), &scoop); err != nil {
+		t.Fatalf("parse packaging/scoop/pb.json: %v", err)
+	}
+	if scoop.Version != "VERSION" || scoop.License != "Apache-2.0" || scoop.Bin != "pb.exe" {
+		t.Errorf("unexpected scoop metadata: version=%q license=%q bin=%q", scoop.Version, scoop.License, scoop.Bin)
+	}
+	if scoop.Description == "" || scoop.Homepage != "https://github.com/greatliontech/pb" {
+		t.Errorf("unexpected scoop description/homepage: desc=%q homepage=%q", scoop.Description, scoop.Homepage)
+	}
+	if scoop.Checkver.Github != "https://github.com/greatliontech/pb" {
+		t.Errorf("scoop checkver.github = %q, want repo URL", scoop.Checkver.Github)
+	}
+	if len(scoop.Architecture) != 2 || len(scoop.Autoupdate.Architecture) != 2 {
+		t.Errorf("scoop architecture counts = (%d, %d), want (2, 2)", len(scoop.Architecture), len(scoop.Autoupdate.Architecture))
+	}
+	for archKey, want := range map[string]struct {
+		url     string
+		autoURL string
+		hash    string
+	}{
+		"64bit": {
+			url:     "https://github.com/greatliontech/pb/releases/download/vVERSION/pb-windows-amd64.exe#/pb.exe",
+			autoURL: "https://github.com/greatliontech/pb/releases/download/v$version/pb-windows-amd64.exe#/pb.exe",
+			hash:    "CHECKSUM_WINDOWS_AMD64",
+		},
+		"arm64": {
+			url:     "https://github.com/greatliontech/pb/releases/download/vVERSION/pb-windows-arm64.exe#/pb.exe",
+			autoURL: "https://github.com/greatliontech/pb/releases/download/v$version/pb-windows-arm64.exe#/pb.exe",
+			hash:    "CHECKSUM_WINDOWS_ARM64",
+		},
+	} {
+		entry, ok := scoop.Architecture[archKey]
+		if !ok {
+			t.Fatalf("packaging/scoop/pb.json missing architecture %q", archKey)
+		}
+		if entry.URL != want.url || entry.Hash != want.hash {
+			t.Errorf("scoop architecture %q = (%q, %q), want (%q, %q)",
+				archKey, entry.URL, entry.Hash, want.url, want.hash)
+		}
+		autoEntry, ok := scoop.Autoupdate.Architecture[archKey]
+		if !ok || autoEntry.URL != want.autoURL {
+			t.Errorf("scoop autoupdate.architecture %q = %q, want %q", archKey, autoEntry.URL, want.autoURL)
+		}
+	}
+	if scoop.Autoupdate.Hash.URL != "$baseurl/checksums.txt" || !strings.Contains(scoop.Autoupdate.Hash.Regex, "$sha256") || !strings.Contains(scoop.Autoupdate.Hash.Regex, "$basename") {
+		t.Errorf("unexpected scoop autoupdate.hash: %+v", scoop.Autoupdate.Hash)
+	}
+
+	// 2. Validate standalone nFPM config for .deb and .rpm packaging (including deb/rpm Zsh completion split and modes).
+	_, nfpmRaw := readRepoDoc(t, "packaging/nfpm/nfpm.yaml")
+	type nfpmFileInfo struct {
+		Mode uint64 `yaml:"mode"`
+	}
+	type nfpmContent struct {
+		Src      string       `yaml:"src"`
+		Dst      string       `yaml:"dst"`
+		Packager string       `yaml:"packager"`
+		FileInfo nfpmFileInfo `yaml:"file_info"`
+	}
+	var nfpm struct {
+		Name        string            `yaml:"name"`
+		Arch        string            `yaml:"arch"`
+		Platform    string            `yaml:"platform"`
+		Version     string            `yaml:"version"`
+		Section     string            `yaml:"section"`
+		Priority    string            `yaml:"priority"`
+		Maintainer  string            `yaml:"maintainer"`
+		Description string            `yaml:"description"`
+		Homepage    string            `yaml:"homepage"`
+		License     string            `yaml:"license"`
+		Contents    []nfpmContent     `yaml:"contents"`
+		Deb         map[string]string `yaml:"deb"`
+		RPM         map[string]string `yaml:"rpm"`
+	}
+	if err := yaml.UnmarshalWithOptions([]byte(nfpmRaw), &nfpm, yaml.DisallowUnknownField()); err != nil {
+		t.Fatalf("parse packaging/nfpm/nfpm.yaml: %v", err)
+	}
+	if nfpm.Name != "pb" || nfpm.Platform != "linux" || nfpm.License != "Apache-2.0" || nfpm.Arch != "${GOARCH}" || nfpm.Version != "${VERSION}" {
+		t.Errorf("unexpected nfpm metadata: %+v", nfpm)
+	}
+	if nfpm.Deb["compression"] != "xz" || nfpm.RPM["compression"] != "xz" {
+		t.Errorf("expected xz compression for deb/rpm, got deb=%v rpm=%v", nfpm.Deb, nfpm.RPM)
+	}
+	type wantNFPMContent struct {
+		src      string
+		dst      string
+		packager string
+		mode     uint64
+	}
+	gotContents := make(map[wantNFPMContent]bool, len(nfpm.Contents))
+	for _, c := range nfpm.Contents {
+		gotContents[wantNFPMContent{src: c.Src, dst: c.Dst, packager: c.Packager, mode: c.FileInfo.Mode}] = true
+	}
+	wantContents := []wantNFPMContent{
+		{"./dist/pb", "/usr/bin/pb", "", 0o755},
+		{"./completions/pb.bash", "/usr/share/bash-completion/completions/pb", "", 0o644},
+		{"./completions/pb.zsh", "/usr/share/zsh/vendor-completions/_pb", "deb", 0o644},
+		{"./completions/pb.zsh", "/usr/share/zsh/site-functions/_pb", "rpm", 0o644},
+		{"./completions/pb.fish", "/usr/share/fish/vendor_completions.d/pb.fish", "", 0o644},
+		{"./LICENSE", "/usr/share/licenses/pb/LICENSE", "", 0o644},
+	}
+	if len(nfpm.Contents) != len(wantContents) {
+		t.Errorf("nfpm contents count = %d, want %d", len(nfpm.Contents), len(wantContents))
+	}
+	for _, wc := range wantContents {
+		if !gotContents[wc] {
+			t.Errorf("packaging/nfpm/nfpm.yaml missing expected entry %+v", wc)
+		}
+	}
+
+	// 3. Validate Nix flake & lockfile presence and non-placeholder vendorHash.
+	_, flakeRaw := readRepoDoc(t, "flake.nix")
+	for _, want := range []string{`"cmd/pb"`, "overlays.default", "callPackage", "installShellCompletion", `grep -qxF "pb ${finalAttrs.version}"`} {
+		if !strings.Contains(flakeRaw, want) {
+			t.Errorf("flake.nix missing expected token %q", want)
+		}
+	}
+	if strings.Contains(flakeRaw, "fakeHash") || strings.Contains(flakeRaw, "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=") {
+		t.Errorf("flake.nix still contains placeholder vendorHash")
+	}
+	_, lockRaw := readRepoDoc(t, "flake.lock")
+	var lockJSON map[string]any
+	if err := json.Unmarshal([]byte(lockRaw), &lockJSON); err != nil {
+		t.Fatalf("parse flake.lock: %v", err)
+	}
+
+	// 4. Verify all downstream packaging workflows reuse the shared release-resolution workflow
+	// and place queued concurrency on the gated publish job rather than the workflow level.
+	_, _ = readRepoDoc(t, ".github/workflows/_resolve-release.yaml")
+	for wf, pubJob := range map[string]string{
+		".github/workflows/homebrew.yaml": "homebrew",
+		".github/workflows/scoop.yaml":    "scoop",
+		".github/workflows/gemfury.yaml":  "gemfury",
+	} {
+		_, wfRaw := readRepoDoc(t, wf)
+		if !strings.Contains(wfRaw, "uses: ./.github/workflows/_resolve-release.yaml") {
+			t.Errorf("%s must call shared ./.github/workflows/_resolve-release.yaml", wf)
+		}
+		var doc map[string]any
+		if err := yaml.Unmarshal([]byte(wfRaw), &doc); err != nil {
+			t.Fatalf("parse %s: %v", wf, err)
+		}
+		if _, hasTopConc := doc["concurrency"]; hasTopConc {
+			t.Errorf("%s must not set workflow-level concurrency (skipped runs would cancel pending publishes)", wf)
+		}
+		jobs, _ := doc["jobs"].(map[string]any)
+		pj, _ := jobs[pubJob].(map[string]any)
+		conc, ok := pj["concurrency"].(map[string]any)
+		if !ok {
+			t.Errorf("%s job %q missing concurrency block", wf, pubJob)
+			continue
+		}
+		if conc["group"] != pubJob || conc["cancel-in-progress"] != false || conc["queue"] != "max" {
+			t.Errorf("%s job %q concurrency = %+v, want group=%q cancel-in-progress=false queue=max", wf, pubJob, conc, pubJob)
+		}
+	}
+}

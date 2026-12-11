@@ -6,11 +6,21 @@ This guide walks through installing `pb`, initializing a Protocol Buffers Editio
 
 ## 1. Install `pb`
 
-Install the static binary with Homebrew or Go:
+Install the static binary with Homebrew, Scoop, Nix, `mise`, or Go:
 
 ```sh
 # macOS / Linux (Homebrew — also installs shell completions)
 brew install greatliontech/tap/pb
+
+# Windows (Scoop)
+scoop bucket add greatliontech https://github.com/greatliontech/scoop-bucket
+scoop install greatliontech/pb
+
+# Nix (Flakes — also installs shell completions)
+nix profile install github:greatliontech/pb
+
+# mise
+mise use -g github:greatliontech/pb
 
 # Or from source with Go
 go install github.com/greatliontech/pb/cmd/pb@latest
@@ -18,7 +28,7 @@ go install github.com/greatliontech/pb/cmd/pb@latest
 pb version
 ```
 
-For verified [GitHub Releases](https://github.com/greatliontech/pb/releases) (`cosign verify-blob`), per-repository `go tool -modfile=tools.mod` pinning, the distroless GHCR container image (`ghcr.io/greatliontech/pb`), and GitHub Actions (`greatliontech/pb-action@v0`), see [`README.md#install`](../../README.md#install). Generate shell completions manually with `pb completion {bash|zsh|fish|powershell}` (see [Editors & CI](editors-and-ci.md)).
+For verified [GitHub Releases](https://github.com/greatliontech/pb/releases) (`cosign verify-blob`), Debian/Ubuntu `apt` and Fedora/RHEL `dnf` packages, per-repository `go tool -modfile=tools.mod` pinning, the distroless GHCR container image (`ghcr.io/greatliontech/pb`), and GitHub Actions (`greatliontech/pb-action@v0`), see [`README.md#install`](../../README.md#install). Generate shell completions manually with `pb completion {bash|zsh|fish|powershell}` (see [Editors & CI](editors-and-ci.md)).
 
 ---
 

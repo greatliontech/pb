@@ -103,7 +103,7 @@ pb completion powershell | Out-String | Invoke-Expression
 
 `pb` ships official [`pre-commit`](https://pre-commit.com) hooks in [`.pre-commit-hooks.yaml`](../../.pre-commit-hooks.yaml) in two variants:
 - **Default IDs (`language: golang`)**: `pre-commit` compiles and caches `pb` pinned to `rev:` automatically.
-- **`-system` IDs (`language: system`)**: Runs the `pb` already installed on `PATH` (for example via GitHub Releases, Homebrew, or `go install`) with zero Go build while reusing the same `entry` flags and `files` filters.
+- **`-system` IDs (`language: system`)**: Runs the `pb` already installed on `PATH` (for example via GitHub Releases, Homebrew, Scoop, `apt`/`dnf`, Nix, `mise`, or `go install`) with zero Go build while reusing the same `entry` flags and `files` filters.
 
 Add the hooks you want in `.pre-commit-config.yaml`:
 

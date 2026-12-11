@@ -1,0 +1,153 @@
+# Builds and publishes .deb and .rpm packages for linux/amd64 and linux/arm64 to
+# Gemfury (greatliontech) via standalone nfpm after a successful Create Release run
+# (or manual workflow_dispatch). Release gating is shared via
+# ./.github/workflows/_resolve-release.yaml; release checksums are verified with
+# cosign before packaging, and HTTP 409 Conflict is treated idempotently on re-runs.
+name: Publish Gemfury Packages
+
+on:
+  workflow_run:
+    workflows: [Create Release]
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to package and push to Gemfury (defaults to latest release)"
+        required: false
+        type: string
+
+permissions:
+  actions: read
+  contents: read
+
+jobs:
+  gate:
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.conclusion == 'success' &&
+       github.event.workflow_run.head_branch == 'main' &&
+       github.event.workflow_run.head_repository.full_name == github.repository)
+    uses: ./.github/workflows/_resolve-release.yaml
+    with:
+      event_name: ${{ github.event_name }}
+      head_sha: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.head_sha || '' }}
+      run_id: ${{ github.event_name == 'workflow_run' && format('{0}', github.event.workflow_run.id) || '' }}
+      input_tag: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || '' }}
+
+  gemfury:
+    needs: gate
+    if: needs.gate.outputs.proceed == 'true'
+    concurrency:
+      group: gemfury
+      cancel-in-progress: false
+      queue: max
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.head_sha || github.sha }}
+          persist-credentials: false
+
+      - uses: sigstore/cosign-installer@v4.1.4
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+
+      - name: Install nfpm
+        run: |
+          set -euo pipefail
+          GOTOOLCHAIN=auto go install github.com/goreleaser/nfpm/v2/cmd/nfpm@v2.49.0
+
+      - name: Verify binaries, build .deb/.rpm, and publish to Gemfury
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          FURY_TOKEN: ${{ secrets.FURY_TOKEN }}
+          REPO: ${{ github.repository }}
+          TAG: ${{ needs.gate.outputs.tag }}
+          VERSION: ${{ needs.gate.outputs.version }}
+        run: |
+          set -euo pipefail
+          if [ -z "$FURY_TOKEN" ]; then
+            echo "FURY_TOKEN secret is not configured" >&2
+            exit 1
+          fi
+
+          work_dir="$RUNNER_TEMP/gemfury-pkg"
+          rm -rf "$work_dir"
+          mkdir -p "$work_dir/bin" "$work_dir/stage/dist" "$work_dir/stage/completions" "$work_dir/out"
+
+          gh release download "$TAG" --repo "$REPO" \
+            --pattern checksums.txt \
+            --pattern checksums.txt.sigstore.json \
+            --pattern pb-linux-amd64 \
+            --pattern pb-linux-arm64 \
+            --dir "$work_dir/bin" --clobber
+
+          cosign verify-blob \
+            --bundle "$work_dir/bin/checksums.txt.sigstore.json" \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+            --certificate-identity "https://github.com/${REPO}/.github/workflows/create-release.yaml@refs/heads/main" \
+            "$work_dir/bin/checksums.txt"
+
+          (cd "$work_dir/bin" && sha256sum -c --ignore-missing checksums.txt)
+          chmod 0755 "$work_dir/bin/pb-linux-amd64" "$work_dir/bin/pb-linux-arm64"
+
+          "$work_dir/bin/pb-linux-amd64" completion bash > "$work_dir/stage/completions/pb.bash"
+          "$work_dir/bin/pb-linux-amd64" completion zsh > "$work_dir/stage/completions/pb.zsh"
+          "$work_dir/bin/pb-linux-amd64" completion fish > "$work_dir/stage/completions/pb.fish"
+          cp packaging/nfpm/nfpm.yaml "$work_dir/stage/nfpm.yaml"
+          cp LICENSE "$work_dir/stage/LICENSE"
+
+          nfpm_bin="$(go env GOPATH)/bin/nfpm"
+          for goarch in amd64 arm64; do
+            cp "$work_dir/bin/pb-linux-${goarch}" "$work_dir/stage/dist/pb"
+            chmod 0755 "$work_dir/stage/dist/pb"
+            (
+              cd "$work_dir/stage"
+              GOARCH="$goarch" VERSION="$VERSION" "$nfpm_bin" pkg -f nfpm.yaml -p deb -t "$work_dir/out"
+              GOARCH="$goarch" VERSION="$VERSION" "$nfpm_bin" pkg -f nfpm.yaml -p rpm -t "$work_dir/out"
+            )
+          done
+
+          ls -la "$work_dir/out"
+
+          curl_cfg="$RUNNER_TEMP/fury-curl.cfg"
+          umask 077
+          jq -rn --arg t "$FURY_TOKEN" '"user = " + (($t + ":") | tojson)' > "$curl_cfg"
+          chmod 0600 "$curl_cfg"
+
+          shopt -s nullglob
+          pkgs=("$work_dir/out"/*.deb "$work_dir/out"/*.rpm)
+          if [ "${#pkgs[@]}" -ne 4 ]; then
+            echo "expected 4 packages (2 deb + 2 rpm), found ${#pkgs[@]}" >&2
+            exit 1
+          fi
+
+          for pkg in "${pkgs[@]}"; do
+            resp_file="$work_dir/resp.txt"
+            code=$(curl -sS --config "$curl_cfg" \
+              --retry 3 --retry-delay 2 --max-time 120 \
+              -o "$resp_file" -w '%{http_code}' \
+              -F "package=@${pkg}" \
+              https://push.fury.io/greatliontech/)
+            case "$code" in
+              200|201)
+                echo "Uploaded $(basename "$pkg") (HTTP ${code})"
+                ;;
+              409)
+                echo "Already published $(basename "$pkg") (HTTP 409)"
+                ;;
+              *)
+                echo "Failed to upload $(basename "$pkg") (HTTP ${code}):" >&2
+                cat "$resp_file" >&2
+                exit 1
+                ;;
+            esac
+          done
+
+      - name: Clean temporary Gemfury credentials
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/fury-curl.cfg" "$RUNNER_TEMP/gemfury-pkg"

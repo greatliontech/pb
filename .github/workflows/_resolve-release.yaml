@@ -1,0 +1,128 @@
+# Reusable release-resolution gate shared by downstream packaging workflows
+# (homebrew.yaml, scoop.yaml, gemfury.yaml). Skips private repositories and
+# non-release commits while allowing a tagged release at HEAD_SHA to publish
+# even if a subsequent non-releasing commit moved main while Create Release ran.
+name: Resolve Release Tag
+
+on:
+  workflow_call:
+    inputs:
+      event_name:
+        description: "Calling workflow trigger event (workflow_run or workflow_dispatch)"
+        required: true
+        type: string
+      head_sha:
+        description: "Upstream Create Release head_sha (workflow_run only)"
+        required: false
+        default: ""
+        type: string
+      run_id:
+        description: "Upstream Create Release workflow_run id (workflow_run only)"
+        required: false
+        default: ""
+        type: string
+      input_tag:
+        description: "Optional explicit release tag (workflow_dispatch only)"
+        required: false
+        default: ""
+        type: string
+    outputs:
+      proceed:
+        description: "Whether downstream packaging should run"
+        value: ${{ jobs.resolve.outputs.proceed }}
+      tag:
+        description: "Validated SemVer release tag (vX.Y.Z)"
+        value: ${{ jobs.resolve.outputs.tag }}
+      version:
+        description: "Release version without leading v (X.Y.Z)"
+        value: ${{ jobs.resolve.outputs.version }}
+
+permissions:
+  actions: read
+  contents: read
+
+jobs:
+  resolve:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      proceed: ${{ steps.gate.outputs.proceed }}
+      tag: ${{ steps.gate.outputs.tag }}
+      version: ${{ steps.gate.outputs.version }}
+    steps:
+      - name: Check repository visibility and resolve release tag
+        id: gate
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          EVENT_NAME: ${{ inputs.event_name }}
+          HEAD_SHA: ${{ inputs.head_sha }}
+          RUN_ID: ${{ inputs.run_id }}
+          INPUT_TAG: ${{ inputs.input_tag }}
+        run: |
+          set -euo pipefail
+          is_private=$(gh api "repos/${REPO}" --jq '.private')
+          if [ "$is_private" = "true" ]; then
+            echo "${REPO} is private; skipping public package publish until launch"
+            echo "proceed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          semver_re='^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z.-]+)?$'
+
+          if [ "$EVENT_NAME" = "workflow_run" ]; then
+            if [[ ! "$HEAD_SHA" =~ ^[0-9a-f]{40}$ ]] || [[ ! "$RUN_ID" =~ ^[0-9]+$ ]]; then
+              echo "invalid workflow_run metadata: head_sha=${HEAD_SHA} run_id=${RUN_ID}" >&2
+              exit 1
+            fi
+
+            ok_jobs=$(gh api "repos/${REPO}/actions/runs/${RUN_ID}/jobs" \
+              --jq '[.jobs[] | select(.conclusion == "success")] | length')
+            if [ "${ok_jobs:-0}" -eq 0 ]; then
+              echo "upstream Create Release run ${RUN_ID} had no executed success jobs; skipping"
+              echo "proceed=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+
+            tag=$(gh release view --repo "$REPO" --json tagName --jq '.tagName' 2>/dev/null || true)
+            if [ -z "$tag" ]; then
+              echo "no published release found yet; skipping"
+              echo "proceed=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+
+            if [[ ! "$tag" =~ $semver_re ]]; then
+              echo "invalid release tag format: ${tag}" >&2
+              exit 1
+            fi
+
+            tag_sha=$(gh api "repos/${REPO}/commits/${tag}" --jq '.sha' 2>/dev/null || true)
+            if [ "$tag_sha" != "$HEAD_SHA" ]; then
+              echo "latest release ${tag} points to ${tag_sha:-unknown}, not ${HEAD_SHA}; skipping non-release commit"
+              echo "proceed=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          elif [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            if [ -n "$INPUT_TAG" ]; then
+              if [[ ! "$INPUT_TAG" =~ $semver_re ]]; then
+                echo "invalid tag input: ${INPUT_TAG}" >&2
+                exit 1
+              fi
+              tag="$INPUT_TAG"
+            else
+              tag=$(gh release view --repo "$REPO" --json tagName --jq '.tagName')
+              if [[ ! "$tag" =~ $semver_re ]]; then
+                echo "invalid release tag format: ${tag}" >&2
+                exit 1
+              fi
+            fi
+          else
+            echo "unsupported event_name: ${EVENT_NAME}" >&2
+            exit 1
+          fi
+
+          {
+            echo "proceed=true"
+            echo "tag=${tag}"
+            echo "version=${tag#v}"
+          } >> "$GITHUB_OUTPUT"
