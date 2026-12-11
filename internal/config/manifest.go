@@ -146,8 +146,8 @@ type BreakingConfig struct {
 
 // PluginSpec configures one plugin execution in `generate`.
 type PluginSpec struct {
-	Ref            string       // oci scheme (`<registry>/<repo>:<tag>`)
-	Local          []string     // local scheme (executable + optional args)
+	Ref            string   // oci scheme (`<registry>/<repo>:<tag>`)
+	Local          []string // local scheme (executable + optional args)
 	Out            string
 	Opt            []string     // optional plugin parameter scalars (joined with `,` on the wire)
 	OptKinds       []ScalarKind // optional YAML scalar kind per Opt entry (0 = ScalarString)

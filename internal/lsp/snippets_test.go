@@ -877,11 +877,11 @@ rules:
 		validate func(t *testing.T, s string)
 	}{
 		{
-			name:     "rules_double_quoted_matches",
-			docURI:   rulesURI,
-			src:      "celEnv: 1\nrules:\n  - id: A\n    kind: lint\n    target: file\n    severity: error\n    cel: \"file.name.mat<|>\"\n    message: bad\n",
-			prefix:   "mat",
-			label:    "matches",
+			name:   "rules_double_quoted_matches",
+			docURI: rulesURI,
+			src:    "celEnv: 1\nrules:\n  - id: A\n    kind: lint\n    target: file\n    severity: error\n    cel: \"file.name.mat<|>\"\n    message: bad\n",
+			prefix: "mat",
+			label:  "matches",
 			validate: func(t *testing.T, s string) {
 				if _, err := config.ParseRuleFile([]byte(s)); err != nil {
 					t.Errorf("ParseRuleFile failed after inserting double-quoted matches: %v\n%s", err, s)
@@ -889,11 +889,11 @@ rules:
 			},
 		},
 		{
-			name:     "rules_double_quoted_replacement_cel_case",
-			docURI:   rulesURI,
-			src:      "celEnv: 1\nrules:\n  - id: A\n    kind: lint\n    target: message\n    severity: error\n    cel: \"true\"\n    message: bad\n    fix:\n      replacement_cel: \"ca<|>\"\n",
-			prefix:   "ca",
-			label:    "case",
+			name:   "rules_double_quoted_replacement_cel_case",
+			docURI: rulesURI,
+			src:    "celEnv: 1\nrules:\n  - id: A\n    kind: lint\n    target: message\n    severity: error\n    cel: \"true\"\n    message: bad\n    fix:\n      replacement_cel: \"ca<|>\"\n",
+			prefix: "ca",
+			label:  "case",
 			validate: func(t *testing.T, s string) {
 				if _, err := config.ParseRuleFile([]byte(s)); err != nil {
 					t.Errorf("ParseRuleFile failed after inserting double-quoted case: %v\n%s", err, s)
@@ -901,11 +901,11 @@ rules:
 			},
 		},
 		{
-			name:     "manifest_double_quoted_matches",
-			docURI:   manURI,
-			src:      "module: github.com/acme/demo\ngenerate:\n  overrides:\n    - files:\n        - \"**/*.proto\"\n      option: go_package\n      cel: \"file.name.mat<|>\"\n  plugins:\n    - ref: ghcr.io/greatliontech/pb-plugins/protocolbuffers/go:v1.36.12\n      out: gen/go\n",
-			prefix:   "mat",
-			label:    "matches",
+			name:   "manifest_double_quoted_matches",
+			docURI: manURI,
+			src:    "module: github.com/acme/demo\ngenerate:\n  overrides:\n    - files:\n        - \"**/*.proto\"\n      option: go_package\n      cel: \"file.name.mat<|>\"\n  plugins:\n    - ref: ghcr.io/greatliontech/pb-plugins/protocolbuffers/go:v1.36.12\n      out: gen/go\n",
+			prefix: "mat",
+			label:  "matches",
 			validate: func(t *testing.T, s string) {
 				if _, err := config.ParseManifest([]byte(s)); err != nil {
 					t.Errorf("ParseManifest failed after inserting double-quoted matches: %v\n%s", err, s)

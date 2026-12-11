@@ -2170,7 +2170,7 @@ func TestSchemaHardeningConvertSiblingExportDSEmptyTargetsAndClosureWalker(t *te
 	//    declared in non-active owned workspace sibling `b/`.
 	wsDir := filepath.Join(tmp, "ws")
 	for rel, content := range map[string]string{
-		"pb.work": "use:\n  - a\n  - b\n",
+		"pb.work":   "use:\n  - a\n  - b\n",
 		"a/pb.yaml": "module: github.com/acme/a\n",
 		"a/a/v1/env.proto": `syntax = "proto3";
 package acme.a.v1;

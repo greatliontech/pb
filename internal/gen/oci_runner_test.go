@@ -2623,14 +2623,14 @@ func TestExcerptStderrHeadTailUTF8AndHostExecutableHermetic(t *testing.T) {
 	// - `loadPluginOverrideForOS("windows", ...)` selects `.cmd` over co-located POSIX shim.
 	winBin := t.TempDir()
 	pbtest.WriteFilesIn(t, winBin, map[string]string{
-		"protoc-gen-shim":           "#!/bin/sh\n",
-		"protoc-gen-shim.cmd":       "@echo off\r\n",
-		"protoc-gen-acme.v2":        "#!/bin/sh\n",
-		"protoc-gen-acme.v2.cmd":    "@echo off\r\n",
-		"sub/tool.exe":              "MZ",
+		"protoc-gen-shim":            "#!/bin/sh\n",
+		"protoc-gen-shim.cmd":        "@echo off\r\n",
+		"protoc-gen-acme.v2":         "#!/bin/sh\n",
+		"protoc-gen-acme.v2.cmd":     "@echo off\r\n",
+		"sub/tool.exe":               "MZ",
 		"sub/protoc-gen-acme.v2.exe": "MZ",
-		"nm/protoc-gen-es":          "#!/bin/sh\n",
-		"nm/protoc-gen-es.cmd":      "@echo off\r\n",
+		"nm/protoc-gen-es":           "#!/bin/sh\n",
+		"nm/protoc-gen-es.cmd":       "@echo off\r\n",
 	})
 	winGot, err := lookupExecutableInPathForOS("windows", "protoc-gen-shim", winBin)
 	if err != nil || filepath.Base(winGot) != "protoc-gen-shim.cmd" || !filepath.IsAbs(winGot) {

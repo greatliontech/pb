@@ -3067,11 +3067,11 @@ func TestDepHardeningTidyInputsWorkspaceGetUpdateAndInitErrors(t *testing.T) {
 	//    - resolves local dir-replaced module offline without network, honoring workspace floor
 	wsDir := t.TempDir()
 	pbtest.WriteFilesIn(t, wsDir, map[string]string{
-		"pb.work": "use:\n  - a\n  - b\nreplace:\n  example.com/local/dep: ./thirdparty/localdep\n",
-		"a/pb.yaml": "module: github.com/acme/a\ndeps:\n  example.com/acme/shared: v2.0.0\n",
-		"a/a.proto": "syntax = \"proto3\";\npackage a.v1;\nimport \"shared/v1/ref.proto\";\nmessage A { shared.v1.Ref r = 1; }\n",
-		"b/pb.yaml": "module: github.com/acme/b\ndeps:\n  example.com/acme/shared: v2.0.0\n",
-		"b/b.proto": "syntax = \"proto3\";\npackage b.v1;\nimport \"shared/v1/ref.proto\";\nmessage B { shared.v1.Ref r = 1; }\n",
+		"pb.work":                     "use:\n  - a\n  - b\nreplace:\n  example.com/local/dep: ./thirdparty/localdep\n",
+		"a/pb.yaml":                   "module: github.com/acme/a\ndeps:\n  example.com/acme/shared: v2.0.0\n",
+		"a/a.proto":                   "syntax = \"proto3\";\npackage a.v1;\nimport \"shared/v1/ref.proto\";\nmessage A { shared.v1.Ref r = 1; }\n",
+		"b/pb.yaml":                   "module: github.com/acme/b\ndeps:\n  example.com/acme/shared: v2.0.0\n",
+		"b/b.proto":                   "syntax = \"proto3\";\npackage b.v1;\nimport \"shared/v1/ref.proto\";\nmessage B { shared.v1.Ref r = 1; }\n",
 		"thirdparty/localdep/pb.yaml": "module: example.com/local/dep\n",
 		"thirdparty/localdep/l.proto": "syntax = \"proto3\";\npackage l.v1;\nmessage L {}\n",
 	})
@@ -3140,8 +3140,8 @@ func TestDepHardeningTidyInputsWorkspaceGetUpdateAndInitErrors(t *testing.T) {
 		modPath: "example.com/acme/wrapper",
 		version: "v1.0.0",
 		files: map[string]string{
-			"pb.yaml":                 "module: example.com/acme/wrapper\ndeps:\n  example.com/local/dep: v2.0.0\n",
-			"wrapper/v1/wrap.proto":   "syntax = \"proto3\";\npackage wrapper.v1;\nimport \"l.proto\";\nmessage W { l.v1.L l = 1; }\n",
+			"pb.yaml":               "module: example.com/acme/wrapper\ndeps:\n  example.com/local/dep: v2.0.0\n",
+			"wrapper/v1/wrap.proto": "syntax = \"proto3\";\npackage wrapper.v1;\nimport \"l.proto\";\nmessage W { l.v1.L l = 1; }\n",
 		},
 	}
 	_, wrapProxyOpts := startMockModuleProxy(t, extMod, extModV2, wrapperMod)
@@ -3178,8 +3178,8 @@ func TestDepHardeningTidyInputsWorkspaceGetUpdateAndInitErrors(t *testing.T) {
 		modPath: "example.com/acme/wrapper2",
 		version: "v1.0.0",
 		files: map[string]string{
-			"pb.yaml":                 "module: example.com/acme/wrapper2\ndeps:\n  example.com/acme/shared: v2.0.0\n  example.com/local/dep: v2.0.0\n",
-			"wrapper2/v1/wrap.proto":  "syntax = \"proto3\";\npackage wrapper2.v1;\nimport \"l.proto\";\nmessage W2 { l.v1.L l = 1; }\n",
+			"pb.yaml":                "module: example.com/acme/wrapper2\ndeps:\n  example.com/acme/shared: v2.0.0\n  example.com/local/dep: v2.0.0\n",
+			"wrapper2/v1/wrap.proto": "syntax = \"proto3\";\npackage wrapper2.v1;\nimport \"l.proto\";\nmessage W2 { l.v1.L l = 1; }\n",
 		},
 	}
 	_, wrap2ProxyOpts := startMockModuleProxy(t, extMod, extModV2, wrapperWithShared)

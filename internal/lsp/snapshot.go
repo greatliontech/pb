@@ -56,12 +56,12 @@ type Snapshot struct {
 	snippetSupportsAsIs bool
 	snippetAsIsOnly     bool
 	workspaceFolders    []string
-	folderAliases    map[string]string // canonical folder dir -> client-spelled absolute folder dir
-	includeDirs      []string
-	configPath       string
-	fsDelta          *schema.Overlay
-	openDocs         map[string]openDoc // canonical absPath -> openDoc
-	openByURI        map[uri.URI]openDoc
+	folderAliases       map[string]string // canonical folder dir -> client-spelled absolute folder dir
+	includeDirs         []string
+	configPath          string
+	fsDelta             *schema.Overlay
+	openDocs            map[string]openDoc // canonical absPath -> openDoc
+	openByURI           map[uri.URI]openDoc
 }
 
 // BuildOverlay composes `fsDelta` (watched/workspace create, delete, rename deltas)

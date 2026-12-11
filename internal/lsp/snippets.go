@@ -541,7 +541,7 @@ func isCELRawStringPrefix(s string, quoteIdx int) bool {
 
 // decodeInlineYAMLCELPrefix decodes the prefix of an inline `cel:` or `replacement_cel:`
 // YAML scalar up to the cursor, returning the decoded CEL prefix, the enclosing YAML
-// scalar quote delimiter (`'"'`, `'\''`, or `0` for plain scalars), and `blocked=true`
+// scalar quote delimiter (`"` / `'` / `0` for plain scalars), and `blocked=true`
 // when the cursor lies past a closed quoted YAML scalar, immediately after an unfinished
 // double-quoted `\` escape, or inside an unquoted inline YAML `#` comment.
 func decodeInlineYAMLCELPrefix(afterColon string) (celText string, inlineQuote byte, blocked bool) {

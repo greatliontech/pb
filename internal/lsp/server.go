@@ -116,8 +116,8 @@ type Server struct {
 	serveCtx  context.Context
 	stopServe context.CancelFunc
 
-	pubMu              sync.Mutex // serializes (published-state commit + PublishDiagnostics wire writes); lock order: pubMu -> mu
-	mu                 sync.Mutex
+	pubMu               sync.Mutex // serializes (published-state commit + PublishDiagnostics wire writes); lock order: pubMu -> mu
+	mu                  sync.Mutex
 	state               serverState
 	enc                 protocol.PositionEncodingKind
 	snippetSupport      bool
@@ -125,22 +125,22 @@ type Server struct {
 	snippetSupportsAsIs bool
 	snippetAsIsOnly     bool
 	dynamicWatch        bool
-	clientFolders      []clientFolder
-	workspaceFolders   []string
-	folderAliases      map[string]string
-	fsDelta            *schema.Overlay
-	docSeq             uint64
-	openDocs           map[uri.URI]*openDoc              // canonical client URI -> openDoc
-	published          map[uri.URI][]protocol.Diagnostic // currently published non-empty diagnostics per URI
-	diagFixes          map[uri.URI][]publishedDiagnostic // enriched metadata (fixes, rules, project root) for CodeAction
-	contexts           map[string]*contextState          // evalContextSpec.key() -> latest + lastCompiling state
-	ruleMemo           map[[32]byte]*list.Element
-	ruleMemoLRU        *list.List
-	gen                uint64
-	evalCancel         context.CancelFunc
-	evalDone           chan struct{}
-	watchRegDone       chan struct{}
-	initializedStarted bool
+	clientFolders       []clientFolder
+	workspaceFolders    []string
+	folderAliases       map[string]string
+	fsDelta             *schema.Overlay
+	docSeq              uint64
+	openDocs            map[uri.URI]*openDoc              // canonical client URI -> openDoc
+	published           map[uri.URI][]protocol.Diagnostic // currently published non-empty diagnostics per URI
+	diagFixes           map[uri.URI][]publishedDiagnostic // enriched metadata (fixes, rules, project root) for CodeAction
+	contexts            map[string]*contextState          // evalContextSpec.key() -> latest + lastCompiling state
+	ruleMemo            map[[32]byte]*list.Element
+	ruleMemoLRU         *list.List
+	gen                 uint64
+	evalCancel          context.CancelFunc
+	evalDone            chan struct{}
+	watchRegDone        chan struct{}
+	initializedStarted  bool
 }
 
 type contextState struct {
@@ -1018,11 +1018,11 @@ func (s *Server) takeSnapshotLocked() *Snapshot {
 		snippetSupportsAsIs: s.snippetSupportsAsIs,
 		snippetAsIsOnly:     s.snippetAsIsOnly,
 		workspaceFolders:    slices.Clone(s.workspaceFolders),
-		folderAliases:    maps.Clone(s.folderAliases),
-		includeDirs:      slices.Clone(s.opts.IncludeDirs),
-		configPath:       s.opts.ConfigPath,
-		fsDelta:          s.fsDelta.Clone(),
-		openDocs:         openByAbs,
-		openByURI:        openByURI,
+		folderAliases:       maps.Clone(s.folderAliases),
+		includeDirs:         slices.Clone(s.opts.IncludeDirs),
+		configPath:          s.opts.ConfigPath,
+		fsDelta:             s.fsDelta.Clone(),
+		openDocs:            openByAbs,
+		openByURI:           openByURI,
 	}
 }
