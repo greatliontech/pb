@@ -118,9 +118,13 @@ type Server struct {
 
 	pubMu              sync.Mutex // serializes (published-state commit + PublishDiagnostics wire writes); lock order: pubMu -> mu
 	mu                 sync.Mutex
-	state              serverState
-	enc                protocol.PositionEncodingKind
-	dynamicWatch       bool
+	state               serverState
+	enc                 protocol.PositionEncodingKind
+	snippetSupport      bool
+	snippetAdjustIndent bool
+	snippetSupportsAsIs bool
+	snippetAsIsOnly     bool
+	dynamicWatch        bool
 	clientFolders      []clientFolder
 	workspaceFolders   []string
 	folderAliases      map[string]string
@@ -415,6 +419,24 @@ func (s *Server) Initialize(_ context.Context, params *protocol.InitializeParams
 		s.rebuildWorkspaceFoldersLocked()
 		if w := params.Capabilities.Workspace; w != nil && w.DidChangeWatchedFiles != nil && w.DidChangeWatchedFiles.DynamicRegistration != nil {
 			s.dynamicWatch = *w.DidChangeWatchedFiles.DynamicRegistration
+		}
+		if td := params.Capabilities.TextDocument; td != nil && td.Completion != nil {
+			if ci := td.Completion.CompletionItem; ci != nil {
+				if ci.SnippetSupport != nil {
+					s.snippetSupport = *ci.SnippetSupport
+				}
+				for _, m := range ci.InsertTextModeSupport.ValueSet {
+					switch m {
+					case protocol.InsertTextModeAdjustIndentation:
+						s.snippetAdjustIndent = true
+					case protocol.InsertTextModeAsIs:
+						s.snippetSupportsAsIs = true
+					}
+				}
+			}
+			if !s.snippetAdjustIndent && (td.Completion.InsertTextMode == protocol.InsertTextModeAsIs || s.snippetSupportsAsIs) {
+				s.snippetAsIsOnly = true
+			}
 		}
 	}
 	s.state = stateServing
@@ -989,9 +1011,13 @@ func (s *Server) takeSnapshotLocked() *Snapshot {
 		}
 	}
 	return &Snapshot{
-		gen:              s.gen,
-		enc:              s.enc,
-		workspaceFolders: slices.Clone(s.workspaceFolders),
+		gen:                 s.gen,
+		enc:                 s.enc,
+		snippetSupport:      s.snippetSupport,
+		snippetAdjustIndent: s.snippetAdjustIndent,
+		snippetSupportsAsIs: s.snippetSupportsAsIs,
+		snippetAsIsOnly:     s.snippetAsIsOnly,
+		workspaceFolders:    slices.Clone(s.workspaceFolders),
 		folderAliases:    maps.Clone(s.folderAliases),
 		includeDirs:      slices.Clone(s.opts.IncludeDirs),
 		configPath:       s.opts.ConfigPath,

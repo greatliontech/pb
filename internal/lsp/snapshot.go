@@ -49,9 +49,13 @@ type clientFolder struct {
 // watched/workspace filesystem lifecycle deltas (`fsDelta`), open editor buffers
 // (`openDocs`), and the negotiated position encoding (`REQ-editor-snapshot-overlays`).
 type Snapshot struct {
-	gen              uint64
-	enc              protocol.PositionEncodingKind
-	workspaceFolders []string
+	gen                 uint64
+	enc                 protocol.PositionEncodingKind
+	snippetSupport      bool
+	snippetAdjustIndent bool
+	snippetSupportsAsIs bool
+	snippetAsIsOnly     bool
+	workspaceFolders    []string
 	folderAliases    map[string]string // canonical folder dir -> client-spelled absolute folder dir
 	includeDirs      []string
 	configPath       string

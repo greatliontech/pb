@@ -195,7 +195,7 @@ func (s *Server) Completion(ctx context.Context, params *protocol.CompletionPara
 	case base == config.WorkFileName:
 		return protocol.CompletionItemSlice(completeWorkYAML(raw, mapper, offset, linePrefix)), nil
 	case config.IsRuleFileName(base):
-		return protocol.CompletionItemSlice(completeRulesYAML(raw, mapper, offset, linePrefix)), nil
+		return protocol.CompletionItemSlice(completeRulesYAML(snap, raw, mapper, offset, linePrefix)), nil
 	case config.IsTestFileName(base):
 		return protocol.CompletionItemSlice(s.completeTestYAML(snap, absPath, raw, mapper, offset, linePrefix)), nil
 	case s.isMachineConfigFile(absPath):
@@ -495,7 +495,7 @@ func (s *Server) completeTestYAML(snap *Snapshot, absPath string, raw []byte, ma
 		return nil
 	}
 	indent := len(linePrefix) - len(strings.TrimLeft(linePrefix, " \t"))
-	_, _, curRest := yamlLineKeyColumnAndText(linePrefix)
+	_, keyCol, curRest := yamlLineKeyColumnAndText(linePrefix)
 	curKey, hasColon := parseYAMLLineKey(curRest)
 	rawDashItem := isRawDashItem(linePrefix)
 	isSeqItem := rawDashItem && !hasColon
@@ -559,7 +559,7 @@ func (s *Server) completeTestYAML(snap *Snapshot, absPath string, raw []byte, ma
 	if hasColon || len(ancPath) != 1 || ancPath[0] != "cases" {
 		return nil
 	}
-	return makeYAMLKeyItems([]yamlKeyDoc{
+	items := makeYAMLKeyItems([]yamlKeyDoc{
 		{"name", "Unique test case name within the suite"},
 		{"rules", "Case-specific enabled rule IDs or tags"},
 		{"severity", "Per-rule or per-tag severity overrides (`error` | `warning`)"},
@@ -573,6 +573,7 @@ func (s *Server) completeTestYAML(snap *Snapshot, absPath string, raw []byte, ma
 		{"want", "Expected diagnostics (`rule`, `severity`, `path`, `line`, `column`, `message`, `base`)"},
 		{"want_fixed", "Expected `--fix` output `.proto` file map for a lint case"},
 	})
+	return append(items, makeYAMLSequenceScaffoldItems(snap, raw, mapper, offset, linePrefix, indent, keyCol, rawDashItem, testYAMLCaseScaffolds)...)
 }
 
 type yamlKeyDoc struct {
@@ -1614,7 +1615,7 @@ func (s *Server) completeManifestYAML(
 		return nil
 	}
 	indent := len(linePrefix) - len(strings.TrimLeft(linePrefix, " \t"))
-	_, _, curRest := yamlLineKeyColumnAndText(linePrefix)
+	_, keyCol, curRest := yamlLineKeyColumnAndText(linePrefix)
 	curKey, hasColon := parseYAMLLineKey(curRest)
 	rawDashItem := isRawDashItem(linePrefix)
 
@@ -1689,10 +1690,11 @@ func (s *Server) completeManifestYAML(
 			}
 		}
 		if len(ancPath) == 2 && ancPath[1] == "ignore" {
-			return makeYAMLKeyItems([]yamlKeyDoc{
+			items := makeYAMLKeyItems([]yamlKeyDoc{
 				{"paths", "Import-path glob(s) matching ignored `.proto` files"},
 				{"rules", "Optional rule IDs or tags to suppress on `paths`"},
 			})
+			return append(items, makeYAMLSequenceScaffoldItems(snap, raw, mapper, offset, linePrefix, indent, keyCol, rawDashItem, manifestIgnoreScaffolds)...)
 		}
 		if len(ancPath) == 2 && ancPath[1] == "inputs" {
 			return makeYAMLKeyItems([]yamlKeyDoc{
@@ -1746,13 +1748,7 @@ func (s *Server) completeManifestYAML(
 					Detail: protocol.NewOptional("CEL optionals (`optional.of(v)`, `optional.none()`)"),
 				},
 			}
-			for _, fn := range celEnv1BuiltinFunctions {
-				items = append(items, protocol.CompletionItem{
-					Label:  fn.name,
-					Kind:   protocol.CompletionItemKindFunction,
-					Detail: protocol.NewOptional(fn.sig),
-				})
-			}
+			items = append(items, makeCELFunctionItems(snap, raw, offset, linePrefix, nil)...)
 			return items
 		}
 		inTop := len(ancPath) == 1
@@ -1794,7 +1790,7 @@ func (s *Server) completeManifestYAML(
 				{"files", "Optional path glob filter over the selected input"},
 			})
 		case subSection == "plugins":
-			return makeYAMLKeyItems([]yamlKeyDoc{
+			items := makeYAMLKeyItems([]yamlKeyDoc{
 				{"ref", "OCI plugin image reference (`<registry>/<repo>:<tag>`, without `@digest`)"},
 				{"local", "Local host plugin executable or argv list (requires `trust.allow_local: true`)"},
 				{"out", "Output directory relative to project root"},
@@ -1804,8 +1800,9 @@ func (s *Server) completeManifestYAML(
 				{"include_wkt", "Generate code for embedded well-known types as well"},
 				{"clean", "Remove this plugin's output directory before writing"},
 			})
+			return append(items, makeYAMLSequenceScaffoldItems(snap, raw, mapper, offset, linePrefix, indent, keyCol, rawDashItem, manifestPluginScaffolds)...)
 		case subSection == "overrides":
-			return makeYAMLKeyItems([]yamlKeyDoc{
+			items := makeYAMLKeyItems([]yamlKeyDoc{
 				{"files", "Target `.proto` path glob(s)"},
 				{"module", "Restrict override to one module path"},
 				{"except", "Exclude specific module path(s)"},
@@ -1814,6 +1811,7 @@ func (s *Server) completeManifestYAML(
 				{"value", "Exact literal option value"},
 				{"cel", "Bounded-cost `celEnv: 1` expression over `file` and `files` (`optional.none()` skips)"},
 			})
+			return append(items, makeYAMLSequenceScaffoldItems(snap, raw, mapper, offset, linePrefix, indent, keyCol, rawDashItem, manifestOverrideScaffolds)...)
 		case inJobBody && !rawDashItem:
 			return makeYAMLKeyItems([]yamlKeyDoc{
 				{"inputs", "Explicit generation inputs (`module`, `path`, `descriptor_set`, `files`)"},
@@ -1840,32 +1838,33 @@ func (s *Server) completeManifestYAML(
 }
 
 var celEnv1BuiltinFunctions = []struct {
-	name string
-	sig  string
+	name    string
+	sig     string
+	snippet string
 }{
-	{"comments", "comments(desc) -> map(string, dyn) — leading/trailing/detached source comments (excluding // pb:ignore)"},
-	{"parent", "parent(desc) -> dyn? — enclosing parent descriptor"},
-	{"file", "file(desc) -> FileDescriptorProto — declaring file descriptor"},
-	{"fullName", "fullName(desc) -> string — fully qualified Protobuf name"},
-	{"messages", "messages(fileOrMsg) -> list(DescriptorProto) — nested message descriptors"},
-	{"enums", "enums(fileOrMsg) -> list(EnumDescriptorProto) — nested enum descriptors"},
-	{"extensions", "extensions(fileOrMsg) -> list(FieldDescriptorProto) — extension descriptors"},
-	{"services", "services(file) -> list(ServiceDescriptorProto) — service descriptors"},
-	{"resolve", "resolve(fqn: string) -> dyn? — look up descriptor by fully qualified name"},
-	{"fileByName", "fileByName(path: string) -> FileDescriptorProto? — look up file by import path"},
-	{"imports", "imports(file) -> list(FileDescriptorProto) — direct imported file descriptors"},
-	{"optionImports", "optionImports(file) -> list(FileDescriptorProto) — direct Edition 2024+ import option file descriptors"},
-	{"visible", "visible(file) -> list(FileDescriptorProto) — file + direct + public transitive imports"},
-	{"references", "references(file) -> list(string) — referenced fully qualified names"},
-	{"features", "features(desc) -> google.protobuf.FeatureSet — resolved Editions FeatureSet"},
-	{"syntax", "syntax(file) -> string — declared syntax or edition"},
-	{"dir", "dir(file) -> string — slash-separated directory of import path"},
-	{"unique", "unique(list(T)) -> list(T) — order-preserving structural deduplication"},
-	{"options", "options(desc) -> map(string, dyn) — decoded standard and custom extension options"},
-	{"words", "words(string) -> list(string) — identifier word tokenization"},
-	{"case", "case(name: string, style: string) -> string — convert identifier to pascal|camel|snake|upper-snake"},
-	{"packageCycles", "packageCycles(files) -> list(list(string)) — Tarjan strongly connected package cycles"},
-	{"matches", "string.matches(regex: string) -> bool"},
+	{"comments", "comments(desc) -> map(string, dyn) — leading/trailing/detached source comments (excluding // pb:ignore)", "comments($1)"},
+	{"parent", "parent(desc) -> dyn? — enclosing parent descriptor", "parent($1)"},
+	{"file", "file(desc) -> FileDescriptorProto — declaring file descriptor", "file($1)"},
+	{"fullName", "fullName(desc) -> string — fully qualified Protobuf name", "fullName($1)"},
+	{"messages", "messages(fileOrMsg) -> list(DescriptorProto) — nested message descriptors", "messages($1)"},
+	{"enums", "enums(fileOrMsg) -> list(EnumDescriptorProto) — nested enum descriptors", "enums($1)"},
+	{"extensions", "extensions(fileOrMsg) -> list(FieldDescriptorProto) — extension descriptors", "extensions($1)"},
+	{"services", "services(file) -> list(ServiceDescriptorProto) — service descriptors", "services($1)"},
+	{"resolve", "resolve(fqn: string) -> dyn? — look up descriptor by fully qualified name", "resolve($1)"},
+	{"fileByName", "fileByName(path: string) -> FileDescriptorProto? — look up file by import path", "fileByName($1)"},
+	{"imports", "imports(file) -> list(FileDescriptorProto) — direct imported file descriptors", "imports($1)"},
+	{"optionImports", "optionImports(file) -> list(FileDescriptorProto) — direct Edition 2024+ import option file descriptors", "optionImports($1)"},
+	{"visible", "visible(file) -> list(FileDescriptorProto) — file + direct + public transitive imports", "visible($1)"},
+	{"references", "references(file) -> list(string) — referenced fully qualified names", "references($1)"},
+	{"features", "features(desc) -> google.protobuf.FeatureSet — resolved Editions FeatureSet", "features($1)"},
+	{"syntax", "syntax(file) -> string — declared syntax or edition", "syntax($1)"},
+	{"dir", "dir(file) -> string — slash-separated directory of import path", "dir($1)"},
+	{"unique", "unique(list(T)) -> list(T) — order-preserving structural deduplication", "unique($1)"},
+	{"options", "options(desc) -> map(string, dyn) — decoded standard and custom extension options", "options($1)"},
+	{"words", "words(string) -> list(string) — identifier word tokenization", "words($1)"},
+	{"case", "case(name: string, style: string) -> string — convert identifier to pascal|camel|snake|upper-snake", `case($1, "${2|pascal,camel,snake,upper-snake|}")`},
+	{"packageCycles", "packageCycles(files) -> list(list(string)) — Tarjan strongly connected package cycles", "packageCycles(${1:files})"},
+	{"matches", "string.matches(regex: string) -> bool", `matches("${1:regex}")`},
 }
 
 var celEnv1Variables = []struct {
@@ -1897,12 +1896,12 @@ var celEnv1Variables = []struct {
 	{"newPackageFiles", "Candidate package-grouped FileDescriptorProtos (`breaking`, `target: package`)"},
 }
 
-func completeRulesYAML(raw []byte, mapper *protocol.Mapper, offset int, linePrefix string) []protocol.CompletionItem {
+func completeRulesYAML(snap *Snapshot, raw []byte, mapper *protocol.Mapper, offset int, linePrefix string) []protocol.CompletionItem {
 	if isBlockedYAMLPrefix(linePrefix) && !isInsideCELBlock(raw, offset, linePrefix) {
 		return nil
 	}
 	indent := len(linePrefix) - len(strings.TrimLeft(linePrefix, " \t"))
-	_, _, curRest := yamlLineKeyColumnAndText(linePrefix)
+	_, keyCol, curRest := yamlLineKeyColumnAndText(linePrefix)
 	curKey, hasColon := parseYAMLLineKey(curRest)
 	rawDashItem := isRawDashItem(linePrefix)
 
@@ -1933,23 +1932,7 @@ func completeRulesYAML(raw []byte, mapper *protocol.Mapper, offset int, linePref
 				Detail: protocol.NewOptional(v.doc),
 			})
 		}
-		for _, fn := range celEnv1BuiltinFunctions {
-			items = append(items, protocol.CompletionItem{
-				Label:  fn.name,
-				Kind:   protocol.CompletionItemKindFunction,
-				Detail: protocol.NewOptional(fn.sig),
-			})
-		}
-		// Include any helper `functions:` declared in the current `.rules.yaml` buffer!
-		if rf, err := config.ParseRuleFile(raw); err == nil {
-			for _, fn := range rf.Functions {
-				items = append(items, protocol.CompletionItem{
-					Label:  fn.Name,
-					Kind:   protocol.CompletionItemKindFunction,
-					Detail: protocol.NewOptional(fmt.Sprintf("ruleset function %s(...) -> %s", fn.Name, fn.Returns)),
-				})
-			}
-		}
+		items = append(items, makeCELFunctionItems(snap, raw, offset, linePrefix, extractRuleFunctionsFromYAML(raw, offset))...)
 		return items
 	}
 
@@ -2047,12 +2030,13 @@ func completeRulesYAML(raw []byte, mapper *protocol.Mapper, offset int, linePref
 		if len(ancPath) != 1 {
 			return nil
 		}
-		return makeYAMLKeyItems([]yamlKeyDoc{
+		items := makeYAMLKeyItems([]yamlKeyDoc{
 			{"name", "Helper function identifier"},
 			{"params", "Ordered typed function parameters (`name`, `type`)"},
 			{"returns", "Declared helper function return type (`bool`, `string`, `list(T)`, `map(K, V)`, ...)"},
 			{"cel", "Helper function body CEL expression"},
 		})
+		return append(items, makeYAMLSequenceScaffoldItems(snap, raw, mapper, offset, linePrefix, indent, keyCol, rawDashItem, rulesYAMLFunctionScaffolds)...)
 	case "rules":
 		if len(ancPath) == 2 {
 			switch ancPath[1] {
@@ -2083,7 +2067,7 @@ func completeRulesYAML(raw []byte, mapper *protocol.Mapper, offset int, linePref
 		if len(ancPath) != 1 {
 			return nil
 		}
-		return makeYAMLKeyItems([]yamlKeyDoc{
+		items := makeYAMLKeyItems([]yamlKeyDoc{
 			{"id", "UPPER_SNAKE_CASE rule identifier"},
 			{"kind", "Rule kind (`lint` | `breaking`)"},
 			{"target", "Bound schema target (`file`, `package`, `message`, `field`, `oneof`, `enum`, `enum-value`, `service`, `method`, `extension`, `set`)"},
@@ -2094,6 +2078,7 @@ func completeRulesYAML(raw []byte, mapper *protocol.Mapper, offset int, linePref
 			{"message", "Static string or `{ cel: <string-expr> }` finding message"},
 			{"fix", "Deterministic quick-fix `{ replacement_cel: <string-expr>, span?: <mode> }`"},
 		})
+		return append(items, makeYAMLSequenceScaffoldItems(snap, raw, mapper, offset, linePrefix, indent, keyCol, rawDashItem, rulesYAMLRuleScaffolds)...)
 	}
 	return nil
 }
@@ -2122,35 +2107,8 @@ func isCELYAMLHeader(rest string) (isHeader bool, isBlockScalar bool) {
 }
 
 func isInsideCELBlock(raw []byte, offset int, linePrefix string) bool {
-	prefix := string(raw[:min(len(raw), max(0, offset))])
-	lines := strings.Split(strings.ReplaceAll(prefix, "\r\n", "\n"), "\n")
-	inBlock := false
-	blockKeyIndent := 0
-	for i := 0; i < len(lines)-1; i++ {
-		l := lines[i]
-		if strings.TrimSpace(l) == "" {
-			continue
-		}
-		lineInd, keyCol, rest := yamlLineKeyColumnAndText(l)
-		if inBlock && lineInd <= blockKeyIndent {
-			inBlock = false
-		}
-		if !inBlock {
-			if isHdr, isBlk := isCELYAMLHeader(rest); isHdr && isBlk {
-				inBlock = true
-				blockKeyIndent = keyCol
-			}
-		}
-	}
-
-	curLineInd, _, curRest := yamlLineKeyColumnAndText(linePrefix)
-	if isHdr, isBlk := isCELYAMLHeader(curRest); isHdr {
-		return !isBlk
-	}
-	if inBlock {
-		return curLineInd > blockKeyIndent
-	}
-	return false
+	inCEL, _, _, _ := celContextAtOffset(raw, offset, linePrefix)
+	return inCEL
 }
 
 func (s *Server) completeProto(snap *Snapshot, cu uri.URI, raw []byte, mapper *protocol.Mapper, offset int, linePrefix string) []protocol.CompletionItem {
@@ -2170,6 +2128,7 @@ func (s *Server) completeProto(snap *Snapshot, cu uri.URI, raw []byte, mapper *p
 
 	lineStart, lineEnd := lineBoundsAtOffset(raw, offset)
 	editableProto := !s.isReadOnlyURI(cu)
+	snipCtx := newProtoSnippetContext(snap, impPath, raw, offset, lineStart, lineEnd, linePrefix)
 
 	type protoDedupKey struct {
 		label      string
@@ -2209,13 +2168,13 @@ func (s *Server) completeProto(snap *Snapshot, cu uri.URI, raw []byte, mapper *p
 			if newText != wi.Label {
 				item.InsertText = protocol.NewOptional(newText)
 			}
+			repStart := max(lineStart, min(wi.ReplaceSpan.Start, offset))
+			repEnd := min(lineEnd, max(offset, wi.ReplaceSpan.End))
+			if repEnd < repStart {
+				repEnd = repStart
+			}
 			var mainRngPtr *protocol.Range
 			if mapper != nil {
-				repStart := max(lineStart, min(wi.ReplaceSpan.Start, offset))
-				repEnd := min(lineEnd, max(offset, wi.ReplaceSpan.End))
-				if repEnd < repStart {
-					repEnd = repStart
-				}
 				mainRng := mapper.OffsetRange(repStart, repEnd)
 				mainRngPtr = &mainRng
 				item.TextEdit = &protocol.TextEdit{
@@ -2232,9 +2191,17 @@ func (s *Server) completeProto(snap *Snapshot, cu uri.URI, raw []byte, mapper *p
 				}
 				item.AdditionalTextEdits = addEdits
 			}
+			companions := snipCtx.applyProtoKeywordSnippet(wi, &item, repStart, repEnd, mainRngPtr)
 			item.SortText = protocol.NewOptional(fmt.Sprintf("%s_%s_%s", tier, wi.Label, wi.ImportPath))
 			seen[dk] = true
 			out = append(out, item)
+			for _, comp := range companions {
+				cdk := protoDedupKey{label: comp.Label}
+				if !seen[cdk] {
+					seen[cdk] = true
+					out = append(out, comp)
+				}
+			}
 		}
 	}
 
